@@ -1556,6 +1556,11 @@ def make_sdpa_tiled_launcher(dtype_str: str, tile_k: int = 8):
     return launch_sdpa_tiled, sample_args
 
 
+from loom_decode import (
+    make_loom_decode_combine_launcher,
+    make_loom_decode_splitk_launcher,
+)
+
 FACTORIES = {
     "copy": make_copy_launcher,
     "add": make_add_launcher,
@@ -1567,4 +1572,6 @@ FACTORIES = {
     "rope": make_rope_launcher,
     "sdpa": make_sdpa_launcher,
     "sdpa_tiled": make_sdpa_tiled_launcher,
+    "loom_decode_splitk": make_loom_decode_splitk_launcher,
+    "loom_decode_combine": make_loom_decode_combine_launcher,
 }

@@ -102,6 +102,8 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_sdpa_fp32
     flydsl_sdpa_bf16
     flydsl_sdpa_bf16_gqa128
+    flydsl_loom_decode_splitk_bf16
+    flydsl_loom_decode_combine_bf16
   )
 
   if(WIN32)
@@ -140,6 +142,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_aot.py"
         "${LOOM_AOT_MANIFEST}"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/core_v1_kernels.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/loom_decode.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -201,5 +204,10 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_block_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_block_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_block_gpu COMMAND test_block_gpu)
+
+    add_executable(test_loom_decode tests/unit/test_loom_decode.cpp)
+    target_link_libraries(test_loom_decode PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_loom_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_loom_decode COMMAND test_loom_decode)
   endif()
 endif()

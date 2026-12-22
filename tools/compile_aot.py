@@ -149,6 +149,16 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "internal_only":
+        return f"""
+static void init_{kid}() {{
+    (void){sym}__module_init();
+    (void){sym}__module_load(-1);
+}}
+static void unload_{kid}() {{
+    (void){sym}__module_unload();
+}}
+"""
     else:
         raise ValueError(f"Unsupported abi_kind: {abi}")
 
@@ -195,7 +205,10 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
     wrappers = "\n".join(_emit_wrapper_cpp(e, arch) for e in entries)
 
     reg_lines = []
+    entry_ids = {e["id"] for e in entries}
     for e in entries:
+        if e["abi_kind"] == "internal_only":
+            continue
         kid = e["id"]
         in_dts = ", ".join(_DTYPE_CPP[d] for d in e["in_dtypes"])
         out_dts = ", ".join(_DTYPE_CPP[d] for d in e["out_dtypes"])
@@ -230,10 +243,11 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 4) == 0;
         };
 """
+        vers = "{1u, 2u}" if e["op_name"] == "sdpa" else f"{{{e['since_version']}u}}"
         reg_lines.append(
-            f"""    {{
-        const OpSchema* s = opset.resolve("{e['domain']}", "{e['op_name']}", {e['since_version']});
-        if (!s) return Status::error(StatusCode::NotFound, "missing schema for {e['domain']}.{e['op_name']}@v{e['since_version']}");
+            f"""    for (uint32_t _v : {vers}) {{
+        const OpSchema* s = opset.resolve("{e['domain']}", "{e['op_name']}", _v);
+        if (!s || s->since_version != _v) continue;
         KernelEntry ke;
         ke.op_id = s->id;
         ke.op_qualified_name = s->qualified_name();
@@ -282,14 +296,132 @@ static Status launch_hip_reshape_view(void* const* bufs, const LaunchContext& ct
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}"""
 
+    # Register paired two-stage Loom Decode Split-KV kernel when both helpers are present.
+    decode_cpp = ""
+    decode_reg = ""
+    if "flydsl_loom_decode_splitk_bf16" in entry_ids and "flydsl_loom_decode_combine_bf16" in entry_ids:
+        sk_sym = f"loom_aot_flydsl_loom_decode_splitk_bf16_{arch}"
+        cb_sym = f"loom_aot_flydsl_loom_decode_combine_bf16_{arch}"
+        decode_cpp = f"""
+static int32_t loom_decode_pick_splits(int32_t kv_cap) {{
+    if (kv_cap <= 32) return 1;
+    if (kv_cap <= 256) return 8;
+    if (kv_cap <= 1024) return 16;
+    if (kv_cap <= 4096) return 32;
+    if (kv_cap <= 16384) return 64;
+    return 128;
+}}
+
+static void init_loom_decode_pair_bf16() {{
+    init_flydsl_loom_decode_splitk_bf16();
+    init_flydsl_loom_decode_combine_bf16();
+}}
+
+static void unload_loom_decode_pair_bf16() {{
+    unload_flydsl_loom_decode_splitk_bf16();
+    unload_flydsl_loom_decode_combine_bf16();
+}}
+
+static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t D = static_cast<int32_t>(qd.dims[2]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(D)));
+    const int32_t num_splits = loom_decode_pick_splits(KV_CAP);
+
+    int32_t has_seq_len = 0;
+    void* seq_len_ptr = bufs[0]; // Unused when has_seq_len == 0; stays non-null valid pointer.
+    if (ctx.num_inputs >= 5 && ctx.inputs[4].dtype == DType::INT32) {{
+        has_seq_len = 1;
+        seq_len_ptr = bufs[4];
+    }} else if (ctx.num_inputs == 4 && ctx.inputs[3].dtype == DType::INT32) {{
+        has_seq_len = 1;
+        seq_len_ptr = bufs[3];
+    }}
+
+    void* out_ptr = bufs[ctx.num_inputs];
+    float* ws = static_cast<float*>(ctx.workspace);
+    const size_t acc_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(HQ) * 128u;
+    const size_t ml_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(HQ);
+    const size_t need_bytes = (acc_elems + 2u * ml_elems) * sizeof(float);
+    if (num_splits > 1 && (!ws || ctx.workspace_bytes < need_bytes)) {{
+        return Status::error(StatusCode::OutOfMemory, "loom_decode workspace too small");
+    }}
+    void* p_acc = ws ? static_cast<void*>(ws) : out_ptr;
+    void* p_m = ws ? static_cast<void*>(ws + acc_elems) : out_ptr;
+    void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
+
+    int32_t rc = {sk_sym}_call(
+        bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "loom_decode splitk failed (rc=" + std::to_string(rc) + ")");
+    }}
+    if (num_splits > 1) {{
+        rc = {cb_sym}_call(p_acc, p_m, p_l, out_ptr, HQ, num_splits, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "loom_decode combine failed (rc=" + std::to_string(rc) + ")");
+        }}
+    }}
+    return Status::ok();
+}}
+"""
+        decode_reg = f"""    for (uint32_t sdpa_ver : {{1u, 2u}}) {{
+        const OpSchema* ds = opset.resolve("core", "sdpa", sdpa_ver);
+        if (!ds || ds->since_version != sdpa_ver) continue;
+        KernelEntry ke;
+        ke.op_id = ds->id;
+        ke.op_qualified_name = ds->qualified_name();
+        ke.variant_id = "flydsl_loom_decode_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 250;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() < 3 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            const TensorDesc& vd = (*q.inputs)[2];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::BF16 || vd.dtype != DType::BF16) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || qd.dims[0] != 1 || qd.dims[2] != 128) return false;
+            if (q.inputs->size() >= 4 && (*q.inputs)[3].dtype != DType::INT32) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 8) == 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const int64_t hq = (*q.inputs)[0].dims[1];
+            const int32_t kv_cap = static_cast<int32_t>((*q.inputs)[1].dims[0]);
+            const int32_t splits = loom_decode_pick_splits(kv_cap);
+            if (splits <= 1) return 0;
+            return static_cast<size_t>(splits) * static_cast<size_t>(hq) * (128u + 2u) * sizeof(float);
+        }};
+        ke.launch = launch_loom_decode_pair_bf16;
+        ke.init_module = init_loom_decode_pair_bf16;
+        ke.unload_module = unload_loom_decode_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}"""
+
     cpp_text = (
         "\n".join(includes)
         + "\n\nnamespace loom {\nnamespace {\n"
         + wrappers
+        + decode_cpp
         + reshape_cpp
         + "\n} // namespace\n\n"
         + f"Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry& kernels) {{\n"
         + "\n".join(reg_lines)
+        + "\n"
+        + decode_reg
         + "\n"
         + reshape_reg
         + "\n    return Status::ok();\n}\n\n} // namespace loom\n"
@@ -323,6 +455,10 @@ def main() -> int:
     import flydsl.compiler as flyc  # noqa: E402
 
     src_file = Path(core_v1_kernels.__file__).resolve()
+    dep_files = [src_file, manifest_path]
+    loom_dec_file = kernels_dir / "loom_decode.py"
+    if loom_dec_file.is_file():
+        dep_files.append(loom_dec_file.resolve())
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v1.json (never triggers tuning).
@@ -358,7 +494,7 @@ def main() -> int:
         stamp_path = out_dir / f"{kid}.stamp.json"
 
         sig = json.dumps({"entry": e, "params": params, "arch": args.arch, "flydsl": flydsl.__version__}, sort_keys=True)
-        digest = _sha256_files([src_file, manifest_path], sig)
+        digest = _sha256_files(dep_files, sig)
 
         if obj_path.is_file() and hdr_path.is_file() and stamp_path.is_file():
             old = json.loads(stamp_path.read_text(encoding="utf-8"))

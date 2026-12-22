@@ -79,7 +79,65 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         return Status::ok();
     };
 
-    return registry.register_op(std::move(s));
+    if (Status st = registry.register_op(std::move(s)); !st) return st;
+
+    // Additive v2 op: core.sdpa@v2 puts optional device-resident INT32 seq_len directly
+    // at slot 3 (no dummy attn_mask placeholder), keeping core@v1 completely immutable.
+    OpSchema sdpa2;
+    sdpa2.domain = "core";
+    sdpa2.name = "sdpa";
+    sdpa2.since_version = 2;
+    sdpa2.min_inputs = 3;
+    sdpa2.max_inputs = 4;
+    sdpa2.min_outputs = 1;
+    sdpa2.max_outputs = 1;
+    sdpa2.inputs = {
+        {"q", kFloatDTypes, false},
+        {"k", kFloatDTypes, false},
+        {"v", kFloatDTypes, false},
+        {"seq_len", dtype_bit(DType::INT32), true},
+    };
+    sdpa2.outputs = {{"y", kFloatDTypes, false}};
+    sdpa2.attrs = {
+        {"scale", AttrKind::F64, false, true, 0.0},
+        {"causal", AttrKind::Bool, false, true, true},
+    };
+    sdpa2.verify = [](const OpCallView& c) {
+        const TensorDesc& q = c.inputs[0];
+        const TensorDesc& k = c.inputs[1];
+        const TensorDesc& v = c.inputs[2];
+        if (q.rank != 3 || k.rank != 3 || v.rank != 3) {
+            return Status::error(StatusCode::VerifyFailed, "core.sdpa@v2: q/k/v must be [tokens, heads, head_dim]");
+        }
+        if (q.dtype != k.dtype || q.dtype != v.dtype) {
+            return Status::error(StatusCode::VerifyFailed, "core.sdpa@v2: q/k/v dtypes must match");
+        }
+        if (k.dims[0] != v.dims[0] || k.dims[1] != v.dims[1] || q.dims[2] != k.dims[2] || k.dims[2] != v.dims[2]) {
+            return Status::error(StatusCode::VerifyFailed, "core.sdpa@v2: q/k/v head/seq shape mismatch");
+        }
+        if ((q.dims[1] % k.dims[1]) != 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.sdpa@v2: q heads must be divisible by kv heads");
+        }
+        if (c.inputs.size() == 4) {
+            const TensorDesc& sl = c.inputs[3];
+            if (sl.dtype != DType::INT32 || sl.rank != 1 || sl.dims[0] != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa@v2: seq_len must be INT32[1]");
+            }
+        }
+        if (!c.explicit_outputs.empty() && !q.same_shape_and_dtype(c.explicit_outputs[0])) {
+            return Status::error(StatusCode::VerifyFailed, "core.sdpa@v2: output must match q");
+        }
+        return Status::ok();
+    };
+    sdpa2.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense_vec(
+            c.inputs[0].dtype,
+            std::vector<int64_t>(c.inputs[0].dims.begin(), c.inputs[0].dims.begin() + c.inputs[0].rank),
+            c.inputs[0].align_bytes));
+        return Status::ok();
+    };
+    return registry.register_op(std::move(sdpa2));
 }
 
 } // namespace loom
