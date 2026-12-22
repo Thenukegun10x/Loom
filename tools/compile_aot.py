@@ -168,6 +168,22 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "embedding":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& wd = ctx.inputs[0];
+    const TensorDesc& idd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(idd.dims[0]);
+    const int32_t V = static_cast<int32_t>(wd.dims[0]);
+    const int32_t H = static_cast<int32_t>(wd.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[ctx.num_inputs], M, V, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "internal_only":
         return f"""
 static void init_{kid}() {{
@@ -645,6 +661,9 @@ def main() -> int:
     kv_cache_file = kernels_dir / "kv_cache.py"
     if kv_cache_file.is_file():
         dep_files.append(kv_cache_file.resolve())
+    emb_file = kernels_dir / "embedding.py"
+    if emb_file.is_file():
+        dep_files.append(emb_file.resolve())
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v1.json (never triggers tuning).

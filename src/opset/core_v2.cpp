@@ -188,7 +188,46 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         out.clear();
         return Status::ok();
     };
-    return registry.register_op(std::move(kva));
+    if (Status st = registry.register_op(std::move(kva)); !st) return st;
+
+    // Additive v2 op: core.embedding@v2 gathers rows weight[V, H] via device INT32 token_ids[M].
+    OpSchema emb;
+    emb.domain = "core";
+    emb.name = "embedding";
+    emb.since_version = 2;
+    emb.min_inputs = 2;
+    emb.max_inputs = 2;
+    emb.min_outputs = 1;
+    emb.max_outputs = 1;
+    emb.inputs = {
+        {"weight", kFloatDTypes, false, false},
+        {"token_ids", dtype_bit(DType::INT32), false, false},
+    };
+    emb.outputs = {{"y", kFloatDTypes, false, false}};
+    emb.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    emb.verify = [](const OpCallView& c) {
+        const TensorDesc& w = c.inputs[0];
+        const TensorDesc& ids = c.inputs[1];
+        if (w.rank != 2 || ids.rank != 1) {
+            return Status::error(StatusCode::VerifyFailed, "core.embedding@v2: weight must be [V, H] and token_ids [M]");
+        }
+        if (ids.dtype != DType::INT32) {
+            return Status::error(StatusCode::VerifyFailed, "core.embedding@v2: token_ids must be INT32");
+        }
+        if (!c.explicit_outputs.empty()) {
+            const TensorDesc expected = TensorDesc::make_dense(w.dtype, {ids.dims[0], w.dims[1]});
+            if (!expected.same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.embedding@v2: output must be [M, H] matching weight dtype");
+            }
+        }
+        return Status::ok();
+    };
+    emb.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(c.inputs[0].dtype, {c.inputs[1].dims[0], c.inputs[0].dims[1]}, c.inputs[0].align_bytes));
+        return Status::ok();
+    };
+    return registry.register_op(std::move(emb));
 }
 
 } // namespace loom
