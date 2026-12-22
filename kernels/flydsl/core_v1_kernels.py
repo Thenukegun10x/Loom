@@ -1560,6 +1560,11 @@ from loom_decode import (
     make_loom_decode_combine_launcher,
     make_loom_decode_splitk_launcher,
 )
+from loom_prefill_i8 import (
+    make_loom_prefill_i8_launcher,
+    make_loom_prefill_kv_pack_launcher,
+    make_loom_prefill_kv_stats_launcher,
+)
 
 FACTORIES = {
     "copy": make_copy_launcher,
@@ -1574,4 +1579,7 @@ FACTORIES = {
     "sdpa_tiled": make_sdpa_tiled_launcher,
     "loom_decode_splitk": make_loom_decode_splitk_launcher,
     "loom_decode_combine": make_loom_decode_combine_launcher,
+    "loom_prefill_kv_stats": make_loom_prefill_kv_stats_launcher,
+    "loom_prefill_kv_pack": make_loom_prefill_kv_pack_launcher,
+    "loom_prefill_i8": make_loom_prefill_i8_launcher,
 }

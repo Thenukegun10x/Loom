@@ -104,6 +104,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_sdpa_bf16_gqa128
     flydsl_loom_decode_splitk_bf16
     flydsl_loom_decode_combine_bf16
+    flydsl_loom_prefill_kv_stats_bf16
+    flydsl_loom_prefill_kv_pack_bf16
+    flydsl_loom_prefill_i8_bf16
   )
 
   if(WIN32)
@@ -143,6 +146,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${LOOM_AOT_MANIFEST}"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/core_v1_kernels.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/loom_decode.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/loom_prefill_i8.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -209,5 +213,10 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_loom_decode PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_loom_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_loom_decode COMMAND test_loom_decode)
+
+    add_executable(test_loom_prefill tests/unit/test_loom_prefill.cpp)
+    target_link_libraries(test_loom_prefill PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_loom_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_loom_prefill COMMAND test_loom_prefill)
   endif()
 endif()
