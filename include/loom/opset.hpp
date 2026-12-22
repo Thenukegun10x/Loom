@@ -19,6 +19,7 @@ enum class OpFlags : uint32_t {
     Pure = 1u << 0,
     HipGraphSafe = 1u << 1,
     DataDependentTail = 1u << 2, // Reserved for MoE overflow metadata.
+    ViewAlias = 1u << 3,         // May alias input->output with matching byte_size across reshapes.
 };
 
 inline OpFlags operator|(OpFlags a, OpFlags b) {
@@ -110,5 +111,9 @@ private:
 // Registers the starter dense-first core@v1 opset:
 // copy, cast, add, mul, silu_mul, rmsnorm, linear, rope, sdpa.
 Status register_core_opset_v1(OpsetRegistry& registry);
+
+// Additive core@v2 opset (leaves core@v1 untouched):
+// adds zero-copy reshape view op.
+Status register_core_opset_v2(OpsetRegistry& registry);
 
 } // namespace loom

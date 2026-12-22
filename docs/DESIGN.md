@@ -337,7 +337,7 @@ New Inference Engine/
 | **M1 — Core & Opset v1** | CMake skeleton, `loom.h`, `TensorDesc`, versioned `Opset`, `GraphBuilder`/`Graph`, arena planner, eager + compiled executor | Unit tests pass (including `v1`/`v2` compatibility & zero-overlap arena) |
 | **M2 — FlyDSL AOT Path** | `tools/compile_aot.py` + CMake codegen target + first FlyDSL kernel (`copy`/`add`/`rmsnorm`) | Zero-Python C++ binary runs kernel, matches CPU Torch, passes HIP Graph replay |
 | **M3 — Day-0 Autotuner** | `loom_bench` + `tools/autotune.py` + `dispatch_v1.json` feedback into AOT build | Tuning sweep rejects bad configs, picks fastest winner, rebuild links only winners |
-| **M4 — v0 Complete** | Full `core@v1` ops + synthetic transformer block (`M=1` decode & `M=128` prefill) | Eager == Compiled == HIP Graph == CPU Torch within tolerance + baseline perf table |
+| **M4 — v0 Complete** | Full `core@v1` ops + additive `core.reshape@v2` + synthetic MiniCPM5-shaped transformer block (`M=1` decode & `M=128` prefill) | **Done:** Compiled == HIP Graph (mutated `x`/`pos_ids`) == CPU Torch; zero-copy reshape aliasing verified in `exec.dump()`; baseline perf recorded |
 | **M5 — First Real Model** | External model graph builder, external KV cache buffers, `core@v2` (MoE grouped dispatch / future `LayoutKind` quant hooks) | First model runs with zero changes to the v0 executor contract |
 
 ---

@@ -84,6 +84,71 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "linear_2d":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[1];
+    if (!ctx.attrs->get_bool("trans_b", true)) {{
+        return Status::error(StatusCode::Unsupported, "{kid} requires trans_b=true");
+    }}
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    size_t x_numel = 0;
+    if (Status st = xd.numel(x_numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    if (M == 0 || N == 0 || K == 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[ctx.num_inputs], M, N, K, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "rope_3d":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    const int32_t D = static_cast<int32_t>(qd.dims[2]);
+    const int32_t interleaved = ctx.attrs->get_bool("interleaved", false) ? 1 : 0;
+    if (M == 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        M, HQ, HKV, D, interleaved, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "sdpa_gqa":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t D = static_cast<int32_t>(qd.dims[2]);
+    const int32_t KV = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(D)));
+    const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
+    if (M == 0 || KV == 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[ctx.num_inputs],
+        M, KV, HQ, HKV, D, scale, causal, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     else:
         raise ValueError(f"Unsupported abi_kind: {abi}")
 
@@ -118,6 +183,8 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
 
     includes = [
         f'#include "register_kernels_{arch}.hpp"',
+        "#include <hip/hip_runtime.h>",
+        "#include <cmath>",
         "#include <cstdint>",
         "#include <string>",
         "",
@@ -155,13 +222,45 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
     }}"""
         )
 
+    # Add built-in zero-copy reshape view adapter when core.reshape@v2 is registered.
+    reshape_cpp = """
+static Status launch_hip_reshape_view(void* const* bufs, const LaunchContext& ctx) {
+    if (bufs[0] == bufs[1]) return Status::ok(); // Zero-copy arena alias.
+    size_t bytes = 0;
+    if (Status st = ctx.inputs[0].byte_size(bytes); !st) return st;
+    if (bytes == 0) return Status::ok();
+    const hipError_t e = hipMemcpyAsync(
+        bufs[1], bufs[0], bytes, hipMemcpyDeviceToDevice, static_cast<hipStream_t>(ctx.stream));
+    if (e != hipSuccess) {
+        return Status::error(StatusCode::BackendError, std::string("reshape copy failed: ") + hipGetErrorString(e));
+    }
+    return Status::ok();
+}
+"""
+    reshape_reg = f"""    if (const OpSchema* rs = opset.resolve("core", "reshape", 2)) {{
+        KernelEntry ke;
+        ke.op_id = rs->id;
+        ke.op_qualified_name = rs->qualified_name();
+        ke.variant_id = "hip_reshape_view";
+        ke.arch = "{arch}";
+        ke.backend = Backend::Hip;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.launch = launch_hip_reshape_view;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}"""
+
     cpp_text = (
         "\n".join(includes)
         + "\n\nnamespace loom {\nnamespace {\n"
         + wrappers
+        + reshape_cpp
         + "\n} // namespace\n\n"
         + f"Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry& kernels) {{\n"
         + "\n".join(reg_lines)
+        + "\n"
+        + reshape_reg
         + "\n    return Status::ok();\n}\n\n} // namespace loom\n"
     )
     cpp.write_text(cpp_text, encoding="utf-8")

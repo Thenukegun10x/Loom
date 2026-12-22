@@ -105,7 +105,9 @@ Status build_arena_plan(const Graph& graph,
             if (root_end[in_root] != step) continue;
             size_t in_bytes = 0, out_bytes = 0;
             if (!in_info.desc.byte_size(in_bytes) || !out_info.desc.byte_size(out_bytes)) continue;
-            if (in_bytes != out_bytes || !in_info.desc.same_shape_and_dtype(out_info.desc)) continue;
+            const bool view_ok = has_flag(node.flags, OpFlags::ViewAlias) &&
+                                 in_info.desc.dtype == out_info.desc.dtype;
+            if (in_bytes != out_bytes || (!view_ok && !in_info.desc.same_shape_and_dtype(out_info.desc))) continue;
 
             // Guard against aliasing a tensor whose other consumers are still live.
             alias_parent[out_id] = in_root;

@@ -44,6 +44,7 @@ add_library(loom_core STATIC
   src/core/arena_planner.cpp
   src/opset/opset.cpp
   src/opset/core_v1.cpp
+  src/opset/core_v2.cpp
   src/registry/registry.cpp
   src/exec/graph.cpp
   src/exec/executor.cpp
@@ -85,9 +86,19 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_add_fp32
     flydsl_add_fp16
     flydsl_add_bf16
+    flydsl_mul_fp32
+    flydsl_mul_bf16
+    flydsl_silu_mul_fp32
+    flydsl_silu_mul_bf16
     flydsl_rmsnorm_fp32
     flydsl_rmsnorm_fp16
     flydsl_rmsnorm_bf16
+    flydsl_linear_fp32
+    flydsl_linear_bf16
+    flydsl_rope_fp32
+    flydsl_rope_bf16
+    flydsl_sdpa_fp32
+    flydsl_sdpa_bf16
   )
 
   if(WIN32)
@@ -182,5 +193,10 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_flydsl_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_flydsl_gpu COMMAND test_flydsl_gpu)
+
+    add_executable(test_block_gpu tests/unit/test_block_gpu.cpp)
+    target_link_libraries(test_block_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_block_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_block_gpu COMMAND test_block_gpu)
   endif()
 endif()
