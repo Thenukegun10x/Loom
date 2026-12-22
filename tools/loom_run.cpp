@@ -1,5 +1,6 @@
 #include "loom/graph.hpp"
 #include "loom/kv_cache.hpp"
+#include "loom/loom_container.hpp"
 #include "loom/opset.hpp"
 #include "loom/registry.hpp"
 #include "loom/weight_store.hpp"
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -279,6 +281,7 @@ Status build_lm_head_graph(const OpsetRegistry& opset,
 
 int main(int argc, char** argv) {
     std::string model_dir = "MiniCPM5-Raw";
+    std::string vision_path;
     std::string prompt_csv = "0";
     std::string dump_logits_path;
     int max_new = 32;
@@ -289,6 +292,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
         else if (a == "--max-new" && i + 1 < argc) max_new = std::max(1, static_cast<int>(std::strtol(argv[++i], nullptr, 10)));
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::max<uint32_t>(64, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
@@ -311,25 +315,57 @@ int main(int argc, char** argv) {
     if (dev < 0 || !hip_ok(hipSetDevice(dev), "hipSetDevice")) return 1;
 
     ModelConfig cfg;
-    if (Status st = ModelConfig::load_json(model_dir + "/config.json", cfg); !st) {
-        std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
-        return 1;
+    const auto t_load0 = std::chrono::steady_clock::now();
+    std::unique_ptr<SafetensorsLoader> st_weights;
+    std::unique_ptr<LoomContainer> loom_weights;
+    const WeightStore* weights_ptr = nullptr;
+
+    if (std::filesystem::is_regular_file(model_dir)) {
+        loom_weights = std::make_unique<LoomContainer>();
+        if (Status st = LoomContainer::open_and_load_file(model_dir, *loom_weights); !st) {
+            std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
+            return 1;
+        }
+        if (Status st = loom_weights->to_model_config(cfg); !st) {
+            std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
+            return 1;
+        }
+        weights_ptr = loom_weights.get();
+        if (!vision_path.empty()) {
+            LoomContainer vloom;
+            if (Status st = LoomContainer::open_file(vision_path, vloom); !st) {
+                std::fprintf(stderr, "[loom_run] vision open failed: %s\n", st.message.c_str());
+                return 1;
+            }
+            if (Status st = vloom.validate_companion(*loom_weights); !st) {
+                std::fprintf(stderr, "[loom_run] vision companion invalid: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "[loom_run] verified .vloom companion: %s (vision_tower=%d, role=%s, tensors=%zu)\n",
+                         vision_path.c_str(), vloom.is_vision_tower() ? 1 : 0, vloom.role().c_str(), vloom.tensor_count());
+        }
+    } else {
+        if (Status st = ModelConfig::load_json(model_dir + "/config.json", cfg); !st) {
+            std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
+            return 1;
+        }
+        st_weights = std::make_unique<SafetensorsLoader>();
+        if (Status st = SafetensorsLoader::load_dir(model_dir, *st_weights); !st) {
+            std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
+            return 1;
+        }
+        weights_ptr = st_weights.get();
     }
     if (cfg.dtype != DType::BF16) {
         std::fprintf(stderr, "[loom_run] M5 runner currently expects BF16 weights\n");
         return 1;
     }
-
-    const auto t_load0 = std::chrono::steady_clock::now();
-    SafetensorsLoader weights;
-    if (Status st = SafetensorsLoader::load_dir(model_dir, weights); !st) {
-        std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
-        return 1;
-    }
+    const WeightStore& weights = *weights_ptr;
     const auto t_load1 = std::chrono::steady_clock::now();
     const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
-    std::fprintf(stderr, "[loom_run] loaded %zu tensors (%.2f GB) in %.1f ms\n",
-                 weights.tensor_count(), static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0 * 1024.0), load_ms);
+    std::fprintf(stderr, "[loom_run] loaded %zu tensors (%.2f GB) in %.1f ms%s\n",
+                 weights.tensor_count(), static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                 load_ms, loom_weights ? " [loom]" : " [safetensors]");
 
     KvCacheConfig kv_cfg;
     kv_cfg.num_layers = cfg.num_hidden_layers;

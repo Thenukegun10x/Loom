@@ -191,6 +191,7 @@ if(LOOM_HAS_HIP)
 
   add_library(loom_io STATIC
     src/io/safetensors.cpp
+    src/io/loom_container.cpp
   )
   target_include_directories(loom_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(loom_io PUBLIC loom_core hip::host)
@@ -198,6 +199,22 @@ if(LOOM_HAS_HIP)
     target_compile_options(loom_io PRIVATE /W4 /EHsc)
   else()
     target_compile_options(loom_io PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+
+  add_executable(loom_pack tools/loom_pack.cpp)
+  target_link_libraries(loom_pack PRIVATE loom_io loom_core hip::host)
+  if(MSVC)
+    target_compile_options(loom_pack PRIVATE /W4 /EHsc)
+  else()
+    target_compile_options(loom_pack PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+
+  add_executable(loom_inspect tools/loom_inspect.cpp)
+  target_link_libraries(loom_inspect PRIVATE loom_io loom_core hip::host)
+  if(MSVC)
+    target_compile_options(loom_inspect PRIVATE /W4 /EHsc)
+  else()
+    target_compile_options(loom_inspect PRIVATE -Wall -Wextra -Wpedantic)
   endif()
 
   add_executable(loom_bench tools/loom_bench.cpp)
@@ -257,6 +274,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_kv_cache PRIVATE loom_kv loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_kv_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_kv_cache COMMAND test_kv_cache)
+
+    add_executable(test_loom_container tests/unit/test_loom_container.cpp)
+    target_link_libraries(test_loom_container PRIVATE loom_io loom_core hip::host)
+    target_include_directories(test_loom_container PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_loom_container COMMAND test_loom_container)
 
     add_executable(loom_run tools/loom_run.cpp)
     target_link_libraries(loom_run PRIVATE loom_io loom_kv loom_flydsl_kernels loom_core hip::host)

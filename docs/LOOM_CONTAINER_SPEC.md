@@ -3,7 +3,7 @@
 > Status: Draft v0.1 (pre-implementation)  
 > Endianness: Little-endian throughout  
 > Default tensor alignment: `256` bytes (GPU buffer / DirectStorage friendly)  
-> Extension: `.loom`
+> Extensions: `.loom` (backbone / all-in-one / general shard), `.vloom` (vision tower / multimodal projector companion)
 
 ---
 
@@ -62,7 +62,8 @@ struct LoomFileHeader {
     uint16_t version_major;     // 0 (breaking layout change bumps major)
     uint16_t version_minor;     // 1 (additive sections / KV types / codecs)
     uint32_t header_flags;      // bit 0: has_checksums (CRC32C), bit 1: multi_shard,
-                                // bit 2: companion_only (e.g. vision/lora, no text backbone)
+                                // bit 2: companion_only (no text backbone; e.g. vision/lora/audio),
+                                // bit 3: vision_tower (identifies a .vloom vision/projector companion)
     uint64_t file_size;         // Exact total byte length (validated on open)
     uint32_t section_count;     // Number of 32-byte entries immediately following header
     uint32_t tensor_align;      // Power of two, >= 256 (default 256; 4096 for DirectStorage)
@@ -137,8 +138,17 @@ Format:
 | `split.role` | string | `"all"` \| `"text"` \| `"vision"` \| `"audio"` \| `"projector"` \| `"draft"` \| `"adapter"` |
 | `split.index` | u64 | `0`-based shard index within `split.role` |
 | `split.count` | u64 | Total shards for `split.role` (`1` = single file) |
-| `split.companion_uuid` | string | Optional UUID linking e.g. `mmproj-vision.loom` → `model.loom` |
-| `split.companions` | string[] | Optional default companion filenames (e.g. `["mmproj-vision.loom"]`) |
+| `split.companion_uuid` | string | Optional UUID linking e.g. `mmproj.vloom` → `model.loom` |
+| `split.companions` | string[] | Optional default companion filenames (e.g. `["mmproj.vloom"]`) |
+| `vision.arch` | string | Vision encoder architecture (e.g. `"siglip"`, `"clip_vit"`, `"qwen2_vl"`) |
+| `vision.image_size` | u64 | Input image resolution (square, e.g. `384`, `448`) |
+| `vision.patch_size` | u64 | Patch size (e.g. `14`, `16`) |
+| `vision.num_channels` | u64 | Input channels (default `3`) |
+| `vision.hidden_size` | u64 | Vision tower hidden dim |
+| `vision.intermediate_size` | u64 | Vision tower MLP intermediate dim |
+| `vision.num_layers` | u64 | Vision encoder layer count |
+| `vision.num_attention_heads` | u64 | Vision encoder head count |
+| `vision.projector_type` | string | Optional projector kind (e.g. `"mlp2x_gelu"`, `"resampler"`) |
 | `build.source_format` | string | `"safetensors"` / `"gguf"` / `"quantized"` |
 | `build.created_by` | string | `"loom-pack 0.1"` |
 
@@ -256,10 +266,11 @@ Optional self-contained tokenizer bundle:
 - `bigmodel-00001-of-00003.loom`: `split.role = "text"`, `split.index = 0`, `split.count = 3` (carries `META`, `TTOK`, `GRPH`, full merged `TNDX` or per-shard `TNDX`, and shard 0's `DATA`).
 - `bigmodel-00002-of-00003.loom`, `...-00003-of-00003.loom`: same `model_uuid`, `split.index = 1, 2`.
 
-### Case C: Split Vision / Multimodal Companion
-- `model.loom`: `split.role = "text"`, `model_uuid = U_TEXT`, `split.companions = ["mmproj-vision.loom"]`.
-- `mmproj-vision.loom`: `header_flags |= companion_only`, `split.role = "vision"` (or `"projector"`), `split.companion_uuid = U_TEXT`.
-- Contains its own `META` (image size, patch size, grid dims), its own `GRPH` (`"vision_encode"`), `TNDX`, and `DATA`.
+### Case C: Split Vision / Multimodal Companion (`.vloom`)
+- Uses the **same binary format and magic** (`LOOM\x00\x01\r\n`) so one hardened parser, inspector, and verifier handles both `.loom` and `.vloom`.
+- `model.loom`: `split.role = "text"`, `model_uuid = U_TEXT`, `split.companions = ["mmproj.vloom"]`.
+- `mmproj.vloom`: `header_flags |= companion_only | vision_tower` (bits 2 and 3), `split.role = "vision"` (or `"projector"`), `split.companion_uuid = U_TEXT`.
+- Contains its own `META` (`vision.*` keys: image size, patch size, hidden size, layers, projector type), optional `GRPH` (`"vision_encode"`), `TNDX`, and `DATA`.
 - Runtime loads both independently (text-only users never map or allocate VRAM for the vision tower!).
 
 ---

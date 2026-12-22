@@ -1,0 +1,302 @@
+#include "loom/loom_container.hpp"
+#include "test_framework.hpp"
+
+#if LOOM_HAS_HIP
+#include <hip/hip_runtime.h>
+#endif
+
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace loom;
+
+namespace {
+
+std::filesystem::path temp_dir() {
+    auto p = std::filesystem::temp_directory_path() / "loom_container_unit_tests";
+    std::filesystem::create_directories(p);
+    return p;
+}
+
+std::vector<uint8_t> build_synthetic_loom(
+    uint32_t header_flags,
+    uint32_t tensor_align,
+    const std::array<uint8_t, 16>& uuid,
+    const std::vector<std::pair<std::string, LoomMetaValue>>& meta,
+    const std::vector<LoomTensorEntry>& tndx,
+    const std::vector<uint8_t>& data,
+    const std::string& grph = "",
+    const LoomTokenizerBlob* tok = nullptr,
+    uint32_t extra_tag = 0,
+    uint32_t extra_flags = 0,
+    bool compute_crc = true) {
+    std::vector<uint8_t> meta_b, tndx_b, ttok_b;
+    (void)encode_loom_meta(meta, meta_b);
+    (void)encode_loom_tndx(tndx, tndx_b);
+    if (tok && tok->present) (void)encode_loom_ttok(*tok, ttok_b);
+
+    uint32_t sec_count = 3u + (!grph.empty() ? 1u : 0u) + (!ttok_b.empty() ? 1u : 0u) + (extra_tag ? 1u : 0u);
+    std::vector<uint8_t> file;
+    file.resize(sizeof(LoomFileHeader) + sec_count * sizeof(LoomSectionEntry), 0u);
+    std::vector<LoomSectionEntry> dir;
+    dir.reserve(sec_count);
+
+    auto push_sec = [&](uint32_t tag, uint32_t flags, const void* ptr, size_t n, uint32_t align) {
+        const size_t off = align_up(file.size(), align);
+        file.resize(off, 0u);
+        const auto* bp = static_cast<const uint8_t*>(ptr);
+        if (n > 0) file.insert(file.end(), bp, bp + n);
+        LoomSectionEntry e;
+        e.tag = tag;
+        e.flags = flags;
+        e.offset = off;
+        e.byte_size = n;
+        e.crc32c = compute_crc ? loom_crc32c(bp, n) : 0u;
+        dir.push_back(e);
+    };
+
+    push_sec(kLoomTagMeta, 0, meta_b.data(), meta_b.size(), 16u);
+    push_sec(kLoomTagTndx, 0, tndx_b.data(), tndx_b.size(), 16u);
+    if (!grph.empty()) push_sec(kLoomTagGrph, 0, grph.data(), grph.size(), 16u);
+    if (!ttok_b.empty()) push_sec(kLoomTagTtok, 0, ttok_b.data(), ttok_b.size(), 16u);
+    if (extra_tag) {
+        const char payload[] = "future-sec";
+        push_sec(extra_tag, extra_flags, payload, sizeof(payload) - 1, 16u);
+    }
+    push_sec(kLoomTagData, 0, data.data(), data.size(), tensor_align);
+
+    LoomFileHeader hdr{};
+    std::memcpy(hdr.magic, kLoomMagic.data(), kLoomMagic.size());
+    hdr.version_major = kLoomVersionMajor;
+    hdr.version_minor = kLoomVersionMinor;
+    hdr.header_flags = header_flags | (compute_crc ? kLoomFlagHasChecksums : 0u);
+    hdr.file_size = file.size();
+    hdr.section_count = static_cast<uint32_t>(dir.size());
+    hdr.tensor_align = tensor_align;
+    std::memcpy(hdr.model_uuid, uuid.data(), 16u);
+    hdr.dir_offset = sizeof(LoomFileHeader);
+    hdr.header_crc32c = compute_crc ? loom_crc32c(&hdr, 56u) : 0u;
+
+    std::memcpy(file.data(), &hdr, sizeof(hdr));
+    std::memcpy(file.data() + sizeof(hdr), dir.data(), dir.size() * sizeof(LoomSectionEntry));
+    return file;
+}
+
+void write_bytes(const std::filesystem::path& p, const std::vector<uint8_t>& b) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+}
+
+void test_crc32c_and_uuid_and_basename() {
+    const char* vec = "123456789";
+    CHECK(loom_crc32c(vec, 9) == 0xE3069283u);
+
+    const auto u = loom_generate_uuid_v4();
+    const std::string s = loom_uuid_to_string(u.data());
+    uint8_t u2[16] = {};
+    CHECK(loom_uuid_from_string(s, u2));
+    CHECK(std::memcmp(u.data(), u2, 16) == 0);
+    CHECK(!loom_uuid_from_string("not-a-uuid", u2));
+
+    CHECK(loom_is_safe_companion_name("mmproj.vloom"));
+    CHECK(loom_is_safe_companion_name("model-00001-of-00002.loom"));
+    CHECK(!loom_is_safe_companion_name("../evil.vloom"));
+    CHECK(!loom_is_safe_companion_name("sub/mmproj.vloom"));
+    CHECK(!loom_is_safe_companion_name("sub\\mmproj.vloom"));
+    CHECK(!loom_is_safe_companion_name("C:mmproj.vloom"));
+    CHECK(!loom_is_safe_companion_name(""));
+}
+
+void test_roundtrip_loom_and_vloom_companion() {
+    const auto dir = temp_dir();
+    const auto base_path = dir / "base.loom";
+    const auto vis_path = dir / "tower.vloom";
+    const auto bad_vis_path = dir / "bad_tower.vloom";
+
+    const auto base_uuid = loom_generate_uuid_v4();
+    const auto vis_uuid = loom_generate_uuid_v4();
+    const auto other_uuid = loom_generate_uuid_v4();
+
+    // 2 BF16 tensors: w0 [4, 4] (32B @ offset 0), w1 [2, 8] (32B @ offset 256).
+    std::vector<uint8_t> data(256u + 32u, 0u);
+    for (size_t i = 0; i < 32u; ++i) {
+        data[i] = static_cast<uint8_t>(i + 1u);
+        data[256u + i] = static_cast<uint8_t>(100u + i);
+    }
+    LoomTensorEntry t0, t1;
+    t0.name = "w0"; t0.raw_dtype = 3; t0.rank = 2; t0.dims = {4, 4}; t0.data_offset = 0; t0.byte_size = 32;
+    t1.name = "w1"; t1.raw_dtype = 3; t1.rank = 2; t1.dims = {2, 8}; t1.data_offset = 256; t1.byte_size = 32;
+
+    std::vector<std::pair<std::string, LoomMetaValue>> base_meta = {
+        {"model.name", LoomMetaValue::make_string("test-llama")},
+        {"model.arch", LoomMetaValue::make_string("llama")},
+        {"model.dtype", LoomMetaValue::make_string("bf16")},
+        {"model.hidden_size", LoomMetaValue::make_u64(64)},
+        {"model.intermediate_size", LoomMetaValue::make_u64(128)},
+        {"model.num_layers", LoomMetaValue::make_u64(2)},
+        {"model.num_attention_heads", LoomMetaValue::make_u64(4)},
+        {"model.num_kv_heads", LoomMetaValue::make_u64(2)},
+        {"model.head_dim", LoomMetaValue::make_u64(16)},
+        {"model.vocab_size", LoomMetaValue::make_u64(256)},
+        {"split.role", LoomMetaValue::make_string("text")},
+        {"split.companions", LoomMetaValue::make_string_array({"tower.vloom"})},
+    };
+
+    LoomTokenizerBlob tok;
+    tok.present = true;
+    tok.bos_id = 0; tok.eos_id = 1; tok.pad_id = 1;
+    tok.extra_eos_ids = {130073u};
+    tok.tokenizer_payload = {'{', '}'};
+    tok.chat_template = "{{ msg }}";
+
+    // Include unknown OPTIONAL section (flags=0) to verify forward-compat skip.
+    const auto base_bytes = build_synthetic_loom(
+        0u, 256u, base_uuid, base_meta, {t0, t1}, data,
+        "{\"schema_version\":1,\"graphs\":[]}", &tok, loom_tag('X', 'O', 'P', 'T'), 0u, true);
+    write_bytes(base_path, base_bytes);
+
+    LoomContainer base;
+    CHECK(LoomContainer::open_file(base_path.string(), base).is_ok());
+    CHECK(!base.is_companion_only());
+    CHECK(!base.is_vision_tower());
+    CHECK(base.role() == "text");
+    CHECK(base.tensor_count() == 2u);
+    CHECK(base.tokenizer().present && base.tokenizer().extra_eos_ids.size() == 1u);
+    CHECK(base.companions().size() == 1u && base.companions()[0] == "tower.vloom");
+    CHECK(base.verify_checksums().is_ok());
+
+    ModelConfig cfg;
+    CHECK(base.to_model_config(cfg).is_ok());
+    CHECK(cfg.hidden_size == 64 && cfg.num_hidden_layers == 2 && cfg.head_dim == 16);
+    CHECK(cfg.eos_token_ids.size() == 2 && cfg.eos_token_ids[1] == 130073);
+
+    // .vloom vision tower companion linked to base_uuid.
+    std::vector<std::pair<std::string, LoomMetaValue>> vis_meta = {
+        {"split.role", LoomMetaValue::make_string("vision")},
+        {"split.companion_uuid", LoomMetaValue::make_string(loom_uuid_to_string(base_uuid.data()))},
+        {"vision.arch", LoomMetaValue::make_string("siglip")},
+        {"vision.image_size", LoomMetaValue::make_u64(384)},
+        {"vision.patch_size", LoomMetaValue::make_u64(14)},
+    };
+    write_bytes(vis_path, build_synthetic_loom(
+        kLoomFlagCompanionOnly | kLoomFlagVisionTower, 256u, vis_uuid, vis_meta, {t0}, std::vector<uint8_t>(data.begin(), data.begin() + 32)));
+
+    LoomContainer vis;
+    CHECK(LoomContainer::open_file(vis_path.string(), vis).is_ok());
+    CHECK(vis.is_companion_only() && vis.is_vision_tower());
+    CHECK(vis.role() == "vision");
+    CHECK(vis.meta_u64("vision.image_size") == 384u);
+    CHECK(vis.validate_companion(base).is_ok());
+    ModelConfig dummy_cfg;
+    CHECK(!vis.to_model_config(dummy_cfg).is_ok());
+
+    // Wrong companion UUID rejected.
+    vis_meta[1].second = LoomMetaValue::make_string(loom_uuid_to_string(other_uuid.data()));
+    write_bytes(bad_vis_path, build_synthetic_loom(
+        kLoomFlagCompanionOnly | kLoomFlagVisionTower, 256u, vis_uuid, vis_meta, {t0}, std::vector<uint8_t>(data.begin(), data.begin() + 32)));
+    LoomContainer bad_vis;
+    CHECK(LoomContainer::open_file(bad_vis_path.string(), bad_vis).is_ok());
+    CHECK(!bad_vis.validate_companion(base).is_ok());
+
+#if LOOM_HAS_HIP
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) == hipSuccess && dev_count > 0) {
+        int pick = 0;
+        for (int i = 0; i < dev_count; ++i) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, i) == hipSuccess &&
+                std::string(prop.gcnArchName).rfind("gfx1201", 0) == 0) {
+                pick = i;
+                break;
+            }
+        }
+        (void)hipSetDevice(pick);
+        CHECK(base.load_weights().is_ok());
+        const WeightTensor* w1 = base.find("w1");
+        CHECK(w1 != nullptr && w1->byte_size == 32u);
+        CHECK((reinterpret_cast<uintptr_t>(w1->device_ptr) % 256u) == 0u);
+        std::vector<uint8_t> got(32u, 0u);
+        CHECK(hipMemcpy(got.data(), w1->device_ptr, 32u, hipMemcpyDeviceToHost) == hipSuccess);
+        for (size_t i = 0; i < 32u; ++i) CHECK(got[i] == static_cast<uint8_t>(100u + i));
+    }
+#endif
+}
+
+void test_malformed_and_security_rejections() {
+    const auto dir = temp_dir();
+    const auto p = dir / "malformed.loom";
+    const auto uuid = loom_generate_uuid_v4();
+    std::vector<std::pair<std::string, LoomMetaValue>> meta = {
+        {"split.role", LoomMetaValue::make_string("all")},
+    };
+    LoomTensorEntry t0;
+    t0.name = "a"; t0.raw_dtype = 3; t0.rank = 1; t0.dims = {16}; t0.data_offset = 0; t0.byte_size = 32;
+    std::vector<uint8_t> data(32u, 0xABu);
+
+    auto open_bytes = [&](const std::vector<uint8_t>& bytes) -> bool {
+        write_bytes(p, bytes);
+        LoomContainer c;
+        return LoomContainer::open_file(p.string(), c).is_ok();
+    };
+
+    const auto good = build_synthetic_loom(0u, 256u, uuid, meta, {t0}, data);
+    CHECK(open_bytes(good));
+
+    // 1. Bad magic.
+    auto b = good; b[0] = 'X';
+    CHECK(!open_bytes(b));
+
+    // 2. Bad major version.
+    b = good; b[8] = 9;
+    CHECK(!open_bytes(b));
+
+    // 3. Truncated file (file_size mismatch).
+    b = good; b.pop_back();
+    CHECK(!open_bytes(b));
+
+    // 4. Corrupted DATA CRC32C detected by verify_checksums().
+    b = good; b.back() ^= 0xFFu;
+    write_bytes(p, b);
+    {
+        LoomContainer c;
+        CHECK(LoomContainer::open_file(p.string(), c).is_ok());
+        CHECK(!c.verify_checksums().is_ok());
+    }
+
+    // 5. Unknown REQUIRED section rejected.
+    CHECK(!open_bytes(build_synthetic_loom(
+        0u, 256u, uuid, meta, {t0}, data, "", nullptr, loom_tag('X', 'R', 'E', 'Q'), kLoomSecFlagRequired)));
+
+    // 6. Path traversal in split.companions rejected.
+    auto bad_meta = meta;
+    bad_meta.emplace_back("split.companions", LoomMetaValue::make_string_array({"../evil.vloom"}));
+    CHECK(!open_bytes(build_synthetic_loom(0u, 256u, uuid, bad_meta, {t0}, data)));
+
+    // 7. Duplicate tensor name rejected.
+    CHECK(!open_bytes(build_synthetic_loom(0u, 256u, uuid, meta, {t0, t0}, data)));
+
+    // 8. Unaligned data_offset rejected.
+    auto t_unaligned = t0; t_unaligned.data_offset = 64;
+    CHECK(!open_bytes(build_synthetic_loom(0u, 256u, uuid, meta, {t_unaligned}, std::vector<uint8_t>(128u, 0u))));
+
+    // 9. Overlapping tensors in DATA rejected.
+    LoomTensorEntry t_ov = t0; t_ov.name = "b"; t_ov.data_offset = 0;
+    CHECK(!open_bytes(build_synthetic_loom(0u, 256u, uuid, meta, {t0, t_ov}, data)));
+
+    // 10. Non-power-of-two tensor_align rejected.
+    CHECK(!open_bytes(build_synthetic_loom(0u, 300u, uuid, meta, {t0}, data)));
+}
+
+} // namespace
+
+int main() {
+    test_crc32c_and_uuid_and_basename();
+    test_roundtrip_loom_and_vloom_companion();
+    test_malformed_and_security_rejections();
+    std::filesystem::remove_all(temp_dir());
+    TEST_MAIN_END();
+}

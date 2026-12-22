@@ -50,6 +50,14 @@ public:
     virtual size_t vram_bytes() const = 0;
 };
 
+struct SafetensorsFileEntry {
+    std::string name;
+    std::string shard_path;
+    TensorDesc desc;
+    uint64_t file_offset = 0;
+    uint64_t byte_size = 0;
+};
+
 class SafetensorsLoader final : public WeightStore {
 public:
     SafetensorsLoader() = default;
@@ -59,6 +67,9 @@ public:
     SafetensorsLoader& operator=(const SafetensorsLoader&) = delete;
     SafetensorsLoader(SafetensorsLoader&& other) noexcept;
     SafetensorsLoader& operator=(SafetensorsLoader&& other) noexcept;
+
+    // CPU-only validated header scan (no GPU allocation).
+    static Status scan_dir(const std::string& model_dir, std::vector<SafetensorsFileEntry>& out);
 
     // Validates header safely (checked 64-bit offsets, bounded JSON depth/size)
     // and streams all tensors into one 256B-aligned VRAM slab.
