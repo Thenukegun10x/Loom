@@ -385,7 +385,9 @@ def make_loom_decode_combine_launcher(dtype_str: str = "bf16", max_splits: int =
         inv_l = (total_l > zero).select(fx.Float32(1.0) / total_l, zero)
         acc = zero
         for s in fx.range(0, num_splits, 1):
-            acc = acc + PARTIAL_ACC[(s * HQ + hq) * 128 + tid] * s_w[s]
+            w = s_w[s]
+            if w > zero:
+                acc = acc + PARTIAL_ACC[(s * HQ + hq) * 128 + tid] * w
         Y[hq * 128 + tid] = (acc * inv_l).to(elem_ty)
 
     @flyc.jit

@@ -187,6 +187,12 @@ Status build_llama_graph(const OpsetRegistry& opset,
         if (Status st = bind_w(p + "mlp.down_proj.weight", w_d); !st) return st;
         if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, kv.layer_k(l), kc); !st) return st;
         if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, kv.layer_v(l), vc); !st) return st;
+        uint32_t ks = 0, vs = 0;
+        if (kv.is_int8()) {
+            const TensorDesc kvs_desc = kv.kv_scale_desc();
+            if (Status st = bind_in("l" + std::to_string(l) + ".k_scale", kvs_desc, kv.layer_k_scale(l), ks); !st) return st;
+            if (Status st = bind_in("l" + std::to_string(l) + ".v_scale", kvs_desc, kv.layer_v_scale(l), vs); !st) return st;
+        }
 
         if (Status st = gb.add_node("core", "rmsnorm", {h, w_n1}, 1, norm_attrs, {}, tmp); !st) return st;
         const uint32_t n1 = tmp[0];
@@ -206,9 +212,13 @@ Status build_llama_graph(const OpsetRegistry& opset,
         const uint32_t v3 = tmp[0];
 
         std::vector<uint32_t> q_rot;
-        if (Status st = gb.add_node("core", "rope_kv_append", {q3, k3, v3, cos_t, sin_t, pos_ids, kc, vc}, 1, rope_attrs, {}, q_rot); !st) return st;
-
-        if (Status st = gb.add_node("core", "sdpa", {q_rot[0], kc, vc, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
+        if (kv.is_int8()) {
+            if (Status st = gb.add_node("core", "rope_kv_append_i8", {q3, k3, v3, cos_t, sin_t, pos_ids, kc, vc, ks, vs}, 1, rope_attrs, {}, q_rot); !st) return st;
+            if (Status st = gb.add_node("core", "sdpa_kv_i8", {q_rot[0], kc, vc, ks, vs, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
+        } else {
+            if (Status st = gb.add_node("core", "rope_kv_append", {q3, k3, v3, cos_t, sin_t, pos_ids, kc, vc}, 1, rope_attrs, {}, q_rot); !st) return st;
+            if (Status st = gb.add_node("core", "sdpa", {q_rot[0], kc, vc, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
+        }
         if (Status st = gb.add_node("core", "reshape", {tmp[0]}, 1, r_flat_attrs, {}, tmp); !st) return st;
         if (Status st = gb.add_node("core", "linear", {tmp[0], w_o}, 1, lin_attrs, {}, tmp); !st) return st;
         if (Status st = gb.add_node("core", "add", {h, tmp[0]}, 1, AttrMap{}, {}, tmp); !st) return st;
@@ -282,6 +292,7 @@ Status build_lm_head_graph(const OpsetRegistry& opset,
 int main(int argc, char** argv) {
     std::string model_dir = "MiniCPM5-Raw";
     std::string vision_path;
+    std::string kv_dtype_str = "bf16";
     std::string prompt_csv = "0";
     std::string dump_logits_path;
     int max_new = 32;
@@ -293,6 +304,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--kv-dtype" && i + 1 < argc) kv_dtype_str = argv[++i];
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
         else if (a == "--max-new" && i + 1 < argc) max_new = std::max(1, static_cast<int>(std::strtol(argv[++i], nullptr, 10)));
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::max<uint32_t>(64, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
@@ -372,7 +384,14 @@ int main(int argc, char** argv) {
     kv_cfg.max_seq_len = max_seq;
     kv_cfg.num_kv_heads = cfg.num_key_value_heads;
     kv_cfg.head_dim = cfg.head_dim;
-    kv_cfg.dtype = cfg.dtype;
+    if (kv_dtype_str == "int8" || kv_dtype_str == "i8") {
+        kv_cfg.dtype = DType::INT8;
+    } else if (kv_dtype_str == "bf16") {
+        kv_cfg.dtype = cfg.dtype;
+    } else {
+        std::fprintf(stderr, "[loom_run] unsupported --kv-dtype '%s' (use bf16 or int8)\n", kv_dtype_str.c_str());
+        return 1;
+    }
     kv_cfg.max_batch_tokens = std::max<uint32_t>(16u, chunk_size);
     KvCache kv;
     if (Status st = KvCache::create(kv_cfg, kv); !st) {

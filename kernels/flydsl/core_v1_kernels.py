@@ -1612,6 +1612,12 @@ from loom_prefill_i8 import (
 from kv_cache import make_kv_append_launcher
 from embedding import make_embedding_launcher
 from rope_kv import make_rope_kv_append_launcher
+from kv_i8 import (
+    make_loom_decode_i8_splitk_launcher,
+    make_loom_prefill_kv_pack_i8_launcher,
+    make_loom_prefill_kv_stats_i8_launcher,
+    make_rope_kv_append_i8_launcher,
+)
 
 FACTORIES = {
     "copy": make_copy_launcher,
@@ -1632,4 +1638,8 @@ FACTORIES = {
     "kv_append": make_kv_append_launcher,
     "embedding": make_embedding_launcher,
     "rope_kv_append": make_rope_kv_append_launcher,
+    "rope_kv_append_i8": make_rope_kv_append_i8_launcher,
+    "loom_decode_i8_splitk": make_loom_decode_i8_splitk_launcher,
+    "loom_prefill_kv_stats_i8": make_loom_prefill_kv_stats_i8_launcher,
+    "loom_prefill_kv_pack_i8": make_loom_prefill_kv_pack_i8_launcher,
 }

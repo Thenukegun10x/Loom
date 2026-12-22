@@ -48,10 +48,14 @@ public:
 
     void* layer_k(uint32_t layer) const;
     void* layer_v(uint32_t layer) const;
+    void* layer_k_scale(uint32_t layer) const;
+    void* layer_v_scale(uint32_t layer) const;
     void* seq_len_ptr() const { return seq_len_ptr_; }
     void* pos_ids_ptr() const { return pos_ids_ptr_; }
 
     TensorDesc kv_desc() const;
+    TensorDesc kv_scale_desc() const;
+    bool is_int8() const { return cfg_.dtype == DType::INT8; }
     const KvCacheConfig& config() const { return cfg_; }
     int32_t cursor() const { return cursor_; }
     size_t memory_bytes() const { return total_bytes_; }
@@ -67,6 +71,7 @@ private:
     void* pinned_ctrl_ = nullptr; // Host pinned staging: [0]=seq_len, [1..]=pos_ids
     size_t layer_stride_bytes_ = 0;
     size_t kv_half_bytes_ = 0;
+    size_t kv_scale_half_bytes_ = 0;
     size_t total_bytes_ = 0;
     int32_t cursor_ = 0;
 };

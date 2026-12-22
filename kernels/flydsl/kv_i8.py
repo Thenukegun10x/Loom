@@ -1,0 +1,935 @@
+"""FlyDSL AOT persistent INT8 (g32, FP16 scale) KV-cache kernels for AMD gfx1201.
+
+Format per [pos, hkv, 128] row (136 B vs 256 B BF16 -> 1.88x VRAM savings):
+  - Data:  INT8[KV_CAP, HKV, 128] (viewed as INT32[KV_CAP, HKV, 32] for 32b/64b copies)
+  - Scale: FP16[KV_CAP, HKV, 4]   (one symmetric scale per 32-element group)
+
+On real MiniCPM5-2B K/V activations (layers 0..41), g32_fp16 achieves:
+  rel_L2 = 0.00379..0.00791, cos = 0.9999722..0.9999974.
+
+Kernels:
+  1. rope_kv_append_i8:  fused RoPE (Q->Q_OUT, K->K_I8+K_SCALE) + V->V_I8+V_SCALE, 4 heads/wave32.
+  2. loom_decode_i8:     Split-KV GQA decode reading INT8 KV directly (reuses BF16 combine stage).
+  3. kv_stats_i8 / kv_pack_i8: feed existing loom_prefill_i8_bf16 WMMA attention directly from
+     persistent INT8 KV without allocating a shadow BF16 KV cache.
+"""
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import const_expr, math as fmath, range_constexpr
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith, gpu, math as mmath, rocdl
+
+_BLK = 64
+_KV_SPLITS = 16
+
+
+def _wg_barrier():
+    attr = ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")])
+    gpu.barrier(address_spaces=attr)
+
+
+def _load_vec(copy_atom, vec_w: int, elem_ty, div_tensor, idx):
+    r = fx.make_rmem_tensor(vec_w, elem_ty)
+    fx.copy(copy_atom, fx.slice(div_tensor, (None, idx)), r)
+    return fx.memref_load_vec(r)
+
+
+def _store_vec(copy_atom, vec_w: int, elem_ty, val, div_tensor, idx):
+    r = fx.make_rmem_tensor(vec_w, elem_ty)
+    fx.memref_store_vec(val, r)
+    fx.copy(copy_atom, r, fx.slice(div_tensor, (None, idx)))
+
+
+def _roundeven(x: fx.Float32) -> fx.Float32:
+    return fx.Float32(mmath.roundeven(x.ir_value()))
+
+
+def _pack_4_i8(v0, v1, v2, v3) -> fx.Int32:
+    m = fx.Int32(0xFF)
+    return (
+        (v0 & m)
+        | ((v1 & m) << fx.Int32(8))
+        | ((v2 & m) << fx.Int32(16))
+        | ((v3 & m) << fx.Int32(24))
+    )
+
+
+def _unpack_i8_f32(word: fx.Int32, byte_idx: int) -> fx.Float32:
+    i8_ty = ir.IntegerType.get_signless(8)
+    f32_ty = ir.F32Type.get()
+    w = word.ir_value()
+    if byte_idx > 0:
+        w = arith.shrui(w, fx.Int32(byte_idx * 8).ir_value())
+    return fx.Float32(arith.sitofp(f32_ty, arith.trunci(i8_ty, w)))
+
+
+def _unpack_i8_f32_dyn(word: fx.Int32, byte_idx: fx.Int32) -> fx.Float32:
+    i8_ty = ir.IntegerType.get_signless(8)
+    f32_ty = ir.F32Type.get()
+    sh = (byte_idx * fx.Int32(8)).ir_value()
+    w = arith.shrui(word.ir_value(), sh)
+    return fx.Float32(arith.sitofp(f32_ty, arith.trunci(i8_ty, w)))
+
+
+def _quant_i8(x: fx.Float32, inv_scale: fx.Float32) -> fx.Int32:
+    c_min = fx.Float32(-127.0)
+    c_max = fx.Float32(127.0)
+    return _roundeven(fx.min(fx.max(x * inv_scale, c_min), c_max)).to(fx.Int32)
+
+
+def _g32_max_f32(val: fx.Float32) -> fx.Float32:
+    # 4 contiguous lanes (8 elems/lane) form one exact g=32 group -> 2 XOR shuffles.
+    v = fx.max(val, fx.shuffle_xor(val, 1, width=32))
+    v = fx.max(v, fx.shuffle_xor(v, 2, width=32))
+    return v
+
+
+def _warp_max_f32(val: fx.Float32) -> fx.Float32:
+    v = fx.max(val, fx.shuffle_xor(val, 16, width=32))
+    v = fx.max(v, fx.shuffle_xor(v, 8, width=32))
+    v = fx.max(v, fx.shuffle_xor(v, 4, width=32))
+    v = fx.max(v, fx.shuffle_xor(v, 2, width=32))
+    v = fx.max(v, fx.shuffle_xor(v, 1, width=32))
+    return v
+
+
+def _quant_pack_8_f32(elems, inv_scale: fx.Float32) -> fx.Vector:
+    qs = [_quant_i8(elems[i], inv_scale) for i in range(8)]
+    w0 = _pack_4_i8(qs[0], qs[1], qs[2], qs[3])
+    w1 = _pack_4_i8(qs[4], qs[5], qs[6], qs[7])
+    return fx.Vector.from_elements([w0, w1], fx.Int32)
+
+
+def _sdot4_i32(a: fx.Int32, b: fx.Int32, acc: fx.Int32) -> fx.Int32:
+    i32_ty = ir.IntegerType.get_signless(32)
+    return fx.Int32(rocdl.sdot4(i32_ty, a.ir_value(), b.ir_value(), acc.ir_value(), clamp=False).result)
+
+
+def _i32_to_f32(x: fx.Int32) -> fx.Float32:
+    return fx.Float32(arith.sitofp(ir.F32Type.get(), x.ir_value()))
+
+
+def make_rope_kv_append_i8_launcher(dtype_str: str = "bf16"):
+    """Fused core.rope_kv_append_i8@v2 for D=128 non-interleaved BF16 -> INT8 g32_fp16 KV."""
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    ebits = 16
+    vec_w = 8
+    vecs_per_half = 8  # 64 / 8
+    heads_per_wave = 4  # 32 / 8
+
+    @flyc.kernel
+    def _rope_kv_append_i8_kernel(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        COS: fx.Pointer,
+        SIN: fx.Pointer,
+        POS: fx.Pointer,
+        KC: fx.Pointer,
+        VC: fx.Pointer,
+        KS: fx.Pointer,
+        VS: fx.Pointer,
+        QO: fx.Pointer,
+        M: fx.Int32,
+        HQ: fx.Int32,
+        HKV: fx.Int32,
+        KV_CAP: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        tid = fx.thread_idx.x
+        total_h = HQ + HKV
+        h_idx = fx.block_idx.y * heads_per_wave + (tid // vecs_per_half)
+        vd = tid % vecs_per_half
+        pos = POS[m]
+        valid_pos = (pos >= 0) & (pos < KV_CAP)
+
+        if m < M and h_idx < total_h:
+            atom128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
+            atom64_i32 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), 32)
+            cos_t = fx.rocdl.make_buffer_tensor(fx.make_view(COS, fx.make_layout(KV_CAP * 64, 1)))
+            sin_t = fx.rocdl.make_buffer_tensor(fx.make_view(SIN, fx.make_layout(KV_CAP * 64, 1)))
+            cos_d = fx.logical_divide(cos_t, fx.make_layout(vec_w, 1))
+            sin_d = fx.logical_divide(sin_t, fx.make_layout(vec_w, 1))
+            cs_vidx = pos * vecs_per_half + vd
+
+            if h_idx < HQ:
+                q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(M * HQ * 128, 1)))
+                qo_t = fx.rocdl.make_buffer_tensor(fx.make_view(QO, fx.make_layout(M * HQ * 128, 1)))
+                q_d = fx.logical_divide(q_t, fx.make_layout(vec_w, 1))
+                qo_d = fx.logical_divide(qo_t, fx.make_layout(vec_w, 1))
+                base_v = (m * HQ + h_idx) * 16 + vd
+                x0 = _load_vec(atom128, vec_w, elem_ty, q_d, base_v)
+                x1 = _load_vec(atom128, vec_w, elem_ty, q_d, base_v + 8)
+                if valid_pos:
+                    cf = _load_vec(atom128, vec_w, elem_ty, cos_d, cs_vidx).to(fx.Float32)
+                    sf = _load_vec(atom128, vec_w, elem_ty, sin_d, cs_vidx).to(fx.Float32)
+                    x0f = x0.to(fx.Float32)
+                    x1f = x1.to(fx.Float32)
+                    y0 = (x0f * cf - x1f * sf).to(elem_ty)
+                    y1 = (x1f * cf + x0f * sf).to(elem_ty)
+                    _store_vec(atom128, vec_w, elem_ty, y0, qo_d, base_v)
+                    _store_vec(atom128, vec_w, elem_ty, y1, qo_d, base_v + 8)
+                else:
+                    _store_vec(atom128, vec_w, elem_ty, x0, qo_d, base_v)
+                    _store_vec(atom128, vec_w, elem_ty, x1, qo_d, base_v + 8)
+            else:
+                hk = h_idx - HQ
+                k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(M * HKV * 128, 1)))
+                v_t = fx.rocdl.make_buffer_tensor(fx.make_view(V, fx.make_layout(M * HKV * 128, 1)))
+                k_d = fx.logical_divide(k_t, fx.make_layout(vec_w, 1))
+                v_d = fx.logical_divide(v_t, fx.make_layout(vec_w, 1))
+                src_v = (m * HKV + hk) * 16 + vd
+                # All lanes in the wave must participate in shuffle_xor; mask loads/stores by valid_pos.
+                zero = fx.Float32(0.0)
+                kx0f = [zero] * 8
+                kx1f = [zero] * 8
+                vx0f = [zero] * 8
+                vx1f = [zero] * 8
+                ky0 = [zero] * 8
+                ky1 = [zero] * 8
+                if valid_pos:
+                    kx0 = _load_vec(atom128, vec_w, elem_ty, k_d, src_v).to(fx.Float32)
+                    kx1 = _load_vec(atom128, vec_w, elem_ty, k_d, src_v + 8).to(fx.Float32)
+                    vx0 = _load_vec(atom128, vec_w, elem_ty, v_d, src_v).to(fx.Float32)
+                    vx1 = _load_vec(atom128, vec_w, elem_ty, v_d, src_v + 8).to(fx.Float32)
+                    cf = _load_vec(atom128, vec_w, elem_ty, cos_d, cs_vidx).to(fx.Float32)
+                    sf = _load_vec(atom128, vec_w, elem_ty, sin_d, cs_vidx).to(fx.Float32)
+                    ky0_v = kx0 * cf - kx1 * sf
+                    ky1_v = kx1 * cf + kx0 * sf
+                    ky0 = [ky0_v[i] for i in range(8)]
+                    ky1 = [ky1_v[i] for i in range(8)]
+                    vx0f = [vx0[i] for i in range(8)]
+                    vx1f = [vx1[i] for i in range(8)]
+
+                km0 = zero; km1 = zero; vm0 = zero; vm1 = zero
+                for i in range_constexpr(8):
+                    km0 = fx.max(km0, fmath.absf(ky0[i]))
+                    km1 = fx.max(km1, fmath.absf(ky1[i]))
+                    vm0 = fx.max(vm0, fmath.absf(vx0f[i]))
+                    vm1 = fx.max(vm1, fmath.absf(vx1f[i]))
+
+                inv127 = fx.Float32(1.0 / 127.0)
+                eps = fx.Float32(1e-7)
+                one = fx.Float32(1.0)
+                ks0_h = fx.max(_g32_max_f32(km0) * inv127, eps).to(fx.Float16)
+                ks1_h = fx.max(_g32_max_f32(km1) * inv127, eps).to(fx.Float16)
+                vs0_h = fx.max(_g32_max_f32(vm0) * inv127, eps).to(fx.Float16)
+                vs1_h = fx.max(_g32_max_f32(vm1) * inv127, eps).to(fx.Float16)
+
+                if valid_pos:
+                    ks0_f = ks0_h.to(fx.Float32)
+                    ks1_f = ks1_h.to(fx.Float32)
+                    vs0_f = vs0_h.to(fx.Float32)
+                    vs1_f = vs1_h.to(fx.Float32)
+                    iks0 = (ks0_f > zero).select(one / ks0_f, zero)
+                    iks1 = (ks1_f > zero).select(one / ks1_f, zero)
+                    ivs0 = (vs0_f > zero).select(one / vs0_f, zero)
+                    ivs1 = (vs1_f > zero).select(one / vs1_f, zero)
+
+                    kc_t = fx.rocdl.make_buffer_tensor(fx.make_view(KC, fx.make_layout(KV_CAP * HKV * 32, 1)))
+                    vc_t = fx.rocdl.make_buffer_tensor(fx.make_view(VC, fx.make_layout(KV_CAP * HKV * 32, 1)))
+                    kc_d = fx.logical_divide(kc_t, fx.make_layout(2, 1))
+                    vc_d = fx.logical_divide(vc_t, fx.make_layout(2, 1))
+                    dst_v = (pos * HKV + hk) * 16 + vd
+                    _store_vec(atom64_i32, 2, fx.Int32, _quant_pack_8_f32(ky0, iks0), kc_d, dst_v)
+                    _store_vec(atom64_i32, 2, fx.Int32, _quant_pack_8_f32(ky1, iks1), kc_d, dst_v + 8)
+                    _store_vec(atom64_i32, 2, fx.Int32, _quant_pack_8_f32(vx0f, ivs0), vc_d, dst_v)
+                    _store_vec(atom64_i32, 2, fx.Int32, _quant_pack_8_f32(vx1f, ivs1), vc_d, dst_v + 8)
+
+                    if (vd & 3) == 0:
+                        g_lo = vd // 4  # 0 or 1
+                        s_base = (pos * HKV + hk) * 4
+                        KS[s_base + g_lo] = ks0_h
+                        KS[s_base + g_lo + 2] = ks1_h
+                        VS[s_base + g_lo] = vs0_h
+                        VS[s_base + g_lo + 2] = vs1_h
+
+    @flyc.jit
+    def launch_rope_kv_append_i8(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        COS: fx.Pointer,
+        SIN: fx.Pointer,
+        POS: fx.Pointer,
+        KC: fx.Pointer,
+        VC: fx.Pointer,
+        KS: fx.Pointer,
+        VS: fx.Pointer,
+        QO: fx.Pointer,
+        M: fx.Int32,
+        HQ: fx.Int32,
+        HKV: fx.Int32,
+        KV_CAP: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        total_h = HQ + HKV
+        grid_y = (total_h + (heads_per_wave - 1)) // heads_per_wave
+        _rope_kv_append_i8_kernel(
+            Q, K, V, COS, SIN, POS, KC, VC, KS, VS, QO, M, HQ, HKV, KV_CAP
+        ).launch(
+            grid=(M, grid_y, 1),
+            block=(32, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(elem_ty, None, assumed_align=16),
+            flyc.from_c_void_p(elem_ty, None, assumed_align=16),
+            flyc.from_c_void_p(elem_ty, None, assumed_align=16),
+            flyc.from_c_void_p(elem_ty, None, assumed_align=16),
+            flyc.from_c_void_p(elem_ty, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(elem_ty, None, assumed_align=16),
+            fx.Int32(1),
+            fx.Int32(16),
+            fx.Int32(2),
+            fx.Int32(4096),
+            fx.Stream(None),
+        )
+
+    return launch_rope_kv_append_i8, sample_args
+
+
+def make_loom_decode_i8_splitk_launcher(
+    dtype_str: str = "bf16",
+    tile_k: int = 32,
+    heads_per_cta: int = 8,
+    cache_mod: int = 2,
+    lds_pad_i32: int = 4,
+):
+    """Stage 1 Split-KV GQA decode reading persistent INT8 g32_fp16 KV cache directly."""
+    assert dtype_str == "bf16"
+    assert heads_per_cta in (4, 8)
+    assert tile_k >= 16 and (tile_k % 16) == 0
+    assert (lds_pad_i32 % 2) == 0
+
+    elem_ty = fx.BFloat16
+    block_size = heads_per_cta * 32
+    chunks_per_row = 16  # 128 i8 = 32 i32 = 16 x (2 x i32 = 64b)
+    ld_i32 = 32 + lds_pad_i32
+    ld_chunks = ld_i32 // 2
+    lds_i32_elems = tile_k * ld_i32
+    rows_per_load = block_size // chunks_per_row
+    load_steps = tile_k // rows_per_load
+
+    @fx.struct
+    class DecodeI8Shared:
+        s_k: fx.Array[fx.Int32, lds_i32_elems, 16]
+        s_v: fx.Array[fx.Int32, lds_i32_elems, 16]
+        s_ks: fx.Array[fx.Float16, tile_k * 4, 16]
+        s_vs: fx.Array[fx.Float16, tile_k * 4, 16]
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _loom_decode_i8_splitk_kernel(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        KS: fx.Pointer,
+        VS: fx.Pointer,
+        Y: fx.Pointer,
+        PARTIAL_ACC: fx.Pointer,
+        PARTIAL_M: fx.Pointer,
+        PARTIAL_L: fx.Pointer,
+        SEQ_LEN: fx.Pointer,
+        KV_CAP: fx.Int32,
+        HQ: fx.Int32,
+        HKV: fx.Int32,
+        scale: fx.Float32,
+        num_splits: fx.Int32,
+        has_seq_len: fx.Int32,
+    ):
+        kv_grp_blk = fx.block_idx.x
+        split_id = fx.block_idx.y
+        tid = fx.thread_idx.x
+        warp = tid // 32
+        lane = tid % 32
+        sub_k = lane // 16
+        lane_k = lane % 16
+        g_id = lane_k // 4  # 0..3 selects g=32 FP16 scale
+
+        group = HQ // HKV
+        blocks_per_kv = group // heads_per_cta
+        hkv = kv_grp_blk // blocks_per_kv
+        g_off = (kv_grp_blk % blocks_per_kv) * heads_per_cta
+        hq = hkv * group + g_off + warp
+
+        valid_kv = KV_CAP
+        if has_seq_len != 0:
+            cur = SEQ_LEN[0]
+            cur_pos = (cur > 0).select(cur, fx.Int32(0))
+            valid_kv = (cur_pos < KV_CAP).select(cur_pos, KV_CAP)
+
+        total_tiles = (valid_kv + (tile_k - 1)) // tile_k
+        tiles_per_split = (total_tiles + num_splits - 1) // num_splits
+        t_begin = split_id * tiles_per_split * tile_k
+        cand_end = (split_id + 1) * tiles_per_split * tile_k
+        t_end = (cand_end < valid_kv).select(cand_end, valid_kv)
+
+        pidx = split_id * HQ + hq
+        neg_inf = fx.Float32(-1e30)
+        zero = fx.Float32(0.0)
+
+        if t_begin >= t_end:
+            if num_splits > 1 and lane == 0:
+                PARTIAL_M[pidx] = neg_inf
+                PARTIAL_L[pidx] = zero
+            elif num_splits == 1:
+                y_t = fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(HQ * 128, 1)))
+                y_div = fx.logical_divide(y_t, fx.make_layout(8, 1))
+                out_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+                if sub_k == 0:
+                    z8 = fx.Vector.from_elements([zero] * 8, fx.Float32).to(elem_ty)
+                    _store_vec(out_atom, 8, elem_ty, z8, y_div, hq * 16 + lane_k)
+        else:
+            smem = fx.SharedAllocator().allocate(DecodeI8Shared).peek()
+            s_k = smem.s_k
+            s_v = smem.s_v
+            s_ks = smem.s_ks
+            s_vs = smem.s_vs
+
+            q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(HQ * 128, 1)))
+            k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(KV_CAP * HKV * 32, 1)))
+            v_t = fx.rocdl.make_buffer_tensor(fx.make_view(V, fx.make_layout(KV_CAP * HKV * 32, 1)))
+            q_div = fx.logical_divide(q_t, fx.make_layout(8, 1))
+            k_div = fx.logical_divide(k_t, fx.make_layout(2, 1))
+            v_div = fx.logical_divide(v_t, fx.make_layout(2, 1))
+
+            sk_v = fx.make_view(s_k.ptr, fx.make_layout(lds_i32_elems, 1))
+            sv_v = fx.make_view(s_v.ptr, fx.make_layout(lds_i32_elems, 1))
+            sk_div = fx.logical_divide(sk_v, fx.make_layout(2, 1))
+            sv_div = fx.logical_divide(sv_v, fx.make_layout(2, 1))
+
+            q_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            kv_atom = fx.make_copy_atom(fx.rocdl.BufferCopy64b(cache_mod), 32)
+            uni64 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
+
+            q_vec = _load_vec(q_atom, 8, elem_ty, q_div, hq * 16 + lane_k).to(fx.Float32)
+            # Quantize Q per-group-32 once (matches K g=32 layout) -> native RDNA4 v_dot4_i32_iu8.
+            q_elems = [q_vec[i] for i in range(8)]
+            q_amax_l = zero
+            for i in range_constexpr(8):
+                q_amax_l = fx.max(q_amax_l, fmath.absf(q_elems[i]))
+            q_amax_g = _g32_max_f32(q_amax_l)
+            q_scale = fx.max(q_amax_g * fx.Float32(1.0 / 127.0), fx.Float32(1e-8))
+            q_inv = fx.Float32(1.0) / q_scale
+            qw = _quant_pack_8_f32(q_elems, q_inv)
+            qw0 = qw[0]
+            qw1 = qw[1]
+            q_s_l2 = q_scale * scale * fx.Float32(1.4426950408889634)
+
+            zero_i = fx.Int32(0)
+            m_prev = neg_inf
+            l_prev = zero
+            o0 = zero; o1 = zero; o2 = zero; o3 = zero
+            o4 = zero; o5 = zero; o6 = zero; o7 = zero
+
+            load_row = tid // chunks_per_row
+            load_c8 = tid % chunks_per_row
+
+            for t_base in fx.range(t_begin, t_end, tile_k):
+                for st in range_constexpr(load_steps):
+                    tk_idx = st * rows_per_load + load_row
+                    kv_row = t_base + tk_idx
+                    if kv_row < t_end:
+                        src_vidx = (kv_row * HKV + hkv) * chunks_per_row + load_c8
+                        dst_vidx = tk_idx * ld_chunks + load_c8
+                        kv_g = _load_vec(kv_atom, 2, fx.Int32, k_div, src_vidx)
+                        vv_g = _load_vec(kv_atom, 2, fx.Int32, v_div, src_vidx)
+                        _store_vec(uni64, 2, fx.Int32, kv_g, sk_div, dst_vidx)
+                        _store_vec(uni64, 2, fx.Int32, vv_g, sv_div, dst_vidx)
+                        if load_c8 < 4:
+                            s_src = (kv_row * HKV + hkv) * 4 + load_c8
+                            s_dst = tk_idx * 4 + load_c8
+                            s_ks[s_dst] = KS[s_src]
+                            s_vs[s_dst] = VS[s_src]
+                _wg_barrier()
+
+                rem = t_end - t_base
+                tk_c = fx.Int32(tile_k)
+                k_count = (rem < tk_c).select(rem, tk_c)
+
+                for tk in fx.range(sub_k, k_count, 2):
+                    kv_lds_idx = tk * ld_chunks + lane_k
+                    kv2 = _load_vec(uni64, 2, fx.Int32, sk_div, kv_lds_idx)
+                    vv2 = _load_vec(uni64, 2, fx.Int32, sv_div, kv_lds_idx)
+                    ks_f = s_ks[tk * 4 + g_id].to(fx.Float32)
+                    vs_f = s_vs[tk * 4 + g_id].to(fx.Float32)
+
+                    acc_i = _sdot4_i32(qw0, kv2[0], zero_i)
+                    acc_i = _sdot4_i32(qw1, kv2[1], acc_i)
+                    dot = _i32_to_f32(acc_i) * (ks_f * q_s_l2)
+                    score = fx.coop.warp_sum(dot, width=16)
+
+                    m_new = (score > m_prev).select(score, m_prev)
+                    alpha = (l_prev > zero).select(fmath.exp2(m_prev - m_new), zero)
+                    p = fmath.exp2(score - m_new)
+                    l_prev = l_prev * alpha + p
+                    m_prev = m_new
+
+                    p_vs = p * vs_f
+                    vw0 = vv2[0]; vw1 = vv2[1]
+                    o0 = o0 * alpha + p_vs * _unpack_i8_f32(vw0, 0)
+                    o1 = o1 * alpha + p_vs * _unpack_i8_f32(vw0, 1)
+                    o2 = o2 * alpha + p_vs * _unpack_i8_f32(vw0, 2)
+                    o3 = o3 * alpha + p_vs * _unpack_i8_f32(vw0, 3)
+                    o4 = o4 * alpha + p_vs * _unpack_i8_f32(vw1, 0)
+                    o5 = o5 * alpha + p_vs * _unpack_i8_f32(vw1, 1)
+                    o6 = o6 * alpha + p_vs * _unpack_i8_f32(vw1, 2)
+                    o7 = o7 * alpha + p_vs * _unpack_i8_f32(vw1, 3)
+                _wg_barrier()
+
+            m_other = fx.gpu.shuffle_xor(m_prev, 16, 32)
+            l_other = fx.gpu.shuffle_xor(l_prev, 16, 32)
+            m_merged = (m_prev > m_other).select(m_prev, m_other)
+            w_self = (l_prev > zero).select(fmath.exp2(m_prev - m_merged), zero)
+            w_other = (l_other > zero).select(fmath.exp2(m_other - m_merged), zero)
+            l_merged = l_prev * w_self + l_other * w_other
+
+            m0 = o0 * w_self + fx.gpu.shuffle_xor(o0, 16, 32) * w_other
+            m1 = o1 * w_self + fx.gpu.shuffle_xor(o1, 16, 32) * w_other
+            m2 = o2 * w_self + fx.gpu.shuffle_xor(o2, 16, 32) * w_other
+            m3 = o3 * w_self + fx.gpu.shuffle_xor(o3, 16, 32) * w_other
+            m4 = o4 * w_self + fx.gpu.shuffle_xor(o4, 16, 32) * w_other
+            m5 = o5 * w_self + fx.gpu.shuffle_xor(o5, 16, 32) * w_other
+            m6 = o6 * w_self + fx.gpu.shuffle_xor(o6, 16, 32) * w_other
+            m7 = o7 * w_self + fx.gpu.shuffle_xor(o7, 16, 32) * w_other
+
+            if sub_k == 0:
+                if num_splits == 1:
+                    inv_l = (l_merged > zero).select(fx.Float32(1.0) / l_merged, zero)
+                    y_t = fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(HQ * 128, 1)))
+                    y_div = fx.logical_divide(y_t, fx.make_layout(8, 1))
+                    out_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+                    out_f = fx.Vector.from_elements(
+                        [m0 * inv_l, m1 * inv_l, m2 * inv_l, m3 * inv_l,
+                         m4 * inv_l, m5 * inv_l, m6 * inv_l, m7 * inv_l],
+                        fx.Float32,
+                    )
+                    _store_vec(out_atom, 8, elem_ty, out_f.to(elem_ty), y_div, hq * 16 + lane_k)
+                else:
+                    pa_t = fx.rocdl.make_buffer_tensor(
+                        fx.make_view(PARTIAL_ACC, fx.make_layout(num_splits * HQ * 128, 1))
+                    )
+                    pa_div = fx.logical_divide(pa_t, fx.make_layout(4, 1))
+                    pa_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+                    p_vbase = pidx * 32 + lane_k * 2
+                    _store_vec(pa_atom, 4, fx.Float32, fx.Vector.from_elements([m0, m1, m2, m3], fx.Float32), pa_div, p_vbase)
+                    _store_vec(pa_atom, 4, fx.Float32, fx.Vector.from_elements([m4, m5, m6, m7], fx.Float32), pa_div, p_vbase + 1)
+                    if lane_k == 0:
+                        PARTIAL_M[pidx] = m_merged
+                        PARTIAL_L[pidx] = l_merged
+
+    @flyc.jit
+    def launch_loom_decode_i8_splitk(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        KS: fx.Pointer,
+        VS: fx.Pointer,
+        Y: fx.Pointer,
+        PARTIAL_ACC: fx.Pointer,
+        PARTIAL_M: fx.Pointer,
+        PARTIAL_L: fx.Pointer,
+        SEQ_LEN: fx.Pointer,
+        KV_CAP: fx.Int32,
+        HQ: fx.Int32,
+        HKV: fx.Int32,
+        scale: fx.Float32,
+        num_splits: fx.Int32,
+        has_seq_len: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        grid_x = HQ // fx.Int32(heads_per_cta)
+        _loom_decode_i8_splitk_kernel(
+            Q, K, V, KS, VS, Y, PARTIAL_ACC, PARTIAL_M, PARTIAL_L, SEQ_LEN,
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len,
+        ).launch(
+            grid=(grid_x, num_splits, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(elem_ty, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(elem_ty, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            fx.Int32(4096),
+            fx.Int32(16),
+            fx.Int32(2),
+            fx.Float32(0.0883883476),
+            fx.Int32(32),
+            fx.Int32(0),
+            fx.Stream(None),
+        )
+
+    return launch_loom_decode_i8_splitk, sample_args
+
+
+def make_loom_prefill_kv_stats_i8_launcher(dtype_str: str = "bf16", kv_splits: int = _KV_SPLITS):
+    """Stage 1 prefill stats reading persistent INT8 g32_fp16 KV cache directly."""
+    assert dtype_str == "bf16"
+    block_size = 128
+
+    @fx.struct
+    class StatsI8Shared:
+        sk: fx.Array[fx.Float32, 8 * 128, 16]
+        sv: fx.Array[fx.Float32, 8 * 128, 16]
+
+    @flyc.kernel
+    def _kv_stats_i8_kernel(
+        K: fx.Pointer,
+        V: fx.Pointer,
+        KS: fx.Pointer,
+        VS: fx.Pointer,
+        K_AMAX_PART: fx.Pointer,
+        V_AMAX_PART: fx.Pointer,
+        SEQ_LEN: fx.Pointer,
+        KV_CAP: fx.Int32,
+        HKV: fx.Int32,
+        has_seq_len: fx.Int32,
+    ):
+        hkv = fx.block_idx.x
+        sp = fx.block_idx.y
+        tid = fx.thread_idx.x
+        row_in = tid // 16
+        c8 = tid % 16
+        g_id = c8 // 4
+
+        KV = KV_CAP
+        if has_seq_len != 0:
+            cur = SEQ_LEN[0]
+            cur_pos = (cur > 0).select(cur, fx.Int32(0))
+            KV = (cur_pos < KV_CAP).select(cur_pos, KV_CAP)
+
+        smem = fx.SharedAllocator().allocate(StatsI8Shared).peek()
+        sk = smem.sk
+        sv = smem.sv
+
+        k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(KV_CAP * HKV * 32, 1)))
+        v_t = fx.rocdl.make_buffer_tensor(fx.make_view(V, fx.make_layout(KV_CAP * HKV * 32, 1)))
+        k_div = fx.logical_divide(k_t, fx.make_layout(2, 1))
+        v_div = fx.logical_divide(v_t, fx.make_layout(2, 1))
+        kv_atom = fx.make_copy_atom(fx.rocdl.BufferCopy64b(2), 32)
+
+        rows_raw = (KV + (kv_splits - 1)) // kv_splits
+        rows_per_sp = ((rows_raw + 7) // 8) * 8
+        r_start = sp * rows_per_sp
+        r_end_cand = r_start + rows_per_sp
+        r_end = (r_end_cand < KV).select(r_end_cand, KV)
+
+        zero = fx.Float32(0.0)
+        km0 = zero; km1 = zero; km2 = zero; km3 = zero
+        km4 = zero; km5 = zero; km6 = zero; km7 = zero
+        vm0 = zero; vm1 = zero; vm2 = zero; vm3 = zero
+        vm4 = zero; vm5 = zero; vm6 = zero; vm7 = zero
+
+        for r_base in fx.range(r_start, r_end, 8):
+            row = r_base + row_in
+            if row < r_end:
+                vidx = (row * HKV + hkv) * 16 + c8
+                sidx = (row * HKV + hkv) * 4 + g_id
+                kw = _load_vec(kv_atom, 2, fx.Int32, k_div, vidx)
+                vw = _load_vec(kv_atom, 2, fx.Int32, v_div, vidx)
+                ks_f = KS[sidx].to(fx.Float32)
+                vs_f = VS[sidx].to(fx.Float32)
+                km0 = fx.max(km0, fmath.absf(_unpack_i8_f32(kw[0], 0) * ks_f))
+                km1 = fx.max(km1, fmath.absf(_unpack_i8_f32(kw[0], 1) * ks_f))
+                km2 = fx.max(km2, fmath.absf(_unpack_i8_f32(kw[0], 2) * ks_f))
+                km3 = fx.max(km3, fmath.absf(_unpack_i8_f32(kw[0], 3) * ks_f))
+                km4 = fx.max(km4, fmath.absf(_unpack_i8_f32(kw[1], 0) * ks_f))
+                km5 = fx.max(km5, fmath.absf(_unpack_i8_f32(kw[1], 1) * ks_f))
+                km6 = fx.max(km6, fmath.absf(_unpack_i8_f32(kw[1], 2) * ks_f))
+                km7 = fx.max(km7, fmath.absf(_unpack_i8_f32(kw[1], 3) * ks_f))
+                vm0 = fx.max(vm0, fmath.absf(_unpack_i8_f32(vw[0], 0) * vs_f))
+                vm1 = fx.max(vm1, fmath.absf(_unpack_i8_f32(vw[0], 1) * vs_f))
+                vm2 = fx.max(vm2, fmath.absf(_unpack_i8_f32(vw[0], 2) * vs_f))
+                vm3 = fx.max(vm3, fmath.absf(_unpack_i8_f32(vw[0], 3) * vs_f))
+                vm4 = fx.max(vm4, fmath.absf(_unpack_i8_f32(vw[1], 0) * vs_f))
+                vm5 = fx.max(vm5, fmath.absf(_unpack_i8_f32(vw[1], 1) * vs_f))
+                vm6 = fx.max(vm6, fmath.absf(_unpack_i8_f32(vw[1], 2) * vs_f))
+                vm7 = fx.max(vm7, fmath.absf(_unpack_i8_f32(vw[1], 3) * vs_f))
+
+        s_base = row_in * 128 + c8 * 8
+        sk_v = fx.make_view(sk.ptr, fx.make_layout(8 * 128, 1))
+        sv_v = fx.make_view(sv.ptr, fx.make_layout(8 * 128, 1))
+        sk_d = fx.logical_divide(sk_v, fx.make_layout(4, 1))
+        sv_d = fx.logical_divide(sv_v, fx.make_layout(4, 1))
+        uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
+
+        _store_vec(uni128, 4, fx.Float32, fx.Vector.from_elements([km0, km1, km2, km3], fx.Float32), sk_d, s_base // 4)
+        _store_vec(uni128, 4, fx.Float32, fx.Vector.from_elements([km4, km5, km6, km7], fx.Float32), sk_d, (s_base + 4) // 4)
+        _store_vec(uni128, 4, fx.Float32, fx.Vector.from_elements([vm0, vm1, vm2, vm3], fx.Float32), sv_d, s_base // 4)
+        _store_vec(uni128, 4, fx.Float32, fx.Vector.from_elements([vm4, vm5, vm6, vm7], fx.Float32), sv_d, (s_base + 4) // 4)
+        _wg_barrier()
+
+        gk = sk[tid]
+        gv = sv[tid]
+        for r in range_constexpr(1, 8):
+            off = r * 128 + tid
+            gk = fx.max(gk, sk[off])
+            gv = fx.max(gv, sv[off])
+        out_idx = (sp * HKV + hkv) * 128 + tid
+        K_AMAX_PART[out_idx] = gk
+        V_AMAX_PART[out_idx] = gv
+
+    @flyc.jit
+    def launch_kv_stats_i8(
+        K: fx.Pointer,
+        V: fx.Pointer,
+        KS: fx.Pointer,
+        VS: fx.Pointer,
+        K_AMAX_PART: fx.Pointer,
+        V_AMAX_PART: fx.Pointer,
+        SEQ_LEN: fx.Pointer,
+        KV_CAP: fx.Int32,
+        HKV: fx.Int32,
+        has_seq_len: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _kv_stats_i8_kernel(K, V, KS, VS, K_AMAX_PART, V_AMAX_PART, SEQ_LEN, KV_CAP, HKV, has_seq_len).launch(
+            grid=(HKV, kv_splits, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            fx.Int32(1024),
+            fx.Int32(2),
+            fx.Int32(0),
+            fx.Stream(None),
+        )
+
+    return launch_kv_stats_i8, sample_args
+
+
+def make_loom_prefill_kv_pack_i8_launcher(dtype_str: str = "bf16", kv_splits: int = _KV_SPLITS):
+    """Stage 2 prefill pack reading persistent INT8 g32_fp16 KV into WMMA-ready INT8 tiles."""
+    assert dtype_str == "bf16"
+    block_size = 128
+
+    @fx.struct
+    class PackI8Shared:
+        k_inv: fx.Array[fx.Float32, 128, 16]
+        v_inv: fx.Array[fx.Float32, 128, 16]
+        s_kn: fx.Array[fx.Float32, 64 * 128, 16]
+
+    @flyc.kernel
+    def _kv_pack_i8_kernel(
+        K: fx.Pointer,
+        V: fx.Pointer,
+        KS: fx.Pointer,
+        VS: fx.Pointer,
+        K_AMAX_PART: fx.Pointer,
+        V_AMAX_PART: fx.Pointer,
+        K_CH_SCALE: fx.Pointer,
+        V_SCALE: fx.Pointer,
+        K_SCALE: fx.Pointer,
+        K_PACKED: fx.Pointer,
+        V_PACKED: fx.Pointer,
+        SEQ_LEN: fx.Pointer,
+        KV_CAP: fx.Int32,
+        HKV: fx.Int32,
+        S_pad: fx.Int32,
+        has_seq_len: fx.Int32,
+    ):
+        blk = fx.block_idx.x
+        hkv = fx.block_idx.y
+        tid = fx.thread_idx.x
+        warp = tid // 32
+        lane = tid % 32
+
+        KV = KV_CAP
+        if has_seq_len != 0:
+            cur = SEQ_LEN[0]
+            cur_pos = (cur > 0).select(cur, fx.Int32(0))
+            KV = (cur_pos < KV_CAP).select(cur_pos, KV_CAP)
+
+        nb = S_pad // _BLK
+        if blk == 0 or blk * _BLK < KV:
+            smem = fx.SharedAllocator().allocate(PackI8Shared).peek()
+            k_inv = smem.k_inv
+            v_inv = smem.v_inv
+            s_kn = smem.s_kn
+
+            ka = K_AMAX_PART[hkv * 128 + tid]
+            va = V_AMAX_PART[hkv * 128 + tid]
+            for sp in range_constexpr(1, kv_splits):
+                off = (sp * HKV + hkv) * 128 + tid
+                ka = fx.max(ka, K_AMAX_PART[off])
+                va = fx.max(va, V_AMAX_PART[off])
+
+            eps = fx.Float32(1e-7)
+            one = fx.Float32(1.0)
+            inv127 = fx.Float32(1.0 / 127.0)
+            kch = fmath.sqrt(fx.max(ka, eps))
+            vs = fx.max(va * inv127, eps)
+            inv_kch = one / kch
+            inv_vs = one / vs
+
+            if blk == 0:
+                K_CH_SCALE[hkv * 128 + tid] = kch
+                V_SCALE[hkv * 128 + tid] = vs
+            k_inv[tid] = inv_kch
+            v_inv[tid] = inv_vs
+            _wg_barrier()
+
+            if blk * _BLK < KV:
+                # ---- K smoothing & per-16-token-block signed INT8 quantization ----
+                skn_v = fx.make_view(s_kn.ptr, fx.make_layout(64 * 128, 1))
+                skn_d4 = fx.logical_divide(skn_v, fx.make_layout(4, 1))
+                uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
+
+                ik0 = k_inv[lane * 4 + 0]
+                ik1 = k_inv[lane * 4 + 1]
+                ik2 = k_inv[lane * 4 + 2]
+                ik3 = k_inv[lane * 4 + 3]
+                k_gid = lane // 8  # 0..3 -> 32-elem group
+
+                sub_tok0 = blk * _BLK + warp * 16
+                k_amax = fx.Float32(0.0)
+                zero = fx.Float32(0.0)
+                z4_f = fx.Vector.from_elements([zero, zero, zero, zero], fx.Float32)
+                for r in fx.range(0, 16, 1):
+                    tok = sub_tok0 + r
+                    kn_v = z4_f
+                    if tok < KV:
+                        kw = K[(tok * HKV + hkv) * 32 + lane]
+                        ks_f = KS[(tok * HKV + hkv) * 4 + k_gid].to(fx.Float32)
+                        n0 = _unpack_i8_f32(kw, 0) * ks_f * ik0
+                        n1 = _unpack_i8_f32(kw, 1) * ks_f * ik1
+                        n2 = _unpack_i8_f32(kw, 2) * ks_f * ik2
+                        n3 = _unpack_i8_f32(kw, 3) * ks_f * ik3
+                        k_amax = fx.max(
+                            k_amax,
+                            fx.max(fx.max(fmath.absf(n0), fmath.absf(n1)), fx.max(fmath.absf(n2), fmath.absf(n3))),
+                        )
+                        kn_v = fx.Vector.from_elements([n0, n1, n2, n3], fx.Float32)
+                    _store_vec(uni128, 4, fx.Float32, kn_v, skn_d4, (warp * 16 + r) * 32 + lane)
+
+                sub_amax = _warp_max_f32(k_amax)
+                ks = fx.max(sub_amax * inv127, eps)
+                inv_ks = one / ks
+                if lane == 0:
+                    K_SCALE[(hkv * nb + blk) * 4 + warp] = ks
+
+                kp_head_base = hkv * S_pad * 32
+                for r in fx.range(0, 16, 1):
+                    kn_v = _load_vec(uni128, 4, fx.Float32, skn_d4, (warp * 16 + r) * 32 + lane)
+                    q0 = _quant_i8(kn_v[0], inv_ks)
+                    q1 = _quant_i8(kn_v[1], inv_ks)
+                    q2 = _quant_i8(kn_v[2], inv_ks)
+                    q3 = _quant_i8(kn_v[3], inv_ks)
+                    K_PACKED[kp_head_base + (sub_tok0 + r) * 32 + lane] = _pack_4_i8(q0, q1, q2, q3)
+
+                # ---- V per-channel signed INT8 quantization & WMMA permute [HKV, nb, 4, 2, 128, 2] ----
+                vp_t = fx.rocdl.make_buffer_tensor(fx.make_view(V_PACKED, fx.make_layout(HKV * nb * 2048, 1)))
+                vp_div2 = fx.logical_divide(vp_t, fx.make_layout(2, 1))
+                vp_atom = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), 32)
+                v_blk_base = (hkv * nb + blk) * 1024
+                v_ch_inv = inv_vs
+                v_word = tid // 4
+                v_byte = tid % 4
+                v_gid = tid // 32
+                zero_i = fx.Int32(0)
+
+                for tl in range_constexpr(8):
+                    tok_base = blk * _BLK + tl * 8
+                    qb0 = zero_i; qb1 = zero_i; qb2 = zero_i; qb3 = zero_i
+                    qb4 = zero_i; qb5 = zero_i; qb6 = zero_i; qb7 = zero_i
+                    for e in range_constexpr(8):
+                        tok_e = tok_base + e
+                        qe = zero_i
+                        if tok_e < KV:
+                            vw = V[(tok_e * HKV + hkv) * 32 + v_word]
+                            vs_f = VS[(tok_e * HKV + hkv) * 4 + v_gid].to(fx.Float32)
+                            vf = _unpack_i8_f32_dyn(vw, v_byte) * vs_f
+                            qe = _quant_i8(vf, v_ch_inv)
+                        if const_expr(e == 0): qb0 = qe
+                        elif const_expr(e == 1): qb1 = qe
+                        elif const_expr(e == 2): qb2 = qe
+                        elif const_expr(e == 3): qb3 = qe
+                        elif const_expr(e == 4): qb4 = qe
+                        elif const_expr(e == 5): qb5 = qe
+                        elif const_expr(e == 6): qb6 = qe
+                        else: qb7 = qe
+                    w0 = _pack_4_i8(qb0, qb1, qb2, qb3)
+                    w1 = _pack_4_i8(qb4, qb5, qb6, qb7)
+                    _store_vec(vp_atom, 2, fx.Int32, fx.Vector.from_elements([w0, w1], fx.Int32), vp_div2, v_blk_base + tl * 128 + tid)
+
+    @flyc.jit
+    def launch_kv_pack_i8(
+        K: fx.Pointer,
+        V: fx.Pointer,
+        KS: fx.Pointer,
+        VS: fx.Pointer,
+        K_AMAX_PART: fx.Pointer,
+        V_AMAX_PART: fx.Pointer,
+        K_CH_SCALE: fx.Pointer,
+        V_SCALE: fx.Pointer,
+        K_SCALE: fx.Pointer,
+        K_PACKED: fx.Pointer,
+        V_PACKED: fx.Pointer,
+        SEQ_LEN: fx.Pointer,
+        KV_CAP: fx.Int32,
+        HKV: fx.Int32,
+        S_pad: fx.Int32,
+        has_seq_len: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        nb = S_pad // _BLK
+        _kv_pack_i8_kernel(
+            K, V, KS, VS, K_AMAX_PART, V_AMAX_PART,
+            K_CH_SCALE, V_SCALE, K_SCALE, K_PACKED, V_PACKED,
+            SEQ_LEN, KV_CAP, HKV, S_pad, has_seq_len,
+        ).launch(
+            grid=(nb, HKV, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            fx.Int32(1024),
+            fx.Int32(2),
+            fx.Int32(1024),
+            fx.Int32(0),
+            fx.Stream(None),
+        )
+
+    return launch_kv_pack_i8, sample_args

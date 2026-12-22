@@ -37,6 +37,7 @@ KvCache& KvCache::operator=(KvCache&& other) noexcept {
         pinned_ctrl_ = other.pinned_ctrl_;
         layer_stride_bytes_ = other.layer_stride_bytes_;
         kv_half_bytes_ = other.kv_half_bytes_;
+        kv_scale_half_bytes_ = other.kv_scale_half_bytes_;
         total_bytes_ = other.total_bytes_;
         cursor_ = other.cursor_;
 
@@ -46,6 +47,7 @@ KvCache& KvCache::operator=(KvCache&& other) noexcept {
         other.pinned_ctrl_ = nullptr;
         other.layer_stride_bytes_ = 0;
         other.kv_half_bytes_ = 0;
+        other.kv_scale_half_bytes_ = 0;
         other.total_bytes_ = 0;
         other.cursor_ = 0;
     }
@@ -65,6 +67,7 @@ void KvCache::release() {
     pos_ids_ptr_ = nullptr;
     layer_stride_bytes_ = 0;
     kv_half_bytes_ = 0;
+    kv_scale_half_bytes_ = 0;
     total_bytes_ = 0;
     cursor_ = 0;
 }
@@ -75,15 +78,23 @@ Status KvCache::create(const KvCacheConfig& cfg, KvCache& out) {
         return Status::error(StatusCode::InvalidArg, "KvCacheConfig dimensions must be > 0");
     }
     const size_t elem_bytes = dtype_size_bytes(cfg.dtype);
-    if (elem_bytes == 0 || (cfg.dtype != DType::FP32 && cfg.dtype != DType::FP16 && cfg.dtype != DType::BF16)) {
-        return Status::error(StatusCode::Unsupported, "KvCache supports dense FP32/FP16/BF16");
+    if (elem_bytes == 0 || (cfg.dtype != DType::FP32 && cfg.dtype != DType::FP16 &&
+                            cfg.dtype != DType::BF16 && cfg.dtype != DType::INT8)) {
+        return Status::error(StatusCode::Unsupported, "KvCache supports dense FP32/FP16/BF16 or INT8 (g32 FP16 scales)");
+    }
+    if (cfg.dtype == DType::INT8 && cfg.head_dim != 128u) {
+        return Status::error(StatusCode::Unsupported, "INT8 KvCache currently requires head_dim == 128");
     }
 
     const size_t elems_per_half = static_cast<size_t>(cfg.max_seq_len) *
                                   static_cast<size_t>(cfg.num_kv_heads) *
                                   static_cast<size_t>(cfg.head_dim);
     const size_t half_bytes = align_up(elems_per_half * elem_bytes, kKvAlign);
-    const size_t layer_stride = half_bytes * 2u;
+    // Persistent INT8 g32_fp16 layout: 4 FP16 scales (8 B) per [pos, hkv, 128] row.
+    const size_t scale_half_bytes = (cfg.dtype == DType::INT8)
+        ? align_up(static_cast<size_t>(cfg.max_seq_len) * static_cast<size_t>(cfg.num_kv_heads) * 4u * sizeof(uint16_t), kKvAlign)
+        : 0u;
+    const size_t layer_stride = (half_bytes + scale_half_bytes) * 2u;
     const size_t kv_total = layer_stride * static_cast<size_t>(cfg.num_layers);
     const size_t pos_bytes = align_up(static_cast<size_t>(cfg.max_batch_tokens) * sizeof(int32_t), kKvAlign);
     const size_t ctrl_bytes = kKvAlign + pos_bytes;
@@ -108,6 +119,7 @@ Status KvCache::create(const KvCacheConfig& cfg, KvCache& out) {
     cache.seq_len_ptr_ = bytes + kv_total;
     cache.pos_ids_ptr_ = bytes + kv_total + kKvAlign;
     cache.kv_half_bytes_ = half_bytes;
+    cache.kv_scale_half_bytes_ = scale_half_bytes;
     cache.layer_stride_bytes_ = layer_stride;
     cache.total_bytes_ = total;
     cache.cursor_ = 0;
@@ -129,12 +141,31 @@ void* KvCache::layer_v(uint32_t layer) const {
     return static_cast<uint8_t*>(slab_ptr_) + static_cast<size_t>(layer) * layer_stride_bytes_ + kv_half_bytes_;
 }
 
+void* KvCache::layer_k_scale(uint32_t layer) const {
+    if (!slab_ptr_ || !is_int8() || layer >= cfg_.num_layers) return nullptr;
+    return static_cast<uint8_t*>(slab_ptr_) + static_cast<size_t>(layer) * layer_stride_bytes_ + kv_half_bytes_ * 2u;
+}
+
+void* KvCache::layer_v_scale(uint32_t layer) const {
+    if (!slab_ptr_ || !is_int8() || layer >= cfg_.num_layers) return nullptr;
+    return static_cast<uint8_t*>(slab_ptr_) + static_cast<size_t>(layer) * layer_stride_bytes_ +
+           kv_half_bytes_ * 2u + kv_scale_half_bytes_;
+}
+
 TensorDesc KvCache::kv_desc() const {
     return TensorDesc::make_dense(
         cfg_.dtype,
         {static_cast<int64_t>(cfg_.max_seq_len),
          static_cast<int64_t>(cfg_.num_kv_heads),
          static_cast<int64_t>(cfg_.head_dim)});
+}
+
+TensorDesc KvCache::kv_scale_desc() const {
+    return TensorDesc::make_dense(
+        DType::FP16,
+        {static_cast<int64_t>(cfg_.max_seq_len),
+         static_cast<int64_t>(cfg_.num_kv_heads),
+         4});
 }
 
 Status KvCache::prepare_step(int32_t start_pos, int32_t valid_tokens, int32_t bucket_tokens, void* stream) {

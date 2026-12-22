@@ -116,6 +116,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_embedding_bf16
     flydsl_rope_kv_append_fp32
     flydsl_rope_kv_append_bf16
+    flydsl_rope_kv_append_i8_bf16
+    flydsl_loom_decode_i8_splitk_bf16
+    flydsl_loom_prefill_kv_stats_i8_bf16
+    flydsl_loom_prefill_kv_pack_i8_bf16
   )
 
   if(WIN32)
@@ -159,6 +163,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/kv_cache.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/embedding.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/rope_kv.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/kv_i8.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -274,6 +279,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_kv_cache PRIVATE loom_kv loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_kv_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_kv_cache COMMAND test_kv_cache)
+
+    add_executable(test_kv_i8 tests/unit/test_kv_i8.cpp)
+    target_link_libraries(test_kv_i8 PRIVATE loom_kv loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_kv_i8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_kv_i8 COMMAND test_kv_i8)
 
     add_executable(test_loom_container tests/unit/test_loom_container.cpp)
     target_link_libraries(test_loom_container PRIVATE loom_io loom_core hip::host)
