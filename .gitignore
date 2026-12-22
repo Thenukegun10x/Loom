@@ -12,6 +12,8 @@ MiniCPM5-Raw/
 *.safetensors
 *.gguf
 *.hqnat
+*.loom
+*.vloom
 *.bin
 
 # Compiled outputs

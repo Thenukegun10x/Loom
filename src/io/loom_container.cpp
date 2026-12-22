@@ -3,16 +3,33 @@
 
 #include <hip/hip_runtime.h>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+#if defined(_M_X64) || defined(__x86_64__)
+#include <intrin.h>
+#include <nmmintrin.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace loom {
@@ -24,22 +41,170 @@ using io_internal::JsonValue;
 using io_internal::safe_add_u64;
 using io_internal::safe_mul_u64;
 
-constexpr size_t kStreamChunkBytes = 16u * 1024u * 1024u;
+constexpr size_t kLoadChunkBytes = 4u * 1024u * 1024u;
 
-const std::array<uint32_t, 256>& crc32c_table() {
-    static const std::array<uint32_t, 256> kTable = [] {
-        std::array<uint32_t, 256> t{};
+const std::array<std::array<uint32_t, 256>, 8>& crc32c_slice8_tables() {
+    static const std::array<std::array<uint32_t, 256>, 8> kTables = [] {
+        std::array<std::array<uint32_t, 256>, 8> t{};
         for (uint32_t i = 0; i < 256u; ++i) {
             uint32_t c = i;
             for (int b = 0; b < 8; ++b) {
                 c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
             }
-            t[i] = c;
+            t[0][i] = c;
+        }
+        for (size_t k = 1; k < 8u; ++k) {
+            for (uint32_t i = 0; i < 256u; ++i) {
+                const uint32_t prev = t[k - 1][i];
+                t[k][i] = (prev >> 8) ^ t[0][prev & 0xFFu];
+            }
         }
         return t;
     }();
-    return kTable;
+    return kTables;
 }
+
+uint32_t crc32c_slice8(uint32_t crc, const void* data, size_t len) {
+    const auto& t = crc32c_slice8_tables();
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint32_t c = ~crc;
+    while (len >= 8u) {
+        uint32_t lo = 0, hi = 0;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + 4, 4);
+        lo ^= c;
+        c = t[7][lo & 0xFFu] ^
+            t[6][(lo >> 8) & 0xFFu] ^
+            t[5][(lo >> 16) & 0xFFu] ^
+            t[4][(lo >> 24) & 0xFFu] ^
+            t[3][hi & 0xFFu] ^
+            t[2][(hi >> 8) & 0xFFu] ^
+            t[1][(hi >> 16) & 0xFFu] ^
+            t[0][(hi >> 24) & 0xFFu];
+        p += 8u;
+        len -= 8u;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        c = t[0][(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+    }
+    return ~c;
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+bool cpu_has_sse42() {
+    static const bool has = [] {
+        int info[4] = {};
+        __cpuid(info, 1);
+        return (info[2] & (1 << 20)) != 0;
+    }();
+    return has;
+}
+
+#if defined(__clang__)
+__attribute__((target("sse4.2")))
+#endif
+uint32_t crc32c_hw_sse42(uint32_t crc, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t c = static_cast<uint64_t>(~crc);
+    while (len > 0 && (reinterpret_cast<uintptr_t>(p) & 7u) != 0) {
+        c = _mm_crc32_u8(static_cast<unsigned int>(c), *p++);
+        --len;
+    }
+    while (len >= 32u) {
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        std::memcpy(&w0, p, 8);
+        std::memcpy(&w1, p + 8, 8);
+        std::memcpy(&w2, p + 16, 8);
+        std::memcpy(&w3, p + 24, 8);
+        c = _mm_crc32_u64(c, w0);
+        c = _mm_crc32_u64(c, w1);
+        c = _mm_crc32_u64(c, w2);
+        c = _mm_crc32_u64(c, w3);
+        p += 32u;
+        len -= 32u;
+    }
+    while (len >= 8u) {
+        uint64_t w = 0;
+        std::memcpy(&w, p, 8);
+        c = _mm_crc32_u64(c, w);
+        p += 8u;
+        len -= 8u;
+    }
+    while (len > 0) {
+        c = _mm_crc32_u8(static_cast<unsigned int>(c), *p++);
+        --len;
+    }
+    return ~static_cast<uint32_t>(c);
+}
+#endif
+
+// Sequential OS file reader bypassing CRT buffering on Windows (FILE_FLAG_SEQUENTIAL_SCAN).
+class SeqFileReader {
+public:
+    SeqFileReader() = default;
+    ~SeqFileReader() { close(); }
+
+    SeqFileReader(const SeqFileReader&) = delete;
+    SeqFileReader& operator=(const SeqFileReader&) = delete;
+
+    bool open(const std::string& path, uint64_t start_offset) {
+        close();
+#if defined(_WIN32)
+        const std::wstring wpath = std::filesystem::path(path).wstring();
+        handle_ = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(start_offset);
+        if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) {
+            close();
+            return false;
+        }
+        return true;
+#else
+        in_.open(path, std::ios::binary);
+        if (!in_) return false;
+        in_.seekg(static_cast<std::streamoff>(start_offset), std::ios::beg);
+        return static_cast<bool>(in_);
+#endif
+    }
+
+    bool read_exact(void* dst, size_t n) {
+        auto* p = static_cast<uint8_t*>(dst);
+        size_t rem = n;
+        while (rem > 0) {
+#if defined(_WIN32)
+            const DWORD want = static_cast<DWORD>(std::min<size_t>(rem, 1u << 28));
+            DWORD got = 0;
+            if (!ReadFile(handle_, p, want, &got, nullptr) || got == 0) return false;
+            p += got;
+            rem -= got;
+#else
+            if (!in_.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(rem))) return false;
+            rem = 0;
+#endif
+        }
+        return true;
+    }
+
+    void close() {
+#if defined(_WIN32)
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (in_.is_open()) in_.close();
+#endif
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    std::ifstream in_;
+#endif
+};
 
 bool is_pow2_u32(uint32_t v) {
     return v != 0 && (v & (v - 1u)) == 0;
@@ -216,19 +381,21 @@ Status read_section_bytes(std::ifstream& in, const LoomSectionEntry& sec, uint64
     return Status::ok();
 }
 
-Status verify_file_range_crc32c(std::ifstream& in, uint64_t offset, uint64_t byte_size,
+Status verify_file_range_crc32c(const std::string& path, uint64_t offset, uint64_t byte_size,
                                 uint64_t expected_crc, const char* label) {
     if (expected_crc > UINT32_MAX) {
         return Status::error(StatusCode::VerifyFailed, std::string(label) + " CRC32C out of range");
     }
-    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (!in) return Status::error(StatusCode::VerifyFailed, std::string(label) + " seek failed");
-    std::vector<uint8_t> buf(static_cast<size_t>(std::min<uint64_t>(byte_size, kStreamChunkBytes)));
+    SeqFileReader reader;
+    if (!reader.open(path, offset)) {
+        return Status::error(StatusCode::VerifyFailed, std::string(label) + " open/seek failed");
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(std::min<uint64_t>(byte_size, kLoadChunkBytes)));
     uint32_t crc = 0;
     uint64_t rem = byte_size;
     while (rem > 0) {
         const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, buf.size()));
-        if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n))) {
+        if (!reader.read_exact(buf.data(), n)) {
             return Status::error(StatusCode::VerifyFailed, std::string(label) + " short read during CRC32C");
         }
         crc = loom_crc32c_update(crc, buf.data(), n);
@@ -245,13 +412,12 @@ Status verify_file_range_crc32c(std::ifstream& in, uint64_t offset, uint64_t byt
 // ---------------- Public Utilities ----------------
 
 uint32_t loom_crc32c_update(uint32_t crc, const void* data, size_t len) {
-    const auto& tbl = crc32c_table();
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint32_t c = ~crc;
-    for (size_t i = 0; i < len; ++i) {
-        c = tbl[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+#if defined(_M_X64) || defined(__x86_64__)
+    if (cpu_has_sse42()) {
+        return crc32c_hw_sse42(crc, data, len);
     }
-    return ~c;
+#endif
+    return crc32c_slice8(crc, data, len);
 }
 
 uint32_t loom_crc32c(const void* data, size_t len) {
@@ -892,7 +1058,7 @@ Status LoomContainer::verify_checksums() const {
     for (const LoomSectionEntry& s : sections_) {
         if (s.crc32c == 0 && !has_checksums()) continue;
         const std::string lbl = "section " + loom_tag_to_string(s.tag);
-        if (Status st = verify_file_range_crc32c(in, s.offset, s.byte_size, s.crc32c, lbl.c_str()); !st) {
+        if (Status st = verify_file_range_crc32c(path_, s.offset, s.byte_size, s.crc32c, lbl.c_str()); !st) {
             return st;
         }
     }
@@ -909,8 +1075,10 @@ Status LoomContainer::load_weights() {
     }
     if (slab_alloc_ptr_) return Status::ok();
 
-    std::ifstream in(path_, std::ios::binary);
-    if (!in) return Status::error(StatusCode::NotFound, "failed opening loom file for VRAM load: " + path_);
+    SeqFileReader reader;
+    if (!reader.open(path_, sec_data->offset)) {
+        return Status::error(StatusCode::NotFound, "failed opening loom file for VRAM load: " + path_);
+    }
 
     const size_t align = static_cast<size_t>(header_.tensor_align);
     const size_t data_bytes = static_cast<size_t>(sec_data->byte_size);
@@ -927,28 +1095,190 @@ Status LoomContainer::load_weights() {
     const uintptr_t aligned_addr = (base_addr + align - 1u) & ~static_cast<uintptr_t>(align - 1u);
     uint8_t* dst_base = reinterpret_cast<uint8_t*>(aligned_addr);
 
-    in.seekg(static_cast<std::streamoff>(sec_data->offset), std::ios::beg);
-    std::vector<uint8_t> bounce(std::min(kStreamChunkBytes, data_bytes > 0 ? data_bytes : size_t{1}));
+    // Triple-buffered 4 MB L3-friendly pinned staging: overlaps OS ReadFile, SSE4.2 CRC32C,
+    // and async PCIe H2D DMA while keeping all HIP calls strictly on the caller thread.
+    const size_t chunk_cap = std::min(kLoadChunkBytes, data_bytes > 0 ? data_bytes : size_t{1});
+    const int n_bufs = (data_bytes > 2u * chunk_cap) ? 3 : ((data_bytes > chunk_cap) ? 2 : 1);
+    void* pinned[3] = {nullptr, nullptr, nullptr};
+    hipEvent_t ev[3] = {nullptr, nullptr, nullptr};
+    hipStream_t copy_stream = nullptr;
+    bool use_pinned = (hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking) == hipSuccess);
+    if (use_pinned) {
+        for (int i = 0; i < n_bufs; ++i) {
+            if (hipHostMalloc(&pinned[i], chunk_cap, hipHostMallocDefault) != hipSuccess ||
+                hipEventCreateWithFlags(&ev[i], hipEventDisableTiming) != hipSuccess) {
+                use_pinned = false;
+                break;
+            }
+        }
+    }
+
+    auto cleanup_staging = [&]() {
+        for (int i = 0; i < 3; ++i) {
+            if (ev[i]) { (void)hipEventDestroy(ev[i]); ev[i] = nullptr; }
+            if (pinned[i]) { (void)hipHostFree(pinned[i]); pinned[i] = nullptr; }
+        }
+        if (copy_stream) { (void)hipStreamDestroy(copy_stream); copy_stream = nullptr; }
+    };
+
     size_t off = 0;
     size_t rem = data_bytes;
     uint32_t crc = 0;
-    while (rem > 0) {
-        const size_t n = std::min(rem, bounce.size());
-        if (!in.read(reinterpret_cast<char*>(bounce.data()), static_cast<std::streamsize>(n))) {
-            (void)hipFree(slab);
-            return Status::error(StatusCode::VerifyFailed, "short read while streaming loom DATA");
+    Status err = Status::ok();
+
+    if (use_pinned && n_bufs >= 2) {
+        enum SlotState { kFree = 0, kReady = 1 };
+        SlotState slot_state[3] = {kFree, kFree, kFree};
+        size_t slot_bytes[3] = {0, 0, 0};
+        bool ev_live[3] = {false, false, false};
+        bool prod_eof = false;
+        bool prod_err = false;
+        bool abort_flag = false;
+        std::mutex mu;
+        std::condition_variable cv_prod;
+        std::condition_variable cv_cons;
+
+        std::thread prod_thread([&]() {
+            size_t left = data_bytes;
+            int ps = 0;
+            while (left > 0) {
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_prod.wait(lk, [&]() { return slot_state[ps] == kFree || abort_flag; });
+                    if (abort_flag) return;
+                }
+                const size_t n = std::min(left, chunk_cap);
+                if (!reader.read_exact(pinned[ps], n)) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    prod_err = true;
+                    cv_cons.notify_one();
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    slot_bytes[ps] = n;
+                    slot_state[ps] = kReady;
+                    cv_cons.notify_one();
+                }
+                left -= n;
+                ps = (ps + 1) % n_bufs;
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            prod_eof = true;
+            cv_cons.notify_one();
+        });
+
+        int cs = 0;
+        while (true) {
+            size_t n = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_cons.wait(lk, [&]() { return slot_state[cs] == kReady || prod_err || prod_eof; });
+                if (prod_err) {
+                    err = Status::error(StatusCode::VerifyFailed, "short read while streaming loom DATA");
+                    abort_flag = true;
+                    cv_prod.notify_all();
+                    break;
+                }
+                if (slot_state[cs] != kReady) break;
+                n = slot_bytes[cs];
+            }
+
+            he = hipMemcpyAsync(dst_base + off, pinned[cs], n, hipMemcpyHostToDevice, copy_stream);
+            if (he != hipSuccess) {
+                err = Status::error(StatusCode::BackendError,
+                                    std::string("async H2D copy failed while loading loom DATA: ") + hipGetErrorString(he));
+                std::lock_guard<std::mutex> lk(mu);
+                abort_flag = true;
+                cv_prod.notify_all();
+                break;
+            }
+            he = hipEventRecord(ev[cs], copy_stream);
+            if (he != hipSuccess) {
+                err = Status::error(StatusCode::BackendError,
+                                    std::string("hipEventRecord failed while loading loom DATA: ") + hipGetErrorString(he));
+                std::lock_guard<std::mutex> lk(mu);
+                abort_flag = true;
+                cv_prod.notify_all();
+                break;
+            }
+            ev_live[cs] = true;
+
+            // Compute CRC32C on the read-only pinned buffer while PCIe DMA runs concurrently.
+            if (has_checksums()) {
+                crc = loom_crc32c_update(crc, pinned[cs], n);
+            }
+            off += n;
+            rem -= n;
+
+            // For 3 slots, release (cs - 1) after DMA+CRC on cs; for 2 slots, release cs itself.
+            const int rel = (n_bufs >= 3) ? ((cs + n_bufs - 1) % n_bufs) : cs;
+            if (ev_live[rel]) {
+                he = hipEventSynchronize(ev[rel]);
+                if (he != hipSuccess) {
+                    err = Status::error(StatusCode::BackendError,
+                                        std::string("pinned DMA wait failed: ") + hipGetErrorString(he));
+                    std::lock_guard<std::mutex> lk(mu);
+                    abort_flag = true;
+                    cv_prod.notify_all();
+                    break;
+                }
+                ev_live[rel] = false;
+                std::lock_guard<std::mutex> lk(mu);
+                slot_state[rel] = kFree;
+                cv_prod.notify_one();
+            }
+            cs = (cs + 1) % n_bufs;
         }
-        if (has_checksums()) {
-            crc = loom_crc32c_update(crc, bounce.data(), n);
+        prod_thread.join();
+        const hipError_t sync_e = hipStreamSynchronize(copy_stream);
+        if (err && sync_e != hipSuccess) {
+            err = Status::error(StatusCode::BackendError,
+                                std::string("DMA stream sync failed while loading loom DATA: ") + hipGetErrorString(sync_e));
         }
-        he = hipMemcpy(dst_base + off, bounce.data(), n, hipMemcpyHostToDevice);
-        if (he != hipSuccess) {
-            (void)hipFree(slab);
-            return Status::error(StatusCode::BackendError,
-                                 std::string("H2D copy failed while loading loom DATA: ") + hipGetErrorString(he));
+        cleanup_staging();
+    } else if (use_pinned) {
+        if (!reader.read_exact(pinned[0], rem)) {
+            err = Status::error(StatusCode::VerifyFailed, "short read while streaming loom DATA");
+        } else {
+            he = hipMemcpyAsync(dst_base, pinned[0], rem, hipMemcpyHostToDevice, copy_stream);
+            if (he != hipSuccess) {
+                err = Status::error(StatusCode::BackendError,
+                                    std::string("async H2D copy failed while loading loom DATA: ") + hipGetErrorString(he));
+            } else {
+                if (has_checksums()) crc = loom_crc32c_update(crc, pinned[0], rem);
+                he = hipStreamSynchronize(copy_stream);
+                if (he != hipSuccess) {
+                    err = Status::error(StatusCode::BackendError,
+                                        std::string("DMA stream sync failed while loading loom DATA: ") + hipGetErrorString(he));
+                }
+            }
         }
-        off += n;
-        rem -= n;
+        cleanup_staging();
+    } else {
+        cleanup_staging();
+        std::vector<uint8_t> bounce(chunk_cap);
+        while (rem > 0) {
+            const size_t n = std::min(rem, bounce.size());
+            if (!reader.read_exact(bounce.data(), n)) {
+                err = Status::error(StatusCode::VerifyFailed, "short read while streaming loom DATA");
+                break;
+            }
+            if (has_checksums()) crc = loom_crc32c_update(crc, bounce.data(), n);
+            he = hipMemcpy(dst_base + off, bounce.data(), n, hipMemcpyHostToDevice);
+            if (he != hipSuccess) {
+                err = Status::error(StatusCode::BackendError,
+                                    std::string("H2D copy failed while loading loom DATA: ") + hipGetErrorString(he));
+                break;
+            }
+            off += n;
+            rem -= n;
+        }
+    }
+
+    if (!err) {
+        (void)hipFree(slab);
+        return err;
     }
     if (has_checksums() && crc != static_cast<uint32_t>(sec_data->crc32c)) {
         (void)hipFree(slab);
