@@ -149,6 +149,25 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "kv_append":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& kn = ctx.inputs[0];
+    const TensorDesc& kc = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(kn.dims[0]);
+    const int32_t KV_CAP = static_cast<int32_t>(kc.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kc.dims[1]);
+    const int32_t D = static_cast<int32_t>(kc.dims[2]);
+    if (M == 0 || KV_CAP == 0 || HKV == 0 || D == 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4],
+        M, KV_CAP, HKV, D, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "internal_only":
         return f"""
 static void init_{kid}() {{
@@ -623,6 +642,9 @@ def main() -> int:
     loom_pf_file = kernels_dir / "loom_prefill_i8.py"
     if loom_pf_file.is_file():
         dep_files.append(loom_pf_file.resolve())
+    kv_cache_file = kernels_dir / "kv_cache.py"
+    if kv_cache_file.is_file():
+        dep_files.append(kv_cache_file.resolve())
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v1.json (never triggers tuning).

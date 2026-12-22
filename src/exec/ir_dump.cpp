@@ -69,10 +69,14 @@ std::string Graph::dump() const {
             }
         }
         oss << ')' << format_attrs(n.attrs) << " -> ";
-        for (size_t i = 0; i < n.outputs.size(); ++i) {
-            if (i > 0) oss << ", ";
-            const TensorInfo* out_info = tensor(n.outputs[i]);
-            oss << (out_info ? format_tensor_type(out_info->desc) : std::string("?"));
+        if (n.outputs.empty()) {
+            oss << "()";
+        } else {
+            for (size_t i = 0; i < n.outputs.size(); ++i) {
+                if (i > 0) oss << ", ";
+                const TensorInfo* out_info = tensor(n.outputs[i]);
+                oss << (out_info ? format_tensor_type(out_info->desc) : std::string("?"));
+            }
         }
         if (!has_flag(n.flags, OpFlags::Pure)) oss << " [side_effect]";
         oss << '\n';

@@ -34,6 +34,7 @@ struct SlotSpec {
     std::string name;
     uint32_t allowed_dtypes = kAllDenseDTypes;
     bool optional = false;
+    bool mutates = false; // In-place mutation of caller-owned buffer (orders RAW/WAW in scheduler).
 };
 
 struct AttrSpec {

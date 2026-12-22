@@ -137,7 +137,58 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             c.inputs[0].align_bytes));
         return Status::ok();
     };
-    return registry.register_op(std::move(sdpa2));
+    if (Status st = registry.register_op(std::move(sdpa2)); !st) return st;
+
+    // Additive v2 op: core.kv_append@v2 scatters k_new/v_new [M, HKV, D] into
+    // caller-owned contiguous k_cache/v_cache [KV_CAP, HKV, D] using device-resident
+    // INT32 pos_ids[M] (negative or >= KV_CAP slots are masked no-ops for padded buckets).
+    OpSchema kva;
+    kva.domain = "core";
+    kva.name = "kv_append";
+    kva.since_version = 2;
+    kva.min_inputs = 5;
+    kva.max_inputs = 5;
+    kva.min_outputs = 0;
+    kva.max_outputs = 0;
+    kva.inputs = {
+        {"k_new", kFloatDTypes, false, false},
+        {"v_new", kFloatDTypes, false, false},
+        {"k_cache", kFloatDTypes, false, true},
+        {"v_cache", kFloatDTypes, false, true},
+        {"pos_ids", dtype_bit(DType::INT32), false, false},
+    };
+    kva.flags = OpFlags::HipGraphSafe; // Not Pure: mutates k_cache/v_cache in-place.
+    kva.verify = [](const OpCallView& c) {
+        const TensorDesc& kn = c.inputs[0];
+        const TensorDesc& vn = c.inputs[1];
+        const TensorDesc& kc = c.inputs[2];
+        const TensorDesc& vc = c.inputs[3];
+        const TensorDesc& pos = c.inputs[4];
+        if (kn.rank != 3 || vn.rank != 3 || kc.rank != 3 || vc.rank != 3) {
+            return Status::error(StatusCode::VerifyFailed, "core.kv_append@v2: k/v tensors must be [tokens, kv_heads, head_dim]");
+        }
+        if (kn.dtype != vn.dtype || kn.dtype != kc.dtype || kn.dtype != vc.dtype) {
+            return Status::error(StatusCode::VerifyFailed, "core.kv_append@v2: k/v dtypes must match");
+        }
+        if (!kn.same_shape(vn) || !kc.same_shape(vc)) {
+            return Status::error(StatusCode::VerifyFailed, "core.kv_append@v2: k/v pair shapes must match");
+        }
+        if (kn.dims[1] != kc.dims[1] || kn.dims[2] != kc.dims[2]) {
+            return Status::error(StatusCode::VerifyFailed, "core.kv_append@v2: kv_heads/head_dim mismatch with cache");
+        }
+        if (pos.dtype != DType::INT32 || pos.rank != 1 || pos.dims[0] != kn.dims[0]) {
+            return Status::error(StatusCode::VerifyFailed, "core.kv_append@v2: pos_ids must be INT32[M]");
+        }
+        if (!c.explicit_outputs.empty()) {
+            return Status::error(StatusCode::VerifyFailed, "core.kv_append@v2: expects 0 outputs");
+        }
+        return Status::ok();
+    };
+    kva.infer_outputs = [](const OpCallView&, std::vector<TensorDesc>& out) {
+        out.clear();
+        return Status::ok();
+    };
+    return registry.register_op(std::move(kva));
 }
 
 } // namespace loom

@@ -107,6 +107,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_loom_prefill_kv_stats_bf16
     flydsl_loom_prefill_kv_pack_bf16
     flydsl_loom_prefill_i8_bf16
+    flydsl_kv_append_fp32
+    flydsl_kv_append_fp16
+    flydsl_kv_append_bf16
   )
 
   if(WIN32)
@@ -147,6 +150,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/core_v1_kernels.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/loom_decode.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/loom_prefill_i8.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/kv_cache.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -166,6 +170,17 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
 endif()
 
 if(LOOM_HAS_HIP)
+  add_library(loom_kv STATIC
+    src/kv/kv_cache.cpp
+  )
+  target_include_directories(loom_kv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(loom_kv PUBLIC loom_core hip::host)
+  if(MSVC)
+    target_compile_options(loom_kv PRIVATE /W4 /EHsc)
+  else()
+    target_compile_options(loom_kv PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+
   add_executable(loom_bench tools/loom_bench.cpp)
   target_link_libraries(loom_bench PRIVATE loom_core hip::host)
 endif()
@@ -218,5 +233,10 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_loom_prefill PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_loom_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_loom_prefill COMMAND test_loom_prefill)
+
+    add_executable(test_kv_cache tests/unit/test_kv_cache.cpp)
+    target_link_libraries(test_kv_cache PRIVATE loom_kv loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_kv_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_kv_cache COMMAND test_kv_cache)
   endif()
 endif()

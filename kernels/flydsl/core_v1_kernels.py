@@ -1565,6 +1565,7 @@ from loom_prefill_i8 import (
     make_loom_prefill_kv_pack_launcher,
     make_loom_prefill_kv_stats_launcher,
 )
+from kv_cache import make_kv_append_launcher
 
 FACTORIES = {
     "copy": make_copy_launcher,
@@ -1582,4 +1583,5 @@ FACTORIES = {
     "loom_prefill_kv_stats": make_loom_prefill_kv_stats_launcher,
     "loom_prefill_kv_pack": make_loom_prefill_kv_pack_launcher,
     "loom_prefill_i8": make_loom_prefill_i8_launcher,
+    "kv_append": make_kv_append_launcher,
 }

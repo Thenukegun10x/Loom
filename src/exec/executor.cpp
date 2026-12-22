@@ -12,7 +12,9 @@ namespace {
 
 // Backward reachability DCE from outputs and non-pure nodes, followed by
 // deterministic Kahn topological sort (min node_index first).
-Status compute_live_topo_order(const Graph& graph, std::vector<uint32_t>& out_order) {
+// Side-effect nodes with `SlotSpec::mutates` slots also impose exact RAW/WAW
+// ordering edges to later-indexed nodes accessing the same tensor id.
+Status compute_live_topo_order(const Graph& graph, const OpsetRegistry& opset, std::vector<uint32_t>& out_order) {
     const size_t n_nodes = graph.nodes.size();
     const size_t n_tensors = graph.tensors.size();
     std::vector<uint32_t> producer(n_tensors, kInvalidId);
@@ -52,17 +54,34 @@ Status compute_live_topo_order(const Graph& graph, std::vector<uint32_t>& out_or
 
     std::vector<uint32_t> indeg(n_nodes, 0);
     std::vector<std::vector<uint32_t>> adj(n_nodes);
+    std::vector<std::unordered_set<uint32_t>> seen_preds(n_nodes);
+    auto add_edge = [&](uint32_t u, uint32_t v) {
+        if (u != v && seen_preds[v].insert(u).second) {
+            adj[u].push_back(v);
+            ++indeg[v];
+        }
+    };
     size_t live_count = 0;
+    std::vector<uint32_t> last_mutator(n_tensors, kInvalidId);
     for (uint32_t ni = 0; ni < static_cast<uint32_t>(n_nodes); ++ni) {
         if (!live[ni]) continue;
         ++live_count;
-        std::unordered_set<uint32_t> seen_pred;
         for (uint32_t tid : graph.nodes[ni].inputs) {
             if (tid == kInvalidId || tid >= n_tensors) continue;
             const uint32_t p = producer[tid];
-            if (p != kInvalidId && live[p] && seen_pred.insert(p).second) {
-                adj[p].push_back(ni);
-                ++indeg[ni];
+            if (p != kInvalidId && live[p]) add_edge(p, ni);
+            // Any read/write after a prior mutator on the same tensor must follow it.
+            if (last_mutator[tid] != kInvalidId) add_edge(last_mutator[tid], ni);
+        }
+        const OpSchema* schema = opset.find_by_id(graph.nodes[ni].op_id);
+        if (schema) {
+            size_t slot = 0;
+            for (uint32_t tid : graph.nodes[ni].inputs) {
+                if (tid == kInvalidId || tid >= n_tensors) continue;
+                if (slot < schema->inputs.size() && schema->inputs[slot].mutates) {
+                    last_mutator[tid] = ni;
+                }
+                ++slot;
             }
         }
     }
@@ -220,7 +239,7 @@ Status Executable::compile(const Graph& graph,
     if (Status st = graph.validate(opset); !st) return st;
 
     std::vector<uint32_t> topo_order;
-    if (Status st = compute_live_topo_order(graph, topo_order); !st) return st;
+    if (Status st = compute_live_topo_order(graph, opset, topo_order); !st) return st;
 
     std::vector<const KernelEntry*> selected(graph.nodes.size(), nullptr);
     std::vector<size_t> node_ws(graph.nodes.size(), 0);
