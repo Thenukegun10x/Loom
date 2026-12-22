@@ -1162,7 +1162,51 @@ def make_rope_launcher(dtype_str: str):
         pos = POS[m]
         cs_base = pos * half_d
 
-        if h < HQ:
+        if interleaved == 0 and half_d == 64:
+            # Vectorized 128-bit BufferCopy fast path for D=128 non-interleaved RoPE.
+            ebits = _ELEM_BITS[dtype_str]
+            vec_w = 128 // ebits
+            vecs_per_half = 64 // vec_w
+            if tid < vecs_per_half:
+                atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
+                cos_t = fx.rocdl.make_buffer_tensor(fx.make_view(COS, fx.make_layout((pos + 1) * 64, 1)))
+                sin_t = fx.rocdl.make_buffer_tensor(fx.make_view(SIN, fx.make_layout((pos + 1) * 64, 1)))
+                cos_d = fx.logical_divide(cos_t, fx.make_layout(vec_w, 1))
+                sin_d = fx.logical_divide(sin_t, fx.make_layout(vec_w, 1))
+                c = _load_vec(atom, vec_w, elem_ty, cos_d, pos * vecs_per_half + tid)
+                s = _load_vec(atom, vec_w, elem_ty, sin_d, pos * vecs_per_half + tid)
+                cf = c if fx.const_expr(is_f32) else c.to(fx.Float32)
+                sf = s if fx.const_expr(is_f32) else s.to(fx.Float32)
+                if h < HQ:
+                    q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout((m + 1) * HQ * 128, 1)))
+                    qo_t = fx.rocdl.make_buffer_tensor(fx.make_view(QO, fx.make_layout((m + 1) * HQ * 128, 1)))
+                    q_d = fx.logical_divide(q_t, fx.make_layout(vec_w, 1))
+                    qo_d = fx.logical_divide(qo_t, fx.make_layout(vec_w, 1))
+                    bv = (m * HQ + h) * (2 * vecs_per_half) + tid
+                    x0 = _load_vec(atom, vec_w, elem_ty, q_d, bv)
+                    x1 = _load_vec(atom, vec_w, elem_ty, q_d, bv + vecs_per_half)
+                    x0f = x0 if fx.const_expr(is_f32) else x0.to(fx.Float32)
+                    x1f = x1 if fx.const_expr(is_f32) else x1.to(fx.Float32)
+                    y0 = x0f * cf - x1f * sf
+                    y1 = x1f * cf + x0f * sf
+                    _store_vec(atom, vec_w, elem_ty, y0 if fx.const_expr(is_f32) else y0.to(elem_ty), qo_d, bv)
+                    _store_vec(atom, vec_w, elem_ty, y1 if fx.const_expr(is_f32) else y1.to(elem_ty), qo_d, bv + vecs_per_half)
+                else:
+                    hk = h - HQ
+                    k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout((m + 1) * HKV * 128, 1)))
+                    ko_t = fx.rocdl.make_buffer_tensor(fx.make_view(KO, fx.make_layout((m + 1) * HKV * 128, 1)))
+                    k_d = fx.logical_divide(k_t, fx.make_layout(vec_w, 1))
+                    ko_d = fx.logical_divide(ko_t, fx.make_layout(vec_w, 1))
+                    bv = (m * HKV + hk) * (2 * vecs_per_half) + tid
+                    x0 = _load_vec(atom, vec_w, elem_ty, k_d, bv)
+                    x1 = _load_vec(atom, vec_w, elem_ty, k_d, bv + vecs_per_half)
+                    x0f = x0 if fx.const_expr(is_f32) else x0.to(fx.Float32)
+                    x1f = x1 if fx.const_expr(is_f32) else x1.to(fx.Float32)
+                    y0 = x0f * cf - x1f * sf
+                    y1 = x1f * cf + x0f * sf
+                    _store_vec(atom, vec_w, elem_ty, y0 if fx.const_expr(is_f32) else y0.to(elem_ty), ko_d, bv)
+                    _store_vec(atom, vec_w, elem_ty, y1 if fx.const_expr(is_f32) else y1.to(elem_ty), ko_d, bv + vecs_per_half)
+        elif h < HQ:
             base = (m * HQ + h) * D
             for d in fx.range(tid, half_d, block_size):
                 c = COS[cs_base + d]
@@ -1567,6 +1611,7 @@ from loom_prefill_i8 import (
 )
 from kv_cache import make_kv_append_launcher
 from embedding import make_embedding_launcher
+from rope_kv import make_rope_kv_append_launcher
 
 FACTORIES = {
     "copy": make_copy_launcher,
@@ -1586,4 +1631,5 @@ FACTORIES = {
     "loom_prefill_i8": make_loom_prefill_i8_launcher,
     "kv_append": make_kv_append_launcher,
     "embedding": make_embedding_launcher,
+    "rope_kv_append": make_rope_kv_append_launcher,
 }

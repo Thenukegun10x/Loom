@@ -227,7 +227,73 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         out.push_back(TensorDesc::make_dense(c.inputs[0].dtype, {c.inputs[1].dims[0], c.inputs[0].dims[1]}, c.inputs[0].align_bytes));
         return Status::ok();
     };
-    return registry.register_op(std::move(emb));
+    if (Status st = registry.register_op(std::move(emb)); !st) return st;
+
+    // Additive v2 op: core.rope_kv_append@v2 fuses RoPE on Q/K with direct scatter-append
+    // into caller-owned k_cache/v_cache (eliminates intermediate k_out and 1 launch/layer).
+    OpSchema rkva;
+    rkva.domain = "core";
+    rkva.name = "rope_kv_append";
+    rkva.since_version = 2;
+    rkva.min_inputs = 8;
+    rkva.max_inputs = 8;
+    rkva.min_outputs = 1;
+    rkva.max_outputs = 1;
+    rkva.inputs = {
+        {"q", kFloatDTypes, false, false},
+        {"k", kFloatDTypes, false, false},
+        {"v", kFloatDTypes, false, false},
+        {"cos", kFloatDTypes, false, false},
+        {"sin", kFloatDTypes, false, false},
+        {"pos_ids", dtype_bit(DType::INT32), false, false},
+        {"k_cache", kFloatDTypes, false, true},
+        {"v_cache", kFloatDTypes, false, true},
+    };
+    rkva.outputs = {{"q_out", kFloatDTypes, false, false}};
+    rkva.attrs = {
+        {"head_dim", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+        {"interleaved", AttrKind::Bool, false, true, false},
+    };
+    rkva.flags = OpFlags::HipGraphSafe; // Not Pure: mutates k_cache/v_cache in-place.
+    rkva.verify = [](const OpCallView& c) {
+        const TensorDesc& q = c.inputs[0];
+        const TensorDesc& k = c.inputs[1];
+        const TensorDesc& v = c.inputs[2];
+        const TensorDesc& cs = c.inputs[3];
+        const TensorDesc& sn = c.inputs[4];
+        const TensorDesc& pos = c.inputs[5];
+        const TensorDesc& kc = c.inputs[6];
+        const TensorDesc& vc = c.inputs[7];
+        if (q.rank != 3 || k.rank != 3 || v.rank != 3 || kc.rank != 3 || vc.rank != 3) {
+            return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: q/k/v/cache must be 3D");
+        }
+        if (q.dtype != k.dtype || q.dtype != v.dtype || q.dtype != cs.dtype ||
+            q.dtype != sn.dtype || q.dtype != kc.dtype || q.dtype != vc.dtype) {
+            return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: float dtypes must match");
+        }
+        if (!k.same_shape(v) || !kc.same_shape(vc) || q.dims[0] != k.dims[0] ||
+            q.dims[2] != k.dims[2] || k.dims[1] != kc.dims[1] || k.dims[2] != kc.dims[2]) {
+            return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: shape mismatch");
+        }
+        const int64_t half_d = q.dims[2] / 2;
+        if ((q.dims[2] & 1) != 0 || cs.rank != 2 || sn.rank != 2 ||
+            !cs.same_shape(sn) || cs.dims[1] != half_d) {
+            return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: cos/sin must be [len, D/2]");
+        }
+        if (pos.dtype != DType::INT32 || pos.rank != 1 || pos.dims[0] != q.dims[0]) {
+            return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: pos_ids must be INT32[M]");
+        }
+        if (!c.explicit_outputs.empty() && !q.same_shape_and_dtype(c.explicit_outputs[0])) {
+            return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: q_out must match q");
+        }
+        return Status::ok();
+    };
+    rkva.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(c.inputs[0]);
+        return Status::ok();
+    };
+    return registry.register_op(std::move(rkva));
 }
 
 } // namespace loom

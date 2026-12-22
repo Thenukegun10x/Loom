@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -101,16 +102,18 @@ struct InputBind {
     void* ptr = nullptr;
 };
 
-Status build_llama_decode_graph(const OpsetRegistry& opset,
-                                const ModelConfig& cfg,
-                                const WeightStore& weights,
-                                KvCache& kv,
-                                uint32_t max_seq,
-                                void* d_tok_id,
-                                void* d_cos,
-                                void* d_sin,
-                                Graph& out_graph,
-                                std::vector<InputBind>& out_binds) {
+Status build_llama_graph(const OpsetRegistry& opset,
+                          const ModelConfig& cfg,
+                          const WeightStore& weights,
+                          KvCache& kv,
+                          uint32_t max_seq,
+                          uint32_t M,
+                          bool emit_lm_head,
+                          void* d_tok_ids,
+                          void* d_cos,
+                          void* d_sin,
+                          Graph& out_graph,
+                          std::vector<InputBind>& out_binds) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -126,6 +129,7 @@ Status build_llama_decode_graph(const OpsetRegistry& opset,
     };
 
     const DType dt = cfg.dtype;
+    const int64_t Mi = static_cast<int64_t>(M);
     const int64_t H = static_cast<int64_t>(cfg.hidden_size);
     const int64_t HQ = static_cast<int64_t>(cfg.num_attention_heads);
     const int64_t HKV = static_cast<int64_t>(cfg.num_key_value_heads);
@@ -133,8 +137,8 @@ Status build_llama_decode_graph(const OpsetRegistry& opset,
     const int64_t half_d = D / 2;
 
     uint32_t tok_id = 0, pos_ids = 0, seq_len = 0, cos_t = 0, sin_t = 0;
-    if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {1}), d_tok_id, tok_id); !st) return st;
-    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {1}), kv.pos_ids_ptr(), pos_ids); !st) return st;
+    if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_id); !st) return st;
+    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), kv.pos_ids_ptr(), pos_ids); !st) return st;
     if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_len); !st) return st;
     if (Status st = bind_in("cos", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), half_d}), d_cos, cos_t); !st) return st;
     if (Status st = bind_in("sin", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), half_d}), d_sin, sin_t); !st) return st;
@@ -157,11 +161,11 @@ Status build_llama_decode_graph(const OpsetRegistry& opset,
     sdpa_attrs.set("causal", true);
     sdpa_attrs.set("scale", 0.0);
     AttrMap r_q_attrs;
-    r_q_attrs.set("shape", std::vector<int64_t>{1, HQ, D});
+    r_q_attrs.set("shape", std::vector<int64_t>{Mi, HQ, D});
     AttrMap r_kv_attrs;
-    r_kv_attrs.set("shape", std::vector<int64_t>{1, HKV, D});
+    r_kv_attrs.set("shape", std::vector<int64_t>{Mi, HKV, D});
     AttrMap r_flat_attrs;
-    r_flat_attrs.set("shape", std::vector<int64_t>{1, H});
+    r_flat_attrs.set("shape", std::vector<int64_t>{Mi, H});
 
     const TensorDesc kv_desc = kv.kv_desc();
 
@@ -199,13 +203,10 @@ Status build_llama_decode_graph(const OpsetRegistry& opset,
         if (Status st = gb.add_node("core", "reshape", {v_lin}, 1, r_kv_attrs, {}, tmp); !st) return st;
         const uint32_t v3 = tmp[0];
 
-        std::vector<uint32_t> rope_out;
-        if (Status st = gb.add_node("core", "rope", {q3, k3, cos_t, sin_t, pos_ids}, 2, rope_attrs, {}, rope_out); !st) return st;
+        std::vector<uint32_t> q_rot;
+        if (Status st = gb.add_node("core", "rope_kv_append", {q3, k3, v3, cos_t, sin_t, pos_ids, kc, vc}, 1, rope_attrs, {}, q_rot); !st) return st;
 
-        std::vector<uint32_t> kva_out;
-        if (Status st = gb.add_node("core", "kv_append", {rope_out[1], v3, kc, vc, pos_ids}, 0, AttrMap{}, {}, kva_out); !st) return st;
-
-        if (Status st = gb.add_node("core", "sdpa", {rope_out[0], kc, vc, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
+        if (Status st = gb.add_node("core", "sdpa", {q_rot[0], kc, vc, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
         if (Status st = gb.add_node("core", "reshape", {tmp[0]}, 1, r_flat_attrs, {}, tmp); !st) return st;
         if (Status st = gb.add_node("core", "linear", {tmp[0], w_o}, 1, lin_attrs, {}, tmp); !st) return st;
         if (Status st = gb.add_node("core", "add", {h, tmp[0]}, 1, AttrMap{}, {}, tmp); !st) return st;
@@ -223,6 +224,11 @@ Status build_llama_decode_graph(const OpsetRegistry& opset,
         h = tmp[0];
     }
 
+    if (!emit_lm_head) {
+        if (Status st = gb.mark_output(h, "hidden"); !st) return st;
+        return gb.finalize(out_graph);
+    }
+
     uint32_t w_fn = 0, w_lm = 0;
     if (Status st = bind_w("model.norm.weight", w_fn); !st) return st;
     if (cfg.tie_word_embeddings) {
@@ -237,6 +243,38 @@ Status build_llama_decode_graph(const OpsetRegistry& opset,
     return gb.finalize(out_graph);
 }
 
+Status build_lm_head_graph(const OpsetRegistry& opset,
+                           const ModelConfig& cfg,
+                           const WeightStore& weights,
+                           void* d_h_last,
+                           Graph& out_graph,
+                           std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    const WeightTensor* w_fn = weights.find("model.norm.weight");
+    const WeightTensor* w_lm = weights.find(cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight");
+    if (!w_fn || !w_lm) return Status::error(StatusCode::NotFound, "missing norm/lm_head weight");
+    uint32_t h = 0, n = 0, lm = 0;
+    if (Status st = bind_in("h_last", TensorDesc::make_dense(cfg.dtype, {1, static_cast<int64_t>(cfg.hidden_size)}), d_h_last, h); !st) return st;
+    if (Status st = bind_in("model.norm.weight", w_fn->desc, w_fn->device_ptr, n); !st) return st;
+    if (Status st = bind_in("lm_head.weight", w_lm->desc, w_lm->device_ptr, lm); !st) return st;
+    AttrMap norm_attrs;
+    norm_attrs.set("eps", cfg.rms_norm_eps);
+    AttrMap lin_attrs;
+    lin_attrs.set("trans_b", true);
+    std::vector<uint32_t> tmp;
+    if (Status st = gb.add_node("core", "rmsnorm", {h, n}, 1, norm_attrs, {}, tmp); !st) return st;
+    if (Status st = gb.add_node("core", "linear", {tmp[0], lm}, 1, lin_attrs, {}, tmp); !st) return st;
+    if (Status st = gb.mark_output(tmp[0], "logits"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -245,6 +283,7 @@ int main(int argc, char** argv) {
     std::string dump_logits_path;
     int max_new = 32;
     uint32_t max_seq = 4096;
+    uint32_t chunk_size = 128;
     bool ignore_eos = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -253,6 +292,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
         else if (a == "--max-new" && i + 1 < argc) max_new = std::max(1, static_cast<int>(std::strtol(argv[++i], nullptr, 10)));
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::max<uint32_t>(64, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
+        else if (a == "--chunk-size" && i + 1 < argc) chunk_size = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--ignore-eos") ignore_eos = true;
     }
@@ -297,7 +337,7 @@ int main(int argc, char** argv) {
     kv_cfg.num_kv_heads = cfg.num_key_value_heads;
     kv_cfg.head_dim = cfg.head_dim;
     kv_cfg.dtype = cfg.dtype;
-    kv_cfg.max_batch_tokens = 16;
+    kv_cfg.max_batch_tokens = std::max<uint32_t>(16u, chunk_size);
     KvCache kv;
     if (Status st = KvCache::create(kv_cfg, kv); !st) {
         std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
@@ -308,8 +348,11 @@ int main(int argc, char** argv) {
     build_rope_tables_bf16(max_seq, cfg.head_dim, cfg.rope_theta, h_cos, h_sin);
     const size_t cs_bytes = h_cos.size() * sizeof(uint16_t);
     const size_t logits_bytes = static_cast<size_t>(cfg.vocab_size) * sizeof(uint16_t);
+    const size_t h_row_bytes = static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t);
+    const bool use_chunked = (chunk_size >= 16u && prompt_ids.size() >= static_cast<size_t>(chunk_size));
 
     void *d_tok = nullptr, *d_cos = nullptr, *d_sin = nullptr, *d_logits = nullptr;
+    void *d_chunk_tok = nullptr, *d_h_chunk = nullptr, *d_h_last = nullptr;
     if (!hip_ok(hipMalloc(&d_tok, sizeof(int32_t)), "d_tok") ||
         !hip_ok(hipMalloc(&d_cos, cs_bytes), "d_cos") ||
         !hip_ok(hipMalloc(&d_sin, cs_bytes), "d_sin") ||
@@ -317,6 +360,13 @@ int main(int argc, char** argv) {
         !hip_ok(hipMemcpy(d_cos, h_cos.data(), cs_bytes, hipMemcpyHostToDevice), "H2D cos") ||
         !hip_ok(hipMemcpy(d_sin, h_sin.data(), cs_bytes, hipMemcpyHostToDevice), "H2D sin")) {
         return 1;
+    }
+    if (use_chunked) {
+        if (!hip_ok(hipMalloc(&d_chunk_tok, static_cast<size_t>(chunk_size) * sizeof(int32_t)), "d_chunk_tok") ||
+            !hip_ok(hipMalloc(&d_h_chunk, static_cast<size_t>(chunk_size) * h_row_bytes), "d_h_chunk") ||
+            !hip_ok(hipMalloc(&d_h_last, h_row_bytes), "d_h_last")) {
+            return 1;
+        }
     }
 
     OpsetRegistry opset;
@@ -330,7 +380,7 @@ int main(int argc, char** argv) {
 
     Graph g;
     std::vector<InputBind> binds;
-    if (Status st = build_llama_decode_graph(opset, cfg, weights, kv, max_seq, d_tok, d_cos, d_sin, g, binds); !st) {
+    if (Status st = build_llama_graph(opset, cfg, weights, kv, max_seq, 1u, true, d_tok, d_cos, d_sin, g, binds); !st) {
         std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
         return 1;
     }
@@ -344,7 +394,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[loom_run] compile failed: %s\n", st.message.c_str());
         return 1;
     }
-    std::fprintf(stderr, "[loom_run] compiled: nodes=%zu arena=%.2f MB ws=%.2f MB kv=%.2f MB hip_graph=%d\n",
+    std::fprintf(stderr, "[loom_run] decode graph: nodes=%zu arena=%.2f MB ws=%.2f MB kv=%.2f MB hip_graph=%d\n",
                  exec.node_count(),
                  static_cast<double>(exec.arena_bytes()) / (1024.0 * 1024.0),
                  static_cast<double>(exec.workspace_bytes()) / (1024.0 * 1024.0),
@@ -362,6 +412,42 @@ int main(int argc, char** argv) {
     if (Status st = exec.capture(b, stream); !st) {
         std::fprintf(stderr, "[loom_run] capture failed: %s\n", st.message.c_str());
         return 1;
+    }
+
+    Executable pf_exec, lm_exec;
+    std::unique_ptr<Bindings> pf_b, lm_b;
+    if (use_chunked) {
+        Graph pg, lg;
+        std::vector<InputBind> pbinds, lbinds;
+        if (Status st = build_llama_graph(opset, cfg, weights, kv, max_seq, chunk_size, false, d_chunk_tok, d_cos, d_sin, pg, pbinds); !st) {
+            std::fprintf(stderr, "[loom_run] prefill graph build: %s\n", st.message.c_str());
+            return 1;
+        }
+        if (Status st = Executable::compile(pg, opset, kernels, opts, pf_exec); !st) {
+            std::fprintf(stderr, "[loom_run] prefill compile failed: %s\n", st.message.c_str());
+            return 1;
+        }
+        pf_b = std::make_unique<Bindings>(pf_exec);
+        for (const InputBind& ib : pbinds) {
+            if (Status st = pf_b->set_input(ib.idx, ib.ptr); !st) return 1;
+        }
+        if (Status st = pf_b->set_output(0, d_h_chunk); !st) return 1;
+        if (Status st = pf_exec.capture(*pf_b, stream); !st) {
+            std::fprintf(stderr, "[loom_run] prefill capture failed: %s\n", st.message.c_str());
+            return 1;
+        }
+        if (Status st = build_lm_head_graph(opset, cfg, weights, d_h_last, lg, lbinds); !st) return 1;
+        if (Status st = Executable::compile(lg, opset, kernels, opts, lm_exec); !st) return 1;
+        lm_b = std::make_unique<Bindings>(lm_exec);
+        for (const InputBind& ib : lbinds) {
+            if (Status st = lm_b->set_input(ib.idx, ib.ptr); !st) return 1;
+        }
+        if (Status st = lm_b->set_output(0, d_logits); !st) return 1;
+        if (Status st = lm_exec.capture(*lm_b, stream); !st) return 1;
+        std::fprintf(stderr, "[loom_run] prefill graph (M=%u): nodes=%zu arena=%.2f MB ws=%.2f MB\n",
+                     chunk_size, pf_exec.node_count(),
+                     static_cast<double>(pf_exec.arena_bytes()) / (1024.0 * 1024.0),
+                     static_cast<double>(pf_exec.workspace_bytes()) / (1024.0 * 1024.0));
     }
 
     std::vector<uint16_t> h_logits(cfg.vocab_size);
@@ -395,9 +481,32 @@ int main(int argc, char** argv) {
         return best;
     };
 
-    // Prefill prompt tokens through the captured M=1 graph.
+    // Chunked prefill for full chunks of `chunk_size`, M=1 decode graph for remaining tail tokens.
     const auto t_pf0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+    size_t pf_pos = 0;
+    if (use_chunked) {
+        while (pf_pos + static_cast<size_t>(chunk_size) <= prompt_ids.size()) {
+            const size_t cbytes = static_cast<size_t>(chunk_size) * sizeof(int32_t);
+            if (!hip_ok(hipMemcpyAsync(d_chunk_tok, prompt_ids.data() + pf_pos, cbytes, hipMemcpyHostToDevice, stream), "H2D chunk_tok")) return 1;
+            if (Status st = kv.prepare_step(static_cast<int32_t>(pf_pos), static_cast<int32_t>(chunk_size), static_cast<int32_t>(chunk_size), stream); !st) {
+                std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
+                return 1;
+            }
+            if (Status st = pf_exec.run(*pf_b, stream); !st) {
+                std::fprintf(stderr, "[loom_run] prefill run failed: %s\n", st.message.c_str());
+                return 1;
+            }
+            pf_pos += static_cast<size_t>(chunk_size);
+        }
+        if (pf_pos == prompt_ids.size()) {
+            uint8_t* last_row = static_cast<uint8_t*>(d_h_chunk) + static_cast<size_t>(chunk_size - 1u) * h_row_bytes;
+            if (!hip_ok(hipMemcpyAsync(d_h_last, last_row, h_row_bytes, hipMemcpyDeviceToDevice, stream), "D2D h_last")) return 1;
+            if (Status st = lm_exec.run(*lm_b, stream); !st) return 1;
+            if (!hip_ok(hipMemcpyAsync(h_logits.data(), d_logits, logits_bytes, hipMemcpyDeviceToHost, stream), "D2H logits")) return 1;
+            if (!hip_ok(hipStreamSynchronize(stream), "sync logits")) return 1;
+        }
+    }
+    for (size_t i = pf_pos; i < prompt_ids.size(); ++i) {
         const bool last = (i + 1 == prompt_ids.size());
         if (!step_token(prompt_ids[i], static_cast<int32_t>(i), last)) return 1;
     }
@@ -432,12 +541,17 @@ int main(int argc, char** argv) {
     }
     std::printf("\n");
     std::fprintf(stderr,
-                 "[loom_run] prefill=%zu tok (%.1f ms) | decode=%d tok (%.1f ms, %.2f ms/tok, %.2f tok/s) | replays=%llu\n",
-                 prompt_ids.size(), pf_ms, dc_n, dc_ms,
+                 "[loom_run] prefill=%zu tok (%.1f ms, %.1f tok/s) | decode=%d tok (%.1f ms, %.2f ms/tok, %.2f tok/s) | replays=%llu/%llu\n",
+                 prompt_ids.size(), pf_ms, pf_ms > 0.0 ? (prompt_ids.size() * 1000.0 / pf_ms) : 0.0,
+                 dc_n, dc_ms,
                  dc_n > 0 ? dc_ms / dc_n : 0.0,
                  dc_ms > 0.0 ? (dc_n * 1000.0 / dc_ms) : 0.0,
+                 static_cast<unsigned long long>(pf_exec.hip_graph_replay_count()),
                  static_cast<unsigned long long>(exec.hip_graph_replay_count()));
 
+    if (d_chunk_tok) (void)hipFree(d_chunk_tok);
+    if (d_h_chunk) (void)hipFree(d_h_chunk);
+    if (d_h_last) (void)hipFree(d_h_last);
     (void)hipFree(d_tok);
     (void)hipFree(d_cos);
     (void)hipFree(d_sin);

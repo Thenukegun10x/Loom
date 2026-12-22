@@ -184,6 +184,27 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "rope_kv_append":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kc = ctx.inputs[6];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t D = static_cast<int32_t>(qd.dims[2]);
+    const int32_t KV_CAP = static_cast<int32_t>(kc.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kc.dims[1]);
+    const int32_t interleaved = ctx.attrs->get_bool("interleaved", false) ? 1 : 0;
+    if (M == 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[ctx.num_inputs],
+        M, HQ, HKV, D, KV_CAP, interleaved, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "internal_only":
         return f"""
 static void init_{kid}() {{
@@ -541,25 +562,31 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
     const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
                                          : (1.0f / std::sqrt(static_cast<float>(D)));
     const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
-    const int32_t kv_start = (causal != 0 && KV > M) ? (KV - M) : 0;
     const int32_t n_q_tiles = (M * 8 + 127) / 128;
     const int32_t swizzle = loom_prefill_choose_swizzle(s_pad, HKV, n_q_tiles);
     const float sm_scale_log2 = scale * 1.4426950408889634f;
 
-    int32_t rc = {pf_st_sym}_call(bufs[1], bufs[2], k_amax_part, v_amax_part, KV, HKV, ctx.stream);
+    int32_t has_seq_len = 0;
+    void* seq_len_ptr = bufs[0];
+    if (ctx.num_inputs == 4 && ctx.inputs[3].dtype == DType::INT32) {{
+        has_seq_len = 1;
+        seq_len_ptr = bufs[3];
+    }}
+
+    int32_t rc = {pf_st_sym}_call(bufs[1], bufs[2], k_amax_part, v_amax_part, seq_len_ptr, KV, HKV, has_seq_len, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 kv_stats failed (rc=" + std::to_string(rc) + ")");
     }}
     rc = {pf_pk_sym}_call(
         bufs[1], bufs[2], k_amax_part, v_amax_part,
         k_ch_scale, v_scale, k_scale, k_packed, v_packed,
-        KV, HKV, s_pad, ctx.stream);
+        seq_len_ptr, KV, HKV, s_pad, has_seq_len, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 kv_pack failed (rc=" + std::to_string(rc) + ")");
     }}
     rc = {pf_at_sym}_call(
-        bufs[0], k_packed, k_scale, k_ch_scale, v_packed, v_scale, bufs[ctx.num_inputs],
-        M, KV, s_pad, HQ, HKV, kv_start, causal, n_q_tiles, swizzle, sm_scale_log2, ctx.stream);
+        bufs[0], k_packed, k_scale, k_ch_scale, v_packed, v_scale, bufs[ctx.num_inputs], seq_len_ptr,
+        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 attn failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -579,7 +606,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         ke.hip_graph_safe = true;
         ke.priority = 240;
         ke.predicate = [](const KernelMatchQuery& q) {{
-            if (!q.inputs || q.inputs->size() != 3 || !q.outputs || q.outputs->empty()) return false;
+            if (!q.inputs || (q.inputs->size() != 3 && q.inputs->size() != 4) || !q.outputs || q.outputs->empty()) return false;
+            if (q.inputs->size() == 4 && (*q.inputs)[3].dtype != DType::INT32) return false;
             const TensorDesc& qd = (*q.inputs)[0];
             const TensorDesc& kd = (*q.inputs)[1];
             const TensorDesc& vd = (*q.inputs)[2];
@@ -664,6 +692,9 @@ def main() -> int:
     emb_file = kernels_dir / "embedding.py"
     if emb_file.is_file():
         dep_files.append(emb_file.resolve())
+    rk_file = kernels_dir / "rope_kv.py"
+    if rk_file.is_file():
+        dep_files.append(rk_file.resolve())
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v1.json (never triggers tuning).

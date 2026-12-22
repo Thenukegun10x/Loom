@@ -82,17 +82,23 @@ Status build_prefill_graph(const OpsetRegistry& opset,
                            int64_t hkv,
                            int64_t d,
                            bool causal,
+                           bool with_seq_len,
                            Graph& out_graph) {
     GraphBuilder gb(opset, "core", 2);
-    uint32_t q = 0, k = 0, v = 0;
+    uint32_t q = 0, k = 0, v = 0, seq = 0;
     if (Status st = gb.add_input("q", TensorDesc::make_dense(DType::BF16, {m, hq, d}), q); !st) return st;
     if (Status st = gb.add_input("k", TensorDesc::make_dense(DType::BF16, {kv, hkv, d}), k); !st) return st;
     if (Status st = gb.add_input("v", TensorDesc::make_dense(DType::BF16, {kv, hkv, d}), v); !st) return st;
+    std::vector<uint32_t> ins = {q, k, v};
+    if (with_seq_len) {
+        if (Status st = gb.add_input("seq_len", TensorDesc::make_dense(DType::INT32, {1}), seq); !st) return st;
+        ins = {q, k, v, seq};
+    }
     AttrMap attrs;
     attrs.set("causal", causal);
     attrs.set("scale", 0.0);
     std::vector<uint32_t> outs;
-    if (Status st = gb.add_node("core", "sdpa", {q, k, v}, 1, attrs, {}, outs); !st) return st;
+    if (Status st = gb.add_node("core", "sdpa", ins, 1, attrs, {}, outs); !st) return st;
     if (Status st = gb.mark_output(outs[0], "y"); !st) return st;
     return gb.finalize(out_graph);
 }
@@ -128,7 +134,7 @@ int run_parity_mode(const std::string& dir, const OpsetRegistry& opset, const Ke
         CHECK(hip_ok(hipMemcpy(d_v, hv_b.data(), hv_b.size(), hipMemcpyHostToDevice), "H2D v"));
 
         Graph g;
-        CHECK(build_prefill_graph(opset, m, kv, hq, hkv, d, causal != 0, g).is_ok());
+        CHECK(build_prefill_graph(opset, m, kv, hq, hkv, d, causal != 0, false, g).is_ok());
 
         CompileOptions opts;
         opts.device = DeviceType::Hip;
@@ -151,6 +157,58 @@ int run_parity_mode(const std::string& dir, const OpsetRegistry& opset, const Ke
         CHECK(hip_ok(hipMemcpy(out.data(), d_y, out.size(), hipMemcpyDeviceToHost), "D2H y"));
         CHECK(write_bytes(prefix + "_out.bin", out.data(), out.size()));
 
+        (void)hipFree(d_q);
+        (void)hipFree(d_k);
+        (void)hipFree(d_v);
+        (void)hipFree(d_y);
+    }
+
+    // Live device seq_len cursor test: KV_CAP=1024, M=128, mutating seq_len 128->512->1024 inside ONE captured graph.
+    {
+        constexpr int64_t M = 128, KV_CAP = 1024, HQ = 16, HKV = 2, D = 128;
+        const size_t q_bytes = static_cast<size_t>(M * HQ * D) * 2u;
+        const size_t kv_bytes = static_cast<size_t>(KV_CAP * HKV * D) * 2u;
+        void* d_q = alloc_rand_bf16(q_bytes, 444u);
+        void* d_k = alloc_rand_bf16(kv_bytes, 555u);
+        void* d_v = alloc_rand_bf16(kv_bytes, 666u);
+        void* d_y = nullptr;
+        int32_t* d_seq = nullptr;
+        CHECK(d_q && d_k && d_v);
+        CHECK(hip_ok(hipMalloc(&d_y, q_bytes), "d_y cur"));
+        CHECK(hip_ok(hipMalloc(&d_seq, sizeof(int32_t)), "d_seq cur"));
+
+        Graph g;
+        CHECK(build_prefill_graph(opset, M, KV_CAP, HQ, HKV, D, true, true, g).is_ok());
+        CompileOptions opts;
+        opts.device = DeviceType::Hip;
+        opts.target_arch = "gfx1201";
+        opts.enable_hip_graph = true;
+        Executable exec;
+        CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+        CHECK(exec.dump().find("flydsl_loom_prefill_i8_bf16") != std::string::npos);
+
+        Bindings b(exec);
+        CHECK(b.set_input(0, d_q).is_ok());
+        CHECK(b.set_input(1, d_k).is_ok());
+        CHECK(b.set_input(2, d_v).is_ok());
+        CHECK(b.set_input(3, d_seq).is_ok());
+        CHECK(b.set_output(0, d_y).is_ok());
+        CHECK(exec.capture(b, stream).is_ok());
+
+        for (int32_t sv : {128, 512, 1024}) {
+            CHECK(hip_ok(hipMemcpy(d_seq, &sv, sizeof(int32_t), hipMemcpyHostToDevice), "H2D seq"));
+            CHECK(exec.run(b, stream).is_ok());
+            std::vector<uint16_t> h_y(static_cast<size_t>(M * HQ * D));
+            CHECK(hip_ok(hipMemcpy(h_y.data(), d_y, q_bytes, hipMemcpyDeviceToHost), "D2H y cur"));
+            int bad = 0;
+            for (uint16_t bits : h_y) {
+                if ((bits & 0x7F80u) == 0x7F80u) ++bad;
+            }
+            CHECK(bad == 0);
+            std::printf("[PASS] cursor smoke M=128 KV_CAP=1024 seq_len=%d non_finite=%d\n", sv, bad);
+        }
+        CHECK(exec.hip_graph_replay_count() == 3);
+        (void)hipFree(d_seq);
         (void)hipFree(d_q);
         (void)hipFree(d_k);
         (void)hipFree(d_v);
@@ -189,7 +247,7 @@ int run_bench_mode(const OpsetRegistry& opset) {
 
         auto bench_variant = [&](const char* label, const char* variant) {
             Graph g;
-            CHECK(build_prefill_graph(opset, s, s, HQ, HKV, D, true, g).is_ok());
+            CHECK(build_prefill_graph(opset, s, s, HQ, HKV, D, true, false, g).is_ok());
 
             KernelRegistry local_kr;
             CHECK(register_flydsl_kernels_gfx1201(opset, local_kr).is_ok());
@@ -285,7 +343,7 @@ int run_smoke(const OpsetRegistry& opset, const KernelRegistry& kernels) {
         CHECK(hip_ok(hipMalloc(&d_y, q_bytes), "d_y"));
 
         Graph g;
-        CHECK(build_prefill_graph(opset, s, s, HQ, HKV, D, true, g).is_ok());
+        CHECK(build_prefill_graph(opset, s, s, HQ, HKV, D, true, false, g).is_ok());
 
         CompileOptions opts;
         opts.device = DeviceType::Hip;
@@ -314,6 +372,58 @@ int run_smoke(const OpsetRegistry& opset, const KernelRegistry& kernels) {
         CHECK(bad == 0);
         std::printf("[PASS] smoke S=%lld non_finite=%d\n", static_cast<long long>(s), bad);
 
+        (void)hipFree(d_q);
+        (void)hipFree(d_k);
+        (void)hipFree(d_v);
+        (void)hipFree(d_y);
+    }
+
+    // Live device seq_len cursor test: KV_CAP=1024, M=128, mutating seq_len 128->512->1024 inside ONE captured graph.
+    {
+        constexpr int64_t M = 128, KV_CAP = 1024, HQ = 16, HKV = 2, D = 128;
+        const size_t q_bytes = static_cast<size_t>(M * HQ * D) * 2u;
+        const size_t kv_bytes = static_cast<size_t>(KV_CAP * HKV * D) * 2u;
+        void* d_q = alloc_rand_bf16(q_bytes, 444u);
+        void* d_k = alloc_rand_bf16(kv_bytes, 555u);
+        void* d_v = alloc_rand_bf16(kv_bytes, 666u);
+        void* d_y = nullptr;
+        int32_t* d_seq = nullptr;
+        CHECK(d_q && d_k && d_v);
+        CHECK(hip_ok(hipMalloc(&d_y, q_bytes), "d_y cur"));
+        CHECK(hip_ok(hipMalloc(&d_seq, sizeof(int32_t)), "d_seq cur"));
+
+        Graph g;
+        CHECK(build_prefill_graph(opset, M, KV_CAP, HQ, HKV, D, true, true, g).is_ok());
+        CompileOptions opts;
+        opts.device = DeviceType::Hip;
+        opts.target_arch = "gfx1201";
+        opts.enable_hip_graph = true;
+        Executable exec;
+        CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+        CHECK(exec.dump().find("flydsl_loom_prefill_i8_bf16") != std::string::npos);
+
+        Bindings b(exec);
+        CHECK(b.set_input(0, d_q).is_ok());
+        CHECK(b.set_input(1, d_k).is_ok());
+        CHECK(b.set_input(2, d_v).is_ok());
+        CHECK(b.set_input(3, d_seq).is_ok());
+        CHECK(b.set_output(0, d_y).is_ok());
+        CHECK(exec.capture(b, stream).is_ok());
+
+        for (int32_t sv : {128, 512, 1024}) {
+            CHECK(hip_ok(hipMemcpy(d_seq, &sv, sizeof(int32_t), hipMemcpyHostToDevice), "H2D seq"));
+            CHECK(exec.run(b, stream).is_ok());
+            std::vector<uint16_t> h_y(static_cast<size_t>(M * HQ * D));
+            CHECK(hip_ok(hipMemcpy(h_y.data(), d_y, q_bytes, hipMemcpyDeviceToHost), "D2H y cur"));
+            int bad = 0;
+            for (uint16_t bits : h_y) {
+                if ((bits & 0x7F80u) == 0x7F80u) ++bad;
+            }
+            CHECK(bad == 0);
+            std::printf("[PASS] cursor smoke M=128 KV_CAP=1024 seq_len=%d non_finite=%d\n", sv, bad);
+        }
+        CHECK(exec.hip_graph_replay_count() == 3);
+        (void)hipFree(d_seq);
         (void)hipFree(d_q);
         (void)hipFree(d_k);
         (void)hipFree(d_v);

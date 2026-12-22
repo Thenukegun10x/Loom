@@ -113,6 +113,8 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_embedding_fp32
     flydsl_embedding_fp16
     flydsl_embedding_bf16
+    flydsl_rope_kv_append_fp32
+    flydsl_rope_kv_append_bf16
   )
 
   if(WIN32)
@@ -155,6 +157,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/loom_prefill_i8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/kv_cache.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/embedding.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/rope_kv.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
