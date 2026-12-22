@@ -95,10 +95,13 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_rmsnorm_bf16
     flydsl_linear_fp32
     flydsl_linear_bf16
+    flydsl_linear_bf16_wmma
+    flydsl_linear_bf16_wmma_128
     flydsl_rope_fp32
     flydsl_rope_bf16
     flydsl_sdpa_fp32
     flydsl_sdpa_bf16
+    flydsl_sdpa_bf16_gqa128
   )
 
   if(WIN32)

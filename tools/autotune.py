@@ -84,6 +84,33 @@ DEFAULT_SEARCH_SPACE: Dict[str, List[Dict[str, Any]]] = {
         {"block_size": 128, "vec_pass": 1, "vec_bits": 128, "cache_mod": 2},
         {"block_size": 256, "vec_pass": 1, "vec_bits": 128, "cache_mod": 2},
     ],
+    "silu_mul": [
+        {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
+        {"block_size": 256, "ilp": 1, "vec_bits": 128, "cache_mod": 0},
+        {"block_size": 256, "ilp": 2, "vec_bits": 128, "cache_mod": 0},
+        {"block_size": 256, "ilp": 1, "vec_bits": 128, "cache_mod": 2},
+        {"block_size": 512, "ilp": 1, "vec_bits": 128, "cache_mod": 2},
+    ],
+    "linear": [
+        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 0, "cache_mod": 0, "use_fdot2": 0, "ilp": 1},
+        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 0, "ilp": 1},
+        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 0, "ilp": 2},
+        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 0, "ilp": 4},
+        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 0, "use_fdot2": 0, "ilp": 2},
+        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 1},
+        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 2},
+        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 4},
+        {"warps_per_block": 8, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 2},
+        {"warps_per_block": 2, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 2},
+        {"warps_per_block": 4, "rows_per_warp": 2, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 1},
+    ],
+    "linear_wmma": [
+        {"reg_m": 1, "reg_n": 2, "reg_k": 2, "waves_m": 2, "waves_n": 2},
+        {"reg_m": 2, "reg_n": 2, "reg_k": 2, "waves_m": 2, "waves_n": 2},
+        {"reg_m": 2, "reg_n": 4, "reg_k": 2, "waves_m": 2, "waves_n": 2},
+        {"reg_m": 4, "reg_n": 2, "reg_k": 2, "waves_m": 2, "waves_n": 2},
+        {"reg_m": 4, "reg_n": 4, "reg_k": 2, "waves_m": 2, "waves_n": 2},
+    ],
 }
 
 # Representative v0 / MiniCPM5-shaped buckets:
@@ -92,17 +119,26 @@ DEFAULT_SEARCH_SPACE: Dict[str, List[Dict[str, Any]]] = {
 DEFAULT_BENCH_SPECS: List[Dict[str, Any]] = [
     {"op": "copy", "dtype": "bf16", "rows": 4096, "cols": 2048, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16"], "out_dtypes": ["bf16"]},
     {"op": "add", "dtype": "bf16", "rows": 4096, "cols": 2048, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
+    {"op": "silu_mul", "dtype": "bf16", "rows": 128, "cols": 6144, "batch": 20, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
     {"op": "rmsnorm", "dtype": "bf16", "rows": 4096, "cols": 2048, "eps": 1e-6, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
     {"op": "rmsnorm", "dtype": "bf16", "rows": 128, "cols": 2048, "eps": 1e-6, "batch": 20, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
     {"op": "rmsnorm", "dtype": "bf16", "rows": 1, "cols": 2048, "eps": 1e-6, "batch": 50, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
     {"op": "rmsnorm", "dtype": "fp32", "rows": 7, "cols": 300, "eps": 1e-6, "batch": 50, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["fp32", "fp32"], "out_dtypes": ["fp32"]},
+    {"op": "linear", "dtype": "bf16", "rows": 1, "cols": 2048, "n_dim": 6144, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
+    {"op": "linear", "dtype": "bf16", "rows": 1, "cols": 6144, "n_dim": 2048, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
+    {"op": "linear_wmma", "dtype": "bf16", "rows": 128, "cols": 2048, "n_dim": 6144, "batch": 10, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
+    {"op": "linear_wmma", "dtype": "bf16", "rows": 128, "cols": 2048, "n_dim": 2048, "batch": 10, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
+    {"op": "linear_wmma", "dtype": "bf16", "rows": 128, "cols": 6144, "n_dim": 2048, "batch": 10, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
 ]
 
 # Known safe baseline defaults (prevents winner's-curse anchoring on a lucky noisy run).
 DEFAULT_BASELINE_PARAMS: Dict[str, Dict[str, Any]] = {
     "copy": {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
     "add": {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
+    "silu_mul": {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
     "rmsnorm": {"block_size": 256, "vec_pass": 1, "vec_bits": 0, "cache_mod": 0},
+    "linear": {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 0, "cache_mod": 0, "use_fdot2": 0, "ilp": 1},
+    "linear_wmma": {"reg_m": 4, "reg_n": 4, "reg_k": 2, "waves_m": 2, "waves_n": 2},
 }
 
 
@@ -120,6 +156,14 @@ _PARAM_ABBR = {
     "vec_pass": "vp",
     "vec_bits": "vb",
     "cache_mod": "cm",
+    "warps_per_block": "w",
+    "rows_per_warp": "rpw",
+    "use_fdot2": "fd",
+    "reg_m": "rm",
+    "reg_n": "rn",
+    "reg_k": "rk",
+    "waves_m": "wm",
+    "waves_n": "wn",
 }
 
 
@@ -164,12 +208,23 @@ def _make_golden_io(spec: Dict[str, Any], out_dir: Path) -> Tuple[Path, torch.Te
         b = (torch.randn(rows, cols, dtype=torch.float32) * 0.5).to(tdt)
         _write_tensor(out_dir / "b.bin", b)
         ref = (a.double() + b.double()).float()
+    elif op == "silu_mul":
+        b = (torch.randn(rows, cols, dtype=torch.float32) * 0.5).to(tdt)
+        _write_tensor(out_dir / "b.bin", b)
+        af, bf = a.double(), b.double()
+        ref = (torch.nn.functional.silu(af) * bf).float()
     elif op == "rmsnorm":
         b = (torch.randn(cols, dtype=torch.float32) * 0.25 + 1.0).to(tdt)
         _write_tensor(out_dir / "b.bin", b)
         af, bf = a.double(), b.double()
         inv = torch.rsqrt((af * af).mean(dim=-1, keepdim=True) + eps)
         ref = (af * inv * bf).float()
+    elif op in ("linear", "linear_wmma"):
+        n_dim = int(spec["n_dim"])
+        scale = 1.0 / (cols ** 0.5)
+        b = (torch.randn(n_dim, cols, dtype=torch.float32) * scale).to(tdt)
+        _write_tensor(out_dir / "b.bin", b)
+        ref = torch.nn.functional.linear(a.float(), b.float())
     else:
         raise ValueError(f"unsupported op: {op}")
     return out_dir, ref
@@ -314,6 +369,7 @@ def main() -> int:
     parser.add_argument("--min-gain", type=float, default=0.02)
     parser.add_argument("--timeout-s", type=int, default=45)
     parser.add_argument("--power-label", default="n/a")
+    parser.add_argument("--ops", default="", help="Comma-separated op filter (e.g. linear,linear_wmma,silu_mul)")
     args = parser.parse_args()
 
     out_path = args.out or Path(f"tuning/{args.arch}/dispatch_v1.json")
@@ -356,30 +412,48 @@ def main() -> int:
         except Exception:
             pass
 
+    op_filter = {s.strip() for s in args.ops.split(",") if s.strip()}
+    specs = [s for s in DEFAULT_BENCH_SPECS if not op_filter or s["op"] in op_filter]
     results_entries: List[Dict[str, Any]] = []
+    # Preserve untouched entries when running with --ops.
+    if op_filter and out_path.is_file():
+        try:
+            prev = json.loads(out_path.read_text(encoding="utf-8"))
+            for e in prev.get("entries", []):
+                fkey = e.get("factory") or e.get("op_name")
+                if fkey not in op_filter:
+                    results_entries.append(e)
+        except Exception:
+            pass
     device_meta: Dict[str, Any] = {}
     total_tested = 0
     total_rejected = 0
 
-    for spec in DEFAULT_BENCH_SPECS:
+    for spec in specs:
         op = spec["op"]
         dt_str = spec["dtype"]
         rows, cols = spec["rows"], spec["cols"]
+        n_dim = int(spec.get("n_dim", 0))
         eps = float(spec.get("eps", 1e-6))
-        op_q = f"core.{op}@v1"
+        schema_op = "linear" if op == "linear_wmma" else op
+        op_q = f"core.{schema_op}@v1"
         in_dtypes = spec["in_dtypes"]
         out_dtypes = spec["out_dtypes"]
         dtypes_key = f"{','.join(in_dtypes)}->{','.join(out_dtypes)}"
-        shape_key = f"{rows}x{cols}" + (f";{cols}" if op == "rmsnorm" else f";{rows}x{cols}" if op == "add" else "")
-        attrs_key = f"eps={eps:g}" if op == "rmsnorm" else "*"
-        full_key = f"{op_q}|{dtypes_key}|{shape_key}|{attrs_key}"
+        if op in ("linear", "linear_wmma"):
+            shape_key = f"{rows}x{cols};{n_dim}x{cols}"
+            attrs_key = "trans_b=1"
+        else:
+            shape_key = f"{rows}x{cols}" + (f";{cols}" if op == "rmsnorm" else f";{rows}x{cols}" if op in ("add", "silu_mul") else "")
+            attrs_key = f"eps={eps:g}" if op == "rmsnorm" else "*"
+        full_key = f"{op_q}|{op}|{dtypes_key}|{shape_key}|{attrs_key}"
 
         spec_batch = int(spec.get("batch", args.batch))
         spec_flush = int(spec.get("l2_flush_mb", args.l2_flush_mb))
         spec_graph = bool(spec.get("hip_graph", args.hip_graph))
 
-        print(f"\n=== Tuning {op_q} [{dtypes_key}] shape={shape_key} (batch={spec_batch} flush={spec_flush}MB graph={spec_graph}) ===")
-        golden_dir, ref = _make_golden_io(spec, work_dir / "golden" / f"{op}_{dt_str}_{rows}x{cols}")
+        print(f"\n=== Tuning {op_q} [{op}] [{dtypes_key}] shape={shape_key} (batch={spec_batch} flush={spec_flush}MB graph={spec_graph}) ===")
+        golden_dir, ref = _make_golden_io(spec, work_dir / "golden" / f"{op}_{dt_str}_{rows}x{cols}x{n_dim}")
 
         valid: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
@@ -388,7 +462,7 @@ def main() -> int:
             total_tested += 1
             vid = _variant_id(op, dt_str, params)
             ck = _sha256_text(json.dumps({
-                "arch": args.arch, "op": op, "dt": dt_str, "rows": rows, "cols": cols,
+                "arch": args.arch, "op": op, "dt": dt_str, "rows": rows, "cols": cols, "n_dim": n_dim,
                 "eps": eps, "params": params, "src_sha": src_sha,
                 "flydsl": flydsl.__version__, "l2_flush_mb": spec_flush,
                 "hip_graph": spec_graph, "batch": spec_batch,
@@ -408,10 +482,10 @@ def main() -> int:
                 rec = dict(cache[ck])
                 rec["dll"] = str(dll_path)
                 valid.append(rec)
-                print(f"  [CACHE] {vid:32s} med={rec['median_us']:7.2f} us  {rec['gb_s']:7.1f} GB/s")
+                print(f"  [CACHE] {vid:38s} med={rec['median_us']:7.2f} us  {rec['gb_s']:7.1f} GB/s  {rec.get('tflops', 0.0):5.2f} TF")
                 continue
 
-            out_bin = cand_dir / f"out_{rows}x{cols}.bin"
+            out_bin = cand_dir / f"out_{rows}x{cols}x{n_dim}.bin"
             cmd = [
                 str(bench_exe), "--dll", str(dll_path),
                 "--op", op, "--dtype", dt_str, "--arch", args.arch,
@@ -421,6 +495,8 @@ def main() -> int:
                 "--input-dir", str(golden_dir), "--out-file", str(out_bin),
                 "--power-label", args.power_label, "--json",
             ]
+            if n_dim > 0:
+                cmd.extend(["--n-dim", str(n_dim)])
             if spec_graph:
                 cmd.append("--hip-graph")
 
@@ -461,6 +537,7 @@ def main() -> int:
                 "cv": st["cv"],
                 "high_noise": noise_flag,
                 "gb_s": st["gb_s"],
+                "tflops": st.get("tflops", 0.0),
                 "ms_per_window": st["ms_per_window"],
                 "passes_per_s": st["passes_per_s"],
                 "accuracy": acc,
@@ -469,7 +546,7 @@ def main() -> int:
             _atomic_write_json(cache_path, cache)
             valid.append(rec)
             flag = " [NOISY]" if noise_flag else ""
-            print(f"  [OK]   {vid:32s} med={st['median_us']:7.2f} us  iqr={st['iqr_us']:5.2f}  {st['gb_s']:7.1f} GB/s  cos={acc['cos']:.6f}{flag}")
+            print(f"  [OK]   {vid:38s} med={st['median_us']:7.2f} us  iqr={st['iqr_us']:5.2f}  {st['gb_s']:7.1f} GB/s  {st.get('tflops', 0.0):5.2f} TF  cos={acc['cos']:.6f}{flag}")
 
         if not valid:
             raise RuntimeError(f"All candidates failed for {full_key}")
@@ -481,7 +558,7 @@ def main() -> int:
         # to eliminate winner's-curse selection bias from a lucky screening sample!
         base_vid = _variant_id(op, dt_str, DEFAULT_BASELINE_PARAMS[op])
         base_matches = [r for r in valid if r["variant"] == base_vid]
-        inc = incumbents.get(full_key)
+        inc = incumbents.get(f"{op_q}|{dtypes_key}|{shape_key}|{attrs_key}")
         inc_rec = None
         if inc:
             inc_matches = [r for r in valid if r["variant"] == inc.get("winner_variant")]
@@ -506,6 +583,8 @@ def main() -> int:
                 "--batch", str(spec_batch), "--l2-flush-mb", str(spec_flush),
                 "--power-label", args.power_label, "--json",
             ]
+            if n_dim > 0:
+                cmd.extend(["--n-dim", str(n_dim)])
             if spec_graph:
                 cmd.append("--hip-graph")
             adata, aerr = _run_bench(cmd, args.timeout_s)
@@ -530,12 +609,12 @@ def main() -> int:
             if promoted:
                 champion = chal
 
-        print(f"  >>> WINNER: {champion['variant']}  params={champion['params']}  med={champion['median_us']:.2f} us  {champion['gb_s']:.1f} GB/s")
+        print(f"  >>> WINNER: {champion['variant']}  params={champion['params']}  med={champion['median_us']:.2f} us  {champion['gb_s']:.1f} GB/s  {champion.get('tflops', 0.0):.2f} TF")
 
         results_entries.append({
             "op": op_q,
             "domain": "core",
-            "op_name": op,
+            "op_name": schema_op,
             "since_version": 1,
             "factory": op,
             "dtype": dt_str,
@@ -554,6 +633,7 @@ def main() -> int:
             "ms_per_window": champion["ms_per_window"],
             "passes_per_s": champion["passes_per_s"],
             "gb_s": champion["gb_s"],
+            "tflops": champion.get("tflops", 0.0),
             "max_abs_err": champion["accuracy"]["max_abs"],
             "cosine_sim": champion["accuracy"]["cos"],
             "bench_mode": {
@@ -567,7 +647,7 @@ def main() -> int:
         })
 
     # Sort deterministically for clean git diffs.
-    results_entries.sort(key=lambda e: (e["op"], e["dtypes_key"], e["shape_key"], e["attrs_key"]))
+    results_entries.sort(key=lambda e: (e["op"], e.get("factory", e["op_name"]), e["dtypes_key"], e["shape_key"], e["attrs_key"]))
 
     dispatch_doc = {
         "schema_version": 1,

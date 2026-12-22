@@ -121,6 +121,7 @@ struct Options {
     std::string power_label = "n/a";
     int64_t rows = 4;
     int64_t cols = 2048;
+    int64_t n_dim = 0; // For linear/linear_wmma: output N dimension (rows=M, cols=K, n_dim=N).
     double eps = 1e-6;
     int warmup = 10;
     int reps = 40;
@@ -140,6 +141,7 @@ struct Stats {
     double mean_us = 0.0;
     double cv = 0.0;
     double gb_s = 0.0;
+    double tflops = 0.0;
     double ms_per_window = 0.0;
     double passes_per_s = 0.0;
 };
@@ -176,16 +178,29 @@ int select_device(const std::string& target_arch, hipDeviceProp_t& out_prop) {
     return -1;
 }
 
-double effective_bytes(const std::string& op, size_t elem_size, int64_t rows, int64_t cols) {
+double effective_bytes(const std::string& op, size_t elem_size, int64_t rows, int64_t cols, int64_t n_dim) {
     const double n = static_cast<double>(rows) * static_cast<double>(cols);
     const double eb = static_cast<double>(elem_size);
     if (op == "copy") return 2.0 * n * eb;                       // read X, write Y
-    if (op == "add") return 3.0 * n * eb;                        // read A, read B, write Y
+    if (op == "add" || op == "silu_mul") return 3.0 * n * eb;    // read A, read B, write Y
     if (op == "rmsnorm") return (2.0 * n + static_cast<double>(cols)) * eb; // read X, write Y, read W
+    if (op == "linear" || op == "linear_wmma") {
+        const double m = static_cast<double>(rows);
+        const double k = static_cast<double>(cols);
+        const double nd = static_cast<double>(n_dim);
+        return (m * k + nd * k + m * nd) * eb;
+    }
     return 0.0;
 }
 
-Stats compute_stats(std::vector<double> samples_us, double bytes_per_call) {
+double effective_flops(const std::string& op, int64_t rows, int64_t cols, int64_t n_dim) {
+    if (op == "linear" || op == "linear_wmma") {
+        return 2.0 * static_cast<double>(rows) * static_cast<double>(cols) * static_cast<double>(n_dim);
+    }
+    return 0.0;
+}
+
+Stats compute_stats(std::vector<double> samples_us, double bytes_per_call, double flops_per_call) {
     Stats st;
     if (samples_us.empty()) return st;
     std::sort(samples_us.begin(), samples_us.end());
@@ -219,25 +234,30 @@ Stats compute_stats(std::vector<double> samples_us, double bytes_per_call) {
     if (st.median_us > 0.0) {
         st.passes_per_s = 1e6 / st.median_us;
         st.gb_s = (bytes_per_call / 1e9) / (st.median_us / 1e6);
+        st.tflops = (flops_per_call / 1e12) / (st.median_us / 1e6);
     }
     return st;
 }
 
 int launch_once(CandDll& cand, const std::string& op,
                 void* d_a, void* d_b, void* d_y,
-                int32_t rows, int32_t cols, float eps, hipStream_t stream) {
+                int32_t rows, int32_t cols, int32_t n_dim, float eps, hipStream_t stream) {
     int32_t n = rows * cols;
     void* st_ptr = static_cast<void*>(stream);
     if (op == "copy") {
         void* args[4] = {&d_a, &d_y, &n, &st_ptr};
         return cand.entry(args);
     }
-    if (op == "add") {
+    if (op == "add" || op == "silu_mul") {
         void* args[5] = {&d_a, &d_b, &d_y, &n, &st_ptr};
         return cand.entry(args);
     }
     if (op == "rmsnorm") {
         void* args[7] = {&d_a, &d_b, &d_y, &rows, &cols, &eps, &st_ptr};
+        return cand.entry(args);
+    }
+    if (op == "linear" || op == "linear_wmma") {
+        void* args[7] = {&d_a, &d_b, &d_y, &rows, &n_dim, &cols, &st_ptr};
         return cand.entry(args);
     }
     return -99;
@@ -248,6 +268,7 @@ bool bench_one(CandDll& cand, const Options& o, size_t elem_size,
                hipStream_t stream, Stats& out_stats, std::string& err) {
     const int32_t rows = static_cast<int32_t>(o.rows);
     const int32_t cols = static_cast<int32_t>(o.cols);
+    const int32_t n_dim = static_cast<int32_t>(o.n_dim);
     const float eps_f = static_cast<float>(o.eps);
 
     hipGraph_t graph = nullptr;
@@ -255,7 +276,7 @@ bool bench_one(CandDll& cand, const Options& o, size_t elem_size,
 
     auto run_batch = [&]() -> bool {
         for (int b = 0; b < o.batch; ++b) {
-            const int rc = launch_once(cand, o.op, d_a, d_b, d_y, rows, cols, eps_f, stream);
+            const int rc = launch_once(cand, o.op, d_a, d_b, d_y, rows, cols, n_dim, eps_f, stream);
             if (rc != 0) {
                 err = "kernel launch returned rc=" + std::to_string(rc);
                 return false;
@@ -346,16 +367,19 @@ bool bench_one(CandDll& cand, const Options& o, size_t elem_size,
     if (graph) (void)hipGraphDestroy(graph);
 
     if (!err.empty()) return false;
-    out_stats = compute_stats(std::move(samples_us), effective_bytes(o.op, elem_size, o.rows, o.cols));
+    out_stats = compute_stats(
+        std::move(samples_us),
+        effective_bytes(o.op, elem_size, o.rows, o.cols, o.n_dim),
+        effective_flops(o.op, o.rows, o.cols, o.n_dim));
     return true;
 }
 
 void print_stats_json(const char* key, const Stats& s) {
     std::printf("\"%s\":{\"median_us\":%.4f,\"p10_us\":%.4f,\"p90_us\":%.4f,"
                 "\"min_us\":%.4f,\"max_us\":%.4f,\"iqr_us\":%.4f,\"mean_us\":%.4f,"
-                "\"cv\":%.5f,\"gb_s\":%.3f,\"ms_per_window\":%.6f,\"passes_per_s\":%.2f}",
+                "\"cv\":%.5f,\"gb_s\":%.3f,\"tflops\":%.3f,\"ms_per_window\":%.6f,\"passes_per_s\":%.2f}",
                 key, s.median_us, s.p10_us, s.p90_us, s.min_us, s.max_us, s.iqr_us,
-                s.mean_us, s.cv, s.gb_s, s.ms_per_window, s.passes_per_s);
+                s.mean_us, s.cv, s.gb_s, s.tflops, s.ms_per_window, s.passes_per_s);
 }
 
 bool parse_args(int argc, char** argv, Options& o, std::string& err) {
@@ -379,6 +403,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--power-label") o.power_label = need("--power-label");
         else if (a == "--rows") o.rows = std::stoll(need("--rows"));
         else if (a == "--cols") o.cols = std::stoll(need("--cols"));
+        else if (a == "--n-dim") o.n_dim = std::stoll(need("--n-dim"));
         else if (a == "--eps") o.eps = std::stod(need("--eps"));
         else if (a == "--warmup") o.warmup = std::stoi(need("--warmup"));
         else if (a == "--reps") o.reps = std::stoi(need("--reps"));
@@ -389,8 +414,13 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else { err = "unknown flag: " + a; return false; }
         if (!err.empty()) return false;
     }
-    if (o.op != "copy" && o.op != "add" && o.op != "rmsnorm") {
-        err = "--op must be copy, add, or rmsnorm";
+    if (o.op != "copy" && o.op != "add" && o.op != "silu_mul" && o.op != "rmsnorm" &&
+        o.op != "linear" && o.op != "linear_wmma") {
+        err = "--op must be copy, add, silu_mul, rmsnorm, linear, or linear_wmma";
+        return false;
+    }
+    if ((o.op == "linear" || o.op == "linear_wmma") && o.n_dim <= 0) {
+        err = "--n-dim must be positive for linear/linear_wmma";
         return false;
     }
     if (o.rows <= 0 || o.cols <= 0 || o.batch <= 0 || o.reps <= 0) {
@@ -422,8 +452,14 @@ int main(int argc, char** argv) {
     }
     const size_t elem_size = loom::dtype_size_bytes(dt);
     const size_t n = static_cast<size_t>(o.rows) * static_cast<size_t>(o.cols);
+    const bool is_linear = (o.op == "linear" || o.op == "linear_wmma");
     const size_t x_bytes = n * elem_size;
-    const size_t b_bytes = (o.op == "rmsnorm") ? static_cast<size_t>(o.cols) * elem_size : x_bytes;
+    const size_t b_bytes = (o.op == "rmsnorm")
+        ? static_cast<size_t>(o.cols) * elem_size
+        : is_linear ? (static_cast<size_t>(o.n_dim) * static_cast<size_t>(o.cols) * elem_size) : x_bytes;
+    const size_t y_bytes = is_linear
+        ? (static_cast<size_t>(o.rows) * static_cast<size_t>(o.n_dim) * elem_size)
+        : x_bytes;
 
     hipDeviceProp_t prop{};
     const int dev = select_device(o.arch, prop);
@@ -440,7 +476,7 @@ int main(int argc, char** argv) {
     const size_t flush_bytes = (o.l2_flush_mb > 0) ? static_cast<size_t>(o.l2_flush_mb) * 1024u * 1024u : 0u;
     if (hipMalloc(&d_a, x_bytes) != hipSuccess ||
         hipMalloc(&d_b, b_bytes) != hipSuccess ||
-        hipMalloc(&d_y, x_bytes) != hipSuccess ||
+        hipMalloc(&d_y, y_bytes) != hipSuccess ||
         (flush_bytes > 0 && hipMalloc(&d_flush, flush_bytes) != hipSuccess)) {
         std::fprintf(stderr, "loom_bench: hipMalloc failed\n");
         return 3;
@@ -464,7 +500,7 @@ int main(int argc, char** argv) {
         (void)hipMemset(d_a, 0x3c, x_bytes);
         (void)hipMemset(d_b, 0x3c, b_bytes);
     }
-    (void)hipMemset(d_y, 0, x_bytes);
+    (void)hipMemset(d_y, 0, y_bytes);
 
     hipStream_t stream = nullptr;
     (void)hipStreamCreate(&stream);
@@ -484,8 +520,8 @@ int main(int argc, char** argv) {
                 rc = 3;
             } else {
                 if (!o.out_file.empty()) {
-                    std::vector<uint8_t> out(x_bytes);
-                    (void)hipMemcpy(out.data(), d_y, x_bytes, hipMemcpyDeviceToHost);
+                    std::vector<uint8_t> out(y_bytes);
+                    (void)hipMemcpy(out.data(), d_y, y_bytes, hipMemcpyDeviceToHost);
                     if (!write_bytes(o.out_file, out.data(), out.size())) {
                         std::fprintf(stderr, "loom_bench: failed writing %s\n", o.out_file.c_str());
                         rc = 4;

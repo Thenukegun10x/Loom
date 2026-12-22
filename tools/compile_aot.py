@@ -199,6 +199,37 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
         kid = e["id"]
         in_dts = ", ".join(_DTYPE_CPP[d] for d in e["in_dtypes"])
         out_dts = ", ".join(_DTYPE_CPP[d] for d in e["out_dtypes"])
+        pred_line = ""
+        if e.get("factory") == "linear_wmma":
+            p = e["_active_params"]
+            bm = 16 * int(p.get("reg_m", 2)) * int(p.get("waves_m", 2))
+            bn = 16 * int(p.get("reg_n", 2)) * int(p.get("waves_n", 2))
+            bk2 = 32 * int(p.get("reg_k", 2))
+            min_n = int(e.get("min_n", bn))
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() < 2) return false;
+            if (q.attrs && !q.attrs->get_bool("trans_b", true)) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            const TensorDesc& w = (*q.inputs)[1];
+            const int64_t K = x.dims[x.rank - 1];
+            size_t x_numel = 0;
+            if (!x.numel(x_numel) || K == 0) return false;
+            const int64_t M = static_cast<int64_t>(x_numel / static_cast<size_t>(K));
+            const int64_t N = w.dims[0];
+            return M >= {bm} && (M % {bm}) == 0 && N >= {min_n} && (N % {bn}) == 0 && K >= {bk2} && (K % {bk2}) == 0;
+        }};
+"""
+        elif e.get("factory") == "sdpa_tiled":
+            pred_line = """        ke.predicate = [](const KernelMatchQuery& q) {
+            if (!q.inputs || q.inputs->size() < 3) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            if (qd.rank != 3 || kd.rank != 3 || qd.dims[2] != 128) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 4) == 0;
+        };
+"""
         reg_lines.append(
             f"""    {{
         const OpSchema* s = opset.resolve("{e['domain']}", "{e['op_name']}", {e['since_version']});
@@ -215,7 +246,7 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
         ke.hip_graph_safe = true;
         ke.workspace_bytes = 0;
         ke.priority = {e['priority']};
-        ke.launch = launch_{kid};
+{pred_line}        ke.launch = launch_{kid};
         ke.init_module = init_{kid};
         ke.unload_module = unload_{kid};
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
@@ -295,16 +326,19 @@ def main() -> int:
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v1.json (never triggers tuning).
-    tuned_params_by_op_dtype: Dict[tuple, Dict[str, Any]] = {}
+    tuned_params_by_factory_dtype: Dict[tuple, Dict[str, Any]] = {}
     if args.dispatch and args.dispatch.is_file():
         disp = json.loads(args.dispatch.read_text(encoding="utf-8"))
         disp_sha = disp.get("kernel_source_sha256")
         if disp_sha and disp_sha != src_sha:
             print(f"[AOT WARNING] dispatch file kernel_source_sha256 mismatch ({disp_sha[:12]} != {src_sha[:12]})")
         for de in disp.get("entries", []):
-            key = (de.get("op_name"), de.get("dtype"))
-            if key not in tuned_params_by_op_dtype and isinstance(de.get("params"), dict):
-                tuned_params_by_op_dtype[key] = de["params"]
+            fkey = de.get("factory") or de.get("op_name")
+            if fkey == "linear_wmma":
+                continue  # Explicit per-tile params in manifest.json keep 64x64 + 128x128 distinct.
+            key = (fkey, de.get("dtype"))
+            if key not in tuned_params_by_factory_dtype and isinstance(de.get("params"), dict):
+                tuned_params_by_factory_dtype[key] = de["params"]
 
     compiled_count = 0
     cached_count = 0
@@ -313,9 +347,10 @@ def main() -> int:
     for e in entries:
         kid = e["id"]
         params = dict(e.get("params", {}))
-        tuned = tuned_params_by_op_dtype.get((e["op_name"], e["dtype"]))
+        tuned = tuned_params_by_factory_dtype.get((e["factory"], e["dtype"]))
         if tuned:
             params = dict(tuned)
+        e["_active_params"] = params
         sym = f"loom_aot_{kid}_{args.arch}"
         obj_path = out_dir / f"{kid}{obj_suffix}"
         hdr_path = out_dir / f"{kid}.h"
