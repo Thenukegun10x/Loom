@@ -1,0 +1,26 @@
+# Local environments and build artifacts
+.venv/
+build/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+*.tmp
+
+# Model checkpoints (kept external to Loom source)
+MiniCPM5-Raw/
+*.safetensors
+*.gguf
+*.hqnat
+*.bin
+
+# Compiled outputs
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.so
+*.exe
+*.pdb
+*.ilk

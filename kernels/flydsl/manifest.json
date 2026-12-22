@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "kernels": [
+    {
+      "id": "flydsl_copy_fp32",
+      "domain": "core",
+      "op_name": "copy",
+      "since_version": 1,
+      "factory": "copy",
+      "dtype": "fp32",
+      "abi_kind": "eltwise_unary_n",
+      "in_dtypes": ["fp32"],
+      "out_dtypes": ["fp32"],
+      "priority": 50
+    },
+    {
+      "id": "flydsl_copy_fp16",
+      "domain": "core",
+      "op_name": "copy",
+      "since_version": 1,
+      "factory": "copy",
+      "dtype": "fp16",
+      "abi_kind": "eltwise_unary_n",
+      "in_dtypes": ["fp16"],
+      "out_dtypes": ["fp16"],
+      "priority": 50
+    },
+    {
+      "id": "flydsl_copy_bf16",
+      "domain": "core",
+      "op_name": "copy",
+      "since_version": 1,
+      "factory": "copy",
+      "dtype": "bf16",
+      "abi_kind": "eltwise_unary_n",
+      "in_dtypes": ["bf16"],
+      "out_dtypes": ["bf16"],
+      "priority": 50
+    },
+    {
+      "id": "flydsl_add_fp32",
+      "domain": "core",
+      "op_name": "add",
+      "since_version": 1,
+      "factory": "add",
+      "dtype": "fp32",
+      "abi_kind": "eltwise_binary_n",
+      "in_dtypes": ["fp32", "fp32"],
+      "out_dtypes": ["fp32"],
+      "priority": 50
+    },
+    {
+      "id": "flydsl_add_fp16",
+      "domain": "core",
+      "op_name": "add",
+      "since_version": 1,
+      "factory": "add",
+      "dtype": "fp16",
+      "abi_kind": "eltwise_binary_n",
+      "in_dtypes": ["fp16", "fp16"],
+      "out_dtypes": ["fp16"],
+      "priority": 50
+    },
+    {
+      "id": "flydsl_add_bf16",
+      "domain": "core",
+      "op_name": "add",
+      "since_version": 1,
+      "factory": "add",
+      "dtype": "bf16",
+      "abi_kind": "eltwise_binary_n",
+      "in_dtypes": ["bf16", "bf16"],
+      "out_dtypes": ["bf16"],
+      "priority": 50
+    },
+    {
+      "id": "flydsl_rmsnorm_fp32",
+      "domain": "core",
+      "op_name": "rmsnorm",
+      "since_version": 1,
+      "factory": "rmsnorm",
+      "dtype": "fp32",
+      "abi_kind": "rmsnorm_2d",
+      "in_dtypes": ["fp32", "fp32"],
+      "out_dtypes": ["fp32"],
+      "priority": 50
+    },
+    {
+      "id": "flydsl_rmsnorm_fp16",
+      "domain": "core",
+      "op_name": "rmsnorm",
+      "since_version": 1,
+      "factory": "rmsnorm",
+      "dtype": "fp16",
+      "abi_kind": "rmsnorm_2d",
+      "in_dtypes": ["fp16", "fp16"],
+      "out_dtypes": ["fp16"],
+      "priority": 50
+    },
+    {
+      "id": "flydsl_rmsnorm_bf16",
+      "domain": "core",
+      "op_name": "rmsnorm",
+      "since_version": 1,
+      "factory": "rmsnorm",
+      "dtype": "bf16",
+      "abi_kind": "rmsnorm_2d",
+      "in_dtypes": ["bf16", "bf16"],
+      "out_dtypes": ["bf16"],
+      "priority": 50
+    }
+  ]
+}

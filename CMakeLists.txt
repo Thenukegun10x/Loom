@@ -1,0 +1,186 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(loom
+  VERSION 0.1.0
+  LANGUAGES C CXX
+)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(LOOM_ENABLE_HIP "Enable ROCm/HIP runtime integration" ON)
+option(LOOM_ENABLE_FLYDSL_AOT "Build and link FlyDSL AOT kernels" ON)
+option(LOOM_BUILD_TESTS "Build C/C++ unit tests" ON)
+set(LOOM_TARGET_ARCH "gfx1201" CACHE STRING "Primary AMDGPU architecture for FlyDSL AOT kernels")
+
+set(LOOM_HAS_HIP FALSE)
+if(LOOM_ENABLE_HIP)
+  if(DEFINED ENV{ROCM_PATH} AND NOT "$ENV{ROCM_PATH}" STREQUAL "")
+    set(_eng_hip_hint "$ENV{ROCM_PATH}")
+  elseif(DEFINED ENV{HIP_PATH} AND NOT "$ENV{HIP_PATH}" STREQUAL "")
+    set(_eng_hip_hint "$ENV{HIP_PATH}")
+  endif()
+
+  if(_eng_hip_hint)
+    find_package(hip QUIET CONFIG PATHS "${_eng_hip_hint}" NO_DEFAULT_PATH)
+  endif()
+  if(NOT hip_FOUND)
+    find_package(hip QUIET CONFIG)
+  endif()
+
+  if(hip_FOUND)
+    set(LOOM_HAS_HIP TRUE)
+    message(STATUS "HIP enabled: ${hip_DIR}")
+  else()
+    message(WARNING "LOOM_ENABLE_HIP=ON, but HIP CMake package was not found. Building without HIP runtime.")
+  endif()
+endif()
+
+add_library(loom_core STATIC
+  src/core/types.cpp
+  src/core/arena_planner.cpp
+  src/opset/opset.cpp
+  src/opset/core_v1.cpp
+  src/registry/registry.cpp
+  src/exec/graph.cpp
+  src/exec/executor.cpp
+  src/exec/ir_dump.cpp
+  src/capi/loom_capi.cpp
+)
+
+target_include_directories(loom_core
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+if(MSVC)
+  target_compile_options(loom_core PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(loom_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(LOOM_HAS_HIP)
+  target_compile_definitions(loom_core PUBLIC LOOM_HAS_HIP=1)
+  target_link_libraries(loom_core PUBLIC hip::host)
+else()
+  target_compile_definitions(loom_core PUBLIC LOOM_HAS_HIP=0)
+endif()
+
+set(LOOM_HAS_FLYDSL_AOT FALSE)
+if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
+  set(LOOM_AOT_DIR "${CMAKE_CURRENT_BINARY_DIR}/aot/${LOOM_TARGET_ARCH}")
+  set(LOOM_AOT_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/manifest.json")
+  set(LOOM_AOT_REG_CPP "${LOOM_AOT_DIR}/register_kernels_${LOOM_TARGET_ARCH}.cpp")
+  set(LOOM_AOT_REG_HPP "${LOOM_AOT_DIR}/register_kernels_${LOOM_TARGET_ARCH}.hpp")
+
+  set(LOOM_AOT_KERNEL_IDS
+    flydsl_copy_fp32
+    flydsl_copy_fp16
+    flydsl_copy_bf16
+    flydsl_add_fp32
+    flydsl_add_fp16
+    flydsl_add_bf16
+    flydsl_rmsnorm_fp32
+    flydsl_rmsnorm_fp16
+    flydsl_rmsnorm_bf16
+  )
+
+  if(WIN32)
+    set(_loom_obj_ext ".obj")
+    set(_loom_venv_py "${CMAKE_CURRENT_SOURCE_DIR}/.venv/Scripts/python.exe")
+  else()
+    set(_loom_obj_ext ".o")
+    set(_loom_venv_py "${CMAKE_CURRENT_SOURCE_DIR}/.venv/bin/python")
+  endif()
+
+  set(LOOM_AOT_OBJS "")
+  set(LOOM_AOT_HDRS "")
+  foreach(_kid IN LISTS LOOM_AOT_KERNEL_IDS)
+    list(APPEND LOOM_AOT_OBJS "${LOOM_AOT_DIR}/${_kid}${_loom_obj_ext}")
+    list(APPEND LOOM_AOT_HDRS "${LOOM_AOT_DIR}/${_kid}.h")
+  endforeach()
+
+  if(EXISTS "${_loom_venv_py}")
+    set(LOOM_HAS_FLYDSL_AOT TRUE)
+    set(LOOM_DISPATCH_FILE "${CMAKE_CURRENT_SOURCE_DIR}/tuning/${LOOM_TARGET_ARCH}/dispatch_v1.json")
+    set(_loom_dispatch_args "")
+    set(_loom_dispatch_deps "")
+    if(EXISTS "${LOOM_DISPATCH_FILE}")
+      set(_loom_dispatch_args --dispatch "${LOOM_DISPATCH_FILE}")
+      set(_loom_dispatch_deps "${LOOM_DISPATCH_FILE}")
+    endif()
+    add_custom_command(
+      OUTPUT ${LOOM_AOT_OBJS} ${LOOM_AOT_HDRS} ${LOOM_AOT_REG_CPP} ${LOOM_AOT_REG_HPP}
+      COMMAND "${_loom_venv_py}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_aot.py"
+        --manifest "${LOOM_AOT_MANIFEST}"
+        --out-dir "${LOOM_AOT_DIR}"
+        --arch "${LOOM_TARGET_ARCH}"
+        ${_loom_dispatch_args}
+      DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_aot.py"
+        "${LOOM_AOT_MANIFEST}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/core_v1_kernels.py"
+        ${_loom_dispatch_deps}
+      COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
+      VERBATIM
+    )
+    set_source_files_properties(${LOOM_AOT_OBJS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    set_source_files_properties(${LOOM_AOT_REG_CPP} PROPERTIES GENERATED TRUE)
+
+    add_library(loom_flydsl_kernels STATIC
+      ${LOOM_AOT_REG_CPP}
+      ${LOOM_AOT_OBJS}
+    )
+    target_include_directories(loom_flydsl_kernels PUBLIC "${LOOM_AOT_DIR}")
+    target_link_libraries(loom_flydsl_kernels PUBLIC loom_core hip::host)
+  else()
+    message(WARNING "LOOM_ENABLE_FLYDSL_AOT=ON, but ${_loom_venv_py} not found; skipping AOT target.")
+  endif()
+endif()
+
+if(LOOM_HAS_HIP)
+  add_executable(loom_bench tools/loom_bench.cpp)
+  target_link_libraries(loom_bench PRIVATE loom_core hip::host)
+endif()
+
+if(LOOM_BUILD_TESTS)
+  enable_testing()
+
+  add_executable(test_opset tests/unit/test_opset.cpp)
+  target_link_libraries(test_opset PRIVATE loom_core)
+  target_include_directories(test_opset PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_opset COMMAND test_opset)
+
+  add_executable(test_planner tests/unit/test_planner.cpp)
+  target_link_libraries(test_planner PRIVATE loom_core)
+  target_include_directories(test_planner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_planner COMMAND test_planner)
+
+  add_executable(test_graph_exec tests/unit/test_graph_exec.cpp)
+  target_link_libraries(test_graph_exec PRIVATE loom_core)
+  target_include_directories(test_graph_exec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_graph_exec COMMAND test_graph_exec)
+
+  add_executable(test_capi_c tests/unit/test_capi_c.c)
+  target_link_libraries(test_capi_c PRIVATE loom_core)
+  set_target_properties(test_capi_c PROPERTIES LINKER_LANGUAGE CXX)
+  if(MSVC)
+    target_compile_options(test_capi_c PRIVATE /W4)
+  else()
+    target_compile_options(test_capi_c PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME test_capi_c COMMAND test_capi_c)
+
+  if(LOOM_HAS_FLYDSL_AOT)
+    add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
+    target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_flydsl_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_flydsl_gpu COMMAND test_flydsl_gpu)
+  endif()
+endif()

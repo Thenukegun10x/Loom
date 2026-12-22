@@ -1,0 +1,146 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+
+namespace loom {
+
+constexpr uint32_t kAbiVersion = 1u;
+constexpr uint32_t kMaxRank = 8u;
+constexpr size_t kDefaultAlignment = 256u;
+constexpr uint32_t kInvalidId = UINT32_MAX;
+
+enum class StatusCode : uint32_t {
+    Ok = 0,
+    InvalidArg = 1,
+    NotFound = 2,
+    Unsupported = 3,
+    VerifyFailed = 4,
+    GraphError = 5,
+    OutOfMemory = 6,
+    BackendError = 7,
+    Internal = 8,
+};
+
+struct Status {
+    StatusCode code = StatusCode::Ok;
+    std::string message;
+
+    static Status ok() { return {}; }
+    static Status error(StatusCode c, std::string msg) { return {c, std::move(msg)}; }
+
+    bool is_ok() const { return code == StatusCode::Ok; }
+    explicit operator bool() const { return is_ok(); }
+};
+
+enum class DType : uint32_t {
+    Invalid = 0,
+    FP32 = 1,
+    FP16 = 2,
+    BF16 = 3,
+    INT8 = 4,
+    INT32 = 5,
+};
+
+inline constexpr uint32_t dtype_bit(DType dt) {
+    return (dt == DType::Invalid) ? 0u : (1u << static_cast<uint32_t>(dt));
+}
+
+constexpr uint32_t kAllDenseDTypes =
+    dtype_bit(DType::FP32) | dtype_bit(DType::FP16) | dtype_bit(DType::BF16) |
+    dtype_bit(DType::INT8) | dtype_bit(DType::INT32);
+
+constexpr uint32_t kFloatDTypes =
+    dtype_bit(DType::FP32) | dtype_bit(DType::FP16) | dtype_bit(DType::BF16);
+
+size_t dtype_size_bytes(DType dt);
+std::string_view dtype_name(DType dt);
+bool dtype_from_name(std::string_view s, DType& out);
+
+enum class LayoutKind : uint32_t {
+    DenseContiguous = 0,
+    Strided = 1,
+    // Reserved >= 100 for future quantized/packed layouts.
+};
+
+enum class DeviceType : uint32_t {
+    Cpu = 0,
+    Hip = 1,
+};
+
+enum class Backend : uint32_t {
+    Auto = 0,
+    FlyDsl = 1,
+    Hip = 2,
+    CpuRef = 3,
+};
+
+std::string_view backend_name(Backend b);
+
+struct TensorDesc {
+    DType dtype = DType::Invalid;
+    LayoutKind layout = LayoutKind::DenseContiguous;
+    uint32_t rank = 0;
+    uint32_t align_bytes = static_cast<uint32_t>(kDefaultAlignment);
+    std::array<int64_t, kMaxRank> dims{};
+    std::array<int64_t, kMaxRank> strides{};
+    const void* ext = nullptr; // Reserved for future QuantDesc*.
+
+    static TensorDesc make_dense(DType dt, std::initializer_list<int64_t> shape,
+                                 uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
+    static TensorDesc make_dense_vec(DType dt, const std::vector<int64_t>& shape,
+                                     uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
+
+    void fill_contiguous_strides();
+    bool is_valid() const;
+    bool same_shape(const TensorDesc& other) const;
+    bool same_shape_and_dtype(const TensorDesc& other) const;
+    Status numel(size_t& out) const;
+    Status byte_size(size_t& out) const;
+};
+
+using AttrValue = std::variant<int64_t, double, bool, std::vector<int64_t>, std::string>;
+
+enum class AttrKind : uint32_t {
+    I64 = 1,
+    F64 = 2,
+    Bool = 3,
+    I64Array = 4,
+    String = 5,
+};
+
+AttrKind attr_value_kind(const AttrValue& v);
+
+class AttrMap {
+public:
+    void set(std::string name, AttrValue value);
+    bool contains(std::string_view name) const;
+    const AttrValue* find(std::string_view name) const;
+    const std::unordered_map<std::string, AttrValue>& items() const { return items_; }
+    bool empty() const { return items_.empty(); }
+
+    int64_t get_i64(std::string_view name, int64_t fallback = 0) const;
+    double get_f64(std::string_view name, double fallback = 0.0) const;
+    bool get_bool(std::string_view name, bool fallback = false) const;
+    const std::vector<int64_t>* get_i64_array(std::string_view name) const;
+    std::string_view get_string(std::string_view name, std::string_view fallback = {}) const;
+
+    std::string canonical_key() const;
+
+private:
+    std::unordered_map<std::string, AttrValue> items_;
+};
+
+inline size_t align_up(size_t value, size_t alignment) {
+    if (alignment <= 1) return value;
+    const size_t rem = value % alignment;
+    return rem == 0 ? value : value + (alignment - rem);
+}
+
+} // namespace loom

@@ -1,0 +1,597 @@
+#include "loom/graph.hpp"
+#include "exec/hip_runtime.hpp"
+
+#include <algorithm>
+#include <queue>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace loom {
+
+namespace {
+
+// Backward reachability DCE from outputs and non-pure nodes, followed by
+// deterministic Kahn topological sort (min node_index first).
+Status compute_live_topo_order(const Graph& graph, std::vector<uint32_t>& out_order) {
+    const size_t n_nodes = graph.nodes.size();
+    const size_t n_tensors = graph.tensors.size();
+    std::vector<uint32_t> producer(n_tensors, kInvalidId);
+    for (uint32_t ni = 0; ni < static_cast<uint32_t>(n_nodes); ++ni) {
+        for (uint32_t tid : graph.nodes[ni].outputs) {
+            producer[tid] = ni;
+        }
+    }
+
+    std::vector<uint8_t> live(n_nodes, 0);
+    std::queue<uint32_t> work;
+    for (uint32_t tid : graph.output_ids) {
+        if (tid < n_tensors && producer[tid] != kInvalidId && !live[producer[tid]]) {
+            live[producer[tid]] = 1;
+            work.push(producer[tid]);
+        }
+    }
+    for (uint32_t ni = 0; ni < static_cast<uint32_t>(n_nodes); ++ni) {
+        if (!has_flag(graph.nodes[ni].flags, OpFlags::Pure) && !live[ni]) {
+            live[ni] = 1;
+            work.push(ni);
+        }
+    }
+
+    while (!work.empty()) {
+        const uint32_t u = work.front();
+        work.pop();
+        for (uint32_t tid : graph.nodes[u].inputs) {
+            if (tid == kInvalidId || tid >= n_tensors) continue;
+            const uint32_t p = producer[tid];
+            if (p != kInvalidId && !live[p]) {
+                live[p] = 1;
+                work.push(p);
+            }
+        }
+    }
+
+    std::vector<uint32_t> indeg(n_nodes, 0);
+    std::vector<std::vector<uint32_t>> adj(n_nodes);
+    size_t live_count = 0;
+    for (uint32_t ni = 0; ni < static_cast<uint32_t>(n_nodes); ++ni) {
+        if (!live[ni]) continue;
+        ++live_count;
+        std::unordered_set<uint32_t> seen_pred;
+        for (uint32_t tid : graph.nodes[ni].inputs) {
+            if (tid == kInvalidId || tid >= n_tensors) continue;
+            const uint32_t p = producer[tid];
+            if (p != kInvalidId && live[p] && seen_pred.insert(p).second) {
+                adj[p].push_back(ni);
+                ++indeg[ni];
+            }
+        }
+    }
+
+    std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>> ready;
+    for (uint32_t ni = 0; ni < static_cast<uint32_t>(n_nodes); ++ni) {
+        if (live[ni] && indeg[ni] == 0) ready.push(ni);
+    }
+
+    out_order.clear();
+    out_order.reserve(live_count);
+    while (!ready.empty()) {
+        const uint32_t u = ready.top();
+        ready.pop();
+        out_order.push_back(u);
+        for (uint32_t v : adj[u]) {
+            if (--indeg[v] == 0) ready.push(v);
+        }
+    }
+
+    if (out_order.size() != live_count) {
+        return Status::error(StatusCode::GraphError, "cycle detected while scheduling live nodes");
+    }
+    return Status::ok();
+}
+
+} // namespace
+
+// ---------------- Bindings ----------------
+
+Bindings::Bindings(const Executable& exec)
+    : inputs_(exec.input_count(), nullptr), outputs_(exec.output_count(), nullptr) {}
+
+Status Bindings::set_input(uint32_t index, void* ptr) {
+    if (index >= inputs_.size()) {
+        return Status::error(StatusCode::InvalidArg, "input binding index out of range");
+    }
+    inputs_[index] = ptr;
+    return Status::ok();
+}
+
+Status Bindings::set_output(uint32_t index, void* ptr) {
+    if (index >= outputs_.size()) {
+        return Status::error(StatusCode::InvalidArg, "output binding index out of range");
+    }
+    outputs_[index] = ptr;
+    return Status::ok();
+}
+
+bool Bindings::is_complete() const {
+    for (void* p : inputs_) {
+        if (!p) return false;
+    }
+    for (void* p : outputs_) {
+        if (!p) return false;
+    }
+    return true;
+}
+
+// ---------------- Executable ----------------
+
+Executable::~Executable() {
+    release_hip_graph();
+    release_storage();
+}
+
+Executable::Executable(Executable&& other) noexcept {
+    *this = std::move(other);
+}
+
+Executable& Executable::operator=(Executable&& other) noexcept {
+    if (this != &other) {
+        release_hip_graph();
+        release_storage();
+        device_ = other.device_;
+        target_arch_ = std::move(other.target_arch_);
+        enable_hip_graph_ = other.enable_hip_graph_;
+        hip_graph_eligible_ = other.hip_graph_eligible_;
+        event_timeout_ms_ = other.event_timeout_ms_;
+        input_count_ = other.input_count_;
+        output_count_ = other.output_count_;
+        plan_ = std::move(other.plan_);
+        nodes_ = std::move(other.nodes_);
+        flat_buffers_ = std::move(other.flat_buffers_);
+        arena_ptr_ = other.arena_ptr_;
+        workspace_ptr_ = other.workspace_ptr_;
+        hip_graph_ = other.hip_graph_;
+        hip_graph_exec_ = other.hip_graph_exec_;
+        hip_done_event_ = other.hip_done_event_;
+        captured_ptrs_ = std::move(other.captured_ptrs_);
+        launch_count_ = other.launch_count_;
+        hip_graph_replay_count_ = other.hip_graph_replay_count_;
+
+        other.arena_ptr_ = nullptr;
+        other.workspace_ptr_ = nullptr;
+        other.hip_graph_ = nullptr;
+        other.hip_graph_exec_ = nullptr;
+        other.hip_done_event_ = nullptr;
+        other.input_count_ = 0;
+        other.output_count_ = 0;
+        other.launch_count_ = 0;
+        other.hip_graph_replay_count_ = 0;
+    }
+    return *this;
+}
+
+void Executable::release_storage() {
+    if (device_ == DeviceType::Hip) {
+        detail::free_hip(arena_ptr_);
+        detail::free_hip(workspace_ptr_);
+    } else {
+        detail::free_cpu_aligned(arena_ptr_);
+        detail::free_cpu_aligned(workspace_ptr_);
+    }
+    arena_ptr_ = nullptr;
+    workspace_ptr_ = nullptr;
+}
+
+void Executable::release_hip_graph() {
+    detail::destroy_hip_graph(hip_graph_, hip_graph_exec_, hip_done_event_);
+    captured_ptrs_.clear();
+}
+
+Status Executable::allocate_storage() {
+    release_storage();
+    if (device_ == DeviceType::Hip) {
+        if (Status st = detail::alloc_hip(plan_.total_arena_bytes, &arena_ptr_); !st) return st;
+        if (Status st = detail::alloc_hip(plan_.max_workspace_bytes, &workspace_ptr_); !st) {
+            release_storage();
+            return st;
+        }
+    } else {
+        if (plan_.total_arena_bytes > 0) {
+            arena_ptr_ = detail::alloc_cpu_aligned(plan_.total_arena_bytes, kDefaultAlignment);
+            if (!arena_ptr_) {
+                return Status::error(StatusCode::OutOfMemory, "CPU arena allocation failed");
+            }
+        }
+        if (plan_.max_workspace_bytes > 0) {
+            workspace_ptr_ = detail::alloc_cpu_aligned(plan_.max_workspace_bytes, kDefaultAlignment);
+            if (!workspace_ptr_) {
+                release_storage();
+                return Status::error(StatusCode::OutOfMemory, "CPU workspace allocation failed");
+            }
+        }
+    }
+    return Status::ok();
+}
+
+Status Executable::compile(const Graph& graph,
+                           const OpsetRegistry& opset,
+                           const KernelRegistry& kernels,
+                           const CompileOptions& opts,
+                           Executable& out_exec) {
+    if (Status st = graph.validate(opset); !st) return st;
+
+    std::vector<uint32_t> topo_order;
+    if (Status st = compute_live_topo_order(graph, topo_order); !st) return st;
+
+    std::vector<const KernelEntry*> selected(graph.nodes.size(), nullptr);
+    std::vector<size_t> node_ws(graph.nodes.size(), 0);
+    bool all_hip_graph_safe = (opts.device == DeviceType::Hip && opts.enable_hip_graph);
+
+    for (uint32_t ni : topo_order) {
+        const GraphNode& node = graph.nodes[ni];
+        std::vector<TensorDesc> in_descs;
+        in_descs.reserve(node.inputs.size());
+        for (uint32_t tid : node.inputs) {
+            if (tid != kInvalidId) in_descs.push_back(graph.tensors[tid].desc);
+        }
+        std::vector<TensorDesc> out_descs;
+        out_descs.reserve(node.outputs.size());
+        for (uint32_t tid : node.outputs) {
+            out_descs.push_back(graph.tensors[tid].desc);
+        }
+
+        KernelMatchQuery q;
+        q.op_id = node.op_id;
+        q.arch = (opts.device == DeviceType::Cpu) ? "cpu" : std::string_view(opts.target_arch);
+        q.device = opts.device;
+        q.preferred_backend = opts.preferred_backend;
+        q.inputs = &in_descs;
+        q.outputs = &out_descs;
+        q.attrs = &node.attrs;
+
+        const KernelEntry* k = kernels.select(q, node.qualified_name);
+        if (!k) {
+            return Status::error(StatusCode::NotFound,
+                                 "no matching kernel for " + node.qualified_name +
+                                 " [" + DispatchTable::make_dtypes_key(in_descs, out_descs) + "]");
+        }
+        selected[ni] = k;
+        node_ws[ni] = k->workspace_fn ? k->workspace_fn(q) : k->workspace_bytes;
+        if (!k->hip_graph_safe || !has_flag(node.flags, OpFlags::HipGraphSafe)) {
+            all_hip_graph_safe = false;
+        }
+    }
+
+    ArenaPlan plan;
+    if (Status st = build_arena_plan(graph, opset, topo_order, node_ws, opts.arena_alignment, plan); !st) {
+        return st;
+    }
+
+    std::unordered_map<uint32_t, uint32_t> ext_in_idx;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(graph.input_ids.size()); ++i) {
+        ext_in_idx[graph.input_ids[i]] = i;
+    }
+    std::unordered_map<uint32_t, uint32_t> ext_out_idx;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(graph.output_ids.size()); ++i) {
+        ext_out_idx[graph.output_ids[i]] = i;
+    }
+
+    Executable exec;
+    exec.device_ = opts.device;
+    exec.target_arch_ = (opts.device == DeviceType::Cpu) ? "cpu" : opts.target_arch;
+    exec.enable_hip_graph_ = opts.enable_hip_graph;
+    exec.hip_graph_eligible_ = all_hip_graph_safe && !topo_order.empty();
+    exec.event_timeout_ms_ = opts.event_timeout_ms > 0 ? opts.event_timeout_ms : 30000;
+    exec.input_count_ = graph.input_ids.size();
+    exec.output_count_ = graph.output_ids.size();
+    exec.plan_ = std::move(plan);
+
+    size_t max_bufs = 0;
+    exec.nodes_.reserve(topo_order.size());
+    for (uint32_t ni : topo_order) {
+        const GraphNode& node = graph.nodes[ni];
+        CompiledNode cn;
+        cn.orig_node_index = node.node_index;
+        cn.qualified_name = node.qualified_name;
+        cn.kernel = selected[ni];
+        cn.attrs = node.attrs;
+        cn.workspace_bytes = node_ws[ni];
+
+        cn.input_descs.reserve(node.inputs.size());
+        cn.input_ids.reserve(node.inputs.size());
+        cn.buffer_slots.reserve(node.inputs.size() + node.outputs.size());
+        for (uint32_t tid : node.inputs) {
+            if (tid == kInvalidId) continue;
+            cn.input_ids.push_back(tid);
+            cn.input_descs.push_back(graph.tensors[tid].desc);
+            BufferSlot slot;
+            if (auto it = ext_in_idx.find(tid); it != ext_in_idx.end()) {
+                slot.kind = SlotKind::ExternalInput;
+                slot.index = it->second;
+            } else if (auto it = ext_out_idx.find(tid); it != ext_out_idx.end()) {
+                slot.kind = SlotKind::ExternalOutput;
+                slot.index = it->second;
+            } else {
+                slot.kind = SlotKind::Arena;
+                slot.offset = exec.plan_.tensor_offsets[tid];
+            }
+            cn.buffer_slots.push_back(slot);
+        }
+
+        cn.output_descs.reserve(node.outputs.size());
+        cn.output_ids.reserve(node.outputs.size());
+        for (uint32_t tid : node.outputs) {
+            cn.output_ids.push_back(tid);
+            cn.output_descs.push_back(graph.tensors[tid].desc);
+            BufferSlot slot;
+            if (auto it = ext_out_idx.find(tid); it != ext_out_idx.end()) {
+                slot.kind = SlotKind::ExternalOutput;
+                slot.index = it->second;
+            } else if (auto it = ext_in_idx.find(tid); it != ext_in_idx.end()) {
+                slot.kind = SlotKind::ExternalInput;
+                slot.index = it->second;
+            } else {
+                slot.kind = SlotKind::Arena;
+                slot.offset = exec.plan_.tensor_offsets[tid];
+            }
+            cn.buffer_slots.push_back(slot);
+        }
+
+        max_bufs = std::max(max_bufs, cn.buffer_slots.size());
+        exec.nodes_.push_back(std::move(cn));
+    }
+
+    exec.flat_buffers_.assign(max_bufs, nullptr);
+    if (Status st = exec.allocate_storage(); !st) return st;
+
+    out_exec = std::move(exec);
+    return Status::ok();
+}
+
+bool Executable::pointers_match_capture(const Bindings& bindings) const {
+    if (!hip_graph_exec_) return false;
+    const auto& ins = bindings.inputs();
+    const auto& outs = bindings.outputs();
+    if (captured_ptrs_.size() != ins.size() + outs.size()) return false;
+    for (size_t i = 0; i < ins.size(); ++i) {
+        if (captured_ptrs_[i] != ins[i]) return false;
+    }
+    for (size_t i = 0; i < outs.size(); ++i) {
+        if (captured_ptrs_[ins.size() + i] != outs[i]) return false;
+    }
+    return true;
+}
+
+Status Executable::run_linear(const Bindings& bindings, void* stream) {
+    const auto& ins = bindings.inputs();
+    const auto& outs = bindings.outputs();
+    auto* arena_bytes = static_cast<uint8_t*>(arena_ptr_);
+
+    for (const CompiledNode& cn : nodes_) {
+        for (size_t i = 0; i < cn.buffer_slots.size(); ++i) {
+            const BufferSlot& slot = cn.buffer_slots[i];
+            if (slot.kind == SlotKind::ExternalInput) {
+                flat_buffers_[i] = ins[slot.index];
+            } else if (slot.kind == SlotKind::ExternalOutput) {
+                flat_buffers_[i] = outs[slot.index];
+            } else {
+                flat_buffers_[i] = arena_bytes + slot.offset;
+            }
+        }
+
+        LaunchContext ctx;
+        ctx.stream = stream;
+        ctx.workspace = workspace_ptr_;
+        ctx.workspace_bytes = cn.workspace_bytes;
+        ctx.inputs = cn.input_descs.data();
+        ctx.num_inputs = static_cast<uint32_t>(cn.input_descs.size());
+        ctx.outputs = cn.output_descs.data();
+        ctx.num_outputs = static_cast<uint32_t>(cn.output_descs.size());
+        ctx.attrs = &cn.attrs;
+
+        if (Status st = cn.kernel->launch(flat_buffers_.data(), ctx); !st) return st;
+    }
+    return Status::ok();
+}
+
+Status Executable::capture(const Bindings& bindings, void* stream) {
+    if (!bindings.is_complete()) {
+        return Status::error(StatusCode::InvalidArg, "bindings are incomplete");
+    }
+    if (!hip_graph_eligible_) {
+        return Status::error(StatusCode::Unsupported, "executable is not eligible for HIP Graph capture");
+    }
+#if LOOM_HAS_HIP
+    release_hip_graph();
+    hipStream_t hs = static_cast<hipStream_t>(stream);
+    hipError_t e = hipStreamBeginCapture(hs, hipStreamCaptureModeThreadLocal);
+    if (e != hipSuccess) {
+        return Status::error(StatusCode::BackendError,
+                             std::string("hipStreamBeginCapture failed: ") + hipGetErrorString(e));
+    }
+
+    Status body_st = run_linear(bindings, stream);
+    hipGraph_t graph = nullptr;
+    e = hipStreamEndCapture(hs, &graph);
+    if (!body_st) {
+        if (graph) (void)hipGraphDestroy(graph);
+        return body_st;
+    }
+    if (e != hipSuccess) {
+        if (graph) (void)hipGraphDestroy(graph);
+        return Status::error(StatusCode::BackendError,
+                             std::string("hipStreamEndCapture failed: ") + hipGetErrorString(e));
+    }
+
+    size_t num_nodes = 0;
+    e = hipGraphGetNodes(graph, nullptr, &num_nodes);
+    if (e != hipSuccess || num_nodes == 0) {
+        (void)hipGraphDestroy(graph);
+        return Status::error(StatusCode::GraphError, "HIP Graph capture recorded zero nodes");
+    }
+
+    hipGraphExec_t exec = nullptr;
+    e = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    if (e != hipSuccess) {
+        (void)hipGraphDestroy(graph);
+        return Status::error(StatusCode::BackendError,
+                             std::string("hipGraphInstantiate failed: ") + hipGetErrorString(e));
+    }
+
+    hipEvent_t ev = nullptr;
+    e = hipEventCreateWithFlags(&ev, hipEventDisableTiming);
+    if (e != hipSuccess) {
+        (void)hipGraphExecDestroy(exec);
+        (void)hipGraphDestroy(graph);
+        return Status::error(StatusCode::BackendError,
+                             std::string("hipEventCreateWithFlags failed: ") + hipGetErrorString(e));
+    }
+
+    hip_graph_ = graph;
+    hip_graph_exec_ = exec;
+    hip_done_event_ = ev;
+    captured_ptrs_.clear();
+    captured_ptrs_.reserve(bindings.inputs().size() + bindings.outputs().size());
+    captured_ptrs_.insert(captured_ptrs_.end(), bindings.inputs().begin(), bindings.inputs().end());
+    captured_ptrs_.insert(captured_ptrs_.end(), bindings.outputs().begin(), bindings.outputs().end());
+    return Status::ok();
+#else
+    (void)stream;
+    return Status::error(StatusCode::Unsupported, "HIP runtime is disabled in this build");
+#endif
+}
+
+Status Executable::run(const Bindings& bindings, void* stream) {
+    if (!bindings.is_complete()) {
+        return Status::error(StatusCode::InvalidArg, "bindings are incomplete");
+    }
+    ++launch_count_;
+
+#if LOOM_HAS_HIP
+    if (hip_graph_exec_ && pointers_match_capture(bindings)) {
+        hipStream_t hs = static_cast<hipStream_t>(stream);
+        hipError_t e = hipGraphLaunch(static_cast<hipGraphExec_t>(hip_graph_exec_), hs);
+        if (e != hipSuccess) {
+            return Status::error(StatusCode::BackendError,
+                                 std::string("hipGraphLaunch failed: ") + hipGetErrorString(e));
+        }
+        e = hipEventRecord(static_cast<hipEvent_t>(hip_done_event_), hs);
+        if (e != hipSuccess) {
+            return Status::error(StatusCode::BackendError,
+                                 std::string("hipEventRecord failed: ") + hipGetErrorString(e));
+        }
+        ++hip_graph_replay_count_;
+        return detail::wait_event_bounded(static_cast<hipEvent_t>(hip_done_event_), event_timeout_ms_);
+    }
+#endif
+
+    return run_linear(bindings, stream);
+}
+
+// ---------------- EagerRunner ----------------
+
+EagerRunner::EagerRunner(const OpsetRegistry& opset, const KernelRegistry& kernels, std::string target_arch)
+    : opset_(opset), kernels_(kernels), target_arch_(std::move(target_arch)) {}
+
+EagerRunner::~EagerRunner() {
+    release_workspace();
+}
+
+void EagerRunner::release_workspace() {
+    detail::free_cpu_aligned(cpu_workspace_);
+    cpu_workspace_ = nullptr;
+    cpu_workspace_bytes_ = 0;
+    detail::free_hip(hip_workspace_);
+    hip_workspace_ = nullptr;
+    hip_workspace_bytes_ = 0;
+}
+
+Status EagerRunner::ensure_workspace(DeviceType device, size_t bytes) {
+    if (bytes == 0) return Status::ok();
+    if (device == DeviceType::Cpu) {
+        if (bytes <= cpu_workspace_bytes_) return Status::ok();
+        detail::free_cpu_aligned(cpu_workspace_);
+        cpu_workspace_ = detail::alloc_cpu_aligned(bytes, kDefaultAlignment);
+        if (!cpu_workspace_) {
+            cpu_workspace_bytes_ = 0;
+            return Status::error(StatusCode::OutOfMemory, "eager CPU workspace alloc failed");
+        }
+        cpu_workspace_bytes_ = bytes;
+        return Status::ok();
+    }
+    if (bytes <= hip_workspace_bytes_) return Status::ok();
+    detail::free_hip(hip_workspace_);
+    hip_workspace_bytes_ = 0;
+    if (Status st = detail::alloc_hip(bytes, &hip_workspace_); !st) return st;
+    hip_workspace_bytes_ = bytes;
+    return Status::ok();
+}
+
+Status EagerRunner::run_op(std::string_view domain,
+                           std::string_view op_name,
+                           uint32_t opset_version,
+                           DeviceType device,
+                           Backend preferred_backend,
+                           const AttrMap& attrs,
+                           const std::vector<TensorDesc>& input_descs,
+                           void* const* input_ptrs,
+                           const std::vector<TensorDesc>& output_descs,
+                           void* const* output_ptrs,
+                           void* stream) {
+    const OpSchema* schema = opset_.resolve(domain, op_name, opset_version);
+    if (!schema) {
+        return Status::error(StatusCode::NotFound,
+                             "op not found: " + std::string(domain) + "." + std::string(op_name));
+    }
+
+    AttrMap resolved_attrs;
+    if (Status st = schema->resolve_attrs(attrs, resolved_attrs); !st) return st;
+    if (Status st = schema->validate_call(OpCallView{input_descs, resolved_attrs, output_descs}); !st) {
+        return st;
+    }
+
+    KernelMatchQuery q;
+    q.op_id = schema->id;
+    q.arch = (device == DeviceType::Cpu) ? "cpu" : std::string_view(target_arch_);
+    q.device = device;
+    q.preferred_backend = preferred_backend;
+    q.inputs = &input_descs;
+    q.outputs = &output_descs;
+    q.attrs = &resolved_attrs;
+
+    const KernelEntry* k = kernels_.select(q, schema->qualified_name());
+    if (!k) {
+        return Status::error(StatusCode::NotFound,
+                             "no matching kernel for eager op " + schema->qualified_name());
+    }
+
+    const size_t ws_bytes = k->workspace_fn ? k->workspace_fn(q) : k->workspace_bytes;
+    if (Status st = ensure_workspace(device, ws_bytes); !st) return st;
+
+    std::vector<void*> flat;
+    flat.reserve(input_descs.size() + output_descs.size());
+    for (size_t i = 0; i < input_descs.size(); ++i) {
+        if (!input_ptrs || !input_ptrs[i]) {
+            return Status::error(StatusCode::InvalidArg, "eager input pointer is null");
+        }
+        flat.push_back(input_ptrs[i]);
+    }
+    for (size_t i = 0; i < output_descs.size(); ++i) {
+        if (!output_ptrs || !output_ptrs[i]) {
+            return Status::error(StatusCode::InvalidArg, "eager output pointer is null");
+        }
+        flat.push_back(output_ptrs[i]);
+    }
+
+    LaunchContext ctx;
+    ctx.stream = stream;
+    ctx.workspace = (device == DeviceType::Cpu) ? cpu_workspace_ : hip_workspace_;
+    ctx.workspace_bytes = ws_bytes;
+    ctx.inputs = input_descs.data();
+    ctx.num_inputs = static_cast<uint32_t>(input_descs.size());
+    ctx.outputs = output_descs.data();
+    ctx.num_outputs = static_cast<uint32_t>(output_descs.size());
+    ctx.attrs = &resolved_attrs;
+    return k->launch(flat.data(), ctx);
+}
+
+} // namespace loom
