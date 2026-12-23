@@ -832,6 +832,19 @@ struct DraftGraphIo {
             qa.set("rot_block", rb);
             qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
             if (Status st = gb.add_node("core", "linear_i4_w4a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, out); !st) return st;
+        } else if (wt->desc.dtype == DType::INT8) {
+            if (!loom_c) {
+                return Status::error(StatusCode::VerifyFailed, "INT8 weight requires .loom QMET: " + base_name);
+            }
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(actual);
+            if (!qe || qe->scale_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET entry for INT8 weight: " + actual);
+            }
+            uint32_t ws_tid = 0;
+            if (Status st = bind_weight(weights, qe->scale_tensor, ws_tid); !st) return st;
+            AttrMap qa;
+            qa.set("trans_b", true);
+            if (Status st = gb.add_node("core", "linear_i8_w8a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, out); !st) return st;
         } else {
             AttrMap la;
             la.set("trans_b", true);

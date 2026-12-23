@@ -335,4 +335,98 @@ Status int4_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64
     return Status::ok();
 }
 
+Status int8_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64_t k,
+                           std::vector<int8_t>& q_out,
+                           std::vector<uint16_t>& scales_f16) {
+    if (raw == nullptr) return Status::error(StatusCode::InvalidArg, "null source pointer");
+    if (rows <= 0 || k <= 0) return Status::error(StatusCode::InvalidArg, "INT8 quantize requires positive rows/K");
+    if (k > std::numeric_limits<int64_t>::max() / rows) {
+        return Status::error(StatusCode::InvalidArg, "INT8 quantize element count overflow");
+    }
+    size_t elem_size = 0;
+    if (src_dtype == DType::BF16 || src_dtype == DType::FP16) elem_size = 2u;
+    else if (src_dtype == DType::FP32) elem_size = 4u;
+    else return Status::error(StatusCode::Unsupported, "INT8 quantize requires BF16/FP16/FP32 source");
+
+    const uint64_t total_elems = static_cast<uint64_t>(rows) * static_cast<uint64_t>(k);
+    if (total_elems > std::numeric_limits<size_t>::max() / elem_size) {
+        return Status::error(StatusCode::InvalidArg, "INT8 quantize byte size overflow");
+    }
+    if (total_elems > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return Status::error(StatusCode::InvalidArg, "INT8 quantize element count overflow");
+    }
+    q_out.assign(static_cast<size_t>(total_elems), 0);
+    scales_f16.assign(static_cast<size_t>(rows), 0u);
+
+    const uint8_t* raw_bytes = static_cast<const uint8_t*>(raw);
+    const size_t row_bytes = static_cast<size_t>(k) * elem_size;
+
+    auto worker = [&](int64_t r0, int64_t r1) {
+        std::vector<float> frow(static_cast<size_t>(k));
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint8_t* src = raw_bytes + static_cast<size_t>(r) * row_bytes;
+            if (src_dtype == DType::BF16) {
+                for (int64_t j = 0; j < k; ++j) {
+                    const uint32_t bits = static_cast<uint32_t>(load_u16_le(src + static_cast<size_t>(j) * 2u)) << 16;
+                    frow[static_cast<size_t>(j)] = bits_f32(bits);
+                }
+            } else if (src_dtype == DType::FP16) {
+                for (int64_t j = 0; j < k; ++j) {
+                    frow[static_cast<size_t>(j)] = f16_bits_to_float(load_u16_le(src + static_cast<size_t>(j) * 2u));
+                }
+            } else {
+                for (int64_t j = 0; j < k; ++j) {
+                    const uint8_t* p = src + static_cast<size_t>(j) * 4u;
+                    const uint32_t bits = static_cast<uint32_t>(p[0]) |
+                                          (static_cast<uint32_t>(p[1]) << 8) |
+                                          (static_cast<uint32_t>(p[2]) << 16) |
+                                          (static_cast<uint32_t>(p[3]) << 24);
+                    frow[static_cast<size_t>(j)] = bits_f32(bits);
+                }
+            }
+            float amax = 0.0f;
+            for (int64_t j = 0; j < k; ++j) {
+                const float a = std::fabs(frow[static_cast<size_t>(j)]);
+                if (a > amax) amax = a;
+            }
+            int8_t* qrow = q_out.data() + static_cast<size_t>(r) * static_cast<size_t>(k);
+            if (!(amax > 0.0f) || !std::isfinite(amax)) {
+                scales_f16[static_cast<size_t>(r)] = 0u;
+                for (int64_t j = 0; j < k; ++j) qrow[static_cast<size_t>(j)] = 0;
+                continue;
+            }
+            const float raw_scale = amax / 127.0f;
+            const uint16_t sc_bits = float_to_f16_bits(raw_scale);
+            const float sc = f16_bits_to_float(sc_bits);
+            scales_f16[static_cast<size_t>(r)] = sc_bits;
+            if (!(sc > 0.0f) || !std::isfinite(sc)) {
+                for (int64_t j = 0; j < k; ++j) qrow[static_cast<size_t>(j)] = 0;
+                continue;
+            }
+            for (int64_t j = 0; j < k; ++j) {
+                const float qf = std::nearbyint(frow[static_cast<size_t>(j)] / sc);
+                const float clamped = std::max(-127.0f, std::min(127.0f, qf));
+                qrow[static_cast<size_t>(j)] = static_cast<int8_t>(static_cast<int>(clamped));
+            }
+        }
+    };
+
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 1u;
+    const int64_t nt = std::min<int64_t>(rows, static_cast<int64_t>(std::min<unsigned>(hw, 16u)));
+    if (nt <= 1 || total_elems < kMinParallelElems) {
+        worker(0, rows);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<size_t>(nt));
+        for (int64_t t = 0; t < nt; ++t) {
+            const int64_t r0 = (rows * t) / nt;
+            const int64_t r1 = (rows * (t + 1)) / nt;
+            threads.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : threads) th.join();
+    }
+    return Status::ok();
+}
+
 } // namespace loom

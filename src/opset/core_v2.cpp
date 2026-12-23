@@ -500,6 +500,73 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(li4)); !st) return st;
 
+    // Additive v2 op: core.linear_i8_w8a8@v2 on-the-fly A8 activation quant + per-channel symmetric INT8 weights.
+    // Weight layout: dense row-major int8 [N, K]; w_scale: FP16 [N] one scale per output row.
+    OpSchema li8;
+    li8.domain = "core";
+    li8.name = "linear_i8_w8a8";
+    li8.since_version = 2;
+    li8.min_inputs = 3;
+    li8.max_inputs = 3;
+    li8.min_outputs = 1;
+    li8.max_outputs = 1;
+    li8.inputs = {
+        {"x", dtype_bit(DType::BF16), false, false},
+        {"weight", dtype_bit(DType::INT8), false, false},
+        {"w_scale", dtype_bit(DType::FP16), false, false},
+    };
+    li8.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+    li8.attrs = {{"trans_b", AttrKind::Bool, false, true, true}};
+    li8.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    li8.verify = [](const OpCallView& c) {
+        const TensorDesc& x = c.inputs[0];
+        const TensorDesc& w = c.inputs[1];
+        const TensorDesc& ws = c.inputs[2];
+        if (!c.attrs.get_bool("trans_b", true)) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8@v2: trans_b must be true");
+        }
+        if ((x.rank != 2 && x.rank != 3) || w.rank != 2 || ws.rank != 1) {
+            return Status::error(StatusCode::VerifyFailed,
+                                 "core.linear_i8_w8a8@v2: x rank 2/3, weight rank 2, w_scale rank 1 required");
+        }
+        if (w.layout != LayoutKind::DenseContiguous || ws.layout != LayoutKind::DenseContiguous) {
+            return Status::error(StatusCode::VerifyFailed,
+                                 "core.linear_i8_w8a8@v2: weight and w_scale must be dense contiguous");
+        }
+        const int64_t k_x = x.dims[x.rank - 1];
+        const int64_t n_w = w.dims[0];
+        const int64_t k_w = w.dims[1];
+        if (k_x != k_w || k_w <= 0 || (k_w % 128) != 0) {
+            return Status::error(StatusCode::VerifyFailed,
+                                 "core.linear_i8_w8a8@v2: K mismatch or not multiple of 128");
+        }
+        if (n_w <= 0 || ws.dims[0] != n_w) {
+            return Status::error(StatusCode::VerifyFailed,
+                                 "core.linear_i8_w8a8@v2: w_scale shape must be [N]");
+        }
+        if (!c.explicit_outputs.empty()) {
+            std::vector<int64_t> shape;
+            for (uint32_t i = 0; i + 1 < x.rank; ++i) shape.push_back(x.dims[i]);
+            shape.push_back(n_w);
+            if (!TensorDesc::make_dense_vec(DType::BF16, shape).same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8@v2: output mismatch");
+            }
+        }
+        return Status::ok();
+    };
+    li8.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        const TensorDesc& x = c.inputs[0];
+        const TensorDesc& w = c.inputs[1];
+        std::vector<int64_t> shape;
+        shape.reserve(x.rank);
+        for (uint32_t i = 0; i + 1 < x.rank; ++i) shape.push_back(x.dims[i]);
+        shape.push_back(w.dims[0]);
+        out.clear();
+        out.push_back(TensorDesc::make_dense_vec(DType::BF16, shape));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(li8)); !st) return st;
+
     auto validate_q_attrs = [](int64_t k_dim, const AttrMap& attrs, int64_t& w_g, int64_t& eff_ag, int64_t& sum_g, int64_t& rb, bool require_k128, const char* op_tag) -> Status {
         if (k_dim <= 0 || (k_dim % 32) != 0) {
             return Status::error(StatusCode::VerifyFailed, std::string(op_tag) + ": K must be positive multiple of 32");

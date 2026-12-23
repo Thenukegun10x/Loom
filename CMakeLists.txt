@@ -150,6 +150,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_linear_i4_w4a8_wmma_pc_a128_bf16
     flydsl_linear_i4_w4a8_wmma_g32_a128_bf16
     flydsl_linear_i4_w4a8_wmma_g32_a32_bf16
+    flydsl_linear_i8_w8a8_gemv_bf16
     flydsl_split_axis_pair_bf16
     flydsl_split_axis_pair_fp32
     flydsl_split_axis_slice_bf16
@@ -226,6 +227,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/rope_kv.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/kv_i8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/linear_i4_w4a8.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/linear_i8_w8a8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/moe_v2.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
@@ -403,6 +405,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_linear_i4_w4a8 PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_linear_i4_w4a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_linear_i4_w4a8 COMMAND test_linear_i4_w4a8)
+
+    add_executable(test_linear_i8_w8a8 tests/unit/test_linear_i8_w8a8.cpp)
+    target_link_libraries(test_linear_i8_w8a8 PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_linear_i8_w8a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_linear_i8_w8a8 COMMAND test_linear_i8_w8a8)
 
     add_executable(test_moe_v2 tests/unit/test_moe_v2.cpp)
     target_link_libraries(test_moe_v2 PRIVATE loom_flydsl_kernels loom_core hip::host)

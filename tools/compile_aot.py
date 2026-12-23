@@ -1688,6 +1688,116 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
     return "\n".join(parts)
 
 
+def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
+    need = {
+        "flydsl_act_rwht_quant_a8_pt_bf16",
+        "flydsl_linear_i8_w8a8_gemv_bf16",
+    }
+    if not need.issubset(entry_ids):
+        return ""
+    qpt_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_{arch}"
+    gv_sym = f"loom_aot_flydsl_linear_i8_w8a8_gemv_bf16_{arch}"
+    return f"""
+static size_t linear_i8_w8a8_align256(size_t n) {{
+    return (n + 255u) & ~size_t{{255u}};
+}}
+
+static size_t linear_i8_w8a8_workspace_bytes(int32_t M, int32_t K) {{
+    const size_t xq_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * static_cast<size_t>(K / 4) * sizeof(int32_t));
+    const size_t xs_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(float));
+    const size_t xsum_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(int32_t));
+    return xq_b + xs_b + xsum_b;
+}}
+
+static void init_linear_i8_w8a8_pair_bf16() {{
+    init_flydsl_act_rwht_quant_a8_pt_bf16();
+    init_flydsl_linear_i8_w8a8_gemv_bf16();
+}}
+
+static void unload_linear_i8_w8a8_pair_bf16() {{
+    unload_flydsl_linear_i8_w8a8_gemv_bf16();
+    unload_flydsl_act_rwht_quant_a8_pt_bf16();
+}}
+
+static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[1];
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    if (K <= 0 || (K % 128) != 0) {{
+        return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8: K must be a positive multiple of 128");
+    }}
+    size_t x_numel = 0;
+    if (Status st = xd.numel(x_numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    if (M == 0 || N == 0) return Status::ok();
+    const size_t xq_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * static_cast<size_t>(K / 4) * sizeof(int32_t));
+    const size_t xs_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(float));
+    const size_t xsum_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(int32_t));
+    const size_t need = xq_b + xs_b + xsum_b;
+    if (!ctx.workspace || ctx.workspace_bytes < need) {{
+        return Status::error(StatusCode::OutOfMemory, "linear_i8_w8a8 workspace too small");
+    }}
+    uint8_t* base = static_cast<uint8_t*>(ctx.workspace);
+    void* x_q = base;
+    void* x_s = base + xq_b;
+    void* x_sum = base + xq_b + xs_b;
+    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, 0, 1337, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
+    }}
+    rc = {gv_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i8_w8a8 gemv failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+
+
+def _emit_linear_i8_w8a8_reg(entry_ids: set, arch: str) -> str:
+    if "flydsl_linear_i8_w8a8_gemv_bf16" not in entry_ids:
+        return ""
+    return f"""    if (const OpSchema* s = opset.resolve("core", "linear_i8_w8a8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i8_w8a8_gemv_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::INT8, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 3 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& xd = (*q.inputs)[0];
+            const TensorDesc& wd = (*q.inputs)[1];
+            const TensorDesc& sd = (*q.inputs)[2];
+            if (xd.dtype != DType::BF16 || wd.dtype != DType::INT8 || sd.dtype != DType::FP16) return false;
+            if (wd.layout != LayoutKind::DenseContiguous || sd.layout != LayoutKind::DenseContiguous) return false;
+            if (sd.rank != 1 || sd.dims[0] != wd.dims[0]) return false;
+            const int64_t K = xd.dims[xd.rank - 1];
+            return K > 0 && (K % 128) == 0 && wd.dims[1] == K;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const TensorDesc& xd = (*q.inputs)[0];
+            size_t x_numel = 0;
+            const int64_t K = xd.dims[xd.rank - 1];
+            if (!xd.numel(x_numel) || K <= 0) return 0;
+            const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+            if (M <= 0) return 0;
+            return linear_i8_w8a8_workspace_bytes(M, static_cast<int32_t>(K));
+        }};
+        ke.launch = launch_linear_i8_w8a8_gemv_bf16;
+        ke.init_module = init_linear_i8_w8a8_pair_bf16;
+        ke.unload_module = unload_linear_i8_w8a8_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}"""
+
+
 def _emit_registration(entries: List[Dict[str, Any]], arch: str, out_dir: Path) -> None:
     hpp = out_dir / f"register_kernels_{arch}.hpp"
     cpp = out_dir / f"register_kernels_{arch}.cpp"
@@ -2102,6 +2212,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + reshape_cpp
         + _emit_kv_i8_cpp(entry_ids, arch)
         + _emit_linear_i4_w4a8_cpp(entry_ids, arch)
+        + _emit_linear_i8_w8a8_cpp(entry_ids, arch)
         + _emit_moe_v2_cpp(entry_ids, arch)
         + "\n} // namespace\n\n"
         + f"Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry& kernels) {{\n"
@@ -2114,6 +2225,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_kv_i8_reg(entry_ids, arch)
         + "\n"
         + _emit_linear_i4_w4a8_reg(entry_ids, arch)
+        + "\n"
+        + _emit_linear_i8_w8a8_reg(entry_ids, arch)
         + "\n"
         + _emit_moe_v2_reg(entry_ids, arch)
         + "\n"
@@ -2171,6 +2284,9 @@ def main() -> int:
     i4_file = kernels_dir / "linear_i4_w4a8.py"
     if i4_file.is_file():
         dep_files.append(i4_file.resolve())
+    i8_file = kernels_dir / "linear_i8_w8a8.py"
+    if i8_file.is_file():
+        dep_files.append(i8_file.resolve())
     moe_file = kernels_dir / "moe_v2.py"
     if moe_file.is_file():
         dep_files.append(moe_file.resolve())
