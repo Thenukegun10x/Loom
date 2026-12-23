@@ -47,8 +47,16 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages,
 
 // Parses MiniCPM5 XML tool calls:
 //   <function name="fn"><param name="k">v</param></function>
-// including <![CDATA[...]]> parameter values.
+// Handles single/double quotes, flexible whitespace, self-closing tags,
+// <parameter> alias, <tool_call> wrappers, CDATA blocks (including nested
+// </param>/</function> and surrounding whitespace), XML entities outside CDATA,
+// and optional JSON-schema-aware argument typing via `tools_json`.
 // Returns the number of extracted tool calls; non-tool text goes to `cleaned_text`.
+size_t parse_xml_tool_calls(std::string_view text,
+                            const std::vector<std::string>& tools_json,
+                            std::string& cleaned_text,
+                            std::vector<ToolCallItem>& out_calls);
+
 size_t parse_xml_tool_calls(std::string_view text,
                             std::string& cleaned_text,
                             std::vector<ToolCallItem>& out_calls);

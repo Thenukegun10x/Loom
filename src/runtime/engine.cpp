@@ -1537,6 +1537,7 @@ struct LoomEngine::Impl {
     std::vector<uint16_t> h_logits;
     std::vector<int32_t> cached_kv_tokens;
     int64_t draft_ctx_len = 0;
+    int64_t draft_kv_start_pos = 0;
     bool draft_kv_valid = false;
 
     ~Impl() {
@@ -1605,9 +1606,19 @@ struct LoomEngine::Impl {
         }
     }
 
+    void advance_draft_start(int64_t abs_start, int64_t n, int64_t old_cur, int64_t drop) {
+        if (old_cur == 0 || drop == old_cur) {
+            const int64_t skip = (n > draft_window_eff) ? (n - draft_window_eff) : 0;
+            draft_kv_start_pos = abs_start + skip;
+        } else if (drop > 0) {
+            draft_kv_start_pos += drop;
+        }
+    }
+
     void clear_prefix_cache_unlocked() {
         cached_kv_tokens.clear();
         draft_ctx_len = 0;
+        draft_kv_start_pos = 0;
         draft_kv_valid = false;
     }
 };
@@ -2117,6 +2128,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
 
     size_t pf_pos = 0;
     bool prefix_hit = false;
+    bool draft_prefix_hit = false;
     int64_t prefix_hit_len = 0;
     std::vector<int32_t> planned_pos, planned_slots;
     std::string err;
@@ -2135,25 +2147,44 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             out.cached_tokens = static_cast<size_t>(prefix_hit_len);
             if (run_draft) {
                 s.draft_ctx_len = loaded_draft_ctx;
+                s.draft_kv_start_pos = std::max<int64_t>(0, prefix_hit_len - loaded_draft_ctx);
                 s.draft_kv_valid = true;
+                draft_prefix_hit = true;
             }
         }
     }
+
+    const int64_t prompt_tail_start = run_draft
+        ? std::max<int64_t>(0, static_cast<int64_t>(req.prompt_ids.size()) - s.draft_window_eff)
+        : 0;
 
     // 2. In-VRAM longest-common-prefix reuse (when disk cache didn't hit).
     if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty()) {
         size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
         // Always execute at least the last prompt token so h_logits is freshly computed.
         if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
-        // Sliding-window draft KV doesn't align 1:1 with arbitrary absolute prefix lengths.
-        if (run_draft && (!s.draft_kv_valid || s.draft_window_eff < static_cast<int64_t>(s.kv_seq_cap))) {
-            lcp = 0;
+        if (run_draft) {
+            const bool lcp_in_draft_win =
+                s.draft_kv_valid &&
+                static_cast<int64_t>(lcp) > s.draft_kv_start_pos &&
+                static_cast<int64_t>(lcp) <= s.draft_kv_start_pos + s.draft_ctx_len;
+            if (lcp_in_draft_win) {
+                draft_prefix_hit = true;
+            } else if (static_cast<int64_t>(lcp) > prompt_tail_start) {
+                // Target KV still reuses [0 .. prompt_tail_start - 1], while the uncached tail
+                // cleanly repopulates the entire DSpark draft sliding window.
+                lcp = static_cast<size_t>(prompt_tail_start);
+            }
         }
         if (lcp > 0) {
             if (Status st = s.kv.truncate(static_cast<int32_t>(lcp), s.stream); !st) return st;
-            if (run_draft) {
-                if (Status st = s.draft_kv.truncate(static_cast<int32_t>(lcp), s.stream); !st) return st;
-                s.draft_ctx_len = static_cast<int64_t>(lcp);
+            if (draft_prefix_hit) {
+                const int64_t new_dlen = static_cast<int64_t>(lcp) - s.draft_kv_start_pos;
+                if (Status st = s.draft_kv.truncate(static_cast<int32_t>(new_dlen), s.stream); !st) return st;
+                s.draft_ctx_len = new_dlen;
+            } else if (run_draft) {
+                s.draft_ctx_len = 0;
+                s.draft_kv_start_pos = prompt_tail_start;
             }
             pf_pos = lcp;
             prefix_hit = true;
@@ -2161,14 +2192,12 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             out.cached_tokens = lcp;
         }
     }
-    if (!prefix_hit) {
+    if (!draft_prefix_hit) {
         s.draft_ctx_len = 0;
+        s.draft_kv_start_pos = prompt_tail_start;
         s.draft_kv_valid = false;
     }
 
-    int64_t prompt_tail_start = run_draft
-        ? std::max<int64_t>(0, static_cast<int64_t>(req.prompt_ids.size()) - s.draft_window_eff)
-        : 0;
     std::vector<int32_t> ctx_prompt_pos(req.prompt_ids.size());
     std::vector<int32_t> ctx_prompt_slot(req.prompt_ids.size(), -1);
     if (run_draft) {
@@ -2203,7 +2232,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 return st;
             }
             if (run_draft) {
-                if (!prefix_hit) {
+                if (!draft_prefix_hit) {
                     if (static_cast<int64_t>(pf_pos + s.chunk_size) > prompt_tail_start) {
                         if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_prompt_pos.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk pos") ||
                             !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_prompt_slot.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk append")) {
@@ -2216,6 +2245,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         }
                     }
                 } else {
+                    const int64_t old_cur = s.draft_ctx_len;
                     int64_t drop = 0, new_len = 0;
                     s.compute_ctx_update(static_cast<int64_t>(pf_pos), static_cast<int64_t>(s.chunk_size),
                                          drop, new_len, planned_pos, planned_slots);
@@ -2236,6 +2266,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         s.clear_prefix_cache_unlocked();
                         return st;
                     }
+                    s.advance_draft_start(static_cast<int64_t>(pf_pos), static_cast<int64_t>(s.chunk_size), old_cur, drop);
                     s.draft_ctx_len = new_len;
                 }
             }
@@ -2273,7 +2304,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             return Status::error(StatusCode::BackendError, err);
         }
         if (!run_draft) continue;
-        if (!prefix_hit) {
+        if (!draft_prefix_hit) {
             if (ctx_prompt_slot[i] >= 0) {
                 if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_1, &ctx_prompt_pos[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 pos") ||
                     !hip_ok(hipMemcpyAsync(s.d_ctx_append_1, &ctx_prompt_slot[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 append")) {
@@ -2286,6 +2317,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 }
             }
         } else {
+            const int64_t old_cur = s.draft_ctx_len;
             int64_t drop = 0, new_len = 0;
             s.compute_ctx_update(static_cast<int64_t>(i), 1, drop, new_len, planned_pos, planned_slots);
             if (drop > 0 && !s.shift_draft_cache(drop, err)) {
@@ -2303,11 +2335,13 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 s.clear_prefix_cache_unlocked();
                 return st;
             }
+            s.advance_draft_start(static_cast<int64_t>(i), 1, old_cur, drop);
             s.draft_ctx_len = new_len;
         }
     }
-    if (run_draft && !prefix_hit) {
+    if (run_draft && !draft_prefix_hit) {
         s.draft_ctx_len = std::min<int64_t>(static_cast<int64_t>(req.prompt_ids.size()), s.draft_window_eff);
+        s.draft_kv_start_pos = prompt_tail_start;
     }
     s.draft_kv_valid = run_draft;
     // Target KV now contains exactly req.prompt_ids[0..size()-1].
@@ -2550,6 +2584,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 out.spec_verify_ms += std::chrono::duration<double, std::milli>(t_vf1 - t_mk1).count();
 
                 const int64_t accepted_rows = m + 1;
+                const int64_t old_cur = s.draft_ctx_len;
                 int64_t ctx_drop = 0, ctx_new_len = 0;
                 s.compute_ctx_update(p, accepted_rows, ctx_drop, ctx_new_len, planned_pos, planned_slots);
                 if (ctx_drop > 0 && !s.shift_draft_cache(ctx_drop, err)) {
@@ -2571,6 +2606,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return st;
                 }
+                s.advance_draft_start(p, accepted_rows, old_cur, ctx_drop);
                 s.draft_ctx_len = ctx_new_len;
                 // Commit verified KV tokens [anchor_tok, draft_tokens[0..m-1]] into prefix cache tracker.
                 s.cached_kv_tokens.push_back(anchor_tok);

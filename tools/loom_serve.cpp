@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -268,6 +269,104 @@ struct StoredResponse {
     bool store = true;
 };
 
+struct RequestStats {
+    size_t prompt_tokens = 0;
+    size_t cached_tokens = 0;
+    size_t prefilled_tokens = 0;
+    double prefill_ms = 0.0;
+    size_t completion_tokens = 0;
+    double decode_ms = 0.0;
+    bool used_draft = false;
+    int spec_rounds = 0;
+    int spec_proposed = 0;
+    int spec_accepted = 0;
+    double spec_draft_ms = 0.0;
+    double spec_markov_ms = 0.0;
+    double spec_verify_ms = 0.0;
+    double spec_ctx_ms = 0.0;
+    uint64_t prefill_replays = 0;
+    uint64_t decode_replays = 0;
+    size_t tool_calls = 0;
+};
+
+struct AggregateStats {
+    uint64_t requests_total = 0;
+    uint64_t prompt_tokens_total = 0;
+    uint64_t cached_tokens_total = 0;
+    uint64_t prefilled_tokens_total = 0;
+    double prefill_ms_total = 0.0;
+    uint64_t completion_tokens_total = 0;
+    double decode_ms_total = 0.0;
+    uint64_t draft_rounds_total = 0;
+    uint64_t draft_proposed_total = 0;
+    uint64_t draft_accepted_total = 0;
+    uint64_t tool_calls_total = 0;
+    std::string last_request_id;
+    std::string last_request_stats_json = "null";
+};
+
+std::string format_double(double v, int prec = 2) {
+    if (!std::isfinite(v)) return "0";
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    return buf;
+}
+
+std::string build_loom_stats_json(const RequestStats& st) {
+    const double prefill_tok_s = (st.prefill_ms > 0.0) ? (static_cast<double>(st.prefilled_tokens) * 1000.0 / st.prefill_ms) : 0.0;
+    const double decode_tok_s = (st.decode_ms > 0.0) ? (static_cast<double>(st.completion_tokens) * 1000.0 / st.decode_ms) : 0.0;
+    const double acc_rate = (st.spec_proposed > 0) ? (static_cast<double>(st.spec_accepted) / static_cast<double>(st.spec_proposed)) : 0.0;
+    const double acc_per_rnd = (st.spec_rounds > 0) ? (static_cast<double>(st.spec_accepted) / static_cast<double>(st.spec_rounds)) : 0.0;
+    const double total_ms = st.prefill_ms + st.decode_ms;
+
+    std::string s = "{\"prompt_tokens\":";
+    s.append(std::to_string(st.prompt_tokens));
+    s.append(",\"cached_tokens\":");
+    s.append(std::to_string(st.cached_tokens));
+    s.append(",\"prefilled_tokens\":");
+    s.append(std::to_string(st.prefilled_tokens));
+    s.append(",\"prefill_ms\":");
+    s.append(format_double(st.prefill_ms, 2));
+    s.append(",\"prefill_tok_s\":");
+    s.append(format_double(prefill_tok_s, 2));
+    s.append(",\"completion_tokens\":");
+    s.append(std::to_string(st.completion_tokens));
+    s.append(",\"decode_ms\":");
+    s.append(format_double(st.decode_ms, 2));
+    s.append(",\"decode_tok_s\":");
+    s.append(format_double(decode_tok_s, 2));
+    s.append(",\"total_ms\":");
+    s.append(format_double(total_ms, 2));
+    s.append(",\"used_draft\":");
+    s.append(st.used_draft ? "true" : "false");
+    s.append(",\"draft_rounds\":");
+    s.append(std::to_string(st.spec_rounds));
+    s.append(",\"draft_proposed\":");
+    s.append(std::to_string(st.spec_proposed));
+    s.append(",\"draft_accepted\":");
+    s.append(std::to_string(st.spec_accepted));
+    s.append(",\"draft_acceptance_rate\":");
+    s.append(format_double(acc_rate, 4));
+    s.append(",\"draft_accepted_per_round\":");
+    s.append(format_double(acc_per_rnd, 4));
+    s.append(",\"draft_ms\":");
+    s.append(format_double(st.spec_draft_ms, 2));
+    s.append(",\"markov_ms\":");
+    s.append(format_double(st.spec_markov_ms, 2));
+    s.append(",\"verify_ms\":");
+    s.append(format_double(st.spec_verify_ms, 2));
+    s.append(",\"ctx_ms\":");
+    s.append(format_double(st.spec_ctx_ms, 2));
+    s.append(",\"prefill_replays\":");
+    s.append(std::to_string(st.prefill_replays));
+    s.append(",\"decode_replays\":");
+    s.append(std::to_string(st.decode_replays));
+    s.append(",\"tool_calls\":");
+    s.append(std::to_string(st.tool_calls));
+    s.push_back('}');
+    return s;
+}
+
 struct ServerState {
     std::unique_ptr<LoomEngine> engine;
     std::string model_id;
@@ -281,6 +380,78 @@ struct ServerState {
     std::mutex store_mu;
     std::unordered_map<std::string, StoredResponse> store;
     std::deque<std::string> store_order;
+    std::mutex stats_mu;
+    AggregateStats agg_stats;
+
+    void record_stats(const std::string& resp_id, const RequestStats& st, const std::string& stats_json) {
+        std::lock_guard<std::mutex> lock(stats_mu);
+        agg_stats.requests_total += 1;
+        agg_stats.prompt_tokens_total += st.prompt_tokens;
+        agg_stats.cached_tokens_total += st.cached_tokens;
+        agg_stats.prefilled_tokens_total += st.prefilled_tokens;
+        agg_stats.prefill_ms_total += st.prefill_ms;
+        agg_stats.completion_tokens_total += st.completion_tokens;
+        agg_stats.decode_ms_total += st.decode_ms;
+        agg_stats.draft_rounds_total += static_cast<uint64_t>(st.spec_rounds);
+        agg_stats.draft_proposed_total += static_cast<uint64_t>(st.spec_proposed);
+        agg_stats.draft_accepted_total += static_cast<uint64_t>(st.spec_accepted);
+        agg_stats.tool_calls_total += st.tool_calls;
+        agg_stats.last_request_id = resp_id;
+        agg_stats.last_request_stats_json = stats_json;
+    }
+
+    std::string build_server_stats_json() {
+        std::lock_guard<std::mutex> lock(stats_mu);
+        const AggregateStats& a = agg_stats;
+        const double pf_tok_s = (a.prefill_ms_total > 0.0) ? (static_cast<double>(a.prefilled_tokens_total) * 1000.0 / a.prefill_ms_total) : 0.0;
+        const double dc_tok_s = (a.decode_ms_total > 0.0) ? (static_cast<double>(a.completion_tokens_total) * 1000.0 / a.decode_ms_total) : 0.0;
+        const double cache_hit_rate = (a.prompt_tokens_total > 0) ? (static_cast<double>(a.cached_tokens_total) / static_cast<double>(a.prompt_tokens_total)) : 0.0;
+        const double draft_acc_rate = (a.draft_proposed_total > 0) ? (static_cast<double>(a.draft_accepted_total) / static_cast<double>(a.draft_proposed_total)) : 0.0;
+        const double draft_acc_per_rnd = (a.draft_rounds_total > 0) ? (static_cast<double>(a.draft_accepted_total) / static_cast<double>(a.draft_rounds_total)) : 0.0;
+
+        std::string s = "{\"model\":";
+        s.append(json_quote(model_id));
+        s.append(",\"has_draft\":");
+        s.append(engine->has_draft() ? "true" : "false");
+        s.append(",\"requests_total\":");
+        s.append(std::to_string(a.requests_total));
+        s.append(",\"prompt_tokens_total\":");
+        s.append(std::to_string(a.prompt_tokens_total));
+        s.append(",\"cached_tokens_total\":");
+        s.append(std::to_string(a.cached_tokens_total));
+        s.append(",\"prefilled_tokens_total\":");
+        s.append(std::to_string(a.prefilled_tokens_total));
+        s.append(",\"prefix_cache_hit_rate\":");
+        s.append(format_double(cache_hit_rate, 4));
+        s.append(",\"prefill_ms_total\":");
+        s.append(format_double(a.prefill_ms_total, 2));
+        s.append(",\"prefill_tok_s\":");
+        s.append(format_double(pf_tok_s, 2));
+        s.append(",\"completion_tokens_total\":");
+        s.append(std::to_string(a.completion_tokens_total));
+        s.append(",\"decode_ms_total\":");
+        s.append(format_double(a.decode_ms_total, 2));
+        s.append(",\"decode_tok_s\":");
+        s.append(format_double(dc_tok_s, 2));
+        s.append(",\"draft_rounds_total\":");
+        s.append(std::to_string(a.draft_rounds_total));
+        s.append(",\"draft_proposed_total\":");
+        s.append(std::to_string(a.draft_proposed_total));
+        s.append(",\"draft_accepted_total\":");
+        s.append(std::to_string(a.draft_accepted_total));
+        s.append(",\"draft_acceptance_rate\":");
+        s.append(format_double(draft_acc_rate, 4));
+        s.append(",\"draft_accepted_per_round\":");
+        s.append(format_double(draft_acc_per_rnd, 4));
+        s.append(",\"tool_calls_total\":");
+        s.append(std::to_string(a.tool_calls_total));
+        s.append(",\"last_request_id\":");
+        s.append(a.last_request_id.empty() ? "null" : json_quote(a.last_request_id));
+        s.append(",\"last_request\":");
+        s.append(a.last_request_stats_json);
+        s.push_back('}');
+        return s;
+    }
 
     std::string make_id(const char* prefix) {
         const uint64_t n = next_id.fetch_add(1, std::memory_order_relaxed);
@@ -382,7 +553,8 @@ std::string build_response_json(const std::string& resp_id, int64_t created_at,
                                 const std::string& output_items_json,
                                 const std::string& answer_text,
                                 size_t input_tokens, size_t cached_tokens,
-                                size_t output_tokens, size_t reasoning_tokens) {
+                                size_t output_tokens, size_t reasoning_tokens,
+                                const std::string& loom_stats_json = "") {
     std::string s = "{\"id\":";
     s.append(json_quote(resp_id));
     s.append(",\"object\":\"response\",\"created_at\":");
@@ -421,7 +593,12 @@ std::string build_response_json(const std::string& resp_id, int64_t created_at,
     s.append(std::to_string(reasoning_tokens));
     s.append("},\"total_tokens\":");
     s.append(std::to_string(input_tokens + output_tokens));
-    s.append("}}");
+    s.append("}");
+    if (!loom_stats_json.empty()) {
+        s.append(",\"loom_stats\":");
+        s.append(loom_stats_json);
+    }
+    s.push_back('}');
     return s;
 }
 
@@ -546,7 +723,11 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
                 ToolCallItem tc;
                 tc.call_id = json_get_str(item, "call_id", "call_0");
                 tc.name = json_get_str(item, "name");
-                tc.arguments_json = json_get_str(item, "arguments", "{}");
+                if (const JsonValue* av = item.get("arguments")) {
+                    tc.arguments_json = av->is_string() ? std::get<std::string>(av->v) : json_stringify(*av);
+                } else {
+                    tc.arguments_json = "{}";
+                }
                 parse_json_args_to_params(tc.arguments_json, tc.params);
                 if (!messages.empty() && messages.back().role == "assistant") {
                     messages.back().tool_calls.push_back(std::move(tc));
@@ -556,7 +737,16 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             } else if (itype == "function_call_output") {
                 const JsonValue* ov = item.get("output");
                 std::string out_s;
-                if (ov) out_s = ov->is_string() ? std::get<std::string>(ov->v) : json_stringify(*ov);
+                if (ov) {
+                    if (ov->is_string()) {
+                        out_s = std::get<std::string>(ov->v);
+                    } else if (ov->is_array()) {
+                        std::string cerr;
+                        if (!extract_content_text(*ov, out_s, cerr)) out_s = json_stringify(*ov);
+                    } else {
+                        out_s = json_stringify(*ov);
+                    }
+                }
                 messages.push_back(ChatMessage{"tool", std::move(out_s), "", {}});
             } else if (itype == "reasoning") {
                 // Skip echo of prior reasoning items unless caller folds them via previous_response_id.
@@ -570,7 +760,27 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
                     send_http_error(fd, 400, "Bad Request", cerr, "invalid_request_error", "unsupported_content", "input");
                     return;
                 }
-                messages.push_back(ChatMessage{role, std::move(txt), "", {}});
+                std::vector<ToolCallItem> msg_tcs;
+                if (role == "assistant") {
+                    if (const JsonValue* tcv = item.get("tool_calls"); tcv && tcv->is_array()) {
+                        for (const JsonValue& tc_val : std::get<JsonArray>(tcv->v)) {
+                            if (!tc_val.is_object()) continue;
+                            const JsonValue* fn_v = tc_val.get("function");
+                            const JsonValue& src = (fn_v && fn_v->is_object()) ? *fn_v : tc_val;
+                            ToolCallItem tc;
+                            tc.call_id = json_get_str(tc_val, "call_id", json_get_str(tc_val, "id", "call_0"));
+                            tc.name = json_get_str(src, "name");
+                            if (const JsonValue* av = src.get("arguments")) {
+                                tc.arguments_json = av->is_string() ? std::get<std::string>(av->v) : json_stringify(*av);
+                            } else {
+                                tc.arguments_json = "{}";
+                            }
+                            parse_json_args_to_params(tc.arguments_json, tc.params);
+                            if (!tc.name.empty()) msg_tcs.push_back(std::move(tc));
+                        }
+                    }
+                }
+                messages.push_back(ChatMessage{role, std::move(txt), "", std::move(msg_tcs)});
             }
         }
     } else {
@@ -587,12 +797,15 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         }
     }
 
-    // Optional reasoning effort mapping.
+    // Optional reasoning effort mapping (default matches MiniCPM5 chat_template.jinja: <think>\n).
     int enable_thinking = state.default_enable_thinking;
     if (const JsonValue* rv = root.get("reasoning"); rv && rv->is_object()) {
         const std::string eff = to_lower(json_get_str(*rv, "effort"));
         if (eff == "none") enable_thinking = 0;
         else if (!eff.empty()) enable_thinking = 1;
+    }
+    if (enable_thinking == -1 && state.engine->chat_template().find("<think>") != std::string::npos) {
+        enable_thinking = 1;
     }
 
     // Render chat template & tokenize.
@@ -657,7 +870,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     const double seed_d = json_get_num(root, "seed", 0.0, &seed_found);
     sc.seed = seed_found ? static_cast<uint64_t>(std::llround(seed_d)) : 0x4C4F4F4DULL;
 
-    std::vector<std::string> stops = {"<|im_end|>"};
+    std::vector<std::string> stops = {"<|im_end|>", "</s>", "<|im_start|>"};
     if (const JsonValue* sv = root.get("stop")) {
         if (sv->is_string()) stops.push_back(std::get<std::string>(sv->v));
         else if (sv->is_array()) {
@@ -703,7 +916,10 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         if (!sock_alive) cancel_flag->store(true, std::memory_order_relaxed);
     }
 
-    Utf8StreamDecoder udec(state.engine->tokenizer(), true);
+    // Preserve special tokens during decode because models like MiniCPM5 register
+    // XML tool tags (<function, </function>, <param, </param>, <tool_call>) as
+    // special added_tokens; EOS tokens are already filtered via `ev.is_eos` and `stops`.
+    Utf8StreamDecoder udec(state.engine->tokenizer(), false);
     StopSequenceFilter stop_filter(stops);
     ThinkStreamSplitter think_split("<think>", "</think>");
     // Match generation prompt state: if prompt ended inside "<think>\n", enter Reasoning mode.
@@ -848,13 +1064,16 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         emit_chunks(chunks);
     }
 
-    // Extract optional XML tool calls cleanly from assistant text.
+    // Extract optional XML tool calls cleanly from assistant text using tool schemas.
     std::string final_answer = full_raw_text;
     std::vector<ToolCallItem> tool_calls;
     if (!tools_json.empty()) {
         std::string cleaned;
-        parse_xml_tool_calls(full_raw_text, cleaned, tool_calls);
+        parse_xml_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
         final_answer = std::move(cleaned);
+        if (!tool_calls.empty() && trim(final_answer).empty()) {
+            final_answer.clear();
+        }
     }
 
     std::string final_status = "completed";
@@ -872,13 +1091,52 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         final_status = "cancelled";
     }
 
+    const size_t prompt_tok_eff = gres.prompt_tokens > 0 ? gres.prompt_tokens : prompt_ids.size();
+    RequestStats rstats;
+    rstats.prompt_tokens = prompt_tok_eff;
+    rstats.cached_tokens = std::min(gres.cached_tokens, prompt_tok_eff);
+    rstats.prefilled_tokens = prompt_tok_eff - rstats.cached_tokens;
+    rstats.prefill_ms = gres.prefill_ms;
+    rstats.completion_tokens = gres.completion_tokens;
+    rstats.decode_ms = gres.decode_ms;
+    rstats.used_draft = gres.used_draft;
+    rstats.spec_rounds = gres.spec_rounds;
+    rstats.spec_proposed = gres.spec_proposed;
+    rstats.spec_accepted = gres.spec_accepted;
+    rstats.spec_draft_ms = gres.spec_draft_ms;
+    rstats.spec_markov_ms = gres.spec_markov_ms;
+    rstats.spec_verify_ms = gres.spec_verify_ms;
+    rstats.spec_ctx_ms = gres.spec_ctx_ms;
+    rstats.prefill_replays = gres.prefill_replays;
+    rstats.decode_replays = gres.decode_replays;
+    rstats.tool_calls = tool_calls.size();
+    const std::string stats_json = build_loom_stats_json(rstats);
+    state.record_stats(resp_id, rstats, stats_json);
+
+    {
+        const double pf_tps = rstats.prefill_ms > 0.0 ? (static_cast<double>(rstats.prefilled_tokens) * 1000.0 / rstats.prefill_ms) : 0.0;
+        const double dc_tps = rstats.decode_ms > 0.0 ? (static_cast<double>(rstats.completion_tokens) * 1000.0 / rstats.decode_ms) : 0.0;
+        const double acc_pct = rstats.spec_proposed > 0 ? (100.0 * static_cast<double>(rstats.spec_accepted) / static_cast<double>(rstats.spec_proposed)) : 0.0;
+        const double acc_rnd = rstats.spec_rounds > 0 ? (static_cast<double>(rstats.spec_accepted) / static_cast<double>(rstats.spec_rounds)) : 0.0;
+        std::fprintf(stderr,
+                     "[loom_serve] %s status=%s in=%zu cached=%zu pf=%zu (%.1fms, %.1f tok/s) "
+                     "out=%zu (%.1fms, %.1f tok/s) draft=%d/%d (%.1f%%, %.2f acc/rnd, %d rnd) tools=%zu\n",
+                     resp_id.c_str(), final_status.c_str(),
+                     rstats.prompt_tokens, rstats.cached_tokens, rstats.prefilled_tokens,
+                     rstats.prefill_ms, pf_tps,
+                     rstats.completion_tokens, rstats.decode_ms, dc_tps,
+                     rstats.spec_accepted, rstats.spec_proposed, acc_pct, acc_rnd, rstats.spec_rounds,
+                     rstats.tool_calls);
+        std::fflush(stderr);
+    }
+
     const std::string output_items_json =
         build_output_items_json(rs_id, full_reasoning, msg_id, final_answer, tool_calls, final_status);
     const std::string resp_json =
         build_response_json(resp_id, created_at, req_model, final_status, incomplete_reason, err_msg,
                             output_items_json, final_answer,
-                            gres.prompt_tokens > 0 ? gres.prompt_tokens : prompt_ids.size(),
-                            gres.cached_tokens, gres.completion_tokens, reasoning_tokens);
+                            prompt_tok_eff, rstats.cached_tokens, gres.completion_tokens, reasoning_tokens,
+                            stats_json);
 
     inflight.status = final_status;
     inflight.incomplete_reason = incomplete_reason;
@@ -934,18 +1192,27 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             if (!sock_alive) break;
             const int oi = next_out_idx++;
             const std::string fc_id = "fc_" + tc.call_id;
-            const std::string item_json =
+            const std::string item_init_json =
+                "{\"id\":" + json_quote(fc_id) +
+                ",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":" + json_quote(tc.call_id) +
+                ",\"name\":" + json_quote(tc.name) + ",\"arguments\":\"\"}";
+            const std::string item_done_json =
                 "{\"id\":" + json_quote(fc_id) +
                 ",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":" + json_quote(tc.call_id) +
                 ",\"name\":" + json_quote(tc.name) + ",\"arguments\":" + json_quote(tc.arguments_json) + "}";
             sock_alive = send_sse(fd, "response.output_item.added", sse_seq,
-                                  "\"output_index\":" + std::to_string(oi) + ",\"item\":" + item_json) &&
+                                  "\"output_index\":" + std::to_string(oi) + ",\"item\":" + item_init_json) &&
+                         send_sse(fd, "response.function_call_arguments.delta", sse_seq,
+                                  "\"item_id\":" + json_quote(fc_id) +
+                                  ",\"output_index\":" + std::to_string(oi) +
+                                  ",\"delta\":" + json_quote(tc.arguments_json)) &&
                          send_sse(fd, "response.function_call_arguments.done", sse_seq,
                                   "\"item_id\":" + json_quote(fc_id) +
                                   ",\"output_index\":" + std::to_string(oi) +
+                                  ",\"name\":" + json_quote(tc.name) +
                                   ",\"arguments\":" + json_quote(tc.arguments_json)) &&
                          send_sse(fd, "response.output_item.done", sse_seq,
-                                  "\"output_index\":" + std::to_string(oi) + ",\"item\":" + item_json);
+                                  "\"output_index\":" + std::to_string(oi) + ",\"item\":" + item_done_json);
         }
         if (sock_alive) {
             const char* term_ev = (final_status == "completed") ? "response.completed"
@@ -999,6 +1266,12 @@ void handle_connection(SocketFd fd, ServerState& state) {
             "{\"object\":\"list\",\"data\":[{\"id\":" + json_quote(state.model_id) +
             ",\"object\":\"model\",\"owned_by\":\"loom\"}]}";
         send_http_json(fd, 200, "OK", body);
+        close_sock(fd);
+        return;
+    }
+
+    if (req.method == "GET" && req.path == "/v1/stats") {
+        send_http_json(fd, 200, "OK", state.build_server_stats_json());
         close_sock(fd);
         return;
     }
