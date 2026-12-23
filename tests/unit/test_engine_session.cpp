@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     check(g2_fresh.cached_tokens == 0, "turn 2 fresh had 0 cached");
     check(g2_cached.generated_ids == g2_fresh.generated_ids, "prefix-reused output matches fresh output identically");
 
-    // 3. Non-greedy sampled request with DraftMode::Auto -> auto-fallback to M=1 decode.
+    // 3. Non-greedy sampled request with DraftMode::Auto -> uses DSpark speculative sampling!
     GenerateRequest r3;
     r3.prompt_ids = p_base;
     r3.max_new_tokens = 16;
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
     st = eng->generate(r3, g3);
     streamed += udec.flush();
     check(st.is_ok(), "turn 3 sampled ok");
-    check(!g3.used_draft, "turn 3 auto-fell back off draft for temperature>0");
+    check(g3.used_draft == eng->has_draft(), "turn 3 used draft speculative sampling for temperature>0");
     check(saw_non_zero_lp, "turn 3 emitted non-zero logprobs");
     check(!streamed.empty(), "turn 3 streamed non-empty UTF-8 text");
 

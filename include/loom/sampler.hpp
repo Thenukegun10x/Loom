@@ -68,6 +68,18 @@ public:
         return sample_bf16(logits, n, history.data(), history.size(), out);
     }
 
+    // Exact speculative-sampling verification for a proposed draft token against
+    // this sampler's target distribution p(x) (one-hot proposal q = delta(draft_token)):
+    //   - accepts `draft_token` with probability p(draft_token)
+    //   - otherwise resamples from p(x) \ {draft_token} normalized
+    // `out.token` is always the committed token (draft_token when accepted, or the
+    // replacement draw when rejected) with its target log-probability `out.logprob`.
+    Status verify_draft_bf16(const uint16_t* logits, size_t n,
+                             const int32_t* history, size_t history_len,
+                             int32_t draft_token,
+                             bool& accepted_out,
+                             SampleResult& out);
+
 private:
     double next_uniform();
 

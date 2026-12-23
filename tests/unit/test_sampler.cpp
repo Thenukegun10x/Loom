@@ -1,4 +1,5 @@
 #include "loom/sampler.hpp"
+#include "loom/sampler_presets.hpp"
 
 #include "test_framework.hpp"
 
@@ -330,6 +331,84 @@ int main() {
         CHECK(g.sample_bf16(bits, 3, nullptr, 0, rg).is_ok());
         CHECK(rg.token == 1);
         CHECK(!g.sample_bf16(nullptr, 3, nullptr, 0, rg).is_ok());
+    }
+
+    // --- Vendor sampler preset registry -----------------------------------
+    {
+        CHECK(!sampler_preset_registry().empty());
+
+        const auto mcpm = lookup_sampling_preset("minicpm5-15b-a2.5b-int4-g32-rwht128", "");
+        CHECK(mcpm.matched && mcpm.preset != nullptr);
+        CHECK(mcpm.preset->name == "minicpm5");
+        CHECK(mcpm.config.temperature == 1.0);
+        CHECK(mcpm.config.top_p == 0.95);
+        CHECK(mcpm.config.top_k == 0);
+
+        // Arch fallback when file is renamed.
+        const auto by_arch = lookup_sampling_preset("custom-quant-file", "minicpm5_moe");
+        CHECK(by_arch.matched && by_arch.preset != nullptr && by_arch.preset->name == "minicpm5");
+
+        // Case-insensitive + thinking vs non-thinking preset switching.
+        const auto q3_t = lookup_sampling_preset("Qwen3-30B-A3B", "", 1);
+        CHECK(q3_t.matched && q3_t.preset != nullptr && q3_t.preset->name == "qwen3");
+        CHECK(q3_t.config.temperature == 0.6 && q3_t.config.top_p == 0.95 && q3_t.config.top_k == 20);
+        const auto q3_nt = lookup_sampling_preset("Qwen3-30B-A3B", "", 0);
+        CHECK(q3_nt.matched && q3_nt.config.temperature == 0.7 && q3_nt.config.top_p == 0.8 && q3_nt.config.top_k == 20);
+
+        // Named lookup.
+        const SamplingPreset* gemma = find_sampling_preset_by_name("GEMMA-3");
+        CHECK(gemma != nullptr && gemma->default_cfg.temperature == 1.0 && gemma->default_cfg.top_k == 64);
+        CHECK(find_sampling_preset_by_name("nonexistent-model") == nullptr);
+
+        // Unknown model falls back cleanly with matched=false.
+        const auto unk = lookup_sampling_preset("mystery-model-v99", "mystery_arch");
+        CHECK(!unk.matched && unk.preset == nullptr);
+        const SamplerConfig fb = fallback_sampling_config();
+        CHECK(unk.config.temperature == fb.temperature && unk.config.top_p == fb.top_p);
+    }
+
+    // --- Exact speculative draft verification (verify_draft_bf16) ---------
+    {
+        // Logits [log(0.7), log(0.2), log(0.1)] -> exact probs 0.7, 0.2, 0.1.
+        const uint16_t bits[3] = {
+            f32_to_bf16_bits(std::log(0.7f)),
+            f32_to_bf16_bits(std::log(0.2f)),
+            f32_to_bf16_bits(std::log(0.1f)),
+        };
+        SamplerConfig cfg;
+        cfg.temperature = 1.0;
+        cfg.top_p = 1.0;
+        cfg.seed = 123;
+        Sampler s(cfg);
+        constexpr int kDraws = 4000;
+        int acc_cnt = 0;
+        int hist[3] = {0, 0, 0};
+        for (int i = 0; i < kDraws; ++i) {
+            bool acc = false;
+            SampleResult r;
+            CHECK(s.verify_draft_bf16(bits, 3, nullptr, 0, /*draft_token=*/1, acc, r).is_ok());
+            if (acc) {
+                ++acc_cnt;
+                CHECK(r.token == 1);
+            }
+            CHECK(r.token >= 0 && r.token < 3);
+            hist[r.token] += 1;
+        }
+        // Draft token 1 must be accepted ~20% of the time, and total output must stay (0.7, 0.2, 0.1)!
+        CHECK(std::fabs(static_cast<double>(acc_cnt) / kDraws - 0.20) < 0.03);
+        CHECK(std::fabs(static_cast<double>(hist[0]) / kDraws - 0.70) < 0.03);
+        CHECK(std::fabs(static_cast<double>(hist[1]) / kDraws - 0.20) < 0.03);
+        CHECK(std::fabs(static_cast<double>(hist[2]) / kDraws - 0.10) < 0.03);
+
+        // Same check with top_p=0.85 (nucleus keeps {0, 1}; token 2 dropped, draft token 2 always rejected).
+        cfg.top_p = 0.85;
+        s.set_config(cfg);
+        for (int i = 0; i < 200; ++i) {
+            bool acc = false;
+            SampleResult r;
+            CHECK(s.verify_draft_bf16(bits, 3, nullptr, 0, /*draft_token=*/2, acc, r).is_ok());
+            CHECK(!acc && (r.token == 0 || r.token == 1));
+        }
     }
 
     TEST_MAIN_END();

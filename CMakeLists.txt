@@ -279,6 +279,7 @@ endif()
 add_library(loom_text STATIC
   src/text/tokenizer.cpp
   src/text/sampler.cpp
+  src/text/sampler_presets.cpp
   src/text/stream_parser.cpp
   src/text/chat_template.cpp
   src/text/unicode_tables.cpp

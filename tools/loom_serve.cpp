@@ -1,6 +1,7 @@
 #include "loom/chat_template.hpp"
 #include "loom/engine.hpp"
 #include "loom/json_writer.hpp"
+#include "loom/sampler_presets.hpp"
 #include "loom/stream_parser.hpp"
 #include "io/loom_json.hpp"
 
@@ -371,10 +372,36 @@ struct ServerState {
     std::unique_ptr<LoomEngine> engine;
     std::string model_id;
     std::string api_key;
+    bool use_default_sampling = false;
+    std::string default_sampling_mode; // "" = off, "auto" = registry lookup, else preset name
+    const SamplingPreset* active_sampling_preset = nullptr;
+    bool sampling_fallback_used = false;
+    SamplerConfig base_sampler_cfg{0.0, 0, 1.0, 0.0, 1.0, 0x4C4F4F4DULL};
+    bool has_default_temperature = false;
+    bool has_default_top_p = false;
+    bool has_default_top_k = false;
+    bool has_default_min_p = false;
+    bool has_default_repetition_penalty = false;
     double default_temperature = 0.0;
+    double default_top_p = 1.0;
+    int32_t default_top_k = 0;
+    double default_min_p = 0.0;
+    double default_repetition_penalty = 1.0;
     int default_max_output_tokens = 512;
     int default_enable_thinking = -1;
     size_t max_stored = 256;
+
+    SamplerConfig resolve_default_sampler(int enable_thinking) const {
+        SamplerConfig sc = active_sampling_preset
+                               ? select_preset_config(*active_sampling_preset, enable_thinking)
+                               : base_sampler_cfg;
+        if (has_default_temperature) sc.temperature = default_temperature;
+        if (has_default_top_p) sc.top_p = default_top_p;
+        if (has_default_top_k) sc.top_k = default_top_k;
+        if (has_default_min_p) sc.min_p = default_min_p;
+        if (has_default_repetition_penalty) sc.repetition_penalty = default_repetition_penalty;
+        return sc;
+    }
 
     std::atomic<uint64_t> next_id{1};
     std::mutex store_mu;
@@ -860,12 +887,12 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         max_out = avail;
     }
 
-    SamplerConfig sc;
-    sc.temperature = json_get_num(root, "temperature", state.default_temperature);
-    sc.top_p = json_get_num(root, "top_p", 1.0);
-    sc.top_k = static_cast<int32_t>(json_get_num(root, "top_k", 0));
-    sc.min_p = json_get_num(root, "min_p", 0.0);
-    sc.repetition_penalty = json_get_num(root, "repetition_penalty", 1.0);
+    SamplerConfig sc = state.resolve_default_sampler(enable_thinking);
+    sc.temperature = json_get_num(root, "temperature", sc.temperature);
+    sc.top_p = json_get_num(root, "top_p", sc.top_p);
+    sc.top_k = static_cast<int32_t>(json_get_num(root, "top_k", static_cast<double>(sc.top_k)));
+    sc.min_p = json_get_num(root, "min_p", sc.min_p);
+    sc.repetition_penalty = json_get_num(root, "repetition_penalty", sc.repetition_penalty);
     bool seed_found = false;
     const double seed_d = json_get_num(root, "seed", 0.0, &seed_found);
     sc.seed = seed_found ? static_cast<uint64_t>(std::llround(seed_d)) : 0x4C4F4F4DULL;
@@ -939,7 +966,10 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     int next_out_idx = 0;
     int rs_out_idx = -1;
     int msg_out_idx = -1;
-    bool hold_tools_stream = !tools_json.empty();
+    const bool use_tool_stream_gate = stream && !tools_json.empty();
+    bool in_tool_capture = false;
+    std::string tool_pending;
+    std::string streamed_answer;
     bool stop_seq_matched = false;
 
     auto close_reasoning_sse = [&]() {
@@ -988,6 +1018,51 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         msg_opened = true;
     };
 
+    auto send_msg_delta = [&](std::string_view piece) {
+        if (!stream || !sock_alive || piece.empty()) return;
+        open_msg_sse();
+        if (sock_alive) {
+            streamed_answer.append(piece);
+            sock_alive = send_sse(fd, "response.output_text.delta", sse_seq,
+                                  "\"item_id\":" + json_quote(msg_id) +
+                                  ",\"output_index\":" + std::to_string(msg_out_idx) +
+                                  ",\"content_index\":0,\"delta\":" + json_quote(piece));
+        }
+    };
+
+    auto find_tool_tag_start = [](std::string_view s) -> size_t {
+        size_t pos = 0;
+        while (pos < s.size()) {
+            const size_t lt = s.find('<', pos);
+            if (lt == std::string_view::npos) return std::string_view::npos;
+            if (s.compare(lt, 11, "<tool_call>") == 0) return lt;
+            if (s.compare(lt, 9, "<function") == 0 && lt + 9 < s.size()) {
+                const char c = s[lt + 9];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '>') return lt;
+            }
+            pos = lt + 1;
+        }
+        return std::string_view::npos;
+    };
+
+    auto tool_tag_hold_len = [](std::string_view s) -> size_t {
+        constexpr std::string_view kTags[2] = {"<function", "<tool_call>"};
+        size_t hold = 0;
+        for (std::string_view tag : kTags) {
+            const size_t max_k = std::min(s.size(), tag.size());
+            for (size_t k = max_k; k > 0; --k) {
+                if (s.compare(s.size() - k, k, tag, 0, k) == 0) {
+                    // For "<tool_call>" an exact match is already handled by find_tool_tag_start;
+                    // for "<function" an exact match still waits one char to exclude "<functional".
+                    if (tag == "<tool_call>" && k == tag.size()) continue;
+                    hold = std::max(hold, k);
+                    break;
+                }
+            }
+        }
+        return hold;
+    };
+
     auto emit_chunks = [&](const std::vector<StreamChunk>& chunks) {
         for (const StreamChunk& ch : chunks) {
             if (ch.text.empty()) continue;
@@ -1004,13 +1079,31 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
                 }
             } else {
                 full_raw_text.append(ch.text);
-                if (stream && sock_alive && !hold_tools_stream) {
-                    open_msg_sse();
-                    if (sock_alive) {
-                        sock_alive = send_sse(fd, "response.output_text.delta", sse_seq,
-                                              "\"item_id\":" + json_quote(msg_id) +
-                                              ",\"output_index\":" + std::to_string(msg_out_idx) +
-                                              ",\"content_index\":0,\"delta\":" + json_quote(ch.text));
+                if (!stream || !sock_alive) continue;
+                if (!use_tool_stream_gate) {
+                    send_msg_delta(ch.text);
+                    continue;
+                }
+                if (in_tool_capture) continue;
+                tool_pending.append(ch.text);
+                const size_t cut = find_tool_tag_start(tool_pending);
+                if (cut != std::string_view::npos) {
+                    const std::string_view pre(tool_pending.data(), cut);
+                    if (msg_opened || !trim(pre).empty()) {
+                        send_msg_delta(pre);
+                    }
+                    tool_pending.clear();
+                    in_tool_capture = true;
+                    continue;
+                }
+                const size_t hold = tool_tag_hold_len(tool_pending);
+                if (tool_pending.size() > hold) {
+                    const size_t safe_len = tool_pending.size() - hold;
+                    const std::string_view safe(tool_pending.data(), safe_len);
+                    // Hold leading whitespace until we know whether normal text or a tool call follows.
+                    if (msg_opened || !trim(safe).empty()) {
+                        send_msg_delta(safe);
+                        tool_pending.erase(0, safe_len);
                     }
                 }
             }
@@ -1156,14 +1249,20 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
 
     if (sock_alive) {
         close_reasoning_sse();
-        if (hold_tools_stream && (!final_answer.empty() || tool_calls.empty())) {
-            open_msg_sse();
-            if (sock_alive && !final_answer.empty()) {
-                sock_alive = send_sse(fd, "response.output_text.delta", sse_seq,
-                                      "\"item_id\":" + json_quote(msg_id) +
-                                      ",\"output_index\":" + std::to_string(msg_out_idx) +
-                                      ",\"content_index\":0,\"delta\":" + json_quote(final_answer));
+        if (use_tool_stream_gate) {
+            std::string rem;
+            if (final_answer.rfind(streamed_answer, 0) == 0) {
+                rem = final_answer.substr(streamed_answer.size());
+            } else if (!msg_opened) {
+                rem = final_answer;
             }
+            if (!rem.empty() && (msg_opened || !trim(rem).empty() || tool_calls.empty())) {
+                send_msg_delta(rem);
+            } else if (!msg_opened && tool_calls.empty()) {
+                open_msg_sse();
+            }
+        } else if (!msg_opened && tool_calls.empty()) {
+            open_msg_sse();
         }
         if (msg_opened && !msg_closed && sock_alive) {
             sock_alive = send_sse(fd, "response.output_text.done", sse_seq,
@@ -1244,12 +1343,17 @@ void handle_connection(SocketFd fd, ServerState& state) {
     }
 
     if (req.method == "GET" && req.path == "/health") {
+        const std::string preset_name = state.active_sampling_preset
+                                            ? std::string(state.active_sampling_preset->name)
+                                            : (state.sampling_fallback_used ? "fallback" : "");
         const std::string body =
             "{\"status\":\"ok\",\"model\":" + json_quote(state.model_id) +
             ",\"device\":" + json_quote(state.engine->device_name()) +
             ",\"arch\":" + json_quote(state.engine->device_arch()) +
             ",\"max_seq\":" + std::to_string(state.engine->max_seq()) +
-            ",\"has_draft\":" + (state.engine->has_draft() ? "true" : "false") + "}";
+            ",\"has_draft\":" + (state.engine->has_draft() ? "true" : "false") +
+            ",\"sampling_preset\":" + (preset_name.empty() ? "null" : json_quote(preset_name)) +
+            ",\"sampling_fallback\":" + (state.sampling_fallback_used ? "true" : "false") + "}";
         send_http_json(fd, 200, "OK", body);
         close_sock(fd);
         return;
@@ -1356,7 +1460,34 @@ int main(int argc, char** argv) {
         else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
         else if (a == "--model-id" && i + 1 < argc) state.model_id = argv[++i];
         else if (a == "--api-key" && i + 1 < argc) state.api_key = argv[++i];
-        else if (a == "--default-temperature" && i + 1 < argc) state.default_temperature = std::strtod(argv[++i], nullptr);
+        else if (a == "--default-sampling") {
+            state.use_default_sampling = true;
+            if (i + 1 < argc && std::string_view(argv[i + 1]).rfind("--", 0) != 0) {
+                state.default_sampling_mode = argv[++i];
+            } else {
+                state.default_sampling_mode = "auto";
+            }
+        }
+        else if (a == "--default-temperature" && i + 1 < argc) {
+            state.default_temperature = std::strtod(argv[++i], nullptr);
+            state.has_default_temperature = true;
+        }
+        else if (a == "--default-top-p" && i + 1 < argc) {
+            state.default_top_p = std::strtod(argv[++i], nullptr);
+            state.has_default_top_p = true;
+        }
+        else if (a == "--default-top-k" && i + 1 < argc) {
+            state.default_top_k = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
+            state.has_default_top_k = true;
+        }
+        else if (a == "--default-min-p" && i + 1 < argc) {
+            state.default_min_p = std::strtod(argv[++i], nullptr);
+            state.has_default_min_p = true;
+        }
+        else if (a == "--default-repetition-penalty" && i + 1 < argc) {
+            state.default_repetition_penalty = std::strtod(argv[++i], nullptr);
+            state.has_default_repetition_penalty = true;
+        }
         else if (a == "--default-max-tokens" && i + 1 < argc) state.default_max_output_tokens = std::max(1, std::atoi(argv[++i]));
         else if (a == "--max-stored" && i + 1 < argc) state.max_stored = static_cast<size_t>(std::max(1, std::atoi(argv[++i])));
         else if (a == "--enable-thinking") state.default_enable_thinking = 1;
@@ -1364,7 +1495,14 @@ int main(int argc, char** argv) {
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: loom_serve --model <path> [--draft <path>] [--host 127.0.0.1] [--port 8000] "
                         "[--model-id name] [--kv-dtype bf16|int8] [--max-seq 4096] [--chunk-size 128] "
-                        "[--api-key key] [--default-temperature 0.0] [--enable-thinking|--no-thinking]\n");
+                        "[--api-key key] [--default-sampling [auto|preset]] [--default-temperature 0.0] "
+                        "[--default-top-p 1.0] [--default-top-k 0] [--default-min-p 0.0] "
+                        "[--default-repetition-penalty 1.0] [--enable-thinking|--no-thinking]\n"
+                        "Sampling presets:");
+            for (const SamplingPreset& p : sampler_preset_registry()) {
+                std::printf(" %.*s", static_cast<int>(p.name.size()), p.name.data());
+            }
+            std::printf("\n");
             return 0;
         }
     }
@@ -1386,6 +1524,62 @@ int main(int argc, char** argv) {
                  state.model_id.c_str(), state.engine->device_name().c_str(),
                  state.engine->device_arch().c_str(), state.engine->max_seq(),
                  state.engine->has_draft() ? 1 : 0, state.engine->load_ms());
+
+    if (state.use_default_sampling) {
+        const std::string mode_l = to_lower(state.default_sampling_mode);
+        const std::string& arch = state.engine->model_config().model_type;
+        if (mode_l.empty() || mode_l == "auto") {
+            const SamplingPresetLookup lk = lookup_sampling_preset(state.model_id, arch, state.default_enable_thinking);
+            state.base_sampler_cfg = lk.config;
+            if (lk.matched) {
+                state.active_sampling_preset = lk.preset;
+            } else {
+                state.sampling_fallback_used = true;
+                std::fprintf(stderr,
+                             "[loom_serve] WARNING: no vendor sampling preset found for model='%s' arch='%s'; "
+                             "falling back to temp=%.2f top_p=%.2f top_k=%d min_p=%.2f rep_pen=%.2f\n",
+                             state.model_id.c_str(), arch.c_str(),
+                             lk.config.temperature, lk.config.top_p, lk.config.top_k,
+                             lk.config.min_p, lk.config.repetition_penalty);
+            }
+        } else {
+            const SamplingPreset* named = find_sampling_preset_by_name(mode_l);
+            if (named) {
+                state.active_sampling_preset = named;
+                state.base_sampler_cfg = select_preset_config(*named, state.default_enable_thinking);
+            } else {
+                state.sampling_fallback_used = true;
+                state.base_sampler_cfg = fallback_sampling_config();
+                std::fprintf(stderr,
+                             "[loom_serve] WARNING: unknown sampling preset '%s'; "
+                             "falling back to temp=%.2f top_p=%.2f top_k=%d min_p=%.2f rep_pen=%.2f\n",
+                             state.default_sampling_mode.c_str(),
+                             state.base_sampler_cfg.temperature, state.base_sampler_cfg.top_p,
+                             state.base_sampler_cfg.top_k, state.base_sampler_cfg.min_p,
+                             state.base_sampler_cfg.repetition_penalty);
+            }
+        }
+        if (state.active_sampling_preset) {
+            const SamplerConfig eff = state.resolve_default_sampler(state.default_enable_thinking);
+            std::fprintf(stderr,
+                         "[loom_serve] sampling preset: %.*s (%.*s, %.*s) "
+                         "temp=%.2f top_p=%.2f top_k=%d min_p=%.2f rep_pen=%.2f\n",
+                         static_cast<int>(state.active_sampling_preset->name.size()),
+                         state.active_sampling_preset->name.data(),
+                         static_cast<int>(state.active_sampling_preset->vendor.size()),
+                         state.active_sampling_preset->vendor.data(),
+                         static_cast<int>(state.active_sampling_preset->source.size()),
+                         state.active_sampling_preset->source.data(),
+                         eff.temperature, eff.top_p, eff.top_k, eff.min_p, eff.repetition_penalty);
+            if (state.active_sampling_preset->has_non_thinking) {
+                const SamplerConfig nt = state.resolve_default_sampler(0);
+                std::fprintf(stderr,
+                             "[loom_serve] sampling preset non-thinking override: "
+                             "temp=%.2f top_p=%.2f top_k=%d min_p=%.2f rep_pen=%.2f\n",
+                             nt.temperature, nt.top_p, nt.top_k, nt.min_p, nt.repetition_penalty);
+            }
+        }
+    }
 
 #if defined(_WIN32)
     WSADATA wsa{};

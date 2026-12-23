@@ -2105,12 +2105,9 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         if (!impl_->use_draft) {
             return Status::error(StatusCode::InvalidArg, "draft_mode=ForceOn requires a loaded draft model");
         }
-        if (sampling_req) {
-            return Status::error(StatusCode::InvalidArg, "draft currently supports greedy decode only");
-        }
         run_draft = true;
     } else if (req.draft_mode == DraftMode::Auto) {
-        run_draft = impl_->use_draft && !sampling_req;
+        run_draft = impl_->use_draft;
     }
 
     std::lock_guard<std::mutex> lock(impl_->mu);
@@ -2385,7 +2382,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     int32_t next_tok = 0;
     double first_lp = 0.0;
     if (!cancelled) {
-        if (!run_draft) {
+        if (!run_draft || sampling_req) {
             SampleResult sr;
             if (Status st = sampler.sample_bf16(s.h_logits.data(), s.cfg.vocab_size,
                                                 penalty_history.data(), penalty_history.size(), sr); !st) return st;
@@ -2573,12 +2570,54 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 }
 
                 int64_t m = 0;
-                while (m < proposed_count) {
-                    const int32_t tgt = argmax_bf16_row(h_verify_logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V), V);
-                    if (tgt != draft_tokens[static_cast<size_t>(m)]) break;
-                    ++m;
+                int32_t bonus = 0;
+                double bonus_lp = 0.0;
+                std::vector<double> accepted_lps;
+                if (!sampling_req) {
+                    while (m < proposed_count) {
+                        const int32_t tgt = argmax_bf16_row(h_verify_logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V), V);
+                        if (tgt != draft_tokens[static_cast<size_t>(m)]) break;
+                        ++m;
+                    }
+                    bonus = argmax_bf16_row(h_verify_logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V), V);
+                } else {
+                    // Exact speculative rejection sampling (one-hot proposal q = delta(draft_tokens[m])).
+                    // Accepts draft_tokens[m] with probability p(draft_tokens[m]), else resamples from p \ {d}.
+                    accepted_lps.reserve(static_cast<size_t>(proposed_count));
+                    const size_t base_hist_len = penalty_history.size();
+                    while (m < proposed_count) {
+                        bool acc = false;
+                        SampleResult sr;
+                        const uint16_t* row = h_verify_logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V);
+                        if (Status st = sampler.verify_draft_bf16(row, static_cast<size_t>(V),
+                                                                  penalty_history.data(), penalty_history.size(),
+                                                                  draft_tokens[static_cast<size_t>(m)], acc, sr); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                        if (!acc) {
+                            bonus = sr.token;
+                            bonus_lp = sr.logprob;
+                            break;
+                        }
+                        accepted_lps.push_back(sr.logprob);
+                        penalty_history.push_back(draft_tokens[static_cast<size_t>(m)]);
+                        ++m;
+                    }
+                    if (m == proposed_count) {
+                        SampleResult sr;
+                        const uint16_t* row = h_verify_logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V);
+                        if (Status st = sampler.sample_bf16(row, static_cast<size_t>(V),
+                                                            penalty_history.data(), penalty_history.size(), sr); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                        bonus = sr.token;
+                        bonus_lp = sr.logprob;
+                    }
+                    // Trim penalty_history back before re-committing below (bounded by max_new_tokens).
+                    penalty_history.resize(base_hist_len);
                 }
-                const int32_t bonus = argmax_bf16_row(h_verify_logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V), V);
                 out.spec_accepted += static_cast<int>(m);
                 const auto t_vf1 = std::chrono::steady_clock::now();
                 out.spec_verify_ms += std::chrono::duration<double, std::milli>(t_vf1 - t_mk1).count();
@@ -2615,11 +2654,14 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 out.spec_ctx_ms += std::chrono::duration<double, std::milli>(t_ctx1 - t_vf1).count();
 
                 for (int64_t i = 0; i < m && static_cast<int32_t>(out.generated_ids.size()) < req.max_new_tokens; ++i) {
-                    emit_tok(draft_tokens[static_cast<size_t>(i)], 0.0, stop_hit, cancelled);
+                    penalty_history.push_back(draft_tokens[static_cast<size_t>(i)]);
+                    const double lp = sampling_req ? accepted_lps[static_cast<size_t>(i)] : 0.0;
+                    emit_tok(draft_tokens[static_cast<size_t>(i)], lp, stop_hit, cancelled);
                     if (stop_hit || cancelled) break;
                 }
                 if (!stop_hit && !cancelled && static_cast<int32_t>(out.generated_ids.size()) < req.max_new_tokens) {
-                    emit_tok(bonus, 0.0, stop_hit, cancelled);
+                    penalty_history.push_back(bonus);
+                    emit_tok(bonus, sampling_req ? bonus_lp : 0.0, stop_hit, cancelled);
                 }
                 p += static_cast<int32_t>(m + 1);
                 anchor_tok = bonus;
