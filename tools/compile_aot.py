@@ -1502,9 +1502,10 @@ static Status launch_moe_i4_down_bf16(void* const* bufs, const LaunchContext& ct
                         : {gg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
             : {dg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
     }} else if (wg == k_dim && ag == 128) {{
+        const bool fast_grp = !use_wmma || (m_i <= 8);
         rc = grouped
-            ? (use_wmma ? {wgpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
-                        : {gpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
+            ? (fast_grp ? {gpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+                        : {wgpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
             : {dpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
     }} else if (wg == k_dim && ag == k_dim) {{
         rc = grouped

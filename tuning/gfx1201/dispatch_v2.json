@@ -21,7 +21,7 @@
     "linear_i4_w4a8.py": "e9bb99f86dc56f45754434ef6c8af7ab862c9e8607eb25cfd82dad24b368f87d",
     "linear_i8_w8a8.py": "a8de13eea7420e4eaed20e80c9be72969b08d1648673d02f2e313bcac8c7570a",
     "loom_decode.py": "e34fe9bbe773f23c76ea9927ef485c94b70ded30dd3c282723dd6db1cb94257a",
-    "moe_v2.py": "893cf971e0ed5304e2c19f3721f53b1fc2e1cf9226d064c65ac2d934d72313c3"
+    "moe_v2.py": "6077eacd957b69b5e5128c70f51dd6ce3a2923642bcde730201d8383c88a0b49"
   },
   "model_profile_summary": {
     "name": "minicpm5-15b-a2.5b-int4-pc-rwht128.loom+MiniCPM5-15B-A2.5B-DSpark.int8.loom",
@@ -506,9 +506,9 @@
       "dtype": "bf16",
       "source_file": "moe_v2.py",
       "params": {
-        "warps_per_block": 4,
-        "rows_per_warp": 1,
-        "cache_mod": 0,
+        "warps_per_block": 2,
+        "rows_per_warp": 4,
+        "cache_mod": 3,
         "mode": "pc_a128",
         "grouped": true
       },
@@ -519,21 +519,21 @@
         "mode": "pc_a128",
         "grouped": true
       },
-      "promoted_vs_default": false,
-      "gain_vs_default": 0.0,
-      "weighted_us": 263.75,
-      "default_weighted_us": 263.75,
+      "promoted_vs_default": true,
+      "gain_vs_default": 0.61633,
+      "weighted_us": 110.4002,
+      "default_weighted_us": 287.7498,
       "workloads": [
         {
           "label": "M8_E160_I512_K2048_tk16",
           "weight": 27.0,
-          "median_us": 263.75,
-          "iqr_us": 37.3,
-          "cv": 0.15369,
-          "gb_s": 224.38,
-          "tflops": 1.018,
-          "flush_mb": 128,
-          "batch": 2,
+          "median_us": 110.4002,
+          "iqr_us": 6.0502,
+          "cv": 0.14176,
+          "gb_s": 536.04,
+          "tflops": 2.431,
+          "flush_mb": 0,
+          "batch": 1,
           "hip_graph": false
         }
       ],
@@ -548,61 +548,17 @@
             "grouped": true
           },
           "b_params": {
-            "warps_per_block": 4,
-            "rows_per_warp": 2,
+            "warps_per_block": 2,
+            "rows_per_warp": 4,
             "cache_mod": 3,
             "mode": "pc_a128",
             "grouped": true
           },
-          "a_median_us": 264.775,
-          "b_median_us": 253.65,
-          "b_vs_a_rel_gain": 0.04202,
-          "iqr_guard_us": 17.7375,
-          "promoted": false
-        },
-        {
-          "workload": "M8_E160_I512_K2048_tk16",
-          "a_params": {
-            "warps_per_block": 4,
-            "rows_per_warp": 1,
-            "cache_mod": 0,
-            "mode": "pc_a128",
-            "grouped": true
-          },
-          "b_params": {
-            "warps_per_block": 2,
-            "rows_per_warp": 1,
-            "cache_mod": 1,
-            "mode": "pc_a128",
-            "grouped": true
-          },
-          "a_median_us": 258.125,
-          "b_median_us": 253.625,
-          "b_vs_a_rel_gain": 0.01743,
-          "iqr_guard_us": 12.525,
-          "promoted": false
-        },
-        {
-          "workload": "M8_E160_I512_K2048_tk16",
-          "a_params": {
-            "warps_per_block": 4,
-            "rows_per_warp": 1,
-            "cache_mod": 0,
-            "mode": "pc_a128",
-            "grouped": true
-          },
-          "b_params": {
-            "warps_per_block": 4,
-            "rows_per_warp": 1,
-            "cache_mod": 2,
-            "mode": "pc_a128",
-            "grouped": true
-          },
-          "a_median_us": 262.525,
-          "b_median_us": 262.775,
-          "b_vs_a_rel_gain": -0.00095,
-          "iqr_guard_us": 18.6625,
-          "promoted": false
+          "a_median_us": 287.7498,
+          "b_median_us": 110.4002,
+          "b_vs_a_rel_gain": 0.61633,
+          "iqr_guard_us": 6.3663,
+          "promoted": true
         }
       ],
       "accuracy": {

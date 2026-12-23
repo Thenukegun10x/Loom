@@ -699,8 +699,8 @@ def search_space_for_entry(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
         grp = bool((anchor or {}).get("grouped", False))
         cands = [
             {"warps_per_block": w, "rows_per_warp": r, "cache_mod": cm, "mode": mode, "grouped": grp}
-            for w, r in ((2, 1), (4, 1), (4, 2), (8, 1), (8, 2))
-            for cm in (0, 1, 2, 3)
+            for w, r in ((2, 4), (4, 4), (4, 1), (4, 2), (2, 1), (8, 1), (8, 2))
+            for cm in (3, 1, 0, 2)
         ]
     elif fac == "linear_i8_w8a8_gemv":
         kid = entry.get("id", "")
