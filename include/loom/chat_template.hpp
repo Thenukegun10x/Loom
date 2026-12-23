@@ -27,6 +27,7 @@ enum class ChatTemplateKind : uint8_t {
     Auto = 0,
     ChatML = 1,   // <|im_start|>role\ncontent<|im_end|>\n (MiniCPM5, Qwen2/3, etc.)
     Plain = 2,    // role: content\n
+    Zaya = 3,     // ChatML + always-present system turn, hybrid thinking, zyphra tool tags
 };
 
 struct ChatRenderOptions {

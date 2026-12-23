@@ -2152,6 +2152,253 @@ def _emit_linear_i8_w8a8_reg(entry_ids: set, arch: str) -> str:
     }}""")
 
 
+
+def _emit_zaya_cpp(entry_ids: set, arch: str) -> str:
+    def sym(kid: str) -> str:
+        return f"loom_aot_{kid}_{arch}"
+
+    parts: List[str] = []
+    if "flydsl_rmsnorm_mixed_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_rmsnorm_mixed_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t H = static_cast<int32_t>(x.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    const int32_t rc = {sym("flydsl_rmsnorm_mixed_bf16")}_call(bufs[0], bufs[1], bufs[2], M, H, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "rmsnorm_mixed failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_affine_scale_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_affine_scale_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t H = static_cast<int32_t>(x.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const int32_t rc = {sym("flydsl_affine_scale_bf16")}_call(bufs[0], bufs[1], bufs[2], bufs[3], M, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "affine_scale failed");
+    return Status::ok();
+}}
+""")
+    for kid in ("flydsl_residual_merge_bf16", "flydsl_residual_merge_bf16out_bf16"):
+        if kid in entry_ids:
+            parts.append(f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& h = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(h.dims[0]);
+    const int32_t H = static_cast<int32_t>(h.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym(kid)}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[oi], M, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "residual_merge failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_sdpa_kv_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_sdpa_kv_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym("flydsl_sdpa_kv_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi],
+        M, KV_CAP, HQ, HKV, scale, causal, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "sdpa_kv failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_cca_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_cca_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const TensorDesc& cs = ctx.inputs[9];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    const int32_t ROT = static_cast<int32_t>(cs.dims[1]);
+    if (M == 0) return Status::ok();
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym("flydsl_cca_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+        bufs[8], bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
+        bufs[ob], bufs[ob + 1], bufs[ob + 2], M, HQ, HKV, ROT, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "cca_mix failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_cca_state_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_cca_state_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0) return Status::ok();
+    const int32_t rc = {sym("flydsl_cca_state_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, HQ, HKV, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "cca_state failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_zaya_router_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_zaya_router_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& h = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(h.dims[0]);
+    const int32_t K = static_cast<int32_t>(h.dims[1]);
+    const int32_t use_eda = ctx.attrs->get_bool("use_eda", false) ? 1 : 0;
+    const int32_t skip_id = static_cast<int32_t>(ctx.attrs->get_i64("skip_id", 16));
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-5));
+    void* prev = (ctx.num_inputs > 10) ? bufs[10] : bufs[0];
+    void* rscale = (ctx.num_inputs > 11) ? bufs[11] : bufs[3];
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+    if (M == 0) return Status::ok();
+    const int32_t rc = {sym("flydsl_zaya_router_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+        bufs[8], bufs[9], prev, rscale, bufs[ob], bufs[ob + 1], bufs[ob + 2],
+        M, K, use_eda, skip_id, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "zaya_router failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_moe_gu_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_moe_gu_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& h = ctx.inputs[0];
+    const TensorDesc& w = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(h.dims[0]);
+    const int32_t H = static_cast<int32_t>(h.dims[1]);
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t I = static_cast<int32_t>(w.dims[1] / 2);
+    if (M == 0 || I == 0) return Status::ok();
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym("flydsl_moe_gu_bf16")}_call(
+        bufs[0], bufs[1], bufs[1], bufs[2], bufs[ob], M, E, I, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_gu failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_moe_gu_i8_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_moe_gu_i8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& h = ctx.inputs[0];
+    const TensorDesc& w = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(h.dims[0]);
+    const int32_t H = static_cast<int32_t>(h.dims[1]);
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t I = static_cast<int32_t>(w.dims[1] / 2);
+    if (M == 0 || I == 0) return Status::ok();
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym("flydsl_moe_gu_i8_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[ob], M, E, I, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_gu_i8 failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_moe_down_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_moe_down_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& a = ctx.inputs[0];
+    const TensorDesc& w = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(a.dims[0]);
+    const int32_t I = static_cast<int32_t>(a.dims[1]);
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t H = static_cast<int32_t>(w.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym("flydsl_moe_down_bf16")}_call(
+        bufs[0], bufs[1], bufs[1], bufs[2], bufs[3], bufs[ob], M, E, H, I, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_down failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_moe_down_i8_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_moe_down_i8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& a = ctx.inputs[0];
+    const TensorDesc& w = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(a.dims[0]);
+    const int32_t I = static_cast<int32_t>(a.dims[1]);
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t H = static_cast<int32_t>(w.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym("flydsl_moe_down_i8_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[ob], M, E, H, I, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_down_i8 failed");
+    return Status::ok();
+}}
+""")
+    return "\n".join(parts)
+
+
+def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
+    parts: List[str] = []
+
+    def reg(op_name: str, variant: str, launch: str, init_kid: str,
+            in_pat: str = "{}", out_pat: str = "{}") -> None:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "{op_name}", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "{variant}";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {in_pat};
+        ke.output_dtypes = {out_pat};
+        ke.launch = {launch};
+        ke.init_module = init_{init_kid};
+        ke.unload_module = unload_{init_kid};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+
+    if "flydsl_rmsnorm_mixed_bf16" in entry_ids:
+        reg("rmsnorm_mixed", "flydsl_rmsnorm_mixed_bf16", "launch_flydsl_rmsnorm_mixed_bf16", "flydsl_rmsnorm_mixed_bf16")
+    if "flydsl_affine_scale_bf16" in entry_ids:
+        reg("affine_scale", "flydsl_affine_scale_bf16", "launch_flydsl_affine_scale_bf16", "flydsl_affine_scale_bf16")
+    if "flydsl_residual_merge_bf16" in entry_ids:
+        reg("residual_merge", "flydsl_residual_merge_bf16", "launch_flydsl_residual_merge_bf16",
+            "flydsl_residual_merge_bf16", out_pat="{DType::FP32}")
+    if "flydsl_residual_merge_bf16out_bf16" in entry_ids:
+        reg("residual_merge", "flydsl_residual_merge_bf16out_bf16", "launch_flydsl_residual_merge_bf16out_bf16",
+            "flydsl_residual_merge_bf16out_bf16", out_pat="{DType::BF16}")
+    if "flydsl_sdpa_kv_bf16" in entry_ids:
+        reg("sdpa_kv", "flydsl_sdpa_kv_bf16", "launch_flydsl_sdpa_kv_bf16", "flydsl_sdpa_kv_bf16")
+    if "flydsl_cca_bf16" in entry_ids:
+        reg("cca_mix", "flydsl_cca_bf16", "launch_flydsl_cca_bf16", "flydsl_cca_bf16")
+    if "flydsl_cca_state_bf16" in entry_ids:
+        reg("cca_state", "flydsl_cca_state_bf16", "launch_flydsl_cca_state_bf16", "flydsl_cca_state_bf16")
+    if "flydsl_zaya_router_bf16" in entry_ids:
+        reg("zaya_router", "flydsl_zaya_router_bf16", "launch_flydsl_zaya_router_bf16", "flydsl_zaya_router_bf16")
+    if "flydsl_moe_gu_bf16" in entry_ids:
+        reg("moe_gu", "flydsl_moe_gu_bf16", "launch_flydsl_moe_gu_bf16", "flydsl_moe_gu_bf16")
+    if "flydsl_moe_gu_i8_bf16" in entry_ids:
+        reg("moe_gu_i8", "flydsl_moe_gu_i8_bf16", "launch_flydsl_moe_gu_i8_bf16", "flydsl_moe_gu_i8_bf16")
+    if "flydsl_moe_down_bf16" in entry_ids:
+        reg("moe_down", "flydsl_moe_down_bf16", "launch_flydsl_moe_down_bf16", "flydsl_moe_down_bf16")
+    if "flydsl_moe_down_i8_bf16" in entry_ids:
+        reg("moe_down_i8", "flydsl_moe_down_i8_bf16", "launch_flydsl_moe_down_i8_bf16", "flydsl_moe_down_i8_bf16")
+    return "\n".join(parts)
+
+
 def _emit_registration(entries: List[Dict[str, Any]], arch: str, out_dir: Path) -> None:
     hpp = out_dir / f"register_kernels_{arch}.hpp"
     cpp = out_dir / f"register_kernels_{arch}.cpp"
@@ -2573,6 +2820,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_linear_i4_w4a8_cpp(entry_ids, arch)
         + _emit_linear_i8_w8a8_cpp(entry_ids, arch)
         + _emit_moe_v2_cpp(entry_ids, arch)
+        + _emit_zaya_cpp(entry_ids, arch)
         + "\n} // namespace\n\n"
         + f"Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry& kernels) {{\n"
         + "\n".join(reg_lines)
@@ -2588,6 +2836,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_linear_i8_w8a8_reg(entry_ids, arch)
         + "\n"
         + _emit_moe_v2_reg(entry_ids, arch)
+        + "\n"
+        + _emit_zaya_reg(entry_ids, arch)
         + "\n"
         + reshape_reg
         + "\n    return Status::ok();\n}\n\n} // namespace loom\n"
@@ -2649,6 +2899,9 @@ def main() -> int:
     moe_file = kernels_dir / "moe_v2.py"
     if moe_file.is_file():
         dep_files.append(moe_file.resolve())
+    zaya_file = kernels_dir / "zaya.py"
+    if zaya_file.is_file():
+        dep_files.append(zaya_file.resolve())
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).

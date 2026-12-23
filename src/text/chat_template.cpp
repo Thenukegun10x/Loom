@@ -443,6 +443,10 @@ std::string strip_empty_tool_call_wrappers(std::string_view s) {
 } // namespace
 
 ChatTemplateKind detect_chat_template_kind(std::string_view template_hint) {
+    if (template_hint.find("<zyphra_tool_call>") != std::string_view::npos ||
+        template_hint.find("enable_thinking == 'hybrid'") != std::string_view::npos) {
+        return ChatTemplateKind::Zaya;
+    }
     if (template_hint.find("<|im_start|>") != std::string_view::npos) {
         return ChatTemplateKind::ChatML;
     }
@@ -467,6 +471,82 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
             out.push_back('\n');
         }
         if (opts.add_generation_prompt) out.append("assistant: ");
+        return out;
+    }
+
+    if (kind == ChatTemplateKind::Zaya) {
+        std::string out;
+        if (!opts.bos_token.empty()) out.append(opts.bos_token);
+
+        const bool first_is_sys = !messages.empty() && (normalize_role(messages[0].role) == "system");
+        if (first_is_sys) {
+            out.append("<|im_start|>system\n");
+            out.append(messages[0].content);
+            out.append("<|im_end|>\n");
+        } else {
+            out.append("<|im_start|>system\n<|im_end|>\n");
+        }
+
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const std::string role = normalize_role(messages[i].role);
+            if (i == 0 && role == "system") continue;
+            const std::string& raw_content = messages[i].content;
+            if (role == "user" || role == "system") {
+                out.append("<|im_start|>");
+                out.append(role);
+                out.push_back('\n');
+                out.append(raw_content);
+                out.append("<|im_end|>\n");
+            } else if (role == "assistant") {
+                out.append("<|im_start|>assistant\n");
+                std::string content = raw_content;
+                if (content.empty() && !messages[i].reasoning_content.empty()) {
+                    content = messages[i].reasoning_content;
+                }
+                out.append(trim_ws(content));
+                if (!messages[i].tool_calls.empty()) {
+                    if (!content.empty()) out.push_back('\n');
+                    for (const auto& tc : messages[i].tool_calls) {
+                        out.append("<zyphra_tool_call>\n<function=");
+                        out.append(tc.name);
+                        out.append(">\n");
+                        if (!tc.arguments_json.empty()) {
+                            out.append("<parameter=arguments>\n");
+                            out.append(tc.arguments_json);
+                            out.append("\n</parameter>\n");
+                        }
+                        for (const auto& kv : tc.params) {
+                            out.append("<parameter=");
+                            out.append(kv.first);
+                            out.append(">\n");
+                            out.append(kv.second);
+                            out.append("\n</parameter>\n");
+                        }
+                        out.append("</function>\n</zyphra_tool_call>\n");
+                    }
+                }
+                out.append("<|im_end|>\n");
+            } else if (role == "tool") {
+                const bool prev_tool = (i > 0 && normalize_role(messages[i - 1].role) == "tool");
+                const bool next_tool = (i + 1 < messages.size() && normalize_role(messages[i + 1].role) == "tool");
+                if (!prev_tool) out.append("<|im_start|>user\n");
+                out.append("<zyphra_tool_response>\n");
+                out.append(raw_content);
+                out.append("\n</zyphra_tool_response>\n");
+                if (!next_tool) out.append("<|im_end|>\n");
+            }
+        }
+
+        if (opts.add_generation_prompt) {
+            out.append("<|im_start|>assistant\n");
+            if (opts.enable_thinking == 0) {
+                out.append(" thinking</think>\n\n");
+            } else if (opts.enable_thinking == 1) {
+                out.append(" thinking\n");
+            } else {
+                out.append(" thinking");
+            }
+        }
         return out;
     }
 

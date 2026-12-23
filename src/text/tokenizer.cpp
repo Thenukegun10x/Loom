@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -170,6 +171,14 @@ enum class SplitKind {
     Llama3Regex,  // \p{N}{1,3} numeric alternative
     LlamaPlusRegex, // \p{N}+ (MiniCPM5)
     Qwen2Regex,   // single \p{N}
+};
+
+enum class DelimBehavior {
+    Removed,
+    Isolated,
+    MergedPrevious,
+    MergedNext,
+    Contiguous,
 };
 
 struct RegexSpec {
@@ -445,12 +454,94 @@ std::string json_snippet(std::string_view s, size_t max_len = 80) {
 // Tokenizer implementation
 // ---------------------------------------------------------------------------
 
-enum class PreOpKind { Split, ByteLevelMap };
+enum class PreOpKind { Split, ByteLevelMap, LiteralSplit };
 
 struct PreOp {
     PreOpKind kind = PreOpKind::Split;
     SplitKind split = SplitKind::Digits1to3;
+    std::string literal;
+    DelimBehavior delim = DelimBehavior::Isolated;
 };
+
+// Split on a literal delimiter with the requested HuggingFace Split behavior.
+std::vector<std::string> split_literal(std::string_view piece, std::string_view delim,
+                                       DelimBehavior behavior) {
+    std::vector<std::string> out;
+    if (piece.empty()) return out;
+    if (delim.empty()) {
+        out.emplace_back(piece);
+        return out;
+    }
+    size_t pos = 0;
+    if (behavior == DelimBehavior::MergedNext) {
+        // Leading text before the first delimiter stays on its own.
+        const size_t first = piece.find(delim, 0);
+        if (first == std::string_view::npos) {
+            out.emplace_back(piece);
+            return out;
+        }
+        if (first > 0) out.emplace_back(piece.substr(0, first));
+        pos = first;
+        while (pos < piece.size()) {
+            if (piece.compare(pos, delim.size(), delim) == 0) {
+                const size_t next_pos = pos + delim.size();
+                const size_t next_delim = piece.find(delim, next_pos);
+                const size_t end = (next_delim == std::string_view::npos) ? piece.size() : next_delim;
+                std::string part(delim);
+                part.append(piece.substr(next_pos, end - next_pos));
+                out.push_back(std::move(part));
+                pos = end;
+            } else {
+                const size_t next_delim = piece.find(delim, pos);
+                const size_t end = (next_delim == std::string_view::npos) ? piece.size() : next_delim;
+                out.emplace_back(piece.substr(pos, end - pos));
+                pos = end;
+            }
+        }
+        return out;
+    }
+    if (behavior == DelimBehavior::Contiguous) {
+        while (pos < piece.size()) {
+            if (piece.compare(pos, delim.size(), delim) == 0) {
+                size_t end = pos + delim.size();
+                while (end < piece.size() && piece.compare(end, delim.size(), delim) == 0) end += delim.size();
+                out.emplace_back(piece.substr(pos, end - pos));
+                pos = end;
+            } else {
+                const size_t next_delim = piece.find(delim, pos);
+                const size_t end = (next_delim == std::string_view::npos) ? piece.size() : next_delim;
+                out.emplace_back(piece.substr(pos, end - pos));
+                pos = end;
+            }
+        }
+        return out;
+    }
+    if (behavior == DelimBehavior::MergedPrevious) {
+        while (pos < piece.size()) {
+            const size_t next_delim = piece.find(delim, pos);
+            if (next_delim == std::string_view::npos) {
+                out.emplace_back(piece.substr(pos));
+                break;
+            }
+            const size_t end = next_delim + delim.size();
+            out.emplace_back(piece.substr(pos, end - pos));
+            pos = end;
+        }
+        return out;
+    }
+    // Removed / Isolated.
+    while (pos < piece.size()) {
+        const size_t next_delim = piece.find(delim, pos);
+        if (next_delim == std::string_view::npos) {
+            out.emplace_back(piece.substr(pos));
+            break;
+        }
+        if (next_delim > pos) out.emplace_back(piece.substr(pos, next_delim - pos));
+        if (behavior == DelimBehavior::Isolated) out.emplace_back(delim);
+        pos = next_delim + delim.size();
+    }
+    return out;
+}
 
 struct AddedToken {
     int32_t id = -1;
@@ -483,7 +574,13 @@ struct Tokenizer::Impl {
     bool ignore_merges = false;
     bool add_prefix_space = false;
     bool has_byte_level_map = false;
+    bool byte_fallback = false;
+    bool fuse_unk = false;
+    std::array<int32_t, 256> byte_fallback_ids{};
+    std::vector<std::pair<std::string, std::string>> normalizer_replacements;
     bool decode_byte_level = false;
+    bool decode_byte_fallback = false;
+    std::vector<std::pair<std::string, std::string>> decoder_replacements;
     std::vector<PreOp> ops;
     std::vector<int32_t> template_prefix;
     std::vector<int32_t> template_suffix;
@@ -518,12 +615,51 @@ struct Tokenizer::Impl {
         const bool use_regex = as_bool(get_member(v, "use_regex"), true);
         const bool prefix_space = as_bool(get_member(v, "add_prefix_space"), false);
         if (allow_internal_regex && use_regex) {
-            ops.push_back(PreOp{PreOpKind::Split, SplitKind::Gpt2Regex});
+            ops.push_back(PreOp{PreOpKind::Split, SplitKind::Gpt2Regex, std::string(), DelimBehavior::Isolated});
         }
-        ops.push_back(PreOp{PreOpKind::ByteLevelMap, SplitKind::Digits1to3});
+        ops.push_back(PreOp{PreOpKind::ByteLevelMap, SplitKind::Digits1to3, std::string(), DelimBehavior::Isolated});
         has_byte_level_map = true;
         if (prefix_space) add_prefix_space = true;
         return Status::ok();
+    }
+
+    Status parse_normalizer(const JsonValue* v) {
+        if (!v || v->is_null()) return Status::ok();
+        if (!v->is_object()) {
+            return Status::error(StatusCode::VerifyFailed, "normalizer must be an object or null");
+        }
+        std::string_view type;
+        if (!as_string(get_member(*v, "type"), type)) {
+            return Status::error(StatusCode::VerifyFailed, "normalizer missing type");
+        }
+        if (type == "Sequence") {
+            const JsonValue* seq_v = get_member(*v, "normalizers");
+            if (!seq_v || !seq_v->is_array()) {
+                return Status::error(StatusCode::VerifyFailed, "normalizer Sequence missing normalizers array");
+            }
+            for (const JsonValue& child : std::get<io_internal::JsonArray>(seq_v->v)) {
+                if (Status st = parse_normalizer(&child); !st) return st;
+            }
+            return Status::ok();
+        }
+        if (type == "Replace") {
+            const JsonValue* pattern_v = get_member(*v, "pattern");
+            if (!pattern_v || !pattern_v->is_object()) {
+                return Status::error(StatusCode::VerifyFailed, "Replace normalizer missing pattern object");
+            }
+            std::string_view from;
+            const JsonValue* str_v = pattern_v->get("String");
+            if (!str_v || !as_string(str_v, from) || from.empty()) {
+                return Status::error(StatusCode::Unsupported, "Replace normalizer only supports non-empty String patterns");
+            }
+            std::string_view to;
+            if (!as_string(get_member(*v, "content"), to)) {
+                return Status::error(StatusCode::VerifyFailed, "Replace normalizer missing content string");
+            }
+            normalizer_replacements.emplace_back(std::string(from), std::string(to));
+            return Status::ok();
+        }
+        return Status::error(StatusCode::Unsupported, "unsupported normalizer type: " + std::string(type));
     }
 
     Status parse_split(const JsonValue& v) {
@@ -534,7 +670,13 @@ struct Tokenizer::Impl {
                 return Status::error(StatusCode::VerifyFailed, "Split pretokenizer behavior must be a string");
             }
         }
-        if (behavior != "Isolated") {
+        DelimBehavior delim_beh = DelimBehavior::Isolated;
+        if (behavior == "Isolated") delim_beh = DelimBehavior::Isolated;
+        else if (behavior == "Removed") delim_beh = DelimBehavior::Removed;
+        else if (behavior == "MergedWithPrevious") delim_beh = DelimBehavior::MergedPrevious;
+        else if (behavior == "MergedWithNext") delim_beh = DelimBehavior::MergedNext;
+        else if (behavior == "Contiguous") delim_beh = DelimBehavior::Contiguous;
+        else {
             return Status::error(StatusCode::Unsupported,
                                  "Split pretokenizer behavior '" + std::string(behavior) + "' is not supported");
         }
@@ -546,9 +688,21 @@ struct Tokenizer::Impl {
         if (!pattern_v || !pattern_v->is_object()) {
             return Status::error(StatusCode::VerifyFailed, "Split pretokenizer missing pattern object");
         }
+        if (const JsonValue* str_pat = pattern_v->get("String")) {
+            std::string_view lit;
+            if (!as_string(str_pat, lit) || lit.empty()) {
+                return Status::error(StatusCode::Unsupported, "Split String pattern must be a non-empty string");
+            }
+            PreOp op;
+            op.kind = PreOpKind::LiteralSplit;
+            op.literal.assign(lit);
+            op.delim = delim_beh;
+            ops.push_back(std::move(op));
+            return Status::ok();
+        }
         const JsonValue* regex_v = pattern_v->get("Regex");
         if (!regex_v) {
-            return Status::error(StatusCode::Unsupported, "only Regex Split patterns are supported");
+            return Status::error(StatusCode::Unsupported, "only Regex and String Split patterns are supported");
         }
         std::string pattern;
         if (regex_v->is_string()) {
@@ -591,7 +745,7 @@ struct Tokenizer::Impl {
             return Status::error(StatusCode::Unsupported,
                                  "unsupported Split regex pattern: " + json_snippet(pattern));
         }
-        ops.push_back(PreOp{PreOpKind::Split, kind});
+        ops.push_back(PreOp{PreOpKind::Split, kind, std::string(), DelimBehavior::Isolated});
         return Status::ok();
     }
 
@@ -634,6 +788,30 @@ struct Tokenizer::Impl {
         }
         if (type == "ByteLevel") {
             decode_byte_level = true;
+            return Status::ok();
+        }
+        if (type == "Replace") {
+            const JsonValue* pattern_v = get_member(*v, "pattern");
+            if (!pattern_v || !pattern_v->is_object()) {
+                return Status::error(StatusCode::VerifyFailed, "Replace decoder missing pattern object");
+            }
+            std::string_view from;
+            const JsonValue* str_v = pattern_v->get("String");
+            if (!str_v || !as_string(str_v, from) || from.empty()) {
+                return Status::error(StatusCode::Unsupported, "Replace decoder only supports non-empty String patterns");
+            }
+            std::string_view to;
+            if (!as_string(get_member(*v, "content"), to)) {
+                return Status::error(StatusCode::VerifyFailed, "Replace decoder missing content string");
+            }
+            decoder_replacements.emplace_back(std::string(from), std::string(to));
+            return Status::ok();
+        }
+        if (type == "ByteFallback") {
+            decode_byte_fallback = true;
+            return Status::ok();
+        }
+        if (type == "Fuse") {
             return Status::ok();
         }
         if (type == "Sequence") {
@@ -783,6 +961,22 @@ struct Tokenizer::Impl {
                 const auto it = vocab.find(sym);
                 if (it != vocab.end()) {
                     res.push_back(it->second);
+                } else if (byte_fallback) {
+                    bool ok = true;
+                    for (const char ch : sym) {
+                        const int32_t bid = byte_fallback_ids[static_cast<unsigned char>(ch)];
+                        if (bid < 0) { ok = false; break; }
+                    }
+                    if (ok) {
+                        for (const char ch : sym) {
+                            res.push_back(byte_fallback_ids[static_cast<unsigned char>(ch)]);
+                        }
+                    } else if (unk_id >= 0) {
+                        res.push_back(unk_id);
+                    } else {
+                        return Status::error(StatusCode::VerifyFailed,
+                                             "BPE symbol not in vocab and no byte fallback/unk_token: " + sym);
+                    }
                 } else if (unk_id >= 0) {
                     res.push_back(unk_id);
                 } else {
@@ -800,8 +994,26 @@ struct Tokenizer::Impl {
         return Status::ok();
     }
 
+    static std::string replace_all(std::string text, std::string_view from, std::string_view to) {
+        if (from.empty()) return text;
+        size_t pos = 0;
+        while ((pos = text.find(from, pos)) != std::string::npos) {
+            text.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+        return text;
+    }
+
     Status encode_plain(std::string_view text, std::vector<int32_t>& ids) const {
         if (text.empty()) return Status::ok();
+        std::string normalized;
+        if (!normalizer_replacements.empty()) {
+            normalized.assign(text);
+            for (const auto& r : normalizer_replacements) {
+                normalized = replace_all(std::move(normalized), r.first, r.second);
+            }
+            text = normalized;
+        }
         std::vector<std::string> pieces;
         pieces.emplace_back(text);
         for (const PreOp& op : ops) {
@@ -810,6 +1022,11 @@ struct Tokenizer::Impl {
                 if (piece.empty()) continue;
                 if (op.kind == PreOpKind::Split) {
                     std::vector<std::string> parts = split_piece(piece, op.split);
+                    for (std::string& part : parts) {
+                        if (!part.empty()) next.push_back(std::move(part));
+                    }
+                } else if (op.kind == PreOpKind::LiteralSplit) {
+                    std::vector<std::string> parts = split_literal(piece, op.literal, op.delim);
                     for (std::string& part : parts) {
                         if (!part.empty()) next.push_back(std::move(part));
                     }
@@ -844,10 +1061,8 @@ Status Tokenizer::from_json(std::string_view json, Tokenizer& out) {
         return Status::error(StatusCode::VerifyFailed, "tokenizer.json root must be an object");
     }
 
-    // Normalizer (only `null` is supported).
-    if (const JsonValue* norm = get_member(root, "normalizer"); norm && !norm->is_null()) {
-        return Status::error(StatusCode::Unsupported, "tokenizer normalizers are not supported");
-    }
+    // Normalizer (null, Replace, or sequence of Replace).
+    if (Status st = im.parse_normalizer(get_member(root, "normalizer")); !st) return st;
 
     // Model (BPE).
     const JsonValue* model_v = get_member(root, "model");
@@ -863,12 +1078,8 @@ Status Tokenizer::from_json(std::string_view json, Tokenizer& out) {
             return Status::error(StatusCode::Unsupported,
                                  "unsupported tokenizer model type: " + std::string(type));
         }
-        if (as_bool(get_member(*model_v, "byte_fallback"), false)) {
-            return Status::error(StatusCode::Unsupported, "BPE byte_fallback is not supported");
-        }
-        if (as_bool(get_member(*model_v, "fuse_unk"), false)) {
-            return Status::error(StatusCode::Unsupported, "BPE fuse_unk is not supported");
-        }
+        im.byte_fallback = as_bool(get_member(*model_v, "byte_fallback"), false);
+        im.fuse_unk = as_bool(get_member(*model_v, "fuse_unk"), false);
         im.ignore_merges = as_bool(get_member(*model_v, "ignore_merges"), false);
     }
 
@@ -977,6 +1188,14 @@ Status Tokenizer::from_json(std::string_view json, Tokenizer& out) {
     }
     if (!unk_token.empty()) {
         im.unk_id = im.lookup_id(unk_token);
+    }
+    im.byte_fallback_ids.fill(-1);
+    if (im.byte_fallback) {
+        for (int b = 0; b < 256; ++b) {
+            char name[8];
+            std::snprintf(name, sizeof(name), "<0x%02X>", b);
+            im.byte_fallback_ids[static_cast<size_t>(b)] = im.lookup_id(name);
+        }
     }
 
     // Pre-tokenizer.
@@ -1138,6 +1357,16 @@ Status Tokenizer::encode(std::string_view text, std::vector<int32_t>& ids, bool 
         if (Status st = im.encode_plain(s.substr(seg_start), ids); !st) return st;
     }
 
+    if (im.fuse_unk && im.unk_id >= 0) {
+        std::vector<int32_t> fused;
+        fused.reserve(ids.size());
+        for (int32_t id : ids) {
+            if (id == im.unk_id && !fused.empty() && fused.back() == im.unk_id) continue;
+            fused.push_back(id);
+        }
+        ids.swap(fused);
+    }
+
     if (add_special_tokens) {
         ids.insert(ids.end(), im.template_suffix.begin(), im.template_suffix.end());
     }
@@ -1150,6 +1379,13 @@ Status Tokenizer::decode(const int32_t* ids, size_t count, std::string& text,
     if (count > 0 && !ids) return Status::error(StatusCode::InvalidArg, "decode ids pointer is null");
     const Impl& im = *impl_;
     std::string out;
+    std::string pending_bytes;
+    auto flush_pending = [&]() {
+        if (!pending_bytes.empty()) {
+            out += pending_bytes;
+            pending_bytes.clear();
+        }
+    };
     for (size_t i = 0; i < count; ++i) {
         const int32_t id = ids[i];
         if (id < 0 || static_cast<size_t>(id) >= im.size() || !im.id_present[static_cast<size_t>(id)]) {
@@ -1157,12 +1393,34 @@ Status Tokenizer::decode(const int32_t* ids, size_t count, std::string& text,
         }
         if (skip_special_tokens && im.is_special[static_cast<size_t>(id)]) continue;
         const std::string& tok = im.id_to_token[static_cast<size_t>(id)];
-        if (im.decode_byte_level && !im.is_added[static_cast<size_t>(id)]) {
-            out += byte_level_decode_token(tok);
-        } else {
-            out += tok;
+        if (im.decode_byte_fallback && !im.is_added[static_cast<size_t>(id)] &&
+            tok.size() == 6 && tok.compare(0, 3, "<0x") == 0 && tok[5] == '>') {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                return -1;
+            };
+            const int hi = hex(tok[3]);
+            const int lo = hex(tok[4]);
+            if (hi >= 0 && lo >= 0) {
+                pending_bytes.push_back(static_cast<char>((hi << 4) | lo));
+                continue;
+            }
         }
+        flush_pending();
+        std::string piece;
+        if (im.decode_byte_level && !im.is_added[static_cast<size_t>(id)]) {
+            piece = byte_level_decode_token(tok);
+        } else {
+            piece = tok;
+        }
+        for (const auto& r : im.decoder_replacements) {
+            piece = Impl::replace_all(std::move(piece), r.first, r.second);
+        }
+        out += piece;
     }
+    flush_pending();
     text = std::move(out);
     return Status::ok();
 }

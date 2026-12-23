@@ -81,6 +81,35 @@ void test_tool_responses_grouped() {
     check(p == expected, "consecutive tool messages group into one user turn");
 }
 
+void test_zaya_template() {
+    const std::string hint = "<|im_start|>...<zyphra_tool_call>...enable_thinking == 'hybrid'";
+    check(detect_chat_template_kind(hint) == ChatTemplateKind::Zaya, "detects Zaya chat template");
+
+    std::vector<ChatMessage> msgs = {{"user", "Hi!", "", {}}};
+    ChatRenderOptions opts;
+    opts.template_hint = hint;
+    const std::string p = render_chat_prompt(msgs, opts);
+    const std::string expected =
+        "<|im_start|>system\n<|im_end|>\n"
+        "<|im_start|>user\nHi!<|im_end|>\n"
+        "<|im_start|>assistant\n thinking";
+    check(p == expected, "Zaya default hybrid prompt matches HF template");
+
+    opts.enable_thinking = 0;
+    check(render_chat_prompt(msgs, opts) ==
+              "<|im_start|>system\n<|im_end|>\n"
+              "<|im_start|>user\nHi!<|im_end|>\n"
+              "<|im_start|>assistant\n thinking</think>\n\n",
+          "Zaya no-thinking prompt matches HF template");
+
+    opts.enable_thinking = 1;
+    check(render_chat_prompt(msgs, opts) ==
+              "<|im_start|>system\n<|im_end|>\n"
+              "<|im_start|>user\nHi!<|im_end|>\n"
+              "<|im_start|>assistant\n thinking\n",
+          "Zaya thinking prompt matches HF template");
+}
+
 void test_harness_xml_edge_cases() {
     // 1. Single quotes, whitespace/newlines, self-closing, <parameter>, <tool_call> wrapper,
     //    CDATA with surrounding newlines, literal </function> and </param> inside CDATA,
@@ -168,6 +197,7 @@ int main() {
     test_tools_and_xml_parse();
     test_tool_responses_grouped();
     test_harness_xml_edge_cases();
+    test_zaya_template();
     if (g_failures == 0) {
         std::printf("[test_chat_template] ALL CHECKS PASSED\n");
         return 0;

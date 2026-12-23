@@ -107,6 +107,27 @@ void build_rope_tables_bf16(uint32_t max_seq, uint32_t head_dim, double theta,
     }
 }
 
+void build_rope_tables_bf16_partial(uint32_t max_seq, uint32_t rotary_dim, double theta,
+                                     std::vector<uint16_t>& cos_out, std::vector<uint16_t>& sin_out) {
+    const uint32_t half_r = rotary_dim / 2u;
+    cos_out.resize(static_cast<size_t>(max_seq) * rotary_dim);
+    sin_out.resize(static_cast<size_t>(max_seq) * rotary_dim);
+    std::vector<double> inv_freq(half_r);
+    for (uint32_t i = 0; i < half_r; ++i) {
+        const double exp_v = static_cast<double>(2u * i) / static_cast<double>(rotary_dim);
+        inv_freq[i] = 1.0 / std::pow(theta, exp_v);
+    }
+    for (uint32_t p = 0; p < max_seq; ++p) {
+        const size_t base = static_cast<size_t>(p) * rotary_dim;
+        for (uint32_t i = 0; i < rotary_dim; ++i) {
+            const uint32_t fi = i % half_r;
+            const double ang = static_cast<double>(p) * inv_freq[fi];
+            cos_out[base + i] = f32_to_bf16_rn(static_cast<float>(std::cos(ang)));
+            sin_out[base + i] = f32_to_bf16_rn(static_cast<float>(std::sin(ang)));
+        }
+    }
+}
+
 struct InputBind {
     uint32_t idx = 0;
     void* ptr = nullptr;
@@ -720,6 +741,293 @@ Status build_decoder_graph(const OpsetRegistry& opset,
     if (Status st = emit_linear(tmp[0], lm_name, w_lm, logits_tid); !st) return st;
     if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
     if (Status st = mark_taps(); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+
+Status build_zaya_decoder_graph(const OpsetRegistry& opset,
+                                const ModelConfig& cfg,
+                                const WeightStore& weights,
+                                const LoomContainer* loom_c,
+                                KvCache& kv,
+                                uint32_t max_seq,
+                                uint32_t M,
+                                bool emit_lm_head,
+                                void* d_tok_ids,
+                                void* d_cos,
+                                void* d_sin,
+                                void* state_conv_base,
+                                void* state_v_base,
+                                Graph& out_graph,
+                                std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    auto bind_weight = [&](const std::string& wname, uint32_t& tid) -> Status {
+        const WeightTensor* wt = weights.find(wname);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing weight tensor: " + wname);
+        return bind_in(wname, wt->desc, wt->device_ptr, tid);
+    };
+    auto emit_linear_generic = [&](uint32_t x_tid, const std::string& wname, uint32_t& out_tid) -> Status {
+        const WeightTensor* wt = weights.find(wname);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing weight tensor: " + wname);
+        uint32_t w_tid = 0;
+        if (Status st = bind_weight(wname, w_tid); !st) return st;
+        std::vector<uint32_t> o;
+        AttrMap la;
+        la.set("trans_b", true);
+        if (wt->desc.dtype == DType::INT8 && loom_c) {
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wname);
+            if (!qe || qe->scale_tensor.empty()) return Status::error(StatusCode::VerifyFailed, "missing QMET for INT8 linear: " + wname);
+            const WeightTensor* ws = weights.find(qe->scale_tensor);
+            if (!ws) return Status::error(StatusCode::NotFound, "missing INT8 linear scale: " + wname);
+            uint32_t ws_tid = 0;
+            if (Status st = bind_in(qe->scale_tensor, ws->desc, ws->device_ptr, ws_tid); !st) return st;
+            AttrMap qa;
+            qa.set("trans_b", true);
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i8_w8a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, o); !st) return st;
+        } else {
+            if (wt->desc.dtype != DType::BF16) return Status::error(StatusCode::Unsupported, "unsupported Zaya linear dtype: " + wname);
+            if (Status st = gb.add_node("core", "linear", {x_tid, w_tid}, 1, la, {}, o); !st) return st;
+        }
+        out_tid = o[0];
+        return Status::ok();
+    };
+
+    const uint32_t HQ = cfg.num_attention_heads;
+    const uint32_t HKV = cfg.num_key_value_heads;
+    const uint32_t D = cfg.head_dim;
+    const uint32_t QDIM = HQ * D;
+    const uint32_t KVDIM = HKV * D;
+    const uint32_t KVHALF = KVDIM / 2u;
+    const uint32_t C = (HQ + HKV) * D;
+    const uint32_t ROT = cfg.effective_rotary_dim();
+    const uint32_t num_layers = cfg.num_hidden_layers;
+    const uint32_t num_experts = cfg.num_experts;
+    const int64_t Mi = static_cast<int64_t>(M);
+    const DType dt = DType::BF16;
+
+    uint32_t tok_id = 0, pos_ids = 0, seq_len = 0, cos_t = 0, sin_t = 0;
+    if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_id); !st) return st;
+    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), kv.pos_ids_ptr(), pos_ids); !st) return st;
+    if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_len); !st) return st;
+    if (Status st = bind_in("cos", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), static_cast<int64_t>(ROT)}), d_cos, cos_t); !st) return st;
+    if (Status st = bind_in("sin", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), static_cast<int64_t>(ROT)}), d_sin, sin_t); !st) return st;
+
+    uint32_t w_emb = 0;
+    if (Status st = bind_weight("model.embed_tokens.weight", w_emb); !st) return st;
+    std::vector<uint32_t> tmp;
+    if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
+    uint32_t emb_tid = tmp[0];
+
+    uint32_t w_in_scale = 0, w_in_bias = 0;
+    if (Status st = bind_weight("model.input_hidden_states_scale", w_in_scale); !st) return st;
+    if (Status st = bind_weight("model.input_hidden_states_bias", w_in_bias); !st) return st;
+    uint32_t residual = 0;
+    if (Status st = gb.add_node("core", "affine_scale", {emb_tid, w_in_scale, w_in_bias}, 1, AttrMap{}, {}, tmp); !st) return st;
+    residual = tmp[0];
+
+    uint32_t prev_router = 0;
+    bool has_prev_router = false;
+
+    for (uint32_t l = 0; l < num_layers; ++l) {
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        const std::string ap = p + "self_attn.";
+        const std::string mp = p + "mlp.";
+        uint32_t w_n1 = 0, w_n2 = 0;
+        if (Status st = bind_weight(p + "input_layernorm.weight", w_n1); !st) return st;
+        if (Status st = bind_weight(p + "post_attention_layernorm.weight", w_n2); !st) return st;
+
+        uint32_t xn = 0;
+        AttrMap nattr;
+        nattr.set("eps", cfg.rms_norm_eps);
+        if (Status st = gb.add_node("core", "rmsnorm_mixed", {residual, w_n1}, 1, nattr, {}, tmp); !st) return st;
+        xn = tmp[0];
+
+        uint32_t q_flat = 0, k_flat = 0, vc_tid = 0, vd_tid = 0;
+        if (Status st = emit_linear_generic(xn, ap + "qkv_proj.q_proj.weight", q_flat); !st) return st;
+        if (Status st = emit_linear_generic(xn, ap + "qkv_proj.k_proj.weight", k_flat); !st) return st;
+        if (Status st = emit_linear_generic(xn, ap + "qkv_proj.v_proj_current.weight", vc_tid); !st) return st;
+        if (Status st = emit_linear_generic(xn, ap + "qkv_proj.v_proj_delayed.weight", vd_tid); !st) return st;
+
+        uint32_t q3 = 0, k3 = 0;
+        AttrMap qsh = AttrMap(); qsh.set("shape", std::vector<int64_t>{Mi, static_cast<int64_t>(HQ), static_cast<int64_t>(D)});
+        AttrMap ksh = AttrMap(); ksh.set("shape", std::vector<int64_t>{Mi, static_cast<int64_t>(HKV), static_cast<int64_t>(D)});
+        if (Status st = gb.add_node("core", "reshape", {q_flat}, 1, qsh, {}, tmp); !st) return st;
+        q3 = tmp[0];
+        if (Status st = gb.add_node("core", "reshape", {k_flat}, 1, ksh, {}, tmp); !st) return st;
+        k3 = tmp[0];
+
+        uint32_t w_dw = 0, w_db = 0, w_gw = 0, w_gb = 0, w_temp = 0;
+        if (Status st = bind_weight(ap + "qkv_proj.conv_qk_depthwise.weight", w_dw); !st) return st;
+        if (Status st = bind_weight(ap + "qkv_proj.conv_qk_depthwise.bias", w_db); !st) return st;
+        if (Status st = bind_weight(ap + "qkv_proj.conv_qk_grouped.weight", w_gw); !st) return st;
+        if (Status st = bind_weight(ap + "qkv_proj.conv_qk_grouped.bias", w_gb); !st) return st;
+        if (Status st = bind_weight(ap + "qk_norm.temp", w_temp); !st) return st;
+
+        uint32_t sc_tid = 0, sv_tid = 0;
+        char* sc_base = static_cast<char*>(state_conv_base) + static_cast<size_t>(l) * 2u * C * 2u;
+        char* sv_base = static_cast<char*>(state_v_base) + static_cast<size_t>(l) * KVHALF * 2u;
+        if (Status st = bind_in("cca_state_conv_" + std::to_string(l),
+                                TensorDesc::make_dense(DType::BF16, {2, static_cast<int64_t>(C)}), sc_base, sc_tid); !st) return st;
+        if (Status st = bind_in("cca_state_v_" + std::to_string(l),
+                                TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(KVHALF)}), sv_base, sv_tid); !st) return st;
+
+        uint32_t q_rot = 0, k_rot = 0, v_tid = 0;
+        {
+            std::vector<uint32_t> o;
+            if (Status st = gb.add_node("core", "cca_mix",
+                {q3, k3, vc_tid, vd_tid, w_dw, w_db, w_gw, w_gb, w_temp, cos_t, sin_t, pos_ids, sc_tid, sv_tid},
+                3, AttrMap{}, {}, o); !st) return st;
+            q_rot = o[0]; k_rot = o[1]; v_tid = o[2];
+        }
+        {
+            std::vector<uint32_t> no;
+            if (Status st = gb.add_node("core", "cca_state", {q3, k3, vd_tid, pos_ids, sc_tid, sv_tid}, 0, AttrMap{}, {}, no); !st) return st;
+        }
+
+        uint32_t kc_tid = 0, vc_tid2 = 0;
+        if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv.kv_desc(), kv.layer_k(l), kc_tid); !st) return st;
+        if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv.kv_desc(), kv.layer_v(l), vc_tid2); !st) return st;
+        {
+            std::vector<uint32_t> no;
+            if (Status st = gb.add_node("core", "kv_append", {k_rot, v_tid, kc_tid, vc_tid2, pos_ids}, 0, AttrMap{}, {}, no); !st) return st;
+        }
+        uint32_t attn3 = 0;
+        {
+            AttrMap sa;
+            sa.set("scale", 0.0);
+            sa.set("causal", true);
+            if (Status st = gb.add_node("core", "sdpa_kv", {q_rot, kc_tid, vc_tid2, seq_len}, 1, sa, {}, tmp); !st) return st;
+            attn3 = tmp[0];
+        }
+        uint32_t attn_flat = 0;
+        {
+            AttrMap ash; ash.set("shape", std::vector<int64_t>{Mi, static_cast<int64_t>(QDIM)});
+            if (Status st = gb.add_node("core", "reshape", {attn3}, 1, ash, {}, tmp); !st) return st;
+            attn_flat = tmp[0];
+        }
+        uint32_t attn_out = 0;
+        if (Status st = emit_linear_generic(attn_flat, ap + "o_proj.weight", attn_out); !st) return st;
+
+        uint32_t w_rhs = 0, w_rhb = 0, w_rrs = 0, w_rrb = 0;
+        if (Status st = bind_weight(p + "post_attention_residual_scale.hidden_states_scale", w_rhs); !st) return st;
+        if (Status st = bind_weight(p + "post_attention_residual_scale.hidden_states_bias", w_rhb); !st) return st;
+        if (Status st = bind_weight(p + "post_attention_residual_scale.residual_scale", w_rrs); !st) return st;
+        if (Status st = bind_weight(p + "post_attention_residual_scale.residual_bias", w_rrb); !st) return st;
+        uint32_t residual2 = 0;
+        if (Status st = gb.add_node("core", "residual_merge",
+            {attn_out, w_rhs, w_rhb, residual, w_rrs, w_rrb}, 1, AttrMap{}, {}, tmp); !st) return st;
+        residual2 = tmp[0];
+
+        uint32_t xn2 = 0;
+        if (Status st = gb.add_node("core", "rmsnorm_mixed", {residual2, w_n2}, 1, nattr, {}, tmp); !st) return st;
+        xn2 = tmp[0];
+
+        // Router
+        uint32_t w_dw2 = 0, w_db2 = 0, w_nrw = 0, w_f1w = 0, w_f1b = 0, w_f2w = 0, w_f2b = 0, w_ow = 0, w_bal = 0;
+        if (Status st = bind_weight(mp + "gate.down_proj.weight", w_dw2); !st) return st;
+        if (Status st = bind_weight(mp + "gate.down_proj.bias", w_db2); !st) return st;
+        if (Status st = bind_weight(mp + "gate.router_mlp.norm.weight", w_nrw); !st) return st;
+        if (Status st = bind_weight(mp + "gate.router_mlp.fc1.weight", w_f1w); !st) return st;
+        if (Status st = bind_weight(mp + "gate.router_mlp.fc1.bias", w_f1b); !st) return st;
+        if (Status st = bind_weight(mp + "gate.router_mlp.fc2.weight", w_f2w); !st) return st;
+        if (Status st = bind_weight(mp + "gate.router_mlp.fc2.bias", w_f2b); !st) return st;
+        if (Status st = bind_weight(mp + "gate.router_mlp.out_proj.weight", w_ow); !st) return st;
+        if (Status st = bind_weight(mp + "gate.balancing_biases", w_bal); !st) return st;
+        uint32_t w_rscale = 0;
+        if (l > 0) {
+            if (Status st = bind_weight(mp + "gate.router_states_scale", w_rscale); !st) return st;
+        }
+        std::vector<uint32_t> router_inputs = {xn2, w_dw2, w_db2, w_nrw, w_f1w, w_f1b, w_f2w, w_f2b, w_ow, w_bal};
+        AttrMap ra;
+        ra.set("use_eda", l > 0);
+        ra.set("skip_id", static_cast<int64_t>(num_experts));
+        ra.set("eps", cfg.rms_norm_eps);
+        if (l > 0) {
+            if (!has_prev_router) return Status::error(StatusCode::Internal, "zaya router carry missing");
+            router_inputs.push_back(prev_router);
+            router_inputs.push_back(w_rscale);
+        }
+        uint32_t ridx = 0, rw = 0, rh = 0;
+        {
+            std::vector<uint32_t> ro;
+            if (Status st = gb.add_node("core", "zaya_router", router_inputs, 3, ra, {}, ro); !st) return st;
+            ridx = ro[0]; rw = ro[1]; rh = ro[2];
+        }
+        prev_router = rh; has_prev_router = true;
+
+        // Experts (BF16 or INT8 quantized stacked weights)
+        const std::string gu_name = mp + "experts.gate_up_proj";
+        const std::string dn_name = mp + "experts.down_proj";
+        const WeightTensor* w_gu = weights.find(gu_name);
+        const WeightTensor* w_dn = weights.find(dn_name);
+        if (!w_gu || !w_dn) return Status::error(StatusCode::NotFound, "missing Zaya expert weights");
+        uint32_t w_gu_tid = 0, w_dn_tid = 0;
+        if (Status st = bind_weight(gu_name, w_gu_tid); !st) return st;
+        if (Status st = bind_weight(dn_name, w_dn_tid); !st) return st;
+        uint32_t act_tid = 0;
+        if (w_gu->desc.dtype == DType::BF16 && w_dn->desc.dtype == DType::BF16) {
+            if (Status st = gb.add_node("core", "moe_gu", {xn2, w_gu_tid, ridx}, 1, AttrMap{}, {}, tmp); !st) return st;
+            act_tid = tmp[0];
+            if (Status st = gb.add_node("core", "moe_down", {act_tid, w_dn_tid, ridx, rw}, 1, AttrMap{}, {}, tmp); !st) return st;
+        } else if (w_gu->desc.dtype == DType::INT8 && w_dn->desc.dtype == DType::INT8 && loom_c) {
+            const LoomQuantEntry* qg = loom_c->find_quant_for_tensor(gu_name);
+            const LoomQuantEntry* qd = loom_c->find_quant_for_tensor(dn_name);
+            if (!qg || !qd || qg->scale_tensor.empty() || qd->scale_tensor.empty())
+                return Status::error(StatusCode::VerifyFailed, "missing QMET for Zaya INT8 experts");
+            const WeightTensor* wgs = weights.find(qg->scale_tensor);
+            const WeightTensor* wds = weights.find(qd->scale_tensor);
+            if (!wgs || !wds) return Status::error(StatusCode::NotFound, "missing Zaya INT8 expert scales");
+            uint32_t wgs_tid = 0, wds_tid = 0;
+            if (Status st = bind_in(qg->scale_tensor, wgs->desc, wgs->device_ptr, wgs_tid); !st) return st;
+            if (Status st = bind_in(qd->scale_tensor, wds->desc, wds->device_ptr, wds_tid); !st) return st;
+            if (Status st = gb.add_node("core", "moe_gu_i8", {xn2, w_gu_tid, wgs_tid, ridx}, 1, AttrMap{}, {}, tmp); !st) return st;
+            act_tid = tmp[0];
+            if (Status st = gb.add_node("core", "moe_down_i8", {act_tid, w_dn_tid, wds_tid, ridx, rw}, 1, AttrMap{}, {}, tmp); !st) return st;
+        } else {
+            return Status::error(StatusCode::Unsupported, "unsupported Zaya expert weight dtypes");
+        }
+        uint32_t moe_out = tmp[0];
+
+        uint32_t w_mhs = 0, w_mhb = 0, w_mrs = 0, w_mrb = 0;
+        if (Status st = bind_weight(p + "post_mlp_residual_scale.hidden_states_scale", w_mhs); !st) return st;
+        if (Status st = bind_weight(p + "post_mlp_residual_scale.hidden_states_bias", w_mhb); !st) return st;
+        if (Status st = bind_weight(p + "post_mlp_residual_scale.residual_scale", w_mrs); !st) return st;
+        if (Status st = bind_weight(p + "post_mlp_residual_scale.residual_bias", w_mrb); !st) return st;
+        AttrMap rs_attrs;
+        const bool last_layer = (l + 1 == num_layers);
+        if (last_layer) rs_attrs.set("out_dtype", std::string("bf16"));
+        if (Status st = gb.add_node("core", "residual_merge",
+            {moe_out, w_mhs, w_mhb, residual2, w_mrs, w_mrb}, 1, rs_attrs, {}, tmp); !st) return st;
+        residual = tmp[0];
+    }
+
+    if (!emit_lm_head) {
+        if (Status st = gb.mark_output(residual, "hidden"); !st) return st;
+        return gb.finalize(out_graph);
+    }
+    uint32_t w_fn = 0;
+    if (Status st = bind_weight("model.norm.weight", w_fn); !st) return st;
+    uint32_t norm_tid = 0;
+    {
+        AttrMap nattr; nattr.set("eps", cfg.rms_norm_eps);
+        // residual is BF16 after last layer out_bf16=True
+        if (Status st = gb.add_node("core", "rmsnorm", {residual, w_fn}, 1, nattr, {}, tmp); !st) return st;
+        norm_tid = tmp[0];
+    }
+    const std::string lm_name = cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
+    uint32_t logits_tid = 0;
+    if (Status st = emit_linear_generic(norm_tid, lm_name, logits_tid); !st) return st;
+    if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
     return gb.finalize(out_graph);
 }
 
@@ -1626,6 +1934,11 @@ struct LoomEngine::Impl {
     void* d_markov_logits = nullptr;
     void* d_draft_tokens = nullptr;
     void* d_conf_raw = nullptr;
+    void* d_zaya_state_conv = nullptr;
+    void* d_zaya_state_v = nullptr;
+    size_t zaya_state_conv_bytes = 0;
+    size_t zaya_state_v_bytes = 0;
+    bool use_zaya = false;
 
     Executable exec;
     std::unique_ptr<Bindings> b;
@@ -1660,6 +1973,8 @@ struct LoomEngine::Impl {
         if (d_cos) (void)hipFree(d_cos);
         if (d_sin) (void)hipFree(d_sin);
         if (d_logits) (void)hipFree(d_logits);
+        if (d_zaya_state_conv) (void)hipFree(d_zaya_state_conv);
+        if (d_zaya_state_v) (void)hipFree(d_zaya_state_v);
         for (void* p : draft_allocs) {
             if (p) (void)hipFree(p);
         }
@@ -1775,6 +2090,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.cfg.dtype != DType::BF16) {
         return Status::error(StatusCode::Unsupported, "LoomEngine currently expects BF16 model dtype");
     }
+    s.use_zaya = s.cfg.is_zaya();
     const auto t_load1 = std::chrono::steady_clock::now();
     s.load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
@@ -1806,6 +2122,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
 
     // Optional DSpark draft companion.
     if (!s.eng_cfg.draft_model_path.empty()) {
+        if (s.use_zaya) {
+            return Status::error(StatusCode::Unsupported, "Zaya AR does not support DSpark companion draft yet");
+        }
         s.draft_loom = std::make_unique<LoomContainer>();
         if (Status st = LoomContainer::open_and_load_file(s.eng_cfg.draft_model_path, *s.draft_loom); !st) return st;
         if (s.loom_weights) {
@@ -1879,6 +2198,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     kv_cfg.num_kv_heads = s.cfg.num_key_value_heads;
     kv_cfg.head_dim = s.cfg.head_dim;
     if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
+        if (s.use_zaya) {
+            return Status::error(StatusCode::Unsupported, "Zaya AR currently requires --kv-dtype bf16");
+        }
         kv_cfg.dtype = DType::INT8;
     } else if (s.eng_cfg.kv_dtype == "bf16") {
         kv_cfg.dtype = s.cfg.dtype;
@@ -1892,7 +2214,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (Status st = KvCache::create(kv_cfg, s.kv); !st) return st;
 
     std::vector<uint16_t> h_cos, h_sin;
-    build_rope_tables_bf16(s.kv_seq_cap, s.cfg.head_dim, s.cfg.rope_theta, h_cos, h_sin);
+    if (s.use_zaya) {
+        build_rope_tables_bf16_partial(s.kv_seq_cap, s.cfg.effective_rotary_dim(), s.cfg.rope_theta, h_cos, h_sin);
+    } else {
+        build_rope_tables_bf16(s.kv_seq_cap, s.cfg.head_dim, s.cfg.rope_theta, h_cos, h_sin);
+    }
     const size_t cs_bytes = h_cos.size() * sizeof(uint16_t);
     s.logits_bytes = static_cast<size_t>(s.cfg.vocab_size) * sizeof(uint16_t);
     s.h_row_bytes = static_cast<size_t>(s.cfg.hidden_size) * sizeof(uint16_t);
@@ -1906,6 +2232,18 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         hipMemcpy(s.d_cos, h_cos.data(), cs_bytes, hipMemcpyHostToDevice) != hipSuccess ||
         hipMemcpy(s.d_sin, h_sin.data(), cs_bytes, hipMemcpyHostToDevice) != hipSuccess) {
         return Status::error(StatusCode::OutOfMemory, "failed allocating core target buffers");
+    }
+    if (s.use_zaya) {
+        const uint32_t zc = (s.cfg.num_attention_heads + s.cfg.num_key_value_heads) * s.cfg.head_dim;
+        const uint32_t zkvhalf = s.cfg.num_key_value_heads * s.cfg.head_dim / 2u;
+        s.zaya_state_conv_bytes = static_cast<size_t>(s.cfg.num_hidden_layers) * 2u * zc * 2u;
+        s.zaya_state_v_bytes = static_cast<size_t>(s.cfg.num_hidden_layers) * zkvhalf * 2u;
+        if (hipMalloc(&s.d_zaya_state_conv, s.zaya_state_conv_bytes) != hipSuccess ||
+            hipMalloc(&s.d_zaya_state_v, s.zaya_state_v_bytes) != hipSuccess ||
+            hipMemset(s.d_zaya_state_conv, 0, s.zaya_state_conv_bytes) != hipSuccess ||
+            hipMemset(s.d_zaya_state_v, 0, s.zaya_state_v_bytes) != hipSuccess) {
+            return Status::error(StatusCode::OutOfMemory, "failed allocating Zaya CCA state buffers");
+        }
     }
     if (s.use_chunked) {
         if (hipMalloc(&s.d_chunk_tok, static_cast<size_t>(s.chunk_size) * sizeof(int32_t)) != hipSuccess ||
@@ -2040,9 +2378,17 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     {
         Graph g;
         std::vector<InputBind> binds;
-        if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
-                                            s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
-                                            g, binds, tap_layers_ptr); !st) return st;
+        Status bst = Status::ok();
+        if (s.use_zaya) {
+            bst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                           s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
+                                           s.d_zaya_state_conv, s.d_zaya_state_v, g, binds);
+        } else {
+            bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
+                                      s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
+                                      g, binds, tap_layers_ptr);
+        }
+        if (!bst) return bst;
         std::vector<void*> outs = {s.d_logits};
         for (size_t t = 0; t < n_taps; ++t) outs.push_back(s.tap_decode[t]);
         if (Status st = compile_capture(g, binds, outs, s.exec, s.b); !st) return st;
@@ -2051,9 +2397,17 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.use_chunked) {
         Graph pg, lg;
         std::vector<InputBind> pbinds, lbinds;
-        if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
+        Status pbst = Status::ok();
+        if (s.use_zaya) {
+            pbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                             s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
-                                            pg, pbinds, tap_layers_ptr); !st) return st;
+                                            s.d_zaya_state_conv, s.d_zaya_state_v, pg, pbinds);
+        } else {
+            pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
+                                       s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
+                                       pg, pbinds, tap_layers_ptr);
+        }
+        if (!pbst) return pbst;
         std::vector<void*> pouts = {s.d_h_chunk};
         for (size_t t = 0; t < n_taps; ++t) pouts.push_back(s.tap_chunk[t]);
         if (Status st = compile_capture(pg, pbinds, pouts, s.pf_exec, s.pf_b); !st) return st;
@@ -2243,7 +2597,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     std::string err;
 
     // 1. Optional disk prefix cache load.
-    if (!req.prefix_cache_path.empty()) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya) {
         int64_t loaded_draft_ctx = 0;
         if (prefix_cache_load(req.prefix_cache_path, s.kv, s.cfg,
                               run_draft ? &s.draft_kv : nullptr,
@@ -2268,7 +2622,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         : 0;
 
     // 2. In-VRAM longest-common-prefix reuse (when disk cache didn't hit).
-    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty()) {
+    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya) {
         size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
         // Always execute at least the last prompt token so h_logits is freshly computed.
         if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
@@ -2315,6 +2669,14 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ctx_prompt_slot[i] = (static_cast<int64_t>(i) >= prompt_tail_start)
                                      ? static_cast<int32_t>(static_cast<int64_t>(i) - prompt_tail_start)
                                      : -1;
+        }
+    }
+
+    if (s.use_zaya) {
+        if (!hip_ok(hipMemsetAsync(s.d_zaya_state_conv, 0, s.zaya_state_conv_bytes, s.stream), "zaya state_conv reset") ||
+            !hip_ok(hipMemsetAsync(s.d_zaya_state_v, 0, s.zaya_state_v_bytes, s.stream), "zaya state_v reset")) {
+            s.clear_prefix_cache_unlocked();
+            return Status::error(StatusCode::BackendError, "failed resetting Zaya CCA state");
         }
     }
 
@@ -2550,7 +2912,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     const auto t_pf1 = std::chrono::steady_clock::now();
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-    if (!req.prefix_cache_path.empty()) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya) {
         out.prefix_cache_disk_saved = prefix_cache_save(
             req.prefix_cache_path, s.kv, s.cfg,
             run_draft ? &s.draft_kv : nullptr,

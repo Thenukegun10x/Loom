@@ -1407,6 +1407,17 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     cfg.routed_scaling_factor = meta_f64("model.routed_scaling_factor", 1.0);
     cfg.norm_topk_prob = meta_bool("model.norm_topk_prob", true);
     cfg.router_score_fn = meta_string("model.router_score_fn", "");
+    cfg.cca_time0 = static_cast<uint32_t>(meta_u64("model.cca_time0", 2));
+    cfg.cca_time1 = static_cast<uint32_t>(meta_u64("model.cca_time1", 2));
+    cfg.router_hidden_size = static_cast<uint32_t>(meta_u64("model.router_hidden_size", 256));
+    cfg.partial_rotary_factor = meta_f64("model.partial_rotary_factor", 1.0);
+    if (meta_u64("model.rotary_dim", 0) > 0) {
+        cfg.rotary_dim = static_cast<uint32_t>(meta_u64("model.rotary_dim", 0));
+    } else if (cfg.partial_rotary_factor > 0.0 && cfg.partial_rotary_factor < 1.0 && cfg.head_dim > 0) {
+        cfg.rotary_dim = static_cast<uint32_t>(cfg.head_dim * cfg.partial_rotary_factor + 0.5);
+    } else {
+        cfg.rotary_dim = cfg.head_dim;
+    }
 
     if (cfg.hidden_size == 0 || (cfg.intermediate_size == 0 && cfg.moe_intermediate_size == 0) ||
         cfg.num_hidden_layers == 0 || cfg.num_attention_heads == 0 || cfg.vocab_size == 0) {

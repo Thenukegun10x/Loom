@@ -344,6 +344,30 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     if (const JsonValue* v = root.get("scoring_func"); v && v->is_string()) {
         cfg.router_score_fn = std::get<std::string>(v->v);
     }
+    if (const JsonValue* v = root.get("cca_time0"); v && v->is_number()) {
+        cfg.cca_time0 = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const JsonValue* v = root.get("cca_time1"); v && v->is_number()) {
+        cfg.cca_time1 = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const JsonValue* v = root.get("router_hidden_size"); v && v->is_number()) {
+        cfg.router_hidden_size = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const JsonValue* v = root.get("partial_rotary_factor"); v && v->is_number()) {
+        cfg.partial_rotary_factor = std::get<double>(v->v);
+    } else if (const JsonValue* rp = root.get("rope_parameters"); rp && rp->is_object()) {
+        const auto& ro = std::get<JsonObject>(rp->v);
+        for (const auto& kv : ro) {
+            if (kv.second.is_object()) {
+                const auto& sub = std::get<JsonObject>(kv.second.v);
+                auto it = sub.find("partial_rotary_factor");
+                if (it != sub.end() && it->second.is_number()) {
+                    cfg.partial_rotary_factor = std::get<double>(it->second.v);
+                    break;
+                }
+            }
+        }
+    }
     if (!get_u32(obj, "num_key_value_heads", cfg.num_key_value_heads)) {
         cfg.num_key_value_heads = cfg.num_attention_heads;
     }
@@ -355,6 +379,12 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     }
     if (!get_u32(obj, "max_position_embeddings", cfg.max_position_embeddings)) {
         cfg.max_position_embeddings = 4096u;
+    }
+    if (cfg.partial_rotary_factor > 0.0 && cfg.partial_rotary_factor < 1.0 && cfg.head_dim > 0) {
+        const uint32_t rd = static_cast<uint32_t>(cfg.head_dim * cfg.partial_rotary_factor + 0.5);
+        cfg.rotary_dim = (rd > 0 && rd <= cfg.head_dim) ? rd : cfg.head_dim;
+    } else {
+        cfg.rotary_dim = cfg.head_dim;
     }
     if (const JsonValue* v = root.get("rms_norm_eps"); v && v->is_number()) {
         cfg.rms_norm_eps = std::get<double>(v->v);
@@ -379,6 +409,11 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     }
     if (const JsonValue* v = root.get("torch_dtype"); v && v->is_string()) {
         const auto& s = std::get<std::string>(v->v);
+        if (s == "float32" || s == "fp32") cfg.dtype = DType::FP32;
+        else if (s == "float16" || s == "fp16") cfg.dtype = DType::FP16;
+        else cfg.dtype = DType::BF16;
+    } else if (const JsonValue* v2 = root.get("dtype"); v2 && v2->is_string()) {
+        const auto& s = std::get<std::string>(v2->v);
         if (s == "float32" || s == "fp32") cfg.dtype = DType::FP32;
         else if (s == "float16" || s == "fp16") cfg.dtype = DType::FP16;
         else cfg.dtype = DType::BF16;

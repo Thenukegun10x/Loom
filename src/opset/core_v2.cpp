@@ -1740,6 +1740,362 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         out.push_back(TensorDesc::make_dense(c.inputs[0].dtype, {c.inputs[0].dims[0], c.inputs[0].dims[2]}));
         return Status::ok();
     };
+    // ---- Generic mixed-precision stream ops + CCA/SDPA/router/MoE ops ----
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "rmsnorm_mixed"; s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"x", dtype_bit(DType::FP32), false, false},
+                    {"weight", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0]; const TensorDesc& w = c.inputs[1];
+            if (x.rank != 2 || w.rank != 1 || x.dims[1] != w.dims[0] || x.dims[0] <= 0 || x.dims[1] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_mixed@v2: x FP32[M,H], weight BF16[H] required");
+            if (c.attrs.get_f64("eps", 1e-6) <= 0.0)
+                return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_mixed@v2: eps must be > 0");
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {x.dims[0], x.dims[1]}).same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_mixed@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "affine_scale"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"x", dtype_bit(DType::BF16), false, false},
+                    {"scale", dtype_bit(DType::BF16), false, false},
+                    {"bias", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::FP32), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            if (x.rank < 2) return Status::error(StatusCode::VerifyFailed, "core.affine_scale@v2: x rank>=2 required");
+            const int64_t H = x.dims[x.rank - 1];
+            if (c.inputs[1].rank != 1 || c.inputs[2].rank != 1 || c.inputs[1].dims[0] != H || c.inputs[2].dims[0] != H)
+                return Status::error(StatusCode::VerifyFailed, "core.affine_scale@v2: scale/bias [H] required");
+            if (!c.explicit_outputs.empty()) {
+                std::vector<int64_t> sh;
+                for (uint32_t i = 0; i < x.rank; ++i) sh.push_back(x.dims[i]);
+                if (!TensorDesc::make_dense_vec(DType::FP32, sh).same_shape_and_dtype(c.explicit_outputs[0]))
+                    return Status::error(StatusCode::VerifyFailed, "core.affine_scale@v2: output must be FP32 same shape");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& x = c.inputs[0];
+            std::vector<int64_t> sh(x.dims.begin(), x.dims.begin() + x.rank);
+            out.clear(); out.push_back(TensorDesc::make_dense_vec(DType::FP32, sh));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "residual_merge"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"hidden", dtype_bit(DType::BF16), false, false},
+                    {"hidden_scale", dtype_bit(DType::BF16), false, false},
+                    {"hidden_bias", dtype_bit(DType::BF16), false, false},
+                    {"residual", dtype_bit(DType::FP32), false, false},
+                    {"residual_scale", dtype_bit(DType::BF16), false, false},
+                    {"residual_bias", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"y", kFloatDTypes, false, false}};
+        s.attrs = {{"out_dtype", AttrKind::String, false, true, std::string("fp32")}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& h = c.inputs[0]; const TensorDesc& r = c.inputs[3];
+            if (h.rank != 2 || r.rank != 2 || h.dims[0] != r.dims[0] || h.dims[1] != r.dims[1])
+                return Status::error(StatusCode::VerifyFailed, "core.residual_merge@v2: hidden BF16 and residual FP32 same [M,H] required");
+            const int64_t H = h.dims[1];
+            for (int i : {1, 2, 4, 5}) {
+                if (c.inputs[i].rank != 1 || c.inputs[i].dims[0] != H)
+                    return Status::error(StatusCode::VerifyFailed, "core.residual_merge@v2: per-channel params [H] required");
+            }
+            const std::string_view od = c.attrs.get_string("out_dtype", "fp32");
+            if (od != "fp32" && od != "bf16")
+                return Status::error(StatusCode::VerifyFailed, "core.residual_merge@v2: out_dtype must be fp32 or bf16");
+            if (!c.explicit_outputs.empty()) {
+                const DType dt = (od == "bf16") ? DType::BF16 : DType::FP32;
+                if (!TensorDesc::make_dense(dt, {h.dims[0], H}).same_shape_and_dtype(c.explicit_outputs[0]))
+                    return Status::error(StatusCode::VerifyFailed, "core.residual_merge@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const std::string_view od = c.attrs.get_string("out_dtype", "fp32");
+            const DType dt = (od == "bf16") ? DType::BF16 : DType::FP32;
+            out.clear(); out.push_back(TensorDesc::make_dense(dt, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "cca_mix"; s.since_version = 2;
+        s.min_inputs = 14; s.max_inputs = 14; s.min_outputs = 3; s.max_outputs = 3;
+        s.inputs = {{"q_raw", dtype_bit(DType::BF16), false, false},
+                    {"k_raw", dtype_bit(DType::BF16), false, false},
+                    {"v_cur", dtype_bit(DType::BF16), false, false},
+                    {"v_del", dtype_bit(DType::BF16), false, false},
+                    {"depth_w", dtype_bit(DType::BF16), false, false},
+                    {"depth_b", dtype_bit(DType::BF16), false, false},
+                    {"group_w", dtype_bit(DType::BF16), false, false},
+                    {"group_b", dtype_bit(DType::BF16), false, false},
+                    {"temp", dtype_bit(DType::BF16), false, false},
+                    {"cos", dtype_bit(DType::BF16), false, false},
+                    {"sin", dtype_bit(DType::BF16), false, false},
+                    {"pos", dtype_bit(DType::INT32), false, false},
+                    {"state_conv", dtype_bit(DType::BF16), false, false},
+                    {"state_v", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"q_out", dtype_bit(DType::BF16), false, false},
+                     {"k_out", dtype_bit(DType::BF16), false, false},
+                     {"v_out", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& q = c.inputs[0]; const TensorDesc& k = c.inputs[1];
+            const TensorDesc& vc = c.inputs[2]; const TensorDesc& vd = c.inputs[3];
+            if (q.rank != 3 || k.rank != 3 || vc.rank != 2 || vd.rank != 2)
+                return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: invalid ranks");
+            const int64_t M = q.dims[0], HQ = q.dims[1], HKV = k.dims[1], D = q.dims[2];
+            if (M <= 0 || HQ <= 0 || HKV <= 0 || D != 128 || k.dims[0] != M || k.dims[2] != D ||
+                vc.dims[0] != M || vd.dims[0] != M || vc.dims[1] != vd.dims[1] || vc.dims[1] != HKV * D / 2)
+                return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: q/k/v shape mismatch");
+            const int64_t C = (HQ + HKV) * D;
+            if (c.inputs[4].rank != 3 || c.inputs[4].dims[0] != C || c.inputs[4].dims[1] != 1 || c.inputs[4].dims[2] != 2 ||
+                c.inputs[5].rank != 1 || c.inputs[5].dims[0] != C ||
+                c.inputs[6].rank != 3 || c.inputs[6].dims[0] != C || c.inputs[6].dims[1] != D || c.inputs[6].dims[2] != 2 ||
+                c.inputs[7].rank != 1 || c.inputs[7].dims[0] != C ||
+                c.inputs[8].rank != 1 || c.inputs[8].dims[0] != HKV)
+                return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: conv/temp weight shape mismatch");
+            if (c.inputs[9].rank != 2 || c.inputs[10].rank != 2 ||
+                !c.inputs[9].same_shape_and_dtype(c.inputs[10]) || c.inputs[9].dims[0] <= 0 || c.inputs[9].dims[1] <= 0 ||
+                (c.inputs[9].dims[1] % 2) != 0 || c.inputs[9].dims[1] > D)
+                return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: cos/sin shape mismatch");
+            if (c.inputs[11].rank != 1 || c.inputs[11].dims[0] != M ||
+                c.inputs[12].rank != 2 || c.inputs[12].dims[0] != 2 || c.inputs[12].dims[1] != C ||
+                c.inputs[13].rank != 1 || c.inputs[13].dims[0] != vc.dims[1])
+                return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: pos/state shape mismatch");
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 3 ||
+                    !c.explicit_outputs[0].same_shape_and_dtype(q) ||
+                    !c.explicit_outputs[1].same_shape_and_dtype(k) ||
+                    !c.explicit_outputs[2].same_shape_and_dtype(TensorDesc::make_dense(DType::BF16, {M, HKV, D})))
+                    return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(c.inputs[0]);
+            out.push_back(c.inputs[1]);
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[1].dims[1], c.inputs[0].dims[2]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "cca_state"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 0; s.max_outputs = 0;
+        s.inputs = {{"q_raw", dtype_bit(DType::BF16), false, false},
+                    {"k_raw", dtype_bit(DType::BF16), false, false},
+                    {"v_del", dtype_bit(DType::BF16), false, false},
+                    {"pos", dtype_bit(DType::INT32), false, false},
+                    {"state_conv", dtype_bit(DType::BF16), false, true},
+                    {"state_v", dtype_bit(DType::BF16), false, true}};
+        s.flags = OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& q = c.inputs[0]; const TensorDesc& k = c.inputs[1];
+            const TensorDesc& vd = c.inputs[2];
+            if (q.rank != 3 || k.rank != 3 || vd.rank != 2) return Status::error(StatusCode::VerifyFailed, "core.cca_state@v2: invalid ranks");
+            const int64_t M = q.dims[0], HQ = q.dims[1], HKV = k.dims[1], D = q.dims[2];
+            if (D != 128 || k.dims[0] != M || k.dims[2] != D || vd.dims[0] != M || vd.dims[1] != HKV * D / 2 ||
+                c.inputs[3].rank != 1 || c.inputs[3].dims[0] != M)
+                return Status::error(StatusCode::VerifyFailed, "core.cca_state@v2: shape mismatch");
+            const int64_t C = (HQ + HKV) * D;
+            if (c.inputs[4].rank != 2 || c.inputs[4].dims[0] != 2 || c.inputs[4].dims[1] != C ||
+                c.inputs[5].rank != 1 || c.inputs[5].dims[0] != vd.dims[1])
+                return Status::error(StatusCode::VerifyFailed, "core.cca_state@v2: state shape mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView&, std::vector<TensorDesc>& out) { out.clear(); return Status::ok(); };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "sdpa_kv"; s.since_version = 2;
+        s.min_inputs = 4; s.max_inputs = 4; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"q", dtype_bit(DType::BF16), false, false},
+                    {"k_cache", dtype_bit(DType::BF16), false, false},
+                    {"v_cache", dtype_bit(DType::BF16), false, false},
+                    {"seq_len", dtype_bit(DType::INT32), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"scale", AttrKind::F64, false, true, 0.0},
+                   {"causal", AttrKind::Bool, false, true, true}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& q = c.inputs[0];
+            const TensorDesc& k = c.inputs[1]; const TensorDesc& v = c.inputs[2];
+            if (q.rank != 3 || k.rank != 3 || v.rank != 3 || q.dims[2] != 128 || !k.same_shape(v) ||
+                k.dims[2] != 128 || (q.dims[1] % k.dims[1]) != 0 || q.dims[0] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv@v2: q[M,HQ,128], k/v[KV,HKV,128] required");
+            if (c.inputs[3].dtype != DType::INT32 || c.inputs[3].rank != 1 || c.inputs[3].dims[0] != 1)
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv@v2: seq_len INT32[1] required");
+            if (!c.explicit_outputs.empty() && !q.same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(c.inputs[0]); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "zaya_router"; s.since_version = 2;
+        s.min_inputs = 10; s.max_inputs = 12; s.min_outputs = 3; s.max_outputs = 3;
+        s.inputs = {{"hidden", dtype_bit(DType::BF16), false, false},
+                    {"down_w", dtype_bit(DType::BF16), false, false},
+                    {"down_b", dtype_bit(DType::BF16), false, false},
+                    {"norm_w", dtype_bit(DType::BF16), false, false},
+                    {"fc1_w", dtype_bit(DType::BF16), false, false},
+                    {"fc1_b", dtype_bit(DType::BF16), false, false},
+                    {"fc2_w", dtype_bit(DType::BF16), false, false},
+                    {"fc2_b", dtype_bit(DType::BF16), false, false},
+                    {"out_w", dtype_bit(DType::BF16), false, false},
+                    {"balancing_bias", dtype_bit(DType::FP32), false, false},
+                    {"prev_router", dtype_bit(DType::BF16), true, false},
+                    {"router_scale", dtype_bit(DType::BF16), true, false}};
+        s.outputs = {{"expert_idx", dtype_bit(DType::INT32), false, false},
+                     {"expert_weight", dtype_bit(DType::FP32), false, false},
+                     {"router_hidden", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"use_eda", AttrKind::Bool, false, true, false},
+                   {"skip_id", AttrKind::I64, false, true, static_cast<int64_t>(16)},
+                   {"eps", AttrKind::F64, false, true, 1e-5}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& h = c.inputs[0]; const TensorDesc& dw = c.inputs[1];
+            if (h.rank != 2 || dw.rank != 2 || h.dims[1] != dw.dims[1]) return Status::error(StatusCode::VerifyFailed, "core.zaya_router@v2: hidden/down_w shape mismatch");
+            const int64_t M = h.dims[0], R = dw.dims[0];
+            if (R != 256) return Status::error(StatusCode::VerifyFailed, "core.zaya_router@v2: router_hidden_size must be 256");
+            const TensorDesc& db = c.inputs[2]; const TensorDesc& nw = c.inputs[3];
+            const TensorDesc& f1w = c.inputs[4]; const TensorDesc& f1b = c.inputs[5];
+            const TensorDesc& f2w = c.inputs[6]; const TensorDesc& f2b = c.inputs[7];
+            const TensorDesc& ow = c.inputs[8]; const TensorDesc& bal = c.inputs[9];
+            if (db.rank != 1 || db.dims[0] != R || nw.rank != 1 || nw.dims[0] != R ||
+                f1w.rank != 2 || f1w.dims[0] != R || f1w.dims[1] != R || f1b.rank != 1 || f1b.dims[0] != R ||
+                f2w.rank != 2 || f2w.dims[0] != R || f2w.dims[1] != R || f2b.rank != 1 || f2b.dims[0] != R ||
+                ow.rank != 2 || ow.dims[1] != R || bal.rank != 1 || bal.dims[0] != ow.dims[0])
+                return Status::error(StatusCode::VerifyFailed, "core.zaya_router@v2: router weights shape mismatch");
+            if (c.inputs.size() > 10 && (c.inputs[10].rank != 2 || c.inputs[10].dims[0] != M || c.inputs[10].dims[1] != R))
+                return Status::error(StatusCode::VerifyFailed, "core.zaya_router@v2: prev_router must be [M,R]");
+            if (c.inputs.size() > 11 && (c.inputs[11].rank != 1 || c.inputs[11].dims[0] != R))
+                return Status::error(StatusCode::VerifyFailed, "core.zaya_router@v2: router_scale must be [R]");
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 3 ||
+                    !TensorDesc::make_dense(DType::INT32, {M}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::FP32, {M}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::BF16, {M, R}).same_shape_and_dtype(c.explicit_outputs[2]))
+                    return Status::error(StatusCode::VerifyFailed, "core.zaya_router@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const int64_t M = c.inputs[0].dims[0], R = c.inputs[1].dims[0];
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::INT32, {M}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {M}));
+            out.push_back(TensorDesc::make_dense(DType::BF16, {M, R}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    auto reg_moe_op = [&](const char* name, bool gu, bool i8) -> Status {
+        OpSchema s;
+        s.domain = "core"; s.name = name; s.since_version = 2;
+        s.min_inputs = i8 ? (gu ? 4u : 5u) : (gu ? 3u : 4u);
+        s.max_inputs = s.min_inputs; s.min_outputs = 1; s.max_outputs = 1;
+        if (gu) {
+            if (i8) {
+                s.inputs = {{"hidden", dtype_bit(DType::BF16), false, false},
+                            {"w", dtype_bit(DType::INT8), false, false},
+                            {"w_scale", dtype_bit(DType::FP16), false, false},
+                            {"idx", dtype_bit(DType::INT32), false, false}};
+            } else {
+                s.inputs = {{"hidden", dtype_bit(DType::BF16), false, false},
+                            {"w", dtype_bit(DType::BF16), false, false},
+                            {"idx", dtype_bit(DType::INT32), false, false}};
+            }
+        } else {
+            if (i8) {
+                s.inputs = {{"act", dtype_bit(DType::BF16), false, false},
+                            {"w", dtype_bit(DType::INT8), false, false},
+                            {"w_scale", dtype_bit(DType::FP16), false, false},
+                            {"idx", dtype_bit(DType::INT32), false, false},
+                            {"weight", dtype_bit(DType::FP32), false, false}};
+            } else {
+                s.inputs = {{"act", dtype_bit(DType::BF16), false, false},
+                            {"w", dtype_bit(DType::BF16), false, false},
+                            {"idx", dtype_bit(DType::INT32), false, false},
+                            {"weight", dtype_bit(DType::FP32), false, false}};
+            }
+        }
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [gu, i8](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const size_t idx_i = i8 ? 3 : 2;
+            if (w.rank != 3) return Status::error(StatusCode::VerifyFailed, "moe gu/down: w must be 3D");
+            if (gu) {
+                const int64_t E = w.dims[0], I2 = w.dims[1], H = w.dims[2];
+                if (x.rank != 2 || x.dims[1] != H || (I2 % 2) != 0) return Status::error(StatusCode::VerifyFailed, "moe_gu: shape mismatch");
+                const int64_t I = I2 / 2;
+                if (c.inputs[idx_i].dtype != DType::INT32 || c.inputs[idx_i].rank != 1 || c.inputs[idx_i].dims[0] != x.dims[0])
+                    return Status::error(StatusCode::VerifyFailed, "moe_gu: idx mismatch");
+                if (i8 && (c.inputs[2].dtype != DType::FP16 || c.inputs[2].rank != 2 || c.inputs[2].dims[0] != E || c.inputs[2].dims[1] != I2))
+                    return Status::error(StatusCode::VerifyFailed, "moe_gu_i8: w_scale mismatch");
+                if (!c.explicit_outputs.empty() && !TensorDesc::make_dense(DType::BF16, {x.dims[0], I}).same_shape_and_dtype(c.explicit_outputs[0]))
+                    return Status::error(StatusCode::VerifyFailed, "moe_gu: output mismatch");
+            } else {
+                const int64_t E = w.dims[0], H = w.dims[1], I = w.dims[2];
+                if (x.rank != 2 || x.dims[1] != I) return Status::error(StatusCode::VerifyFailed, "moe_down: shape mismatch");
+                if (c.inputs[idx_i].dtype != DType::INT32 || c.inputs[idx_i].rank != 1 || c.inputs[idx_i].dims[0] != x.dims[0])
+                    return Status::error(StatusCode::VerifyFailed, "moe_down: idx mismatch");
+                const size_t wt_i = i8 ? 4 : 3;
+                if (c.inputs[wt_i].dtype != DType::FP32 || c.inputs[wt_i].rank != 1 || c.inputs[wt_i].dims[0] != x.dims[0])
+                    return Status::error(StatusCode::VerifyFailed, "moe_down: weight mismatch");
+                if (i8 && (c.inputs[2].dtype != DType::FP16 || c.inputs[2].rank != 2 || c.inputs[2].dims[0] != E || c.inputs[2].dims[1] != H))
+                    return Status::error(StatusCode::VerifyFailed, "moe_down_i8: w_scale mismatch");
+                if (!c.explicit_outputs.empty() && !TensorDesc::make_dense(DType::BF16, {x.dims[0], H}).same_shape_and_dtype(c.explicit_outputs[0]))
+                    return Status::error(StatusCode::VerifyFailed, "moe_down: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [gu, i8](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& x = c.inputs[0]; const TensorDesc& w = c.inputs[1];
+            const int64_t M = x.dims[0];
+            const int64_t N = gu ? (w.dims[1] / 2) : w.dims[1];
+            out.clear(); out.push_back(TensorDesc::make_dense(DType::BF16, {M, N}));
+            return Status::ok();
+        };
+        return registry.register_op(std::move(s));
+    };
+    if (Status st = reg_moe_op("moe_gu", true, false); !st) return st;
+    if (Status st = reg_moe_op("moe_gu_i8", true, true); !st) return st;
+    if (Status st = reg_moe_op("moe_down", false, false); !st) return st;
+    if (Status st = reg_moe_op("moe_down_i8", false, true); !st) return st;
+
     return registry.register_op(std::move(mred));
 }
 

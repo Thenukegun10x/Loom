@@ -35,9 +35,18 @@ struct ModelConfig {
     double routed_scaling_factor = 1.0;
     bool norm_topk_prob = true;
     std::string router_score_fn; // "" = auto ("sigmoid" if router bias exists, else "softmax")
+    // Zaya / CCA attention extensions
+    uint32_t cca_time0 = 2;
+    uint32_t cca_time1 = 2;
+    uint32_t router_hidden_size = 256;
+    double partial_rotary_factor = 1.0;
+    uint32_t rotary_dim = 0; // 0 = head_dim (derived when partial factor is set)
     int32_t bos_token_id = 0;
     std::vector<int32_t> eos_token_ids;
     DType dtype = DType::BF16;
+
+    bool is_zaya() const { return model_type == "zaya"; }
+    uint32_t effective_rotary_dim() const { return rotary_dim > 0 ? rotary_dim : head_dim; }
 
     static Status load_json(const std::string& path, ModelConfig& out);
 };

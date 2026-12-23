@@ -469,6 +469,9 @@ def should_quantize(name: str, shape: List[int], quant_lm_head: bool) -> bool:
         return quant_lm_head
     if not name.startswith("model.layers.") or not name.endswith(".weight"):
         return False
+    # Zaya fused router MLP is kept BF16; its gate.down_proj must not be quantized.
+    if ".mlp.gate." in name:
+        return False
     return any(p in name for p in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"))
 
 
@@ -589,6 +592,8 @@ def _write_scales(df, scales: List[np.ndarray]) -> int:
 
 def _tensor_quant_dtype(name: str, shape: List[int], quant_lm_head: bool, attn_dtype: str, dense_dtype: str) -> str:
     """Returns target dtype ('int4', 'int8', 'bf16') for a linear weight tensor."""
+    if len(shape) == 3 and name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+        return "bf16" if dense_dtype == "bf16" else "int8"
     if not should_quantize(name, shape, quant_lm_head):
         return "bf16"
     if ".self_attn." in name and any(p in name for p in ("q_proj", "k_proj", "v_proj", "o_proj")):
@@ -765,6 +770,8 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
         raise PackError("config.json root must be an object")
     _validate_config(cfg)
     st_entries = scan_safetensors_dir(args.model_dir)
+    if cfg.get("model_type") == "zaya":
+        st_entries = [e for e in st_entries if not str(e[0]).startswith("diffusion_")]
     H128 = _make_hadamard(128) if args.rot_block == 128 else None
     do_crc = (not args.no_checksums) and _has_fast_crc32c()
     if not args.no_checksums and not do_crc:
@@ -833,6 +840,17 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
         meta_items.append(("model.norm_topk_prob", 4, bool(cfg["norm_topk_prob"])))
     if "scoring_func" in cfg:
         meta_items.append(("model.router_score_fn", 5, str(cfg["scoring_func"])))
+    if cfg.get("model_type") == "zaya":
+        head_dim_v = int(cfg.get("head_dim", cfg["hidden_size"] // cfg["num_attention_heads"]))
+        partial_v = float(cfg.get("partial_rotary_factor", 1.0))
+        rot_v = int(head_dim_v * partial_v + 0.5) if 0.0 < partial_v < 1.0 else head_dim_v
+        meta_items.extend([
+            ("model.cca_time0", 1, int(cfg.get("cca_time0", 2))),
+            ("model.cca_time1", 1, int(cfg.get("cca_time1", 2))),
+            ("model.router_hidden_size", 1, int(cfg.get("router_hidden_size", 256))),
+            ("model.partial_rotary_factor", 3, partial_v),
+            ("model.rotary_dim", 1, rot_v),
+        ])
 
     # Group contiguous *.experts.<id>.<suffix> tensors generically when stacking is enabled.
     expert_groups: Dict[Tuple[str, str], List[Tuple[int, tuple]]] = {}
@@ -923,49 +941,94 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
                 total_w_elems += n_out * k_in
                 total_w_bytes += w_bytes + s_bytes
             elif target_dt == "int8":
-                n_out, k_in = shape
-                w_off = _align_stream(df, data_cursor, args.align)
-                w_bytes, scales = _quantize_tensor_i8_streamed(df, fh, foff, shape, st_dt, args, H128)
-                data_cursor = w_off + w_bytes
-                s_name = f"{name}.scales"
-                q_idx = len(qmet_entries)
-                qmet_entries.append({
-                    "codec": "int8_sym_pc_fp16",
-                    "group_size": k_in,
-                    "qmin": -127,
-                    "qmax": 127,
-                    "offset": 0,
-                    "pack": "i8_row",
-                    "scale_tensor": s_name,
-                    "rotation": (
-                        {"kind": "rwht", "block": 128, "seed": args.rot_seed, "folded_offline": True}
-                        if args.rot_block == 128 else {"kind": "none"}
-                    ),
-                })
-                tndx.append({
-                    "name": name,
-                    "raw_dtype": DTYPE_INT8,
-                    "layout_kind": LAYOUT_DENSE,
-                    "dims": [n_out, k_in],
-                    "quant_meta_idx": q_idx,
-                    "data_offset": w_off,
-                    "byte_size": w_bytes,
-                })
-                s_off = _align_stream(df, data_cursor, args.align)
-                s_bytes = _write_scales(df, scales)
-                data_cursor = s_off + s_bytes
-                tndx.append({
-                    "name": s_name,
-                    "raw_dtype": DTYPE_FP16,
-                    "layout_kind": LAYOUT_DENSE,
-                    "dims": [n_out],
-                    "quant_meta_idx": 0xFFFFFFFF,
-                    "data_offset": s_off,
-                    "byte_size": s_bytes,
-                })
-                q8_count += 1
-                total_w_elems += n_out * k_in
-                total_w_bytes += w_bytes + s_bytes
+                if len(shape) == 3:
+                    e_cnt, n_out, k_in = shape
+                    flat_shape = [e_cnt * n_out, k_in]
+                    loc_args = argparse.Namespace(**vars(args))
+                    loc_args.rot_block = 0
+                    w_off = _align_stream(df, data_cursor, args.align)
+                    w_bytes, scales = _quantize_tensor_i8_streamed(df, fh, foff, flat_shape, st_dt, loc_args, None)
+                    data_cursor = w_off + w_bytes
+                    s_name = f"{name}.scales"
+                    q_idx = len(qmet_entries)
+                    qmet_entries.append({
+                        "codec": "int8_sym_pc_fp16",
+                        "group_size": k_in,
+                        "qmin": -127,
+                        "qmax": 127,
+                        "offset": 0,
+                        "pack": "i8_row",
+                        "scale_tensor": s_name,
+                        "rotation": {"kind": "none"},
+                    })
+                    tndx.append({
+                        "name": name,
+                        "raw_dtype": DTYPE_INT8,
+                        "layout_kind": LAYOUT_DENSE,
+                        "dims": [e_cnt, n_out, k_in],
+                        "quant_meta_idx": q_idx,
+                        "data_offset": w_off,
+                        "byte_size": w_bytes,
+                    })
+                    s_off = _align_stream(df, data_cursor, args.align)
+                    s_bytes = _write_scales(df, scales)
+                    data_cursor = s_off + s_bytes
+                    tndx.append({
+                        "name": s_name,
+                        "raw_dtype": DTYPE_FP16,
+                        "layout_kind": LAYOUT_DENSE,
+                        "dims": [e_cnt, n_out],
+                        "quant_meta_idx": 0xFFFFFFFF,
+                        "data_offset": s_off,
+                        "byte_size": s_bytes,
+                    })
+                    q8_count += 1
+                    total_w_elems += e_cnt * n_out * k_in
+                    total_w_bytes += w_bytes + s_bytes
+                else:
+                    n_out, k_in = shape
+                    w_off = _align_stream(df, data_cursor, args.align)
+                    w_bytes, scales = _quantize_tensor_i8_streamed(df, fh, foff, shape, st_dt, args, H128)
+                    data_cursor = w_off + w_bytes
+                    s_name = f"{name}.scales"
+                    q_idx = len(qmet_entries)
+                    qmet_entries.append({
+                        "codec": "int8_sym_pc_fp16",
+                        "group_size": k_in,
+                        "qmin": -127,
+                        "qmax": 127,
+                        "offset": 0,
+                        "pack": "i8_row",
+                        "scale_tensor": s_name,
+                        "rotation": (
+                            {"kind": "rwht", "block": 128, "seed": args.rot_seed, "folded_offline": True}
+                            if args.rot_block == 128 else {"kind": "none"}
+                        ),
+                    })
+                    tndx.append({
+                        "name": name,
+                        "raw_dtype": DTYPE_INT8,
+                        "layout_kind": LAYOUT_DENSE,
+                        "dims": [n_out, k_in],
+                        "quant_meta_idx": q_idx,
+                        "data_offset": w_off,
+                        "byte_size": w_bytes,
+                    })
+                    s_off = _align_stream(df, data_cursor, args.align)
+                    s_bytes = _write_scales(df, scales)
+                    data_cursor = s_off + s_bytes
+                    tndx.append({
+                        "name": s_name,
+                        "raw_dtype": DTYPE_FP16,
+                        "layout_kind": LAYOUT_DENSE,
+                        "dims": [n_out],
+                        "quant_meta_idx": 0xFFFFFFFF,
+                        "data_offset": s_off,
+                        "byte_size": s_bytes,
+                    })
+                    q8_count += 1
+                    total_w_elems += n_out * k_in
+                    total_w_bytes += w_bytes + s_bytes
             else:
                 raw_dt, _ = _ST_DTYPE_MAP[st_dt]
                 r_off = _align_stream(df, data_cursor, args.align)

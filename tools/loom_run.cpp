@@ -1,3 +1,4 @@
+#include "loom/chat_template.hpp"
 #include "loom/engine.hpp"
 
 #include <algorithm>
@@ -31,6 +32,8 @@ int main(int argc, char** argv) {
     std::string prompt_csv = "0";
     std::string prompt_text;
     bool prompt_text_set = false;
+    bool raw_prompt = false;
+    int enable_thinking = -1;
     std::string dump_logits_path;
     std::string prefix_cache_path;
     int max_new = 32;
@@ -60,6 +63,9 @@ int main(int argc, char** argv) {
         else if (a == "--act-group" && i + 1 < argc) ecfg.act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) { prompt_text = argv[++i]; prompt_text_set = true; }
+        else if (a == "--raw-prompt") raw_prompt = true;
+        else if (a == "--enable-thinking") enable_thinking = 1;
+        else if (a == "--no-thinking") enable_thinking = 0;
         else if (a == "--max-new" && i + 1 < argc) max_new = std::max(1, static_cast<int>(std::strtol(argv[++i], nullptr, 10)));
         else if (a == "--max-seq" && i + 1 < argc) ecfg.max_seq = std::max<uint32_t>(64, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
         else if (a == "--chunk-size" && i + 1 < argc) ecfg.chunk_size = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
@@ -106,7 +112,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[loom_run] --prompt requires tokenizer.json in --model dir or embedded TTOK\n");
             return 1;
         }
-        if (Status st = engine->tokenizer().encode(prompt_text, prompt_ids, true); !st) {
+        std::string prompt_src = prompt_text;
+        bool used_chat_template = false;
+        if (!raw_prompt && !engine->chat_template().empty()) {
+            std::vector<ChatMessage> msgs = {{"user", prompt_text, "", {}}};
+            ChatRenderOptions ropts;
+            ropts.kind = ChatTemplateKind::Auto;
+            ropts.template_hint = engine->chat_template();
+            ropts.add_generation_prompt = true;
+            ropts.enable_thinking = enable_thinking;
+            prompt_src = render_chat_prompt(msgs, ropts);
+            used_chat_template = true;
+        }
+        if (Status st = engine->tokenizer().encode(prompt_src, prompt_ids, true); !st) {
             std::fprintf(stderr, "[loom_run] tokenize failed: %s\n", st.message.c_str());
             return 1;
         }
@@ -114,7 +132,8 @@ int main(int argc, char** argv) {
         if (bos >= 0 && (prompt_ids.empty() || prompt_ids[0] != bos)) {
             prompt_ids.insert(prompt_ids.begin(), bos);
         }
-        std::fprintf(stderr, "[loom_run] tokenized --prompt: %zu ids\n", prompt_ids.size());
+        std::fprintf(stderr, "[loom_run] tokenized --prompt%s: %zu ids\n",
+                     used_chat_template ? " (chat template)" : "", prompt_ids.size());
     } else {
         prompt_ids = parse_csv_ids(prompt_csv);
     }
