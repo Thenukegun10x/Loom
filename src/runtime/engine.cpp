@@ -188,6 +188,26 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             out_tid = o[0];
             return Status::ok();
         }
+        if (wt->desc.dtype == DType::INT8) {
+            if (!loom_c) return Status::error(StatusCode::VerifyFailed, "INT8 weight requires .loom QMET metadata: " + wname);
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wname);
+            if (!qe || qe->scale_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET entry for INT8 weight: " + wname);
+            }
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            if (rb != 0 && rb != 128) {
+                return Status::error(StatusCode::Unsupported, "INT8 linear requires rot_block 0 or 128: " + wname);
+            }
+            uint32_t ws_tid = 0;
+            if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+            AttrMap qa;
+            qa.set("trans_b", true);
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i8_w8a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, o); !st) return st;
+            out_tid = o[0];
+            return Status::ok();
+        }
         if (Status st = gb.add_node("core", "linear", {x_tid, w_tid}, 1, lin_attrs, {}, o); !st) return st;
         out_tid = o[0];
         return Status::ok();
@@ -268,6 +288,31 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         return a.wg == b.wg && a.ag == b.ag && a.rb == b.rb && a.seed == b.seed &&
                a.wt->desc.dims[a.wt->desc.rank - 1] == b.wt->desc.dims[b.wt->desc.rank - 1];
     };
+    struct I8Meta {
+        const WeightTensor* wt = nullptr;
+        const LoomQuantEntry* qe = nullptr;
+        int64_t rb = 0;
+        int64_t seed = 1337;
+    };
+    auto get_i8_meta = [&](const std::string& wname, I8Meta& m) -> bool {
+        m.wt = weights.find(wname);
+        if (!m.wt || m.wt->desc.dtype != DType::INT8 || m.wt->desc.rank != 2 ||
+            m.wt->desc.layout != LayoutKind::DenseContiguous || !loom_c) return false;
+        const int64_t k_dim = m.wt->desc.dims[1];
+        if (k_dim <= 0 || (k_dim % 128) != 0) return false;
+        m.qe = loom_c->find_quant_for_tensor(wname);
+        if (!m.qe || m.qe->scale_tensor.empty()) return false;
+        const WeightTensor* ws = weights.find(m.qe->scale_tensor);
+        if (!ws || ws->desc.dtype != DType::FP16 || ws->desc.rank != 1 ||
+            ws->desc.layout != LayoutKind::DenseContiguous || ws->desc.dims[0] != m.wt->desc.dims[0]) return false;
+        m.rb = (m.qe->rot_kind == "rwht") ? static_cast<int64_t>(m.qe->rot_block) : 0;
+        if (m.rb != 0 && m.rb != 128) return false;
+        m.seed = static_cast<int64_t>(m.qe->rot_seed);
+        return true;
+    };
+    auto same_i8_cfg = [](const I8Meta& a, const I8Meta& b) -> bool {
+        return a.rb == b.rb && a.seed == b.seed && a.wt->desc.dims[1] == b.wt->desc.dims[1];
+    };
 
     auto emit_dense_mlp = [&](const std::string& gn, const std::string& un, const std::string& dn,
                               bool use_preq_x, uint32_t xq_in, uint32_t xs_in, uint32_t xsum_in,
@@ -330,6 +375,18 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             }
             return emit_linear(mlp_mid, dn, w_d, out_tid);
         }
+        I8Meta g8, u8;
+        if (M <= 8u && get_i8_meta(gn, g8) && get_i8_meta(un, u8) && same_i8_cfg(g8, u8) &&
+            g8.wt->desc.dims[0] == u8.wt->desc.dims[0]) {
+            uint32_t wsg = 0, wsu = 0;
+            if (Status st = bind_w(g8.qe->scale_tensor, wsg); !st) return st;
+            if (Status st = bind_w(u8.qe->scale_tensor, wsu); !st) return st;
+            AttrMap gu8a;
+            gu8a.set("rot_block", g8.rb);
+            gu8a.set("rot_seed", g8.seed);
+            if (Status st = gb.add_node("core", "linear_i8_w8a8_gu_silu", {x_bf16, w_g, wsg, w_u, wsu}, 1, gu8a, {}, tmp); !st) return st;
+            return emit_linear(tmp[0], dn, w_d, out_tid);
+        }
         uint32_t gate = 0, up = 0;
         if (Status st = emit_linear(x_bf16, gn, w_g, gate); !st) return st;
         if (Status st = emit_linear(x_bf16, un, w_u, up); !st) return st;
@@ -368,6 +425,7 @@ Status build_decoder_graph(const OpsetRegistry& opset,
 
         uint32_t q_lin = 0, k_lin = 0, v_lin = 0;
         I4Meta mq, mk, mv;
+        I8Meta mq8, mk8, mv8;
         if (get_i4_meta(qn, mq) && get_i4_meta(kn, mk) && get_i4_meta(vn, mv) &&
             same_i4_cfg(mq, mk) && same_i4_cfg(mq, mv) && (mq.wt->desc.dims[1] % 128) == 0) {
             uint32_t wsq = 0, wsk = 0, wsv = 0;
@@ -409,6 +467,27 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 if (Status st = gb.add_node("core", "linear_i4_w4a8_preq", {xq, xs, xsum, w_v, wsv}, 1, pa, {}, tmp); !st) return st;
                 v_lin = tmp[0];
             }
+        } else if (get_i8_meta(qn, mq8) && get_i8_meta(kn, mk8) && get_i8_meta(vn, mv8) &&
+                   same_i8_cfg(mq8, mk8) && same_i8_cfg(mq8, mv8)) {
+            if (has_pending_res) {
+                if (Status st = gb.add_node("core", "add", {h, pending_res}, 1, AttrMap{}, {}, tmp); !st) return st;
+                h = tmp[0];
+                has_pending_res = false;
+            }
+            if (Status st = gb.add_node("core", "rmsnorm", {h, w_n1}, 1, norm_attrs, {}, tmp); !st) return st;
+            const uint32_t n1 = tmp[0];
+            uint32_t wsq = 0, wsk = 0, wsv = 0;
+            if (Status st = bind_w(mq8.qe->scale_tensor, wsq); !st) return st;
+            if (Status st = bind_w(mk8.qe->scale_tensor, wsk); !st) return st;
+            if (Status st = bind_w(mv8.qe->scale_tensor, wsv); !st) return st;
+            AttrMap q8a;
+            q8a.set("rot_block", mq8.rb);
+            q8a.set("rot_seed", mq8.seed);
+            std::vector<uint32_t> qkvo;
+            if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv", {n1, w_q, wsq, w_k, wsk, w_v, wsv}, 3, q8a, {}, qkvo); !st) return st;
+            q_lin = qkvo[0];
+            k_lin = qkvo[1];
+            v_lin = qkvo[2];
         } else {
             if (has_pending_res) {
                 if (Status st = gb.add_node("core", "add", {h, pending_res}, 1, AttrMap{}, {}, tmp); !st) return st;
@@ -692,6 +771,21 @@ Status build_lm_head_graph(const OpsetRegistry& opset,
         qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
         if (Status st = gb.add_node("core", "linear_i4_w4a8", {tmp[0], lm, ws_tid}, 1, qa, {}, tmp); !st) return st;
         logits_tid = tmp[0];
+    } else if (w_lm->desc.dtype == DType::INT8 && loom_c) {
+        const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(lm_name);
+        if (!qe || qe->scale_tensor.empty()) return Status::error(StatusCode::VerifyFailed, "missing QMET for INT8 lm_head");
+        const WeightTensor* ws = weights.find(qe->scale_tensor);
+        if (!ws) return Status::error(StatusCode::NotFound, "missing lm_head scale tensor");
+        uint32_t ws_tid = 0;
+        if (Status st = bind_in(qe->scale_tensor, ws->desc, ws->device_ptr, ws_tid); !st) return st;
+        const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+        if (rb != 0 && rb != 128) return Status::error(StatusCode::Unsupported, "INT8 lm_head requires rot_block 0 or 128");
+        AttrMap qa;
+        qa.set("trans_b", true);
+        qa.set("rot_block", rb);
+        qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+        if (Status st = gb.add_node("core", "linear_i8_w8a8", {tmp[0], lm, ws_tid}, 1, qa, {}, tmp); !st) return st;
+        logits_tid = tmp[0];
     } else {
         AttrMap lin_attrs;
         lin_attrs.set("trans_b", true);
@@ -848,8 +942,11 @@ struct DraftGraphIo {
             }
             uint32_t ws_tid = 0;
             if (Status st = bind_weight(weights, qe->scale_tensor, ws_tid); !st) return st;
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
             AttrMap qa;
             qa.set("trans_b", true);
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
             if (Status st = gb.add_node("core", "linear_i8_w8a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, out); !st) return st;
         } else {
             AttrMap la;
@@ -862,15 +959,20 @@ struct DraftGraphIo {
 
     bool can_fuse_i8(const WeightStore& weights, const LoomContainer* loom_c,
                      const std::string& base_name, std::string* out_actual = nullptr,
-                     std::string* out_scale = nullptr) const {
+                     std::string* out_scale = nullptr,
+                     int64_t* out_rb = nullptr, int64_t* out_seed = nullptr) const {
         if (!loom_c) return false;
         std::string actual;
         const WeightTensor* wt = find_weight_any(weights, base_name, &actual);
         if (!wt || wt->desc.dtype != DType::INT8) return false;
         const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(actual);
         if (!qe || qe->scale_tensor.empty()) return false;
+        const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+        if (rb != 0 && rb != 128) return false;
         if (out_actual) *out_actual = actual;
         if (out_scale) *out_scale = qe->scale_tensor;
+        if (out_rb) *out_rb = rb;
+        if (out_seed) *out_seed = static_cast<int64_t>(qe->rot_seed);
         return true;
     }
 
@@ -878,9 +980,11 @@ struct DraftGraphIo {
                const std::string& q_name, const std::string& k_name, const std::string& v_name,
                uint32_t& q_out, uint32_t& k_out, uint32_t& v_out) {
         std::string qs, ks, vs;
-        if (can_fuse_i8(weights, loom_c, q_name, nullptr, &qs) &&
-            can_fuse_i8(weights, loom_c, k_name, nullptr, &ks) &&
-            can_fuse_i8(weights, loom_c, v_name, nullptr, &vs)) {
+        int64_t qrb = 0, krb = 0, vrb = 0, qs_seed = 1337, ks_seed = 1337, vs_seed = 1337;
+        if (can_fuse_i8(weights, loom_c, q_name, nullptr, &qs, &qrb, &qs_seed) &&
+            can_fuse_i8(weights, loom_c, k_name, nullptr, &ks, &krb, &ks_seed) &&
+            can_fuse_i8(weights, loom_c, v_name, nullptr, &vs, &vrb, &vs_seed) &&
+            qrb == krb && qrb == vrb && qs_seed == ks_seed && qs_seed == vs_seed) {
             uint32_t wq=0, wsq=0, wk=0, wsk=0, wv=0, wsv=0;
             if (Status st = bind_weight(weights, q_name, wq); !st) return st;
             if (Status st = bind_weight(weights, qs, wsq); !st) return st;
@@ -888,9 +992,12 @@ struct DraftGraphIo {
             if (Status st = bind_weight(weights, ks, wsk); !st) return st;
             if (Status st = bind_weight(weights, v_name, wv); !st) return st;
             if (Status st = bind_weight(weights, vs, wsv); !st) return st;
+            AttrMap q8a;
+            q8a.set("rot_block", qrb);
+            q8a.set("rot_seed", qs_seed);
             std::vector<uint32_t> outs;
             if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv",
-                                        {x_tid, wq, wsq, wk, wsk, wv, wsv}, 3, AttrMap{}, {}, outs); !st) return st;
+                                        {x_tid, wq, wsq, wk, wsk, wv, wsv}, 3, q8a, {}, outs); !st) return st;
             q_out = outs[0];
             k_out = outs[1];
             v_out = outs[2];
@@ -904,16 +1011,21 @@ struct DraftGraphIo {
     Status gu_silu(const WeightStore& weights, const LoomContainer* loom_c, uint32_t x_tid,
                    const std::string& g_name, const std::string& u_name, uint32_t& out_tid) {
         std::string gs, us;
-        if (can_fuse_i8(weights, loom_c, g_name, nullptr, &gs) &&
-            can_fuse_i8(weights, loom_c, u_name, nullptr, &us)) {
+        int64_t grb = 0, urb = 0, gs_seed = 1337, us_seed = 1337;
+        if (can_fuse_i8(weights, loom_c, g_name, nullptr, &gs, &grb, &gs_seed) &&
+            can_fuse_i8(weights, loom_c, u_name, nullptr, &us, &urb, &us_seed) &&
+            grb == urb && gs_seed == us_seed) {
             uint32_t wg=0, wsg=0, wu=0, wsu=0;
             if (Status st = bind_weight(weights, g_name, wg); !st) return st;
             if (Status st = bind_weight(weights, gs, wsg); !st) return st;
             if (Status st = bind_weight(weights, u_name, wu); !st) return st;
             if (Status st = bind_weight(weights, us, wsu); !st) return st;
+            AttrMap gu8a;
+            gu8a.set("rot_block", grb);
+            gu8a.set("rot_seed", gs_seed);
             std::vector<uint32_t> outs;
             if (Status st = gb.add_node("core", "linear_i8_w8a8_gu_silu",
-                                        {x_tid, wg, wsg, wu, wsu}, 1, AttrMap{}, {}, outs); !st) return st;
+                                        {x_tid, wg, wsg, wu, wsu}, 1, gu8a, {}, outs); !st) return st;
             out_tid = outs[0];
             return Status::ok();
         }

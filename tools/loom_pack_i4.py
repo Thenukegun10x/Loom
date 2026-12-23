@@ -587,6 +587,62 @@ def _write_scales(df, scales: List[np.ndarray]) -> int:
     return total
 
 
+def _tensor_quant_dtype(name: str, shape: List[int], quant_lm_head: bool, attn_dtype: str, dense_dtype: str) -> str:
+    """Returns target dtype ('int4', 'int8', 'bf16') for a linear weight tensor."""
+    if not should_quantize(name, shape, quant_lm_head):
+        return "bf16"
+    if ".self_attn." in name and any(p in name for p in ("q_proj", "k_proj", "v_proj", "o_proj")):
+        return attn_dtype
+    if ".experts." in name:
+        return "int4"
+    if ".mlp." in name:
+        return dense_dtype
+    return "int4"
+
+
+def _quantize_i8_chunk(w_f32: torch.Tensor) -> Tuple[np.ndarray, np.ndarray]:
+    """Symmetric per-channel INT8 quantization [R, K] -> (int8 [R, K], fp16 scales [R])."""
+    amax = w_f32.abs().amax(dim=-1, keepdim=True)
+    sc = (amax / 127.0).clamp(min=1e-12).to(torch.float16).to(torch.float32)
+    q = w_f32.div_(sc).round_().clamp_(-127, 127).to(torch.int8)
+    q_np = np.ascontiguousarray(q.numpy(), dtype=np.int8)
+    sc_np = np.ascontiguousarray(sc.squeeze(-1).to(torch.float16).numpy(), dtype="<f2")
+    return q_np, sc_np
+
+
+def _quantize_tensor_i8_streamed(
+    df,
+    fh: BinaryIO,
+    file_offset: int,
+    shape: List[int],
+    st_dt: str,
+    args,
+    H128: torch.Tensor | None,
+) -> Tuple[int, List[np.ndarray]]:
+    """Streams one 2D tensor into dense row-major INT8 [N, K] + FP16 [N] scales."""
+    n, k = shape
+    if k % 128 != 0:
+        raise PackError(f"INT8 linear tensor with shape {shape}: K={k} must be divisible by 128")
+    rows_per_chunk = max(1, kMaxChunkElements // max(k, 1))
+    total_w = 0
+    scales: List[np.ndarray] = []
+    r = 0
+    while r < n:
+        r1 = min(n, r + rows_per_chunk)
+        w = _rows_to_f32(fh, file_offset, r, r1, k, st_dt)
+        if args.rot_block == 128:
+            if H128 is None:
+                raise PackError("missing Hadamard matrix for rotation")
+            w = _apply_rwht_inplace(w, H128, args.rot_seed)
+        q_np, sc_np = _quantize_i8_chunk(w)
+        total_w += _write_obj(df, q_np)
+        scales.append(sc_np)
+        r = r1
+    if n == 0:
+        raise PackError(f"cannot quantize empty tensor with shape {shape}")
+    return total_w, scales
+
+
 def _quantize_tensor_streamed(
     df,
     fh: BinaryIO,
@@ -650,8 +706,13 @@ def main() -> int:
     parser.add_argument("--rot-seed", type=int, default=1337)
     parser.add_argument("--qmin", type=int, default=-8, choices=[-8, -7])
     parser.add_argument("--mse-clip", action="store_true", help="MSE-optimal clipping scale search")
+    parser.add_argument("--attn-dtype", choices=["auto", "int4", "int8", "bf16"], default="auto",
+                        help="Precision for self_attn.{q,k,v,o}_proj (auto: int8 for MoE models, int4 otherwise)")
+    parser.add_argument("--dense-dtype", choices=["auto", "int4", "int8", "bf16"], default="auto",
+                        help="Precision for non-routed MLP & shared_experts linears (auto: int8 for MoE models, int4 otherwise)")
     parser.add_argument("--quant-lm-head", action="store_true", help="Also quantize lm_head.weight")
     parser.add_argument("--no-stack-experts", action="store_true", help="Disable generic MoE expert stacking")
+    parser.add_argument("--uuid", type=str, default="", help="Optional fixed model UUID for DSpark compatibility")
     parser.add_argument("--align", type=int, default=256)
     parser.add_argument("--embed-tokenizer", action="store_true")
     parser.add_argument("--no-checksums", action="store_true")
@@ -720,11 +781,17 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
     if rope_theta is None:
         rope_theta = 10000.0
     codec_tag = "int4_sym_pc_fp16" if args.group_size == 0 else f"int4_sym_g{args.group_size}_fp16"
+    is_moe_model = (cfg.get("n_routed_experts", cfg.get("num_experts")) or 0) > 0
+    eff_attn_dtype = ("int8" if is_moe_model else "int4") if args.attn_dtype == "auto" else args.attn_dtype
+    eff_dense_dtype = ("int8" if is_moe_model else "int4") if args.dense_dtype == "auto" else args.dense_dtype
+    model_uuid = uuid.UUID(args.uuid).bytes if args.uuid else uuid.uuid4().bytes
     meta_items: List[Tuple[str, int, object]] = [
         ("model.name", 5, args.model_dir.name),
         ("model.arch", 5, cfg.get("model_type", "llama")),
         ("model.dtype", 5, "bf16"),
         ("model.quant_codec", 5, codec_tag),
+        ("model.quant_attn_dtype", 5, eff_attn_dtype),
+        ("model.quant_dense_dtype", 5, eff_dense_dtype),
         ("model.quant_rot_block", 1, args.rot_block),
         ("model.quant_rot_seed", 1, args.rot_seed),
         ("model.context_length", 1, cfg.get("max_position_embeddings", 4096)),
@@ -799,6 +866,7 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
     qmet_entries: List[dict] = []
     data_cursor = 0
     q_count = 0
+    q8_count = 0
     total_w_elems = 0
     total_w_bytes = 0
 
@@ -809,7 +877,8 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
         df = open(tmp_data, "wb")
         for name, spath, st_dt, shape, foff, nbytes in regular_entries:
             fh = pool.get(spath)
-            if should_quantize(name, shape, args.quant_lm_head):
+            target_dt = _tensor_quant_dtype(name, shape, args.quant_lm_head, eff_attn_dtype, eff_dense_dtype)
+            if target_dt == "int4":
                 n_out, k_in = shape
                 w_off = _align_stream(df, data_cursor, args.align)
                 w_bytes, scales, eff_g = _quantize_tensor_streamed(df, fh, foff, shape, st_dt, args, H128)
@@ -851,6 +920,50 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
                     "byte_size": s_bytes,
                 })
                 q_count += 1
+                total_w_elems += n_out * k_in
+                total_w_bytes += w_bytes + s_bytes
+            elif target_dt == "int8":
+                n_out, k_in = shape
+                w_off = _align_stream(df, data_cursor, args.align)
+                w_bytes, scales = _quantize_tensor_i8_streamed(df, fh, foff, shape, st_dt, args, H128)
+                data_cursor = w_off + w_bytes
+                s_name = f"{name}.scales"
+                q_idx = len(qmet_entries)
+                qmet_entries.append({
+                    "codec": "int8_sym_pc_fp16",
+                    "group_size": k_in,
+                    "qmin": -127,
+                    "qmax": 127,
+                    "offset": 0,
+                    "pack": "i8_row",
+                    "scale_tensor": s_name,
+                    "rotation": (
+                        {"kind": "rwht", "block": 128, "seed": args.rot_seed, "folded_offline": True}
+                        if args.rot_block == 128 else {"kind": "none"}
+                    ),
+                })
+                tndx.append({
+                    "name": name,
+                    "raw_dtype": DTYPE_INT8,
+                    "layout_kind": LAYOUT_DENSE,
+                    "dims": [n_out, k_in],
+                    "quant_meta_idx": q_idx,
+                    "data_offset": w_off,
+                    "byte_size": w_bytes,
+                })
+                s_off = _align_stream(df, data_cursor, args.align)
+                s_bytes = _write_scales(df, scales)
+                data_cursor = s_off + s_bytes
+                tndx.append({
+                    "name": s_name,
+                    "raw_dtype": DTYPE_FP16,
+                    "layout_kind": LAYOUT_DENSE,
+                    "dims": [n_out],
+                    "quant_meta_idx": 0xFFFFFFFF,
+                    "data_offset": s_off,
+                    "byte_size": s_bytes,
+                })
+                q8_count += 1
                 total_w_elems += n_out * k_in
                 total_w_bytes += w_bytes + s_bytes
             else:
@@ -1001,7 +1114,7 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
             total_size,
             sec_count,
             args.align,
-            uuid.uuid4().bytes,
+            model_uuid,
             64,
         )
         hdr_crc = _crc32c_bytes(hdr_prefix) if do_crc else 0
@@ -1016,7 +1129,8 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
     bpw = (8.0 * total_w_bytes / total_w_elems) if total_w_elems else 0.0
     print(
         f"[loom_pack_i4] wrote {args.out} ({total_size / (1024**3):.2f} GB, "
-        f"{len(tndx)} tensors, {q_count} INT4 matrices @ {bpw:.3f} bpw, "
+        f"{len(tndx)} tensors, {q_count} INT4 + {q8_count} INT8 matrices @ {bpw:.3f} bpw, "
+        f"attn={eff_attn_dtype}, dense={eff_dense_dtype}, "
         f"rot={args.rot_block}, g={args.group_size}, q=[{args.qmin},7], clip={args.mse_clip}, "
         f"crc32c={int(do_crc)}) in {time.time() - t0:.1f}s"
     )

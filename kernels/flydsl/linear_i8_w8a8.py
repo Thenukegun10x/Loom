@@ -814,3 +814,159 @@ def make_markov_i8_w8a8_argmax_final_launcher(dtype_str: str = "bf16", warps_per
         )
 
     return launch, sample_args
+
+
+def _wmma_iu8(a, b, acc, sign_a: bool = True, sign_b: bool = True):
+    c = acc.ir_value()
+    return fx.Vector(
+        rocdl.wmma_i32_16x16x16_iu8_(
+            c.type, a.ir_value(), b.ir_value(), c, sign_a=sign_a, sign_b=sign_b, clamp=False
+        )
+    )
+
+
+def make_linear_i8_w8a8_wmma_launcher(dtype_str: str = "bf16"):
+    """Prefill WMMA W8A8 kernel using gfx1201 wmma_i32_16x16x16_iu8.
+
+    Tile: BM=64, BN=64, BK=32 (2x2 waves, reg_m=2, reg_n=2, 128 threads/CTA).
+    Pure exact int32 accumulation across K, single FP32 xs[m]*ws[n] epilogue.
+    Bounds-guarded for arbitrary M >= 1, N >= 1, K % 32 == 0.
+    """
+    assert dtype_str == "bf16"
+    BM = 64
+    BN = 64
+    N_THR = 128
+    A_STRIDE = 12  # 8 int32 (32 bytes) + 4 pad to avoid LDS bank conflicts
+    B_STRIDE = 12
+    A_BUF = BM * A_STRIDE
+    B_BUF = BN * B_STRIDE
+
+    @fx.struct
+    class WmmaI8Shared:
+        a_lds: fx.Array[fx.Int32, 2 * A_BUF, 16]
+        b_lds: fx.Array[fx.Int32, 2 * B_BUF, 16]
+
+    @flyc.kernel
+    def _wmma_i8_w8a8_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32,
+    ):
+        bm_idx = fx.block_idx.y
+        bn_idx = fx.block_idx.x
+        tid = fx.thread_idx.x
+        wave = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        wave_m = wave // fx.Int32(2)
+        wave_n = wave % fx.Int32(2)
+        lg = lane // fx.Int32(16)
+        lw = lane % fx.Int32(16)
+
+        m0 = bm_idx * fx.Int32(BM)
+        n0 = bn_idx * fx.Int32(BN)
+        k_g32 = K // fx.Int32(32)
+        k_w4 = K // fx.Int32(4)
+
+        smem = fx.SharedAllocator().allocate(WmmaI8Shared).peek()
+        a_lds = smem.a_lds
+        b_lds = smem.b_lds
+
+        zero_i = fx.Int32(0)
+        zero_i32x8 = fx.Vector.from_elements([zero_i] * 8, fx.Int32)
+        zero_i32x4 = fx.Vector.from_elements([zero_i] * 4, fx.Int32)
+
+        a_row = tid // fx.Int32(2)
+        a_col4 = (tid % fx.Int32(2)) * fx.Int32(4)
+        mr_ld = fx.min(m0 + a_row, M - fx.Int32(1))
+        nr_ld = fx.min(n0 + a_row, N - fx.Int32(1))
+        xq_row_p = XQ + mr_ld * k_w4 + a_col4
+        w_row_p = W + nr_ld * k_w4 + a_col4
+
+        def _load_ab_global(g_idx):
+            off = g_idx * fx.Int32(8)
+            return (xq_row_p + off).load(fx.Int32x4), (w_row_p + off).load(fx.Int32x4)
+
+        def _store_ab_lds(ag_v, bg_v, buf_idx):
+            (a_lds.ptr + buf_idx * fx.Int32(A_BUF) + a_row * fx.Int32(A_STRIDE) + a_col4).store(ag_v.ir_value())
+            (b_lds.ptr + buf_idx * fx.Int32(B_BUF) + a_row * fx.Int32(B_STRIDE) + a_col4).store(bg_v.ir_value())
+
+        def _mma_step(buf_idx, acc_in):
+            acc_o = [[acc_in[rm][rn] for rn in range_constexpr(2)] for rm in range_constexpr(2)]
+            a_base = a_lds.ptr + buf_idx * fx.Int32(A_BUF)
+            b_base = b_lds.ptr + buf_idx * fx.Int32(B_BUF)
+            for k16 in range_constexpr(2):
+                a_frags = []
+                for rm in range_constexpr(2):
+                    mr = wave_m * fx.Int32(32) + fx.Int32(rm * 16) + lw
+                    a_frags.append((a_base + mr * fx.Int32(A_STRIDE) + fx.Int32(k16 * 4) + lg * fx.Int32(2)).load(fx.Int32x2))
+                for rn in range_constexpr(2):
+                    nr = wave_n * fx.Int32(32) + fx.Int32(rn * 16) + lw
+                    bf = (b_base + nr * fx.Int32(B_STRIDE) + fx.Int32(k16 * 4) + lg * fx.Int32(2)).load(fx.Int32x2)
+                    for rm in range_constexpr(2):
+                        acc_o[rm][rn] = _wmma_iu8(a_frags[rm], bf, acc_o[rm][rn], sign_a=True, sign_b=True)
+            return acc_o
+
+        t00 = zero_i32x8
+        t01 = zero_i32x8
+        t10 = zero_i32x8
+        t11 = zero_i32x8
+        ag0, bg0 = _load_ab_global(zero_i)
+        _store_ab_lds(ag0, bg0, zero_i)
+        _wg_barrier()
+        for g in fx.range(0, k_g32, 1):
+            cur = g & fx.Int32(1)
+            nxt = cur ^ fx.Int32(1)
+            has_nxt = (g + fx.Int32(1)) < k_g32
+            agn = zero_i32x4
+            bgn = zero_i32x4
+            if has_nxt:
+                agn, bgn = _load_ab_global(g + fx.Int32(1))
+            ta = _mma_step(cur, [[t00, t01], [t10, t11]])
+            t00, t01, t10, t11 = ta[0][0], ta[0][1], ta[1][0], ta[1][1]
+            if has_nxt:
+                _store_ab_lds(agn, bgn, nxt)
+                _wg_barrier()
+
+        acc_final = [[t00, t01], [t10, t11]]
+        m_max = M - fx.Int32(1)
+        n_max = N - fx.Int32(1)
+        xs_ll = [
+            [
+                XS[fx.min(m0 + wave_m * fx.Int32(32) + fx.Int32(rm * 16) + lg * fx.Int32(8) + fx.Int32(e), m_max)]
+                for e in range_constexpr(8)
+            ]
+            for rm in range_constexpr(2)
+        ]
+        for rn in range_constexpr(2):
+            nr_g = n0 + wave_n * fx.Int32(32) + fx.Int32(rn * 16) + lw
+            wsv = WS[fx.min(nr_g, n_max)].to(fx.Float32)
+            for rm in range_constexpr(2):
+                mr_base = m0 + wave_m * fx.Int32(32) + fx.Int32(rm * 16) + lg * fx.Int32(8)
+                out_v = acc_final[rm][rn]
+                xs_e = xs_ll[rm]
+                for e in range_constexpr(8):
+                    mr_g = mr_base + fx.Int32(e)
+                    if mr_g < M and nr_g < N:
+                        Y[mr_g * N + nr_g] = (_i32_to_f32(out_v[e]) * (xs_e[e] * wsv)).to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32, stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (N + fx.Int32(BN - 1)) // fx.Int32(BN)
+        gy = (M + fx.Int32(BM - 1)) // fx.Int32(BM)
+        _wmma_i8_w8a8_kernel(XQ, XS, W, WS, Y, M, N, K).launch(
+            grid=(gx, gy, 1), block=(N_THR, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            fx.Int32(128), fx.Int32(8192), fx.Int32(2048), fx.Stream(None),
+        )
+
+    return launch, sample_args

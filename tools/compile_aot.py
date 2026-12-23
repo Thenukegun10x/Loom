@@ -1701,21 +1701,25 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
     has_u2 = "flydsl_linear_i8_w8a8_mt8_u2_bf16" in entry_ids
     has_m1 = "flydsl_linear_i8_w8a8_m1_bf16" in entry_ids
     has_sk8 = "flydsl_linear_i8_w8a8_sk8_bf16" in entry_ids
+    has_wmma = "flydsl_linear_i8_w8a8_wmma_bf16" in entry_ids
     u2_sym = f"loom_aot_flydsl_linear_i8_w8a8_mt8_u2_bf16_{arch}" if has_u2 else gv_sym
     m1_sym = f"loom_aot_flydsl_linear_i8_w8a8_m1_bf16_{arch}" if has_m1 else gv_sym
     sk8_sym = f"loom_aot_flydsl_linear_i8_w8a8_sk8_bf16_{arch}" if has_sk8 else m1_sym
+    wmma_sym = f"loom_aot_flydsl_linear_i8_w8a8_wmma_bf16_{arch}" if has_wmma else gv_sym
     init_extras = "\n".join(
         f"    init_{kid}();"
         for kid, ok in [
             ("flydsl_linear_i8_w8a8_mt8_u2_bf16", has_u2),
             ("flydsl_linear_i8_w8a8_m1_bf16", has_m1),
             ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
+            ("flydsl_linear_i8_w8a8_wmma_bf16", has_wmma),
         ]
         if ok
     )
     unload_extras = "\n".join(
         f"    unload_{kid}();"
         for kid, ok in [
+            ("flydsl_linear_i8_w8a8_wmma_bf16", has_wmma),
             ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
             ("flydsl_linear_i8_w8a8_m1_bf16", has_m1),
             ("flydsl_linear_i8_w8a8_mt8_u2_bf16", has_u2),
@@ -1769,7 +1773,12 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
     void* x_q = base;
     void* x_s = base + xq_b;
     void* x_sum = base + xq_b + xs_b;
-    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, 0, 1337, ctx.stream);
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_block", 0) : 0);
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    if (rot_block != 0 && rot_block != 128) {{
+        return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8: rot_block must be 0 or 128");
+    }}
+    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -1778,6 +1787,8 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
         rc = {sk8_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
     }} else if (M == 1) {{
         rc = {m1_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+    }} else if (M >= 16) {{
+        rc = {wmma_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
     }} else if (w_bytes <= (2u << 20)) {{
         rc = {u2_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
     }} else {{
@@ -1792,9 +1803,11 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
 static void init_linear_i8_w8a8_qkv_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
     init_flydsl_linear_i8_w8a8_qkv_bf16();
+{"    init_flydsl_linear_i8_w8a8_wmma_bf16();" if has_wmma else ""}
 }}
 
 static void unload_linear_i8_w8a8_qkv_pair_bf16() {{
+{"    unload_flydsl_linear_i8_w8a8_wmma_bf16();" if has_wmma else ""}
     unload_flydsl_linear_i8_w8a8_qkv_bf16();
     unload_flydsl_act_rwht_quant_a8_pt_bf16();
 }}
@@ -1823,13 +1836,28 @@ static Status launch_linear_i8_w8a8_qkv_bf16(void* const* bufs, const LaunchCont
     void* x_q = base;
     void* x_s = base + xq_b;
     void* x_sum = base + xq_b + xs_b;
-    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, 0, 1337, ctx.stream);
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_block", 0) : 0);
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    if (rot_block != 0 && rot_block != 128) {{
+        return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8_qkv: rot_block must be 0 or 128");
+    }}
+    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}
-    rc = loom_aot_flydsl_linear_i8_w8a8_qkv_bf16_{arch}_call(
-        x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
-        bufs[7], bufs[8], bufs[9], M, NQ, NK, NV, K, ctx.stream);
+    if (M >= 16) {{
+        rc = {wmma_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[7], M, NQ, K, ctx.stream);
+        if (rc == FLYDSL_AOT_SUCCESS) {{
+            rc = {wmma_sym}_call(x_q, x_s, bufs[3], bufs[4], bufs[8], M, NK, K, ctx.stream);
+        }}
+        if (rc == FLYDSL_AOT_SUCCESS) {{
+            rc = {wmma_sym}_call(x_q, x_s, bufs[5], bufs[6], bufs[9], M, NV, K, ctx.stream);
+        }}
+    }} else {{
+        rc = loom_aot_flydsl_linear_i8_w8a8_qkv_bf16_{arch}_call(
+            x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+            bufs[7], bufs[8], bufs[9], M, NQ, NK, NV, K, ctx.stream);
+    }}
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "linear_i8_w8a8_qkv failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -1868,7 +1896,12 @@ static Status launch_linear_i8_w8a8_gu_silu_bf16(void* const* bufs, const Launch
     void* x_q = base;
     void* x_s = base + xq_b;
     void* x_sum = base + xq_b + xs_b;
-    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, 0, 1337, ctx.stream);
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_block", 0) : 0);
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    if (rot_block != 0 && rot_block != 128) {{
+        return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8_gu_silu: rot_block must be 0 or 128");
+    }}
+    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}

@@ -1634,6 +1634,7 @@ from linear_i8_w8a8 import (
     make_linear_i8_w8a8_gu_silu_launcher,
     make_linear_i8_w8a8_qkv_launcher,
     make_linear_i8_w8a8_smallk_launcher,
+    make_linear_i8_w8a8_wmma_launcher,
     make_markov_i8_w8a8_argmax_final_launcher,
     make_markov_i8_w8a8_argmax_part_launcher,
 )
@@ -1684,6 +1685,7 @@ FACTORIES = {
     "linear_i4_w4a8_wmma": make_linear_i4_w4a8_wmma_launcher,
     "linear_i8_w8a8_gemv": make_linear_i8_w8a8_gemv_launcher,
     "linear_i8_w8a8_smallk": make_linear_i8_w8a8_smallk_launcher,
+    "linear_i8_w8a8_wmma": make_linear_i8_w8a8_wmma_launcher,
     "linear_i8_w8a8_qkv": make_linear_i8_w8a8_qkv_launcher,
     "linear_i8_w8a8_gu_silu": make_linear_i8_w8a8_gu_silu_launcher,
     "markov_i8_w8a8_argmax_part": make_markov_i8_w8a8_argmax_part_launcher,

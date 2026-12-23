@@ -516,7 +516,11 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         {"w_scale", dtype_bit(DType::FP16), false, false},
     };
     li8.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
-    li8.attrs = {{"trans_b", AttrKind::Bool, false, true, true}};
+    li8.attrs = {
+        {"trans_b", AttrKind::Bool, false, true, true},
+        {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+        {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+    };
     li8.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
     li8.verify = [](const OpCallView& c) {
         const TensorDesc& x = c.inputs[0];
@@ -524,6 +528,10 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         const TensorDesc& ws = c.inputs[2];
         if (!c.attrs.get_bool("trans_b", true)) {
             return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8@v2: trans_b must be true");
+        }
+        const int64_t rb = c.attrs.get_i64("rot_block", 0);
+        if (rb != 0 && rb != 128) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8@v2: rot_block must be 0 or 128");
         }
         if ((x.rank != 2 && x.rank != 3) || w.rank != 2 || ws.rank != 1) {
             return Status::error(StatusCode::VerifyFailed,
@@ -590,8 +598,16 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         {"yk", dtype_bit(DType::BF16), false, false},
         {"yv", dtype_bit(DType::BF16), false, false},
     };
+    li8_qkv.attrs = {
+        {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+        {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+    };
     li8_qkv.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
     li8_qkv.verify = [](const OpCallView& c) {
+        const int64_t rb = c.attrs.get_i64("rot_block", 0);
+        if (rb != 0 && rb != 128) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv@v2: rot_block must be 0 or 128");
+        }
         const TensorDesc& x = c.inputs[0];
         if (x.rank != 2 && x.rank != 3) {
             return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv@v2: x rank 2/3 required");
@@ -656,8 +672,16 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         {"wsu", dtype_bit(DType::FP16), false, false},
     };
     li8_gu.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+    li8_gu.attrs = {
+        {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+        {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+    };
     li8_gu.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
     li8_gu.verify = [](const OpCallView& c) {
+        const int64_t rb = c.attrs.get_i64("rot_block", 0);
+        if (rb != 0 && rb != 128) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_gu_silu@v2: rot_block must be 0 or 128");
+        }
         const TensorDesc& x = c.inputs[0];
         if (x.rank != 2 && x.rank != 3) {
             return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_gu_silu@v2: x rank 2/3 required");
