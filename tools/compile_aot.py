@@ -2590,20 +2590,34 @@ def main() -> int:
         dep_files.append(moe_file.resolve())
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
-    # One-way read of tuned params from dispatch_v1.json (never triggers tuning).
+    # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
+    tuned_params_by_id: Dict[str, Dict[str, Any]] = {}
     tuned_params_by_factory_dtype: Dict[tuple, Dict[str, Any]] = {}
     if args.dispatch and args.dispatch.is_file():
         disp = json.loads(args.dispatch.read_text(encoding="utf-8"))
-        disp_sha = disp.get("kernel_source_sha256")
-        if disp_sha and disp_sha != src_sha:
-            print(f"[AOT WARNING] dispatch file kernel_source_sha256 mismatch ({disp_sha[:12]} != {src_sha[:12]})")
-        for de in disp.get("entries", []):
-            fkey = de.get("factory") or de.get("op_name")
-            if fkey == "linear_wmma":
-                continue  # Explicit per-tile params in manifest.json keep 64x64 + 128x128 distinct.
-            key = (fkey, de.get("dtype"))
-            if key not in tuned_params_by_factory_dtype and isinstance(de.get("params"), dict):
-                tuned_params_by_factory_dtype[key] = de["params"]
+        if int(disp.get("schema_version", 1)) == 2:
+            disp_hashes = disp.get("file_hashes", {})
+            if isinstance(disp_hashes, dict):
+                for fname, old_sha in sorted(disp_hashes.items()):
+                    fpath = kernels_dir / fname
+                    if fpath.is_file():
+                        cur_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+                        if old_sha and cur_sha != old_sha:
+                            print(f"[AOT WARNING] dispatch v2 drift in {fname} ({old_sha[:12]} != {cur_sha[:12]})")
+            for kid, ov in disp.get("manifest_overrides", {}).items():
+                if isinstance(ov, dict) and isinstance(ov.get("params"), dict):
+                    tuned_params_by_id[kid] = ov["params"]
+        else:
+            disp_sha = disp.get("kernel_source_sha256")
+            if disp_sha and disp_sha != src_sha:
+                print(f"[AOT WARNING] dispatch file kernel_source_sha256 mismatch ({disp_sha[:12]} != {src_sha[:12]})")
+            for de in disp.get("entries", []):
+                fkey = de.get("factory") or de.get("op_name")
+                if fkey == "linear_wmma":
+                    continue  # Explicit per-tile params in manifest.json keep 64x64 + 128x128 distinct.
+                key = (fkey, de.get("dtype"))
+                if key not in tuned_params_by_factory_dtype and isinstance(de.get("params"), dict):
+                    tuned_params_by_factory_dtype[key] = de["params"]
 
     compiled_count = 0
     cached_count = 0
@@ -2612,7 +2626,7 @@ def main() -> int:
     for e in entries:
         kid = e["id"]
         params = dict(e.get("params", {}))
-        tuned = tuned_params_by_factory_dtype.get((e["factory"], e["dtype"]))
+        tuned = tuned_params_by_id.get(kid) or tuned_params_by_factory_dtype.get((e["factory"], e["dtype"]))
         if tuned:
             params = dict(tuned)
         e["_active_params"] = params

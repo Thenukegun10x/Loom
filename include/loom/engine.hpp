@@ -1,0 +1,185 @@
+#pragma once
+
+#include "loom/loom_container.hpp"
+#include "loom/sampler.hpp"
+#include "loom/tokenizer.hpp"
+#include "loom/types.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace loom {
+
+enum class DraftMode : uint8_t {
+    // Use DSpark when loaded AND sampling is greedy; auto-fallback to M=1 decode otherwise.
+    Auto = 0,
+    ForceOff = 1,
+    // Fail with InvalidArg if draft is not loaded or sampling is non-greedy.
+    ForceOn = 2,
+};
+
+enum class FinishReason : uint8_t {
+    Stop = 0,
+    Length = 1,
+    Cancelled = 2,
+};
+
+struct EngineConfig {
+    std::string model_path;
+    std::string draft_model_path;
+    std::string vision_path;
+    std::string kv_dtype = "bf16";      // "bf16" or "int8"
+    uint32_t max_seq = 4096;
+    uint32_t chunk_size = 128;
+    int32_t act_group = -1;             // -1 = auto from QMET
+    int32_t draft_window = -1;          // -1 auto, 0 unlimited, >0 explicit tokens
+    int32_t draft_cap = -1;             // -1 = full block_size, else [1..block_size]
+    double conf_threshold = 0.0;        // >0 enables confidence-scheduled truncation
+    std::string target_arch = "gfx1201";
+    int device_index = -1;              // -1 = auto-select matching target_arch
+    bool enable_hip_graph = true;
+    bool verbose = false;
+};
+
+struct DraftInfo {
+    bool loaded = false;
+    std::string arch;
+    int64_t num_layers = 0;
+    int64_t hidden_size = 0;
+    int64_t block_size = 0;
+    size_t num_taps = 0;
+    int64_t markov_rank = 0;
+    bool own_embed = false;
+    bool own_lm_head = false;
+    int64_t window_tokens = 0;
+    bool window_unlimited = false;
+    bool fast_markov = false;
+    int64_t fast_markov_steps = 0;
+    size_t fast_markov_ws_bytes = 0;
+    size_t vram_bytes = 0;
+};
+
+struct TokenEvent {
+    int32_t token_id = 0;
+    double logprob = 0.0;               // 0.0 for greedy; sampled logprob otherwise
+    bool is_eos = false;
+    size_t step_index = 0;              // 0-based index in generated_ids
+};
+
+struct GenerateRequest {
+    std::vector<int32_t> prompt_ids;
+    int32_t max_new_tokens = 32;
+    SamplerConfig sampler{};            // Default greedy when caller sets temperature=0
+    bool ignore_eos = false;
+    DraftMode draft_mode = DraftMode::Auto;
+    bool reuse_prefix = true;           // Reuse in-VRAM KV longest common prefix across turns
+    std::string prefix_cache_path;      // Optional disk prefix cache file (save & load)
+    bool capture_prefill_logits = false;
+    const std::atomic<bool>* cancel = nullptr;
+    // Invoked once per committed token. Returning false cancels generation immediately.
+    std::function<bool(const TokenEvent&)> on_token;
+};
+
+struct GenerateResult {
+    std::vector<int32_t> generated_ids;
+    FinishReason finish_reason = FinishReason::Stop;
+    size_t prompt_tokens = 0;
+    size_t cached_tokens = 0;           // Prefix tokens reused from VRAM or disk cache
+    size_t completion_tokens = 0;       // generated_ids.size()
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    bool used_draft = false;
+    int spec_rounds = 0;
+    int spec_proposed = 0;
+    int spec_accepted = 0;
+    double spec_draft_ms = 0.0;
+    double spec_markov_ms = 0.0;
+    double spec_verify_ms = 0.0;
+    double spec_ctx_ms = 0.0;
+    uint64_t prefill_replays = 0;
+    uint64_t decode_replays = 0;
+    bool prefix_cache_disk_hit = false;
+    bool prefix_cache_disk_saved = false;
+    std::vector<uint16_t> prefill_logits_bf16;
+};
+
+struct ProfileEntry {
+    std::string label;
+    double total_ms = 0.0;
+    uint32_t count = 0;
+};
+
+struct ProfileSection {
+    std::string name;
+    std::vector<ProfileEntry> entries;
+};
+
+struct ProfileReport {
+    std::vector<ProfileSection> sections;
+};
+
+// Persistent, single-GPU inference engine with HIP Graph execution, optional
+// DSpark speculative drafting + GPU Markov chain, in-VRAM prefix reuse, and
+// serialized thread-safe `generate()` calls ready to back an HTTP/SSE server.
+//
+// No HIP or FlyDSL headers are exposed here so server code stays backend-free.
+class LoomEngine {
+public:
+    ~LoomEngine();
+    LoomEngine(const LoomEngine&) = delete;
+    LoomEngine& operator=(const LoomEngine&) = delete;
+
+    static Status create(const EngineConfig& cfg, std::unique_ptr<LoomEngine>& out);
+
+    // Executes one generation request synchronously (invoking req.on_token on
+    // the calling thread as tokens commit). Safe to call concurrently from
+    // multiple HTTP handler threads; requests serialize internally while
+    // `req.cancel` can be set asynchronously from any thread.
+    Status generate(const GenerateRequest& req, GenerateResult& out);
+
+    // Drops any cached in-VRAM KV prefix (forces full prefill on next request).
+    void clear_prefix_cache();
+
+    // Runs per-node HIP event profiling on the compiled graphs.
+    Status profile(size_t prompt_len, ProfileReport& out);
+
+    const ModelConfig& model_config() const;
+    bool has_tokenizer() const;
+    const Tokenizer& tokenizer() const;
+    const std::string& chat_template() const;
+    bool has_draft() const;
+    const DraftInfo& draft_info() const;
+    bool is_loom_container() const;
+    size_t tensor_count() const;
+    size_t weight_vram_bytes() const;
+    size_t kv_vram_bytes() const;
+    double load_ms() const;
+    uint32_t max_seq() const;
+    uint32_t chunk_size() const;
+    int device_index() const;
+    const std::string& device_name() const;
+    const std::string& device_arch() const;
+    const std::string& vision_summary() const;
+    size_t decode_node_count() const;
+    size_t decode_arena_bytes() const;
+    size_t decode_workspace_bytes() const;
+    bool decode_hip_graph_eligible() const;
+    size_t verify_node_count() const;
+    size_t verify_arena_bytes() const;
+    size_t verify_workspace_bytes() const;
+    size_t block_node_count() const;
+    size_t block_arena_bytes() const;
+    size_t block_workspace_bytes() const;
+
+private:
+    LoomEngine();
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace loom

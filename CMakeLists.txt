@@ -208,7 +208,13 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
 
   if(EXISTS "${_loom_venv_py}")
     set(LOOM_HAS_FLYDSL_AOT TRUE)
-    set(LOOM_DISPATCH_FILE "${CMAKE_CURRENT_SOURCE_DIR}/tuning/${LOOM_TARGET_ARCH}/dispatch_v1.json")
+    set(LOOM_DISPATCH_V2 "${CMAKE_CURRENT_SOURCE_DIR}/tuning/${LOOM_TARGET_ARCH}/dispatch_v2.json")
+    set(LOOM_DISPATCH_V1 "${CMAKE_CURRENT_SOURCE_DIR}/tuning/${LOOM_TARGET_ARCH}/dispatch_v1.json")
+    if(EXISTS "${LOOM_DISPATCH_V2}")
+      set(LOOM_DISPATCH_FILE "${LOOM_DISPATCH_V2}")
+    else()
+      set(LOOM_DISPATCH_FILE "${LOOM_DISPATCH_V1}")
+    endif()
     set(_loom_dispatch_args "")
     set(_loom_dispatch_deps "")
     if(EXISTS "${LOOM_DISPATCH_FILE}")
@@ -273,6 +279,7 @@ endif()
 add_library(loom_text STATIC
   src/text/tokenizer.cpp
   src/text/sampler.cpp
+  src/text/stream_parser.cpp
   src/text/unicode_tables.cpp
 )
 target_include_directories(loom_text
@@ -377,6 +384,11 @@ if(LOOM_BUILD_TESTS)
   target_include_directories(test_sampler PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
   add_test(NAME test_sampler COMMAND test_sampler)
 
+  add_executable(test_stream_parser tests/unit/test_stream_parser.cpp)
+  target_link_libraries(test_stream_parser PRIVATE loom_text loom_core)
+  target_include_directories(test_stream_parser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_stream_parser COMMAND test_stream_parser)
+
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
     target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
@@ -428,12 +440,28 @@ if(LOOM_BUILD_TESTS)
     target_include_directories(test_loom_container PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_loom_container COMMAND test_loom_container)
 
+    add_library(loom_engine STATIC
+      src/runtime/engine.cpp
+    )
+    target_include_directories(loom_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(loom_engine PUBLIC loom_text loom_io loom_kv loom_flydsl_kernels loom_core hip::host)
+    if(MSVC)
+      target_compile_options(loom_engine PRIVATE /W4 /EHsc)
+    else()
+      target_compile_options(loom_engine PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
     add_executable(loom_run tools/loom_run.cpp)
-    target_link_libraries(loom_run PRIVATE loom_text loom_io loom_kv loom_flydsl_kernels loom_core hip::host)
+    target_link_libraries(loom_run PRIVATE loom_engine)
     if(MSVC)
       target_compile_options(loom_run PRIVATE /W4 /EHsc)
     else()
       target_compile_options(loom_run PRIVATE -Wall -Wextra -Wpedantic)
     endif()
+
+    add_executable(test_engine_session tests/unit/test_engine_session.cpp)
+    target_link_libraries(test_engine_session PRIVATE loom_engine)
+    target_include_directories(test_engine_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_engine_session COMMAND test_engine_session)
   endif()
 endif()

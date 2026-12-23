@@ -1,144 +1,72 @@
 #!/usr/bin/env python3
-"""Paranoid day-0 autotuner for Loom (FlyDSL AOT -> DLL -> native loom_bench).
+"""Full-stack, model-agnostic FlyDSL autotuner for Loom (dispatch_v2.json).
 
-Safety properties built in by design:
-  1. One-way dataflow: writes tuning/<arch>/dispatch_v1.json atomically;
-     never triggers from CMake and never mutates build/windows-release/aot/.
-  2. Per-candidate isolation + hard subprocess timeouts on compile and bench.
-  3. Accuracy gate vs CPU-only PyTorch FP64 reference (isfinite + allclose + cos)
-     BEFORE any candidate can win.
-  4. Optional L2 cache flush (> L2 size) and HIP Graph replay timing mode.
-  5. Same-session ABBA interleaved confirmation for top finalists against the
-     incumbent winner (plus baseline default).
-  6. Hysteresis guard: challenger must beat incumbent by >= --min-gain AND
-     clear half the combined IQR jitter band, preventing noisy flip-flopping.
-  7. Full provenance (device, clocks, ROCm/FlyDSL versions, kernel source hash)
-     and resumable per-candidate hash cache.
+Safety & design properties:
+  1. Strict one-way dataflow: writes tuning/<arch>/dispatch_v2.json atomically;
+     never mutates manifest.json or build/windows-release/aot/, and CMake never
+     triggers tuning.
+  2. Model-agnostic workloads: extracts shapes & quant modes from any .loom/.vloom
+     (via loom_inspect --tensors), HuggingFace config.json, saved JSON profile,
+     or generic presets (default, small, dense-7b).
+  3. Direct manifest kernel-ID keying: tunes every tunable entry in
+     kernels/flydsl/manifest.json independently (v1, INT4 W4A8, MoE, INT8 W8A8,
+     Markov chain, split-K decode attention) with per-file SHA256 drift tracking.
+  4. Cold-cache measurement: ring buffer rotation (> 64 MB MALL) where applicable
+     and 128 MB L2/MALL flush fallback when ring == 1.
+  5. CPU accuracy gate on every workload BEFORE any candidate enters ranking.
+  6. Weighted multi-shape scoring across all extracted shapes for each kernel ID.
+  7. Same-session ABBA confirmation on the dominant workload (interleaved A1/B1/B2/A2
+     fallback when launch specs differ, e.g., Markov persistent_ctas) with IQR
+     hysteresis against incumbent / manifest default.
+  8. Per-candidate isolation, hard timeouts, and resumable per-file-SHA256 cache.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
-import torch
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from autotune_specs import (  # noqa: E402
+    FACTORY_SOURCE_FILE,
+    PRESETS,
+    build_spec_and_checker,
+    detect_toolchain,
+    extract_profile,
+    search_space_for_entry,
+    workloads_for_entry,
+)
 
 
-_TORCH_DTYPE = {
-    "fp32": torch.float32,
-    "fp16": torch.float16,
-    "bf16": torch.bfloat16,
-}
-
-_TOL = {
-    "fp32": (1e-5, 1e-5),
-    "fp16": (3e-3, 3e-3),
-    "bf16": (2e-2, 2e-2),
-}
-
-_VCVARS = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-_CLANG_CL = r"C:\Program Files\AMD\ROCm\7.2\bin\clang-cl.exe"
-_HIP_LIB = r"C:\Program Files\AMD\ROCm\7.2\lib"
-
-# Search space races scalar baselines against true 128-bit BufferCopy128b
-# vectorized and non-temporal streaming (cache_mod=2) candidates.
-DEFAULT_SEARCH_SPACE: Dict[str, List[Dict[str, Any]]] = {
-    "copy": [
-        {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
-        {"block_size": 128, "ilp": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 128, "ilp": 2, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "ilp": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "ilp": 2, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 512, "ilp": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "ilp": 1, "vec_bits": 128, "cache_mod": 2},
-        {"block_size": 256, "ilp": 2, "vec_bits": 128, "cache_mod": 2},
-        {"block_size": 512, "ilp": 1, "vec_bits": 128, "cache_mod": 2},
-    ],
-    "add": [
-        {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
-        {"block_size": 128, "ilp": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 128, "ilp": 2, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "ilp": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "ilp": 2, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 512, "ilp": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "ilp": 1, "vec_bits": 128, "cache_mod": 2},
-        {"block_size": 256, "ilp": 2, "vec_bits": 128, "cache_mod": 2},
-        {"block_size": 512, "ilp": 1, "vec_bits": 128, "cache_mod": 2},
-    ],
-    "rmsnorm": [
-        {"block_size": 256, "vec_pass": 1, "vec_bits": 0, "cache_mod": 0},
-        {"block_size": 256, "vec_pass": 2, "vec_bits": 0, "cache_mod": 0},
-        {"block_size": 512, "vec_pass": 2, "vec_bits": 0, "cache_mod": 0},
-        {"block_size": 64, "vec_pass": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 128, "vec_pass": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "vec_pass": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 128, "vec_pass": 1, "vec_bits": 128, "cache_mod": 2},
-        {"block_size": 256, "vec_pass": 1, "vec_bits": 128, "cache_mod": 2},
-    ],
-    "silu_mul": [
-        {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
-        {"block_size": 256, "ilp": 1, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "ilp": 2, "vec_bits": 128, "cache_mod": 0},
-        {"block_size": 256, "ilp": 1, "vec_bits": 128, "cache_mod": 2},
-        {"block_size": 512, "ilp": 1, "vec_bits": 128, "cache_mod": 2},
-    ],
-    "linear": [
-        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 0, "cache_mod": 0, "use_fdot2": 0, "ilp": 1},
-        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 0, "ilp": 1},
-        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 0, "ilp": 2},
-        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 0, "ilp": 4},
-        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 0, "use_fdot2": 0, "ilp": 2},
-        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 1},
-        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 2},
-        {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 4},
-        {"warps_per_block": 8, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 2},
-        {"warps_per_block": 2, "rows_per_warp": 1, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 2},
-        {"warps_per_block": 4, "rows_per_warp": 2, "vec_bits": 128, "cache_mod": 2, "use_fdot2": 1, "ilp": 1},
-    ],
-    "linear_wmma": [
-        {"reg_m": 1, "reg_n": 2, "reg_k": 2, "waves_m": 2, "waves_n": 2},
-        {"reg_m": 2, "reg_n": 2, "reg_k": 2, "waves_m": 2, "waves_n": 2},
-        {"reg_m": 2, "reg_n": 4, "reg_k": 2, "waves_m": 2, "waves_n": 2},
-        {"reg_m": 4, "reg_n": 2, "reg_k": 2, "waves_m": 2, "waves_n": 2},
-        {"reg_m": 4, "reg_n": 4, "reg_k": 2, "waves_m": 2, "waves_n": 2},
-    ],
-}
-
-# Representative v0 / MiniCPM5-shaped buckets:
-# - DRAM-sized (4096x2048 = 16 MB/tensor) with 128 MB flush (> 64 MB gfx1201 MALL/L3!)
-# - Decode/tail shapes measured with --batch 50 --hip-graph so they clear timer floor.
-DEFAULT_BENCH_SPECS: List[Dict[str, Any]] = [
-    {"op": "copy", "dtype": "bf16", "rows": 4096, "cols": 2048, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16"], "out_dtypes": ["bf16"]},
-    {"op": "add", "dtype": "bf16", "rows": 4096, "cols": 2048, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "silu_mul", "dtype": "bf16", "rows": 128, "cols": 6144, "batch": 20, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "rmsnorm", "dtype": "bf16", "rows": 4096, "cols": 2048, "eps": 1e-6, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "rmsnorm", "dtype": "bf16", "rows": 128, "cols": 2048, "eps": 1e-6, "batch": 20, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "rmsnorm", "dtype": "bf16", "rows": 1, "cols": 2048, "eps": 1e-6, "batch": 50, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "rmsnorm", "dtype": "fp32", "rows": 7, "cols": 300, "eps": 1e-6, "batch": 50, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["fp32", "fp32"], "out_dtypes": ["fp32"]},
-    {"op": "linear", "dtype": "bf16", "rows": 1, "cols": 2048, "n_dim": 6144, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "linear", "dtype": "bf16", "rows": 1, "cols": 6144, "n_dim": 2048, "batch": 1, "l2_flush_mb": 128, "hip_graph": False, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "linear_wmma", "dtype": "bf16", "rows": 128, "cols": 2048, "n_dim": 6144, "batch": 10, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "linear_wmma", "dtype": "bf16", "rows": 128, "cols": 2048, "n_dim": 2048, "batch": 10, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-    {"op": "linear_wmma", "dtype": "bf16", "rows": 128, "cols": 6144, "n_dim": 2048, "batch": 10, "l2_flush_mb": 0, "hip_graph": True, "in_dtypes": ["bf16", "bf16"], "out_dtypes": ["bf16"]},
-]
-
-# Known safe baseline defaults (prevents winner's-curse anchoring on a lucky noisy run).
-DEFAULT_BASELINE_PARAMS: Dict[str, Dict[str, Any]] = {
-    "copy": {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
-    "add": {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
-    "silu_mul": {"block_size": 256, "ilp": 1, "vec_bits": 0, "cache_mod": 0},
-    "rmsnorm": {"block_size": 256, "vec_pass": 1, "vec_bits": 0, "cache_mod": 0},
-    "linear": {"warps_per_block": 4, "rows_per_warp": 1, "vec_bits": 0, "cache_mod": 0, "use_fdot2": 0, "ilp": 1},
-    "linear_wmma": {"reg_m": 4, "reg_n": 4, "reg_k": 2, "waves_m": 2, "waves_n": 2},
+_FAMILY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "v1": ("copy", "add", "mul", "silu_mul", "rmsnorm", "linear", "linear_wmma"),
+    "i4": (
+        "linear_i4_w4a8_gemv",
+        "linear_i4_w4a8_qkv",
+        "linear_i4_w4a8_gu_silu",
+        "linear_i4_w4a8_gu_silu_q8",
+    ),
+    "moe": ("moe_i4_w4a8_gu_silu_q8", "moe_i4_w4a8_down"),
+    "i8": (
+        "linear_i8_w8a8_gemv",
+        "linear_i8_w8a8_smallk",
+        "linear_i8_w8a8_qkv",
+        "linear_i8_w8a8_gu_silu",
+        "markov_i8_w8a8_argmax_part",
+    ),
+    "markov": ("markov_i8_w8a8_argmax_part",),
+    "attn": ("loom_decode_splitk", "loom_decode_i8_splitk"),
 }
 
 
@@ -150,124 +78,36 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-_PARAM_ABBR = {
-    "block_size": "b",
-    "ilp": "i",
-    "vec_pass": "vp",
-    "vec_bits": "vb",
-    "cache_mod": "cm",
-    "warps_per_block": "w",
-    "rows_per_warp": "rpw",
-    "use_fdot2": "fd",
-    "reg_m": "rm",
-    "reg_n": "rn",
-    "reg_k": "rk",
-    "waves_m": "wm",
-    "waves_n": "wn",
-}
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
-def _variant_id(op: str, dtype: str, params: Dict[str, Any]) -> str:
-    parts = [f"flydsl_{op}_{dtype}"]
-    for k in sorted(params.keys()):
-        parts.append(f"{_PARAM_ABBR.get(k, k[:2])}{params[k]}")
-    return "_".join(parts)
+def _param_key(params: Dict[str, Any]) -> str:
+    return json.dumps(params, sort_keys=True)
 
 
-def _write_tensor(path: Path, t: torch.Tensor) -> None:
-    if t.dtype == torch.bfloat16:
-        path.write_bytes(t.contiguous().view(torch.uint16).numpy().tobytes())
-    else:
-        path.write_bytes(t.contiguous().numpy().tobytes())
+def _variant_tag(fac: str, dt: str, params: Dict[str, Any]) -> str:
+    ph = _sha256_text(_param_key(params))[:10]
+    return f"{fac}_{dt}_{ph}"
 
 
-def _read_tensor(path: Path, dtype: torch.dtype, shape: Tuple[int, ...]) -> torch.Tensor:
-    raw = path.read_bytes()
-    if dtype == torch.bfloat16:
-        arr = np.frombuffer(raw, dtype=np.uint16).copy()
-        return torch.from_numpy(arr).view(torch.bfloat16).reshape(shape)
-    np_dt = np.float32 if dtype == torch.float32 else np.float16
-    return torch.from_numpy(np.frombuffer(raw, dtype=np_dt).copy()).reshape(shape)
-
-
-def _make_golden_io(spec: Dict[str, Any], out_dir: Path) -> Tuple[Path, torch.Tensor]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    torch.manual_seed(1337)
-    op = spec["op"]
-    dt_str = spec["dtype"]
-    tdt = _TORCH_DTYPE[dt_str]
-    rows, cols = spec["rows"], spec["cols"]
-    eps = float(spec.get("eps", 1e-6))
-
-    a = torch.randn(rows, cols, dtype=torch.float32).to(tdt)
-    _write_tensor(out_dir / "a.bin", a)
-
-    if op == "copy":
-        ref = a.float()
-    elif op == "add":
-        b = (torch.randn(rows, cols, dtype=torch.float32) * 0.5).to(tdt)
-        _write_tensor(out_dir / "b.bin", b)
-        ref = (a.double() + b.double()).float()
-    elif op == "silu_mul":
-        b = (torch.randn(rows, cols, dtype=torch.float32) * 0.5).to(tdt)
-        _write_tensor(out_dir / "b.bin", b)
-        af, bf = a.double(), b.double()
-        ref = (torch.nn.functional.silu(af) * bf).float()
-    elif op == "rmsnorm":
-        b = (torch.randn(cols, dtype=torch.float32) * 0.25 + 1.0).to(tdt)
-        _write_tensor(out_dir / "b.bin", b)
-        af, bf = a.double(), b.double()
-        inv = torch.rsqrt((af * af).mean(dim=-1, keepdim=True) + eps)
-        ref = (af * inv * bf).float()
-    elif op in ("linear", "linear_wmma"):
-        n_dim = int(spec["n_dim"])
-        scale = 1.0 / (cols ** 0.5)
-        b = (torch.randn(n_dim, cols, dtype=torch.float32) * scale).to(tdt)
-        _write_tensor(out_dir / "b.bin", b)
-        ref = torch.nn.functional.linear(a.float(), b.float())
-    else:
-        raise ValueError(f"unsupported op: {op}")
-    return out_dir, ref
-
-
-def _check_accuracy(out_path: Path, ref: torch.Tensor, dt_str: str) -> Tuple[bool, Dict[str, Any]]:
-    if not out_path.is_file():
-        return False, {"reason": "missing_output_file"}
-    tdt = _TORCH_DTYPE[dt_str]
-    try:
-        got = _read_tensor(out_path, tdt, tuple(ref.shape)).float()
-    except Exception as e:
-        return False, {"reason": f"read_error:{e}"}
-    if not torch.isfinite(got).all():
-        return False, {"reason": "non_finite_output"}
-    diff = (got - ref).abs()
-    max_abs = float(diff.max().item())
-    rel = diff / (ref.abs() + 1e-6)
-    max_rel = float(rel.max().item())
-    cos = float(torch.nn.functional.cosine_similarity(got.reshape(1, -1), ref.reshape(1, -1)).item())
-    atol, rtol = _TOL[dt_str]
-    passed = bool(torch.allclose(got, ref, atol=atol, rtol=rtol)) and cos > 0.999
-    return passed, {
-        "max_abs": max_abs,
-        "max_rel": max_rel,
-        "cos": cos,
-        "reason": "ok" if passed else "tolerance_failed",
-    }
-
-
-def _build_candidate_dll(
+def _build_dll(
     core_kernels_mod: Any,
-    op: str,
+    fac: str,
     dt_str: str,
     params: Dict[str, Any],
     arch: str,
     cand_dir: Path,
+    tc: Dict[str, str],
     timeout_s: int,
 ) -> Tuple[Optional[Path], Optional[str]]:
     import flydsl.compiler as flyc
 
     cand_dir.mkdir(parents=True, exist_ok=True)
-    cid = _variant_id(op, dt_str, params)
+    cid = _variant_tag(fac, dt_str, params)
     dll_path = cand_dir / f"{cid}.dll"
     obj_path = cand_dir / f"{cid}.obj"
     shim_c = cand_dir / f"{cid}_shim.c"
@@ -277,14 +117,19 @@ def _build_candidate_dll(
     if dll_path.is_file():
         return dll_path, None
 
+    if not tc.get("vcvars") or not Path(tc["vcvars"]).is_file():
+        return None, "missing_vcvars64_bat"
+    if not tc.get("hip_lib") or not Path(tc["hip_lib"]).is_dir():
+        return None, "missing_rocm_hip_lib"
+
     if not obj_path.is_file():
         try:
-            factory = core_kernels_mod.FACTORIES[op]
+            factory = core_kernels_mod.FACTORIES[fac]
             launcher, sample_args_fn = factory(dt_str, **params)
             compiled = flyc.compile(launcher, *sample_args_fn())
             compiled.export_to_c(file_path=cand_dir, file_name=cid, function_prefix=sym)
         except Exception as e:
-            return None, f"flydsl_compile_failed:{type(e).__name__}:{e}"
+            return None, f"flydsl_compile_failed:{type(e).__name__}:{str(e)[:240]}"
 
     shim_code = f"""#include "{cid}.h"
 __declspec(dllexport) int32_t loom_cand_init(void) {{ return {sym}__module_init(); }}
@@ -294,14 +139,13 @@ __declspec(dllexport) int32_t loom_cand_entry(void **args) {{ return {sym}(args)
 """
     shim_c.write_text(shim_code, encoding="utf-8")
 
-    # Write a batch file to avoid cmd.exe /c quote-escaping pitfalls on Windows.
     link_bat = cand_dir / "link.bat"
     link_bat.write_text(
         "@echo off\r\n"
-        f'call "{_VCVARS}" >nul || exit /b 1\r\n'
-        f'"{_CLANG_CL}" /nologo /c /MD /O2 /std:c11 /I"{cand_dir}" "{shim_c}" /Fo"{shim_obj}" || exit /b 1\r\n'
-        f'"{_CLANG_CL}" /nologo /LD "{obj_path}" "{shim_obj}" amdhip64.lib msvcrt.lib '
-        f'/Fe"{dll_path}" /link /LIBPATH:"{_HIP_LIB}" || exit /b 1\r\n',
+        f'call "{tc["vcvars"]}" >nul || exit /b 1\r\n'
+        f'"{tc["clang_cl"]}" /nologo /c /MD /O2 /std:c11 /I"{cand_dir}" "{shim_c}" /Fo"{shim_obj}" || exit /b 1\r\n'
+        f'"{tc["clang_cl"]}" /nologo /LD "{obj_path}" "{shim_obj}" amdhip64.lib msvcrt.lib '
+        f'/Fe"{dll_path}" /link /LIBPATH:"{tc["hip_lib"]}" || exit /b 1\r\n',
         encoding="utf-8",
     )
     try:
@@ -325,357 +169,636 @@ def _run_bench(cmd: List[str], timeout_s: int) -> Tuple[Optional[Dict[str, Any]]
     except subprocess.TimeoutExpired:
         return None, "bench_timeout"
     if res.returncode != 0:
-        tail = (res.stderr or res.stdout or "").strip()[-300:]
+        tail = (res.stderr or res.stdout or "").strip()[-320:]
         return None, f"bench_rc_{res.returncode}:{tail}"
-    line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
+    lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
+    if not lines:
+        return None, "empty_bench_stdout"
+    line = lines[-1]
     try:
         return json.loads(line), None
     except Exception as e:
         return None, f"bad_json:{e}:{line[:200]}"
 
 
-def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+def _default_params_for_entry(entry: Dict[str, Any], core_kernels_mod: Optional[Any]) -> Dict[str, Any]:
+    if isinstance(entry.get("params"), dict) and entry["params"]:
+        return dict(entry["params"])
+    if core_kernels_mod is None:
+        return {}
+    fac_fn = core_kernels_mod.FACTORIES.get(entry["factory"])
+    if fac_fn is None:
+        return {}
+    sig = inspect.signature(fac_fn)
+    out: Dict[str, Any] = {}
+    for name, param in sig.parameters.items():
+        if name in ("dtype_str", "dtype"):
+            continue
+        if param.default is not inspect.Parameter.empty and isinstance(param.default, (int, float, bool, str)):
+            out[name] = param.default
+    return out
 
 
-def _get_flydsl_commit() -> str:
-    try:
-        r = subprocess.run(
-            ["git", "-C", r"C:\flyb\src\FlyDSL", "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return r.stdout.strip() if r.returncode == 0 else "unknown"
-    except Exception:
-        return "unknown"
+def _effective_flush_mb(wl: Dict[str, Any], spec: Dict[str, Any]) -> int:
+    if "l2_flush_mb" in wl:
+        return int(wl["l2_flush_mb"])
+    max_ring = max((int(b.get("ring", 1)) for b in spec.get("buffers", [])), default=1)
+    if wl.get("use_ring") and max_ring > 1:
+        return 0
+    return 128
+
+
+def _spec_output_paths(spec: Dict[str, Any]) -> List[Path]:
+    return [Path(o["file"]) for o in spec.get("outputs", []) if o.get("file")]
+
+
+def _expand_family_filter(raw: str) -> set[str]:
+    out: set[str] = set()
+    for tok in raw.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        if t in _FAMILY_ALIASES:
+            out.update(_FAMILY_ALIASES[t])
+        else:
+            out.add(t)
+    return out
+
+
+def _filter_entries(
+    manifest_entries: List[Dict[str, Any]],
+    ids_filter: set[str],
+    fam_filter: set[str],
+    ops_filter: set[str],
+) -> List[Dict[str, Any]]:
+    selected: List[Dict[str, Any]] = []
+    for e in manifest_entries:
+        fac = e.get("factory", "")
+        if fac not in FACTORY_SOURCE_FILE:
+            continue
+        if ids_filter and e["id"] not in ids_filter:
+            continue
+        if fam_filter and fac not in fam_filter:
+            continue
+        if ops_filter and (fac not in ops_filter and e.get("op_name", "") not in ops_filter):
+            continue
+        if not search_space_for_entry(e):
+            continue
+        selected.append(e)
+    return selected
+
+
+def _cap_candidates(cands: List[Dict[str, Any]], max_cands: int, anchor: Dict[str, Any], incumbent: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if max_cands <= 0 or len(cands) <= max_cands:
+        return cands
+    keep: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for p in ([anchor] + ([incumbent] if incumbent else []) + cands):
+        k = _param_key(p)
+        if k not in seen:
+            seen.add(k)
+            keep.append(p)
+        if len(keep) >= max_cands:
+            break
+    return keep
+
+
+def _profile_summary(prof: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "name": prof.get("name"),
+        "sources": prof.get("sources", []),
+        "hidden_size": prof.get("hidden_size"),
+        "intermediate_size": prof.get("intermediate_size"),
+        "moe_intermediate_size": prof.get("moe_intermediate_size"),
+        "num_experts": prof.get("num_experts"),
+        "top_k": prof.get("top_k"),
+        "num_heads": prof.get("num_heads"),
+        "num_kv_heads": prof.get("num_kv_heads"),
+        "head_dim": prof.get("head_dim"),
+        "vocab_size": prof.get("vocab_size"),
+        "draft_block_size": prof.get("draft_block_size"),
+        "verify_m": prof.get("verify_m"),
+        "markov_rank": prof.get("markov_rank"),
+        "i4_modes": prof.get("i4_modes", []),
+        "kv_lens": prof.get("kv_lens", []),
+        "n_i4_linear": len(prof.get("i4_linear_shapes", [])),
+        "n_i8_linear": len(prof.get("i8_linear_shapes", [])),
+        "n_moe": len(prof.get("moe_shapes", [])),
+        "n_bf16_linear": len(prof.get("bf16_linear_shapes", [])),
+        "n_bf16_wmma": len(prof.get("bf16_wmma_shapes", [])),
+    }
+
+
+def _interleaved_abba(
+    bench_exe: Path,
+    arch: str,
+    power_label: str,
+    dll_a: Path,
+    spec_a: Path,
+    dll_b: Path,
+    spec_b: Path,
+    batch: int,
+    warmup: int,
+    reps: int,
+    flush_mb: int,
+    hip_graph: bool,
+    timeout_s: int,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def _one(dll: Path, sp: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        cmd = [
+            str(bench_exe), "--spec", str(sp), "--dll", str(dll),
+            "--arch", arch, "--warmup", str(warmup), "--reps", str(reps),
+            "--batch", str(batch), "--l2-flush-mb", str(flush_mb),
+            "--power-label", power_label, "--json",
+        ]
+        if hip_graph:
+            cmd.append("--hip-graph")
+        return _run_bench(cmd, timeout_s)
+
+    if spec_a == spec_b:
+        cmd = [
+            str(bench_exe), "--spec", str(spec_a),
+            "--dll-a", str(dll_a), "--dll-b", str(dll_b),
+            "--arch", arch, "--warmup", str(warmup), "--reps", str(reps),
+            "--batch", str(batch), "--l2-flush-mb", str(flush_mb),
+            "--power-label", power_label, "--json",
+        ]
+        if hip_graph:
+            cmd.append("--hip-graph")
+        return _run_bench(cmd, timeout_s)
+
+    # Distinct launch specs (e.g., Markov persistent_ctas 256 vs 512): run interleaved A1, B1, B2, A2.
+    runs = []
+    for dll, sp in ((dll_a, spec_a), (dll_b, spec_b), (dll_b, spec_b), (dll_a, spec_a)):
+        data, err = _one(dll, sp)
+        if err or data is None:
+            return None, err or "interleaved_abba_failed"
+        runs.append(data["stats"])
+    a1, b1, b2, a2 = runs
+    a_med = 0.5 * (float(a1["median_us"]) + float(a2["median_us"]))
+    b_med = 0.5 * (float(b1["median_us"]) + float(b2["median_us"]))
+    a_iqr = max(float(a1["iqr_us"]), float(a2["iqr_us"]))
+    b_iqr = max(float(b1["iqr_us"]), float(b2["iqr_us"]))
+    rel_gain = ((a_med - b_med) / a_med) if a_med > 0.0 else 0.0
+    return {
+        "mode": "abba_interleaved",
+        "a1": a1, "b1": b1, "b2": b2, "a2": a2,
+        "a_median_us": a_med, "b_median_us": b_med,
+        "a_max_iqr_us": a_iqr, "b_max_iqr_us": b_iqr,
+        "b_vs_a_rel_gain": rel_gain,
+    }, None
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Full-stack model-agnostic Loom FlyDSL autotuner")
     parser.add_argument("--arch", default="gfx1201")
     parser.add_argument("--bench-exe", type=Path, default=Path("build/windows-release/loom_bench.exe"))
+    parser.add_argument("--inspect-exe", type=Path, default=Path("build/windows-release/loom_inspect.exe"))
+    parser.add_argument("--manifest", type=Path, default=Path("kernels/flydsl/manifest.json"))
     parser.add_argument("--work-dir", type=Path, default=Path("build/autotune"))
     parser.add_argument("--out", type=Path, default=None)
-    parser.add_argument("--warmup", type=int, default=15)
-    parser.add_argument("--reps", type=int, default=50)
-    parser.add_argument("--batch", type=int, default=1)
-    parser.add_argument("--l2-flush-mb", type=int, default=32)
-    parser.add_argument("--hip-graph", action="store_true")
+    parser.add_argument("--model", type=Path, action="append", default=[], help="Repeatable .loom/.vloom or HF config.json/dir")
+    parser.add_argument("--profile", type=Path, default=None, help="Load saved JSON workload profile")
+    parser.add_argument("--save-profile", type=Path, default=None, help="Write extracted workload profile JSON")
+    parser.add_argument("--preset", default="default", choices=sorted(PRESETS.keys()))
+    parser.add_argument("--families", default="", help="Comma-separated families/aliases (v1,i4,moe,i8,markov,attn or factory names)")
+    parser.add_argument("--ids", default="", help="Comma-separated manifest kernel IDs")
+    parser.add_argument("--ops", default="", help="Backward-compat comma-separated op/factory filter")
+    parser.add_argument("--dry-run", action="store_true", help="Extract profile and print tuning plan without compiling/running GPU")
+    parser.add_argument("--max-cands", type=int, default=0, help="Optional cap on candidates per kernel ID (0 = all)")
+    parser.add_argument("--target-ring-mb", type=int, default=192)
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--reps", type=int, default=30)
     parser.add_argument("--top-k", type=int, default=3)
     parser.add_argument("--min-gain", type=float, default=0.02)
-    parser.add_argument("--timeout-s", type=int, default=45)
+    parser.add_argument("--timeout-s", type=int, default=60)
     parser.add_argument("--power-label", default="n/a")
-    parser.add_argument("--ops", default="", help="Comma-separated op filter (e.g. linear,linear_wmma,silu_mul)")
+    parser.add_argument("--no-cache", action="store_true")
     args = parser.parse_args()
 
-    out_path = args.out or Path(f"tuning/{args.arch}/dispatch_v1.json")
+    repo_root = SCRIPT_DIR.parent
+    kernels_dir = repo_root / "kernels" / "flydsl"
+    manifest_path = args.manifest if args.manifest.is_absolute() else (repo_root / args.manifest)
+    if not manifest_path.is_file():
+        print(f"ERROR: manifest not found: {manifest_path}", file=sys.stderr)
+        return 1
+    manifest_entries = json.loads(manifest_path.read_text(encoding="utf-8")).get("kernels", [])
+
+    inspect_exe = args.inspect_exe.resolve()
+    if args.profile:
+        prof = json.loads(args.profile.read_text(encoding="utf-8"))
+    else:
+        prof = extract_profile(args.model, preset=args.preset, loom_inspect_exe=inspect_exe if inspect_exe.is_file() else None)
+    if args.save_profile:
+        _atomic_write_json(args.save_profile, prof)
+
+    ids_filter = {s.strip() for s in args.ids.split(",") if s.strip()}
+    fam_filter = _expand_family_filter(args.families)
+    ops_filter = {s.strip() for s in args.ops.split(",") if s.strip()}
+    selected = _filter_entries(manifest_entries, ids_filter, fam_filter, ops_filter)
+
+    out_path = args.out or Path(f"tuning/{args.arch}/dispatch_v2.json")
+    print(f"[PROFILE] name={prof.get('name')} H={prof.get('hidden_size')} I={prof.get('intermediate_size')} "
+          f"MoE={prof.get('num_experts')}x{prof.get('moe_intermediate_size')}(top{prof.get('top_k')}) "
+          f"HQ={prof.get('num_heads')} HKV={prof.get('num_kv_heads')} D={prof.get('head_dim')} "
+          f"V={prof.get('vocab_size')} block={prof.get('draft_block_size')} i4_modes={prof.get('i4_modes')}")
+
+    if args.dry_run:
+        total_cands = 0
+        total_wl = 0
+        print(f"[DRY-RUN] {len(selected)} tunable manifest kernels -> {out_path}")
+        for e in selected:
+            wls = workloads_for_entry(e, prof)
+            if not wls:
+                print(f"  [SKIP-NO-WL] {e['id']:44s} fac={e['factory']}")
+                continue
+            anchor = dict(e.get("params") or {})
+            cands = _cap_candidates(search_space_for_entry(e), args.max_cands, anchor, None)
+            total_cands += len(cands)
+            total_wl += len(wls)
+            wl_s = ", ".join(f"{w['label']}(w={w.get('weight', 1.0):g})" for w in wls)
+            print(f"  [PLAN]       {e['id']:44s} cands={len(cands):2d}  wls={len(wls):2d}  [{wl_s}]")
+        print(f"[DRY-RUN DONE] active_kernels={sum(1 for e in selected if workloads_for_entry(e, prof))} total_cands={total_cands} total_workloads={total_wl}")
+        return 0
+
     bench_exe = args.bench_exe.resolve()
     if not bench_exe.is_file():
         print(f"ERROR: loom_bench not found: {bench_exe}", file=sys.stderr)
         return 1
 
+    tc = detect_toolchain()
     os.environ["FLYDSL_GPU_ARCH"] = args.arch
-    os.environ.setdefault("ROCM_PATH", r"C:\TheRock\build-10.1")
-    if r"C:\TheRock\build-10.1\lib\llvm\bin" not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = r"C:\TheRock\build-10.1\lib\llvm\bin;C:\TheRock\build-10.1\bin;" + os.environ.get("PATH", "")
+    if tc.get("rocm_path"):
+        os.environ.setdefault("ROCM_PATH", tc["rocm_path"])
+        llvm_bin = str(Path(tc["rocm_path"]) / "lib" / "llvm" / "bin")
+        rocm_bin = str(Path(tc["rocm_path"]) / "bin")
+        cur_path = os.environ.get("PATH", "")
+        prefixes = [p for p in (llvm_bin, rocm_bin) if Path(p).is_dir() and p not in cur_path]
+        if prefixes:
+            os.environ["PATH"] = ";".join(prefixes) + ";" + cur_path
 
-    repo_root = Path(__file__).resolve().parent.parent
-    sys.path.insert(0, str(repo_root / "kernels" / "flydsl"))
+    sys.path.insert(0, str(kernels_dir))
     import core_v1_kernels
     import flydsl
 
-    src_path = Path(core_v1_kernels.__file__).resolve()
-    src_sha = _sha256_file(src_path)
-    flydsl_commit = _get_flydsl_commit()
+    file_hashes: Dict[str, str] = {}
+    for py_name in sorted(set(FACTORY_SOURCE_FILE.values())):
+        py_path = kernels_dir / py_name
+        if py_path.is_file():
+            file_hashes[py_name] = _sha256_file(py_path)
 
     work_dir = args.work_dir.resolve() / args.arch
-    cache_path = work_dir / "cache.json"
+    cache_path = work_dir / "cache_v2.json"
     cache: Dict[str, Any] = {}
-    if cache_path.is_file():
+    if (not args.no_cache) and cache_path.is_file():
         try:
             cache = json.loads(cache_path.read_text(encoding="utf-8"))
         except Exception:
             cache = {}
 
-    # Load incumbent winners if present (for hysteresis comparison).
-    incumbents: Dict[str, Dict[str, Any]] = {}
+    prev_overrides: Dict[str, Dict[str, Any]] = {}
     if out_path.is_file():
         try:
             prev = json.loads(out_path.read_text(encoding="utf-8"))
-            for e in prev.get("entries", []):
-                k = f"{e['op']}|{e['dtypes_key']}|{e['shape_key']}|{e['attrs_key']}"
-                incumbents[k] = e
+            if int(prev.get("schema_version", 1)) == 2:
+                prev_overrides = dict(prev.get("manifest_overrides", {}))
         except Exception:
-            pass
+            prev_overrides = {}
 
-    op_filter = {s.strip() for s in args.ops.split(",") if s.strip()}
-    specs = [s for s in DEFAULT_BENCH_SPECS if not op_filter or s["op"] in op_filter]
-    results_entries: List[Dict[str, Any]] = []
-    # Preserve untouched entries when running with --ops.
-    if op_filter and out_path.is_file():
-        try:
-            prev = json.loads(out_path.read_text(encoding="utf-8"))
-            for e in prev.get("entries", []):
-                fkey = e.get("factory") or e.get("op_name")
-                if fkey not in op_filter:
-                    results_entries.append(e)
-        except Exception:
-            pass
+    is_filtered = bool(ids_filter or fam_filter or ops_filter)
+    manifest_overrides: Dict[str, Dict[str, Any]] = dict(prev_overrides) if is_filtered else {}
+    helper_dlls: Dict[str, Path] = {}
+
+    def _ensure_helpers(needed: List[Tuple[str, str, Dict[str, Any]]]) -> Optional[str]:
+        for hfac, hdt, hparams in needed:
+            if hfac in helper_dlls and helper_dlls[hfac].is_file():
+                continue
+            hsrc = FACTORY_SOURCE_FILE.get(hfac, "core_v1_kernels.py")
+            hsha = file_hashes.get(hsrc, "00000000")[:8]
+            hdir = work_dir / "helpers" / f"{_variant_tag(hfac, hdt, hparams)}_{hsha}"
+            hdll, herr = _build_dll(core_v1_kernels, hfac, hdt, hparams, args.arch, hdir, tc, args.timeout_s)
+            if herr or hdll is None:
+                return f"helper_build_failed({hfac}):{herr}"
+            helper_dlls[hfac] = hdll
+        return None
+
     device_meta: Dict[str, Any] = {}
     total_tested = 0
     total_rejected = 0
+    total_promoted = 0
+    total_tuned = 0
 
-    for spec in specs:
-        op = spec["op"]
-        dt_str = spec["dtype"]
-        rows, cols = spec["rows"], spec["cols"]
-        n_dim = int(spec.get("n_dim", 0))
-        eps = float(spec.get("eps", 1e-6))
-        schema_op = "linear" if op == "linear_wmma" else op
-        op_q = f"core.{schema_op}@v1"
-        in_dtypes = spec["in_dtypes"]
-        out_dtypes = spec["out_dtypes"]
-        dtypes_key = f"{','.join(in_dtypes)}->{','.join(out_dtypes)}"
-        if op in ("linear", "linear_wmma"):
-            shape_key = f"{rows}x{cols};{n_dim}x{cols}"
-            attrs_key = "trans_b=1"
-        else:
-            shape_key = f"{rows}x{cols}" + (f";{cols}" if op == "rmsnorm" else f";{rows}x{cols}" if op in ("add", "silu_mul") else "")
-            attrs_key = f"eps={eps:g}" if op == "rmsnorm" else "*"
-        full_key = f"{op_q}|{op}|{dtypes_key}|{shape_key}|{attrs_key}"
+    for entry in selected:
+        kid = entry["id"]
+        fac = entry["factory"]
+        dt_str = entry["dtype"]
+        src_file = FACTORY_SOURCE_FILE[fac]
+        src_sha = file_hashes.get(src_file, "unknown")
+        wls = workloads_for_entry(entry, prof)
+        if not wls:
+            print(f"\n=== Skipping {kid} (no matching workload in profile) ===")
+            continue
 
-        spec_batch = int(spec.get("batch", args.batch))
-        spec_flush = int(spec.get("l2_flush_mb", args.l2_flush_mb))
-        spec_graph = bool(spec.get("hip_graph", args.hip_graph))
+        default_params = _default_params_for_entry(entry, core_v1_kernels)
+        raw_cands = search_space_for_entry(entry)
+        inc_ov = prev_overrides.get(kid)
+        inc_params = inc_ov.get("params") if isinstance(inc_ov, dict) and isinstance(inc_ov.get("params"), dict) else None
+        # Ensure manifest default & incumbent are both present in search space.
+        merged_cands: List[Dict[str, Any]] = []
+        seen_p: set[str] = set()
+        for p in ([default_params] + ([inc_params] if inc_params else []) + raw_cands):
+            pk = _param_key(p)
+            if pk not in seen_p:
+                seen_p.add(pk)
+                merged_cands.append(dict(p))
+        cands = _cap_candidates(merged_cands, args.max_cands, default_params, inc_params)
 
-        print(f"\n=== Tuning {op_q} [{op}] [{dtypes_key}] shape={shape_key} (batch={spec_batch} flush={spec_flush}MB graph={spec_graph}) ===")
-        golden_dir, ref = _make_golden_io(spec, work_dir / "golden" / f"{op}_{dt_str}_{rows}x{cols}x{n_dim}")
+        print(f"\n=== Tuning {kid} (fac={fac}, dt={dt_str}, src={src_file}#{src_sha[:8]}, cands={len(cands)}, wls={len(wls)}) ===")
+        wl_dirs: List[Path] = []
+        for wi, wl in enumerate(wls):
+            wl_slug = _sha256_text(json.dumps(wl, sort_keys=True))[:8]
+            gdir = work_dir / "golden" / f"{fac}_{dt_str}_{wl_slug}"
+            gdir.mkdir(parents=True, exist_ok=True)
+            # Clear anchor-relative outputs if source file hash changed.
+            sha_marker = gdir / "anchor_sha.txt"
+            if not sha_marker.is_file() or sha_marker.read_text(encoding="utf-8").strip() != src_sha:
+                for stale in ("anchor_out_gu.bin", "anchor_out_dn.bin", "ref_oxs.bin"):
+                    sp = gdir / stale
+                    if sp.is_file():
+                        sp.unlink()
+                sha_marker.write_text(src_sha, encoding="utf-8")
+            wl_dirs.append(gdir)
 
         valid: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
 
-        for params in DEFAULT_SEARCH_SPACE[op]:
+        for ci, params in enumerate(cands):
             total_tested += 1
-            vid = _variant_id(op, dt_str, params)
-            ck = _sha256_text(json.dumps({
-                "arch": args.arch, "op": op, "dt": dt_str, "rows": rows, "cols": cols, "n_dim": n_dim,
-                "eps": eps, "params": params, "src_sha": src_sha,
-                "flydsl": flydsl.__version__, "l2_flush_mb": spec_flush,
-                "hip_graph": spec_graph, "batch": spec_batch,
-            }, sort_keys=True))
-
-            cand_dir = work_dir / "cands" / f"{vid}_{src_sha[:8]}"
-            dll_path, build_err = _build_candidate_dll(
-                core_v1_kernels, op, dt_str, params, args.arch, cand_dir, args.timeout_s
-            )
-            if build_err or dll_path is None:
-                total_rejected += 1
-                rejected.append({"variant": vid, "params": params, "reason": build_err})
-                print(f"  [SKIP] {vid}: {build_err}")
-                continue
-
-            if ck in cache and cache[ck].get("ok"):
-                rec = dict(cache[ck])
-                rec["dll"] = str(dll_path)
-                valid.append(rec)
-                print(f"  [CACHE] {vid:38s} med={rec['median_us']:7.2f} us  {rec['gb_s']:7.1f} GB/s  {rec.get('tflops', 0.0):5.2f} TF")
-                continue
-
-            out_bin = cand_dir / f"out_{rows}x{cols}x{n_dim}.bin"
-            cmd = [
-                str(bench_exe), "--dll", str(dll_path),
-                "--op", op, "--dtype", dt_str, "--arch", args.arch,
-                "--rows", str(rows), "--cols", str(cols), "--eps", str(eps),
-                "--warmup", str(args.warmup), "--reps", str(args.reps),
-                "--batch", str(spec_batch), "--l2-flush-mb", str(spec_flush),
-                "--input-dir", str(golden_dir), "--out-file", str(out_bin),
-                "--power-label", args.power_label, "--json",
-            ]
-            if n_dim > 0:
-                cmd.extend(["--n-dim", str(n_dim)])
-            if spec_graph:
-                cmd.append("--hip-graph")
-
-            bdata, berr = _run_bench(cmd, args.timeout_s)
-            if berr or bdata is None:
+            vid = _variant_tag(fac, dt_str, params)
+            cdir = work_dir / "cands" / f"{vid}_{src_sha[:8]}"
+            dll_path, berr = _build_dll(core_kernels_mod=core_v1_kernels, fac=fac, dt_str=dt_str, params=params, arch=args.arch, cand_dir=cdir, tc=tc, timeout_s=args.timeout_s)
+            if berr or dll_path is None:
                 total_rejected += 1
                 rejected.append({"variant": vid, "params": params, "reason": berr})
-                print(f"  [FAIL] {vid}: {berr}")
+                print(f"  [SKIP] {vid} {params}: {berr}")
                 continue
 
-            acc_ok, acc = _check_accuracy(out_bin, ref, dt_str)
-            if not acc_ok:
+            wl_records: List[Dict[str, Any]] = []
+            cand_ok = True
+            fail_reason = ""
+            total_w = 0.0
+            weighted_sum = 0.0
+            all_cached = True
+
+            for wi, wl in enumerate(wls):
+                gdir = wl_dirs[wi]
+                odir = cdir / f"out_wl{wi}"
+                # First call may request helper DLLs before helper_dlls is populated.
+                spec, chk_fn, helpers_needed = build_spec_and_checker(
+                    entry, wl, gdir, odir, helper_dlls, target_ring_mb=args.target_ring_mb, cand_params=params,
+                )
+                if helpers_needed:
+                    herr = _ensure_helpers(helpers_needed)
+                    if herr:
+                        cand_ok = False
+                        fail_reason = herr
+                        break
+                    spec, chk_fn, _ = build_spec_and_checker(
+                        entry, wl, gdir, odir, helper_dlls, target_ring_mb=args.target_ring_mb, cand_params=params,
+                    )
+
+                flush_mb = _effective_flush_mb(wl, spec)
+                batch = int(wl.get("batch", 1))
+                hip_graph = bool(wl.get("hip_graph", False))
+                spec_path = cdir / f"spec_wl{wi}.json"
+                _atomic_write_json(spec_path, spec)
+
+                ck = _sha256_text(json.dumps({
+                    "v": 2, "arch": args.arch, "fac": fac, "dt": dt_str, "params": params,
+                    "src_sha": src_sha, "flydsl": flydsl.__version__,
+                    "wl": wl, "flush_mb": flush_mb, "batch": batch, "hip_graph": hip_graph,
+                    "ring_mb": args.target_ring_mb, "reps": args.reps, "warmup": args.warmup,
+                }, sort_keys=True))
+
+                if (not args.no_cache) and ck in cache and cache[ck].get("ok"):
+                    rec = dict(cache[ck])
+                    rec["spec_path"] = str(spec_path)
+                    rec["flush_mb"] = flush_mb
+                    rec["batch"] = batch
+                    rec["hip_graph"] = hip_graph
+                    rec["weight"] = float(wl.get("weight", 1.0))
+                    rec["label"] = wl["label"]
+                else:
+                    all_cached = False
+                    cmd = [
+                        str(bench_exe), "--spec", str(spec_path), "--dll", str(dll_path),
+                        "--arch", args.arch, "--warmup", str(args.warmup), "--reps", str(args.reps),
+                        "--batch", str(batch), "--l2-flush-mb", str(flush_mb),
+                        "--power-label", args.power_label, "--json",
+                    ]
+                    if hip_graph:
+                        cmd.append("--hip-graph")
+                    bdata, rerr = _run_bench(cmd, args.timeout_s)
+                    if rerr or bdata is None:
+                        cand_ok = False
+                        fail_reason = f"wl{wi}:{rerr}"
+                        break
+                    acc_ok, acc = chk_fn(_spec_output_paths(spec))
+                    if not acc_ok:
+                        cand_ok = False
+                        fail_reason = f"wl{wi}:bad_acc:{acc}"
+                        break
+                    device_meta = {
+                        "device": bdata.get("device"),
+                        "arch": bdata.get("arch"),
+                        "sm_mhz": bdata.get("sm_mhz"),
+                        "mem_mhz": bdata.get("mem_mhz"),
+                        "l2_bytes": bdata.get("l2_bytes"),
+                        "wgp_or_cu": bdata.get("wgp_or_cu"),
+                    }
+                    st = bdata["stats"]
+                    rec = {
+                        "ok": True,
+                        "label": wl["label"],
+                        "weight": float(wl.get("weight", 1.0)),
+                        "median_us": float(st["median_us"]),
+                        "iqr_us": float(st["iqr_us"]),
+                        "p10_us": float(st["p10_us"]),
+                        "p90_us": float(st["p90_us"]),
+                        "cv": float(st["cv"]),
+                        "high_noise": float(st["cv"]) > 0.15,
+                        "gb_s": float(st["gb_s"]),
+                        "tflops": float(st.get("tflops", 0.0)),
+                        "accuracy": acc,
+                        "spec_path": str(spec_path),
+                        "flush_mb": flush_mb,
+                        "batch": batch,
+                        "hip_graph": hip_graph,
+                    }
+                    cache[ck] = {k: v for k, v in rec.items() if k != "spec_path"}
+                    _atomic_write_json(cache_path, cache)
+
+                w = float(wl.get("weight", 1.0))
+                total_w += w
+                weighted_sum += w * rec["median_us"]
+                wl_records.append(rec)
+
+            if not cand_ok:
                 total_rejected += 1
-                rejected.append({"variant": vid, "params": params, "reason": acc["reason"], "accuracy": acc})
-                print(f"  [BAD-ACC] {vid}: {acc}")
+                rejected.append({"variant": vid, "params": params, "reason": fail_reason})
+                print(f"  [FAIL] {vid} {params}: {fail_reason}")
                 continue
 
-            device_meta = {
-                "device": bdata.get("device"),
-                "arch": bdata.get("arch"),
-                "sm_mhz": bdata.get("sm_mhz"),
-                "mem_mhz": bdata.get("mem_mhz"),
-                "l2_bytes": bdata.get("l2_bytes"),
-                "wgp_or_cu": bdata.get("wgp_or_cu"),
-            }
-            # Check whether timing resolution is coarse on tiny kernels without batching.
-            st = bdata["stats"]
-            noise_flag = st["cv"] > 0.15
-            rec = {
-                "ok": True,
+            w_us = weighted_sum / max(total_w, 1e-9)
+            cand_rec = {
                 "variant": vid,
                 "params": params,
                 "dll": str(dll_path),
-                "median_us": st["median_us"],
-                "iqr_us": st["iqr_us"],
-                "p10_us": st["p10_us"],
-                "p90_us": st["p90_us"],
-                "cv": st["cv"],
-                "high_noise": noise_flag,
-                "gb_s": st["gb_s"],
-                "tflops": st.get("tflops", 0.0),
-                "ms_per_window": st["ms_per_window"],
-                "passes_per_s": st["passes_per_s"],
-                "accuracy": acc,
+                "weighted_us": w_us,
+                "workloads": wl_records,
+                "min_cos": min(float(r["accuracy"].get("cos", 1.0)) for r in wl_records),
+                "max_abs": max(float(r["accuracy"].get("max_abs", 0.0)) for r in wl_records),
             }
-            cache[ck] = {k: v for k, v in rec.items() if k != "dll"}
-            _atomic_write_json(cache_path, cache)
-            valid.append(rec)
-            flag = " [NOISY]" if noise_flag else ""
-            print(f"  [OK]   {vid:38s} med={st['median_us']:7.2f} us  iqr={st['iqr_us']:5.2f}  {st['gb_s']:7.1f} GB/s  {st.get('tflops', 0.0):5.2f} TF  cos={acc['cos']:.6f}{flag}")
+            valid.append(cand_rec)
+            dom_r = max(wl_records, key=lambda r: r["weight"] * r["median_us"])
+            tag = "CACHE" if all_cached else "OK   "
+            print(f"  [{tag}] w_us={w_us:7.2f}  dom({dom_r['label']})={dom_r['median_us']:7.2f}us {dom_r['gb_s']:6.1f}GB/s  cos={cand_rec['min_cos']:.6f}  {params}")
 
         if not valid:
-            raise RuntimeError(f"All candidates failed for {full_key}")
+            print(f"  [ERROR] All candidates failed for {kid}; keeping manifest default.")
+            continue
 
-        valid.sort(key=lambda r: r["median_us"])
-        finalists = valid[: max(1, min(args.top_k, len(valid)))]
-
-        # Always anchor Phase 2 ABBA on incumbent (if present) or the known baseline default
-        # to eliminate winner's-curse selection bias from a lucky screening sample!
-        base_vid = _variant_id(op, dt_str, DEFAULT_BASELINE_PARAMS[op])
-        base_matches = [r for r in valid if r["variant"] == base_vid]
-        inc = incumbents.get(f"{op_q}|{dtypes_key}|{shape_key}|{attrs_key}")
+        total_tuned += 1
+        valid.sort(key=lambda r: r["weighted_us"])
+        def_key = _param_key(default_params)
+        def_matches = [r for r in valid if _param_key(r["params"]) == def_key]
+        def_rec = def_matches[0] if def_matches else None
         inc_rec = None
-        if inc:
-            inc_matches = [r for r in valid if r["variant"] == inc.get("winner_variant")]
-            if inc_matches:
-                inc_rec = inc_matches[0]
-        anchor = inc_rec or (base_matches[0] if base_matches else finalists[0])
-        if anchor not in finalists:
-            finalists.append(anchor)
+        if inc_params:
+            ik = _param_key(inc_params)
+            im = [r for r in valid if _param_key(r["params"]) == ik]
+            if im:
+                inc_rec = im[0]
+
+        anchor = inc_rec or def_rec or valid[0]
+        finalists = list(valid[: max(1, min(args.top_k, len(valid)))])
+        for must in (anchor, def_rec):
+            if must is not None and all(_param_key(f["params"]) != _param_key(must["params"]) for f in finalists):
+                finalists.append(must)
+
+        # Dominant workload = highest weighted anchor time.
+        dom_idx = max(range(len(wls)), key=lambda i: anchor["workloads"][i]["weight"] * anchor["workloads"][i]["median_us"])
         champion = anchor
         abba_log: List[Dict[str, Any]] = []
 
         for chal in finalists:
-            if chal["variant"] == champion["variant"]:
+            if _param_key(chal["params"]) == _param_key(champion["params"]):
                 continue
-            cmd = [
-                str(bench_exe),
-                "--dll-a", champion["dll"],
-                "--dll-b", chal["dll"],
-                "--op", op, "--dtype", dt_str, "--arch", args.arch,
-                "--rows", str(rows), "--cols", str(cols), "--eps", str(eps),
-                "--warmup", str(args.warmup), "--reps", str(args.reps),
-                "--batch", str(spec_batch), "--l2-flush-mb", str(spec_flush),
-                "--power-label", args.power_label, "--json",
-            ]
-            if n_dim > 0:
-                cmd.extend(["--n-dim", str(n_dim)])
-            if spec_graph:
-                cmd.append("--hip-graph")
-            adata, aerr = _run_bench(cmd, args.timeout_s)
+            aw = champion["workloads"][dom_idx]
+            bw = chal["workloads"][dom_idx]
+            adata, aerr = _interleaved_abba(
+                bench_exe, args.arch, args.power_label,
+                Path(champion["dll"]), Path(aw["spec_path"]),
+                Path(chal["dll"]), Path(bw["spec_path"]),
+                batch=int(aw["batch"]), warmup=args.warmup, reps=args.reps,
+                flush_mb=int(aw["flush_mb"]), hip_graph=bool(aw["hip_graph"]),
+                timeout_s=args.timeout_s,
+            )
             if aerr or adata is None:
-                abba_log.append({"a": champion["variant"], "b": chal["variant"], "error": aerr})
+                abba_log.append({"a": champion["params"], "b": chal["params"], "error": aerr})
                 continue
             gain = float(adata["b_vs_a_rel_gain"])
             a_med = float(adata["a_median_us"])
             b_med = float(adata["b_median_us"])
-            iqr_margin = 0.25 * (float(adata["a_max_iqr_us"]) + float(adata["b_max_iqr_us"]))
-            promoted = (gain >= args.min_gain) and (b_med + iqr_margin < a_med)
+            iqr_guard = 0.25 * (float(adata["a_max_iqr_us"]) + float(adata["b_max_iqr_us"]))
+            promoted = (gain >= args.min_gain) and (b_med + iqr_guard < a_med)
             abba_log.append({
-                "a": champion["variant"],
-                "b": chal["variant"],
-                "a_median_us": a_med,
-                "b_median_us": b_med,
+                "workload": aw["label"],
+                "a_params": champion["params"],
+                "b_params": chal["params"],
+                "a_median_us": round(a_med, 4),
+                "b_median_us": round(b_med, 4),
                 "b_vs_a_rel_gain": round(gain, 5),
-                "iqr_guard_us": round(iqr_margin, 4),
+                "iqr_guard_us": round(iqr_guard, 4),
                 "promoted": promoted,
             })
-            print(f"  [ABBA] {champion['variant']} ({a_med:.2f}us) vs {chal['variant']} ({b_med:.2f}us)  gain={gain*100:+.2f}%  promoted={promoted}")
+            print(f"  [ABBA {aw['label']}] {a_med:.2f}us -> {b_med:.2f}us  gain={gain*100:+.2f}%  guard={iqr_guard:.2f}us  promoted={promoted}  {chal['params']}")
             if promoted:
                 champion = chal
 
-        print(f"  >>> WINNER: {champion['variant']}  params={champion['params']}  med={champion['median_us']:.2f} us  {champion['gb_s']:.1f} GB/s  {champion.get('tflops', 0.0):.2f} TF")
+        def_w_us = def_rec["weighted_us"] if def_rec else champion["weighted_us"]
+        gain_vs_default = ((def_w_us - champion["weighted_us"]) / def_w_us) if def_w_us > 0.0 else 0.0
+        promoted_vs_default = _param_key(champion["params"]) != def_key
+        if promoted_vs_default:
+            total_promoted += 1
+        print(f"  >>> WINNER {kid}: {champion['params']}  w_us={champion['weighted_us']:.2f} (default={def_w_us:.2f}, gain={gain_vs_default*100:+.2f}%, promoted={promoted_vs_default})")
 
-        results_entries.append({
-            "op": op_q,
-            "domain": "core",
-            "op_name": schema_op,
-            "since_version": 1,
-            "factory": op,
+        manifest_overrides[kid] = {
+            "op": f"{entry['domain']}.{entry['op_name']}@v{entry['since_version']}",
+            "factory": fac,
             "dtype": dt_str,
-            "in_dtypes": in_dtypes,
-            "out_dtypes": out_dtypes,
-            "dtypes_key": dtypes_key,
-            "shape_key": shape_key,
-            "attrs_key": attrs_key,
-            "winner_variant": champion["variant"],
+            "source_file": src_file,
             "params": champion["params"],
-            "backend": "flydsl",
-            "median_us": champion["median_us"],
-            "iqr_us": champion["iqr_us"],
-            "cv": champion["cv"],
-            "high_noise": champion["high_noise"],
-            "ms_per_window": champion["ms_per_window"],
-            "passes_per_s": champion["passes_per_s"],
-            "gb_s": champion["gb_s"],
-            "tflops": champion.get("tflops", 0.0),
-            "max_abs_err": champion["accuracy"]["max_abs"],
-            "cosine_sim": champion["accuracy"]["cos"],
-            "bench_mode": {
-                "batch": spec_batch,
-                "l2_flush_mb": spec_flush,
-                "hip_graph": spec_graph,
-            },
+            "default_params": default_params,
+            "promoted_vs_default": promoted_vs_default,
+            "gain_vs_default": round(gain_vs_default, 5),
+            "weighted_us": round(champion["weighted_us"], 4),
+            "default_weighted_us": round(def_w_us, 4),
+            "workloads": [
+                {
+                    "label": r["label"],
+                    "weight": r["weight"],
+                    "median_us": round(r["median_us"], 4),
+                    "iqr_us": round(r["iqr_us"], 4),
+                    "cv": round(r["cv"], 5),
+                    "gb_s": round(r["gb_s"], 2),
+                    "tflops": round(r["tflops"], 3),
+                    "flush_mb": r["flush_mb"],
+                    "batch": r["batch"],
+                    "hip_graph": r["hip_graph"],
+                }
+                for r in champion["workloads"]
+            ],
             "abba_checks": abba_log,
+            "accuracy": {"min_cos": champion["min_cos"], "max_abs": champion["max_abs"]},
             "candidates_valid": len(valid),
             "candidates_rejected": len(rejected),
-        })
+        }
 
     # Sort deterministically for clean git diffs.
-    results_entries.sort(key=lambda e: (e["op"], e.get("factory", e["op_name"]), e["dtypes_key"], e["shape_key"], e["attrs_key"]))
-
+    sorted_overrides = {k: manifest_overrides[k] for k in sorted(manifest_overrides.keys())}
     dispatch_doc = {
-        "schema_version": 1,
+        "schema_version": 2,
         "arch": args.arch,
         "device_meta": device_meta,
         "power_limit": args.power_label,
-        "rocm_version": "7.2",
-        "flydsl_commit": flydsl_commit,
+        "toolchain": {
+            "rocm_path": tc.get("rocm_path", ""),
+            "rocm_version": tc.get("rocm_version", "unknown"),
+        },
         "flydsl_version": flydsl.__version__,
-        "kernel_source_sha256": src_sha,
+        "file_hashes": file_hashes,
+        "model_profile_summary": _profile_summary(prof),
         "bench_config": {
             "warmup": args.warmup,
             "reps": args.reps,
-            "batch": args.batch,
-            "l2_flush_mb": args.l2_flush_mb,
-            "hip_graph": args.hip_graph,
             "top_k": args.top_k,
             "min_gain": args.min_gain,
+            "target_ring_mb": args.target_ring_mb,
+            "max_cands": args.max_cands,
         },
         "summary": {
+            "total_kernels_tuned": total_tuned,
+            "total_overrides": len(sorted_overrides),
+            "total_promoted": total_promoted,
             "total_tested": total_tested,
             "total_rejected": total_rejected,
             "generated_at_unix": int(time.time()),
         },
-        "entries": results_entries,
+        "manifest_overrides": sorted_overrides,
     }
     _atomic_write_json(out_path, dispatch_doc)
-    print(f"\n[AUTOTUNE DONE] wrote {out_path} ({len(results_entries)} entries, tested={total_tested}, rejected={total_rejected})")
+    print(f"\n[AUTOTUNE v2 DONE] wrote {out_path} (overrides={len(sorted_overrides)}, tuned={total_tuned}, promoted={total_promoted}, tested={total_tested}, rejected={total_rejected})")
     return 0
 
 
