@@ -554,9 +554,13 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
 
         nb_cap = S_k_pad // fx.Int32(BLK)
         nb_valid = (S_k + fx.Int32(BLK - 1)) // fx.Int32(BLK)
+        cta_first_pos = (q_tile * fx.Int32(BR)) // G + kv_start
         cta_last_pos = fx.min(((q_tile * fx.Int32(BR) + fx.Int32(BR - 1)) // G) + kv_start, S_k - fx.Int32(1))
         nb_causal = fx.min((cta_last_pos // fx.Int32(BLK)) + fx.Int32(1), nb_valid)
         nb_active = (causal != 0).select(nb_causal, nb_valid)
+        n_full_kv = S_k // fx.Int32(BLK)
+        n_full_causal = fx.min((cta_first_pos + fx.Int32(1)) // fx.Int32(BLK), n_full_kv)
+        n_unmasked = (causal != 0).select(n_full_causal, n_full_kv)
 
         k_g = K_PACKED + kvh * (S_k_pad * fx.Int32(K_WORDS_PER_ROW))
         k_ch_g = K_CH_SCALE + kvh * fx.Int32(D)
@@ -779,9 +783,10 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
             _wg_barrier()
             return m_out, l_out, o_cur
 
-        # Forward block order: unmasked interior blocks first, masked diagonal/tail block LAST.
+        # Forward block order: strictly interior unmasked blocks first, then any
+        # block that intersects the causal diagonal for this CTA tile or S_k tail.
         # Preserves small tail probabilities against early max-pinning in unsigned u8 P!
-        n_interior = fx.max(nb_active - fx.Int32(1), zero_i)
+        n_interior = fx.min(fx.max(nb_active - fx.Int32(1), zero_i), n_unmasked)
         if n_interior > zero_i:
             kt_0 = load_k_global(zero_i)
             store_k_lds(kt_0, zero_i)
@@ -798,13 +803,12 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
                 for d16 in range_constexpr(8):
                     oacc[d16] = o_n[d16]
 
-        last_blk = nb_active - fx.Int32(1)
-        if last_blk >= zero_i:
-            kt_last = load_k_global(last_blk)
-            store_k_lds(kt_last, zero_i)
+        for step in fx.range(n_interior, nb_active, 1):
+            kt_m = load_k_global(step)
+            store_k_lds(kt_m, zero_i)
             _wg_barrier()
             m_old, l_old, o_n = run_block(
-                last_blk, zero_i, zero_i, zero_i, m_old, l_old, oacc,
+                step, zero_i, zero_i, zero_i, m_old, l_old, oacc,
                 masked_mode=True, prefetch_next_k=False,
             )
             for d16 in range_constexpr(8):
