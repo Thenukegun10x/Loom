@@ -1569,7 +1569,7 @@ struct LoomEngine::Impl {
 
     bool use_draft = false;
     bool use_chunked = false;
-    uint32_t chunk_size = 128;
+    uint32_t chunk_size = 1024;
     uint32_t kv_seq_cap = 0;
     int64_t draft_window_eff = 0;
     uint32_t draft_kv_cap = 0;

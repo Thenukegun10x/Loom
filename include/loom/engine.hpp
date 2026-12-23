@@ -35,7 +35,7 @@ struct EngineConfig {
     std::string vision_path;
     std::string kv_dtype = "bf16";      // "bf16" or "int8"
     uint32_t max_seq = 4096;
-    uint32_t chunk_size = 128;
+    uint32_t chunk_size = 1024;
     int32_t act_group = -1;             // -1 = auto from QMET
     int32_t draft_window = -1;          // -1 auto, 0 unlimited, >0 explicit tokens
     int32_t draft_cap = -1;             // -1 = full block_size, else [1..block_size]
