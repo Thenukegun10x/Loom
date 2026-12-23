@@ -366,6 +366,46 @@ bool raw_dtype_to_dense(uint32_t raw, DType& out) {
     }
 }
 
+Status parse_qmet_entries(const JsonValue& root, std::vector<LoomQuantEntry>& out) {
+    out.clear();
+    if (!root.is_object()) {
+        return Status::error(StatusCode::VerifyFailed, "loom QMET root must be JSON object");
+    }
+    const JsonValue* arr = root.get("entries");
+    if (!arr || !arr->is_array()) {
+        return Status::ok();
+    }
+    const auto& items = std::get<io_internal::JsonArray>(arr->v);
+    out.reserve(items.size());
+    for (const JsonValue& iv : items) {
+        if (!iv.is_object()) {
+            return Status::error(StatusCode::VerifyFailed, "loom QMET entry must be object");
+        }
+        LoomQuantEntry qe;
+        if (const auto* v = iv.get("codec"); v && v->is_string()) qe.codec = std::get<std::string>(v->v);
+        if (const auto* v = iv.get("group_size"); v && v->is_number()) {
+            const double d = std::get<double>(v->v);
+            if (d <= 0.0 || d > 1e9) {
+                return Status::error(StatusCode::VerifyFailed, "loom QMET invalid group_size");
+            }
+            qe.group_size = static_cast<uint32_t>(d);
+        }
+        if (const auto* v = iv.get("qmin"); v && v->is_number()) qe.qmin = static_cast<int32_t>(std::get<double>(v->v));
+        if (const auto* v = iv.get("qmax"); v && v->is_number()) qe.qmax = static_cast<int32_t>(std::get<double>(v->v));
+        if (const auto* v = iv.get("offset"); v && v->is_number()) qe.offset = static_cast<int32_t>(std::get<double>(v->v));
+        if (const auto* v = iv.get("pack"); v && v->is_string()) qe.pack = std::get<std::string>(v->v);
+        if (const auto* v = iv.get("scale_tensor"); v && v->is_string()) qe.scale_tensor = std::get<std::string>(v->v);
+        if (const auto* rot = iv.get("rotation"); rot && rot->is_object()) {
+            if (const auto* v = rot->get("kind"); v && v->is_string()) qe.rot_kind = std::get<std::string>(v->v);
+            if (const auto* v = rot->get("block"); v && v->is_number()) qe.rot_block = static_cast<uint32_t>(std::get<double>(v->v));
+            if (const auto* v = rot->get("seed"); v && v->is_number()) qe.rot_seed = static_cast<uint64_t>(std::get<double>(v->v));
+            if (const auto* v = rot->get("folded_offline"); v && v->is_bool()) qe.rot_folded_offline = std::get<bool>(v->v);
+        }
+        out.push_back(std::move(qe));
+    }
+    return Status::ok();
+}
+
 Status read_section_bytes(std::ifstream& in, const LoomSectionEntry& sec, uint64_t cap, std::vector<uint8_t>& out) {
     if (sec.byte_size > cap) {
         return Status::error(StatusCode::VerifyFailed,
@@ -616,6 +656,8 @@ LoomContainer& LoomContainer::operator=(LoomContainer&& other) noexcept {
         tensors_ = std::move(other.tensors_);
         graph_json_ = std::move(other.graph_json_);
         quant_meta_json_ = std::move(other.quant_meta_json_);
+        quant_entries_ = std::move(other.quant_entries_);
+        tensor_quant_idx_ = std::move(other.tensor_quant_idx_);
         tokenizer_ = std::move(other.tokenizer_);
         slab_alloc_ptr_ = other.slab_alloc_ptr_;
         slab_aligned_ptr_ = other.slab_aligned_ptr_;
@@ -937,6 +979,20 @@ Status LoomContainer::open_file(const std::string& path, LoomContainer& out,
                     return Status::error(StatusCode::VerifyFailed,
                                          "loom TNDX byte_size mismatch for dense tensor: " + te.name);
                 }
+            } else if (te.raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G) &&
+                       te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedI4NibbleK)) {
+                te.dtype = DType::INT4_SYM_G;
+                std::vector<int64_t> dims_v(te.dims.begin(), te.dims.begin() + te.rank);
+                TensorDesc desc = TensorDesc::make_packed_i4(dims_v, hdr.tensor_align);
+                size_t expected_bytes = 0;
+                if (Status st = desc.byte_size(expected_bytes); !st) return st;
+                if (expected_bytes != te.byte_size) {
+                    return Status::error(StatusCode::VerifyFailed,
+                                         "loom TNDX byte_size mismatch for INT4_SYM_G tensor: " + te.name);
+                }
+            }
+            if (te.quant_meta_idx != 0xFFFFFFFFu) {
+                tmp.tensor_quant_idx_[te.name] = te.quant_meta_idx;
             }
             data_ranges.push_back(DataRange{te.data_offset, tend, te.name});
             tmp.tensor_entries_.push_back(std::move(te));
@@ -987,6 +1043,15 @@ Status LoomContainer::open_file(const std::string& path, LoomContainer& out,
         JsonValue parsed;
         if (Status st = JsonParser(tmp.quant_meta_json_, 16u, 65536u).parse(parsed); !st) {
             return Status::error(StatusCode::VerifyFailed, "loom QMET invalid JSON: " + st.message);
+        }
+        if (Status st = parse_qmet_entries(parsed, tmp.quant_entries_); !st) {
+            return st;
+        }
+        for (const auto& te : tmp.tensor_entries_) {
+            if (te.quant_meta_idx != 0xFFFFFFFFu && te.quant_meta_idx >= tmp.quant_entries_.size()) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "loom TNDX quant_meta_idx out of bounds for: " + te.name);
+            }
         }
     }
 
@@ -1290,8 +1355,13 @@ Status LoomContainer::load_weights() {
     for (const LoomTensorEntry& te : tensor_entries_) {
         WeightTensor wt;
         std::vector<int64_t> dims_v(te.dims.begin(), te.dims.begin() + te.rank);
-        const DType dt = te.dtype != DType::Invalid ? te.dtype : DType::INT8;
-        wt.desc = TensorDesc::make_dense_vec(dt, dims_v, header_.tensor_align);
+        if (te.raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G) &&
+            te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedI4NibbleK)) {
+            wt.desc = TensorDesc::make_packed_i4(dims_v, header_.tensor_align);
+        } else {
+            const DType dt = te.dtype != DType::Invalid ? te.dtype : DType::INT8;
+            wt.desc = TensorDesc::make_dense_vec(dt, dims_v, header_.tensor_align);
+        }
         wt.device_ptr = dst_base + static_cast<size_t>(te.data_offset);
         wt.byte_size = static_cast<size_t>(te.byte_size);
         map.emplace(te.name, wt);
@@ -1355,6 +1425,12 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     }
     out = std::move(cfg);
     return Status::ok();
+}
+
+const LoomQuantEntry* LoomContainer::find_quant_for_tensor(std::string_view name) const {
+    const auto it = tensor_quant_idx_.find(std::string(name));
+    if (it == tensor_quant_idx_.end()) return nullptr;
+    return find_quant_entry(it->second);
 }
 
 Status LoomContainer::validate_companion(const LoomContainer& base) const {

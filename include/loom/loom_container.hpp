@@ -158,6 +158,20 @@ struct LoomTensorEntry {
     uint64_t byte_size = 0;
 };
 
+struct LoomQuantEntry {
+    std::string codec;        // e.g. "int4_sym_g32_fp16", "int4_sym_pc_fp16"
+    uint32_t group_size = 32; // Group size along K (or K for per-channel)
+    int32_t qmin = -8;
+    int32_t qmax = 7;
+    int32_t offset = 8;
+    std::string pack;         // e.g. "i4_interleave8_u32"
+    std::string scale_tensor; // Tensor name in TNDX
+    std::string rot_kind;     // "none" or "rwht"
+    uint32_t rot_block = 0;   // 0 = unrotated, 128 = blockwise RWHT-128
+    uint64_t rot_seed = 1337;
+    bool rot_folded_offline = false;
+};
+
 struct LoomTokenizerBlob {
     uint32_t format = 1;         // 1 = HuggingFace tokenizer.json
     uint32_t bos_id = 0;
@@ -222,6 +236,11 @@ public:
     const std::vector<LoomTensorEntry>& tensor_entries() const { return tensor_entries_; }
     const std::string& graph_json() const { return graph_json_; }
     const std::string& quant_meta_json() const { return quant_meta_json_; }
+    const std::vector<LoomQuantEntry>& quant_entries() const { return quant_entries_; }
+    const LoomQuantEntry* find_quant_entry(uint32_t idx) const {
+        return idx < quant_entries_.size() ? &quant_entries_[idx] : nullptr;
+    }
+    const LoomQuantEntry* find_quant_for_tensor(std::string_view name) const;
     const LoomTokenizerBlob& tokenizer() const { return tokenizer_; }
 
     bool has_checksums() const { return (header_.header_flags & kLoomFlagHasChecksums) != 0; }
@@ -253,6 +272,8 @@ private:
     std::unordered_map<std::string, WeightTensor> tensors_;
     std::string graph_json_;
     std::string quant_meta_json_;
+    std::vector<LoomQuantEntry> quant_entries_;
+    std::unordered_map<std::string, uint32_t> tensor_quant_idx_;
     LoomTokenizerBlob tokenizer_{};
 
     void* slab_alloc_ptr_ = nullptr;

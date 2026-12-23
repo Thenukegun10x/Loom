@@ -13,6 +13,7 @@ size_t dtype_size_bytes(DType dt) {
     case DType::BF16:  return 2;
     case DType::INT8:  return 1;
     case DType::INT32: return 4;
+    case DType::INT4_SYM_G: // Packed sub-byte type; use TensorDesc::byte_size().
     case DType::Invalid:
     default:           return 0;
     }
@@ -20,22 +21,24 @@ size_t dtype_size_bytes(DType dt) {
 
 std::string_view dtype_name(DType dt) {
     switch (dt) {
-    case DType::FP32:  return "fp32";
-    case DType::FP16:  return "fp16";
-    case DType::BF16:  return "bf16";
-    case DType::INT8:  return "int8";
-    case DType::INT32: return "int32";
+    case DType::FP32:       return "fp32";
+    case DType::FP16:       return "fp16";
+    case DType::BF16:       return "bf16";
+    case DType::INT8:       return "int8";
+    case DType::INT32:      return "int32";
+    case DType::INT4_SYM_G: return "int4_sym_g";
     case DType::Invalid:
-    default:           return "invalid";
+    default:                return "invalid";
     }
 }
 
 bool dtype_from_name(std::string_view s, DType& out) {
-    if (s == "fp32" || s == "f32") { out = DType::FP32; return true; }
-    if (s == "fp16" || s == "f16") { out = DType::FP16; return true; }
-    if (s == "bf16")               { out = DType::BF16; return true; }
-    if (s == "int8" || s == "i8")  { out = DType::INT8; return true; }
-    if (s == "int32" || s == "i32"){ out = DType::INT32; return true; }
+    if (s == "fp32" || s == "f32")                  { out = DType::FP32; return true; }
+    if (s == "fp16" || s == "f16")                  { out = DType::FP16; return true; }
+    if (s == "bf16")                                { out = DType::BF16; return true; }
+    if (s == "int8" || s == "i8")                   { out = DType::INT8; return true; }
+    if (s == "int32" || s == "i32")                 { out = DType::INT32; return true; }
+    if (s == "int4_sym_g" || s == "i4_sym_g" || s == "int4") { out = DType::INT4_SYM_G; return true; }
     return false;
 }
 
@@ -77,6 +80,19 @@ TensorDesc TensorDesc::make_dense_vec(DType dt, const std::vector<int64_t>& shap
     return d;
 }
 
+TensorDesc TensorDesc::make_packed_i4(const std::vector<int64_t>& logical_shape, uint32_t align) {
+    TensorDesc d;
+    d.dtype = DType::INT4_SYM_G;
+    d.layout = LayoutKind::PackedI4NibbleK;
+    d.align_bytes = align == 0 ? static_cast<uint32_t>(kDefaultAlignment) : align;
+    d.rank = static_cast<uint32_t>(std::min<size_t>(logical_shape.size(), kMaxRank));
+    for (uint32_t i = 0; i < d.rank; ++i) {
+        d.dims[i] = logical_shape[i];
+    }
+    d.fill_contiguous_strides();
+    return d;
+}
+
 void TensorDesc::fill_contiguous_strides() {
     strides.fill(0);
     if (rank == 0) return;
@@ -89,11 +105,19 @@ void TensorDesc::fill_contiguous_strides() {
 }
 
 bool TensorDesc::is_valid() const {
-    if (dtype_size_bytes(dtype) == 0) return false;
     if (rank > kMaxRank) return false;
     if (ext != nullptr) return false; // Reserved for future opsets.
-    if (layout != LayoutKind::DenseContiguous && layout != LayoutKind::Strided) return false;
     if (align_bytes != 0 && (align_bytes & (align_bytes - 1)) != 0) return false;
+    if (dtype == DType::INT4_SYM_G) {
+        if (layout != LayoutKind::PackedI4NibbleK) return false;
+        if (rank == 0) return false;
+        for (uint32_t i = 0; i < rank; ++i) {
+            if (dims[i] <= 0) return false;
+        }
+        return (dims[rank - 1] % 8) == 0;
+    }
+    if (dtype_size_bytes(dtype) == 0) return false;
+    if (layout != LayoutKind::DenseContiguous && layout != LayoutKind::Strided) return false;
     for (uint32_t i = 0; i < rank; ++i) {
         if (dims[i] <= 0) return false;
         if (layout == LayoutKind::Strided && strides[i] < 0) return false;
@@ -131,6 +155,10 @@ Status TensorDesc::byte_size(size_t& out) const {
     size_t n = 0;
     Status st = numel(n);
     if (!st) return st;
+    if (dtype == DType::INT4_SYM_G) {
+        out = (n + 1u) / 2u;
+        return Status::ok();
+    }
     const size_t elem = dtype_size_bytes(dtype);
     if (n > std::numeric_limits<size_t>::max() / elem) {
         return Status::error(StatusCode::InvalidArg, "tensor byte size overflow");

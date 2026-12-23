@@ -120,6 +120,35 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_loom_decode_i8_splitk_bf16
     flydsl_loom_prefill_kv_stats_i8_bf16
     flydsl_loom_prefill_kv_pack_i8_bf16
+    flydsl_act_rwht_quant_a8_g_bf16
+    flydsl_act_rwht_quant_a8_pt_bf16
+    flydsl_rmsnorm_rwht_quant_a8_bf16
+    flydsl_add_rmsnorm_rwht_quant_a8_bf16
+    flydsl_linear_i4_w4a8_gemv_bf16
+    flydsl_linear_i4_w4a8_gemv_pc_pt_r2_bf16
+    flydsl_linear_i4_w4a8_gemv_pc_pt_r1_bf16
+    flydsl_linear_i4_w4a8_gemv_pc_a128_bf16
+    flydsl_linear_i4_w4a8_gemv_g32_a128_r2_bf16
+    flydsl_linear_i4_w4a8_gemv_g32_a128_bf16
+    flydsl_linear_i4_w4a8_gemv_g32_a32_bf16
+    flydsl_linear_i4_w4a8_qkv_bf16
+    flydsl_linear_i4_w4a8_qkv_pc_pt_bf16
+    flydsl_linear_i4_w4a8_qkv_pc_a128_bf16
+    flydsl_linear_i4_w4a8_qkv_g32_a128_bf16
+    flydsl_linear_i4_w4a8_qkv_g32_a32_bf16
+    flydsl_linear_i4_w4a8_gu_silu_bf16
+    flydsl_linear_i4_w4a8_gu_silu_pc_pt_bf16
+    flydsl_linear_i4_w4a8_gu_silu_pc_a128_bf16
+    flydsl_linear_i4_w4a8_gu_silu_g32_a128_bf16
+    flydsl_linear_i4_w4a8_gu_silu_g32_a32_bf16
+    flydsl_linear_i4_w4a8_gu_silu_q8_g32_a128_bf16
+    flydsl_linear_i4_w4a8_gu_silu_q8_g32_a32_bf16
+    flydsl_linear_i4_w4a8_gu_silu_q8_pc_a128_bf16
+    flydsl_linear_i4_w4a8_wmma_bf16
+    flydsl_linear_i4_w4a8_wmma_pc_pt_bf16
+    flydsl_linear_i4_w4a8_wmma_pc_a128_bf16
+    flydsl_linear_i4_w4a8_wmma_g32_a128_bf16
+    flydsl_linear_i4_w4a8_wmma_g32_a32_bf16
   )
 
   if(WIN32)
@@ -164,6 +193,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/embedding.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/rope_kv.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/kv_i8.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/linear_i4_w4a8.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -284,6 +314,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_kv_i8 PRIVATE loom_kv loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_kv_i8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_kv_i8 COMMAND test_kv_i8)
+
+    add_executable(test_linear_i4_w4a8 tests/unit/test_linear_i4_w4a8.cpp)
+    target_link_libraries(test_linear_i4_w4a8 PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_linear_i4_w4a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_linear_i4_w4a8 COMMAND test_linear_i4_w4a8)
 
     add_executable(test_loom_container tests/unit/test_loom_container.cpp)
     target_link_libraries(test_loom_container PRIVATE loom_io loom_core hip::host)

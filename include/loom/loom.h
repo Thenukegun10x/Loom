@@ -33,18 +33,19 @@ typedef enum loom_status {
 } loom_status_t;
 
 typedef enum loom_dtype {
-    LOOM_DTYPE_INVALID = 0,
-    LOOM_DTYPE_FP32    = 1,
-    LOOM_DTYPE_FP16    = 2,
-    LOOM_DTYPE_BF16    = 3,
-    LOOM_DTYPE_INT8    = 4,
-    LOOM_DTYPE_INT32   = 5
+    LOOM_DTYPE_INVALID    = 0,
+    LOOM_DTYPE_FP32       = 1,
+    LOOM_DTYPE_FP16       = 2,
+    LOOM_DTYPE_BF16       = 3,
+    LOOM_DTYPE_INT8       = 4,
+    LOOM_DTYPE_INT32      = 5,
+    LOOM_DTYPE_INT4_SYM_G = 102
 } loom_dtype_t;
 
 typedef enum loom_layout_kind {
-    LOOM_LAYOUT_DENSE_CONTIGUOUS = 0,
-    LOOM_LAYOUT_STRIDED          = 1
-    /* Reserved >= 100 for future quantized/packed layouts. */
+    LOOM_LAYOUT_DENSE_CONTIGUOUS   = 0,
+    LOOM_LAYOUT_STRIDED            = 1,
+    LOOM_LAYOUT_PACKED_I4_NIBBLE_K = 100
 } loom_layout_kind_t;
 
 typedef enum loom_device_type {

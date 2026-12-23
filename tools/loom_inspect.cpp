@@ -126,6 +126,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!c.quant_entries().empty()) {
+        std::printf("\nQMET: %zu entries (%zu bytes)\n", c.quant_entries().size(), c.quant_meta_json().size());
+        const LoomQuantEntry& q0 = c.quant_entries()[0];
+        std::printf("  sample[0]: codec=%s group=%u q=[%d,%d] offset=%d rot=%s(block=%u,seed=%llu) scale=%s\n",
+                    q0.codec.c_str(), q0.group_size, q0.qmin, q0.qmax, q0.offset,
+                    q0.rot_kind.empty() ? "none" : q0.rot_kind.c_str(), q0.rot_block,
+                    static_cast<unsigned long long>(q0.rot_seed), q0.scale_tensor.c_str());
+    }
+
     std::printf("\nTNDX: %zu tensors\n", c.tensor_entries().size());
     if (list_tensors) {
         for (const LoomTensorEntry& te : c.tensor_entries()) {

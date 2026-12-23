@@ -24,6 +24,7 @@ _DTYPE_CPP = {
     "bf16": "DType::BF16",
     "int8": "DType::INT8",
     "int32": "DType::INT32",
+    "int4_sym_g": "DType::INT4_SYM_G",
 }
 
 
@@ -491,6 +492,761 @@ def _emit_kv_i8_reg(entry_ids: set, arch: str) -> str:
     return "\n".join(parts)
 
 
+def _emit_linear_i4_w4a8_cpp(entry_ids: set, arch: str) -> str:
+    need = {
+        "flydsl_act_rwht_quant_a8_g_bf16",
+        "flydsl_act_rwht_quant_a8_pt_bf16",
+        "flydsl_linear_i4_w4a8_gemv_bf16",
+    }
+    if not need.issubset(entry_ids):
+        return ""
+    qg_sym = f"loom_aot_flydsl_act_rwht_quant_a8_g_bf16_{arch}"
+    qpt_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_{arch}"
+    gv_sym = f"loom_aot_flydsl_linear_i4_w4a8_gemv_bf16_{arch}"
+    has_wmma = "flydsl_linear_i4_w4a8_wmma_bf16" in entry_ids
+    wm_sym = f"loom_aot_flydsl_linear_i4_w4a8_wmma_bf16_{arch}"
+    has_rms = "flydsl_rmsnorm_rwht_quant_a8_bf16" in entry_ids
+    rms_sym = f"loom_aot_flydsl_rmsnorm_rwht_quant_a8_bf16_{arch}"
+
+    def _sym_or_fallback(kid: str, fallback: str) -> str:
+        return f"loom_aot_{kid}_{arch}" if kid in entry_ids else fallback
+
+    gv_pc_r2_sym = _sym_or_fallback("flydsl_linear_i4_w4a8_gemv_pc_pt_r2_bf16", gv_sym)
+    gv_pc_r1_sym = _sym_or_fallback("flydsl_linear_i4_w4a8_gemv_pc_pt_r1_bf16", gv_sym)
+    gv_pc_128_sym = _sym_or_fallback("flydsl_linear_i4_w4a8_gemv_pc_a128_bf16", gv_sym)
+    gv_g32_128_r2_sym = _sym_or_fallback("flydsl_linear_i4_w4a8_gemv_g32_a128_r2_bf16", gv_sym)
+    gv_g32_128_sym = _sym_or_fallback("flydsl_linear_i4_w4a8_gemv_g32_a128_bf16", gv_sym)
+    gv_g32_32_sym = _sym_or_fallback("flydsl_linear_i4_w4a8_gemv_g32_a32_bf16", gv_sym)
+
+    out = f"""
+static size_t linear_i4_w4a8_workspace_bytes(int32_t M, int32_t K, int32_t w_g, int32_t a_g) {{
+    const int32_t eff_ag = (a_g <= 0) ? K : a_g;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const size_t xq_b = loom_align256(static_cast<size_t>(M) * static_cast<size_t>(K / 4) * sizeof(int32_t));
+    const size_t xs_b = loom_align256(static_cast<size_t>(M) * static_cast<size_t>(K / eff_ag) * sizeof(float));
+    const size_t xsum_b = loom_align256(static_cast<size_t>(M) * static_cast<size_t>(K / sum_g) * sizeof(int32_t));
+    return xq_b + xs_b + xsum_b;
+}}
+
+static int32_t call_best_i4_gemv_bf16(
+    void* x_q, void* x_s, void* x_sum, void* w, void* ws, void* y,
+    int32_t M, int32_t N, int32_t K, int32_t w_g, int32_t eff_ag, int32_t sum_g, void* stream) {{
+    if (w_g == K && eff_ag == K) {{
+        if (N <= 2048 && K <= 2048) {{
+            return {gv_pc_r2_sym}_call(x_q, x_s, x_sum, w, ws, y, M, N, K, w_g, eff_ag, sum_g, stream);
+        }}
+        return {gv_pc_r1_sym}_call(x_q, x_s, x_sum, w, ws, y, M, N, K, w_g, eff_ag, sum_g, stream);
+    }}
+    if (w_g == K && eff_ag == 128) {{
+        return {gv_pc_128_sym}_call(x_q, x_s, x_sum, w, ws, y, M, N, K, w_g, eff_ag, sum_g, stream);
+    }}
+    if (w_g == 32 && eff_ag == 128) {{
+        if (N <= 2048 && K <= 2048) {{
+            return {gv_g32_128_r2_sym}_call(x_q, x_s, x_sum, w, ws, y, M, N, K, w_g, eff_ag, sum_g, stream);
+        }}
+        return {gv_g32_128_sym}_call(x_q, x_s, x_sum, w, ws, y, M, N, K, w_g, eff_ag, sum_g, stream);
+    }}
+    if (w_g == 32 && eff_ag == 32) {{
+        return {gv_g32_32_sym}_call(x_q, x_s, x_sum, w, ws, y, M, N, K, w_g, eff_ag, sum_g, stream);
+    }}
+    return {gv_sym}_call(x_q, x_s, x_sum, w, ws, y, M, N, K, w_g, eff_ag, sum_g, stream);
+}}
+
+static void init_i4_gemv_all_bf16() {{
+    init_flydsl_linear_i4_w4a8_gemv_bf16();
+    {"init_flydsl_linear_i4_w4a8_gemv_pc_pt_r2_bf16();" if "flydsl_linear_i4_w4a8_gemv_pc_pt_r2_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_gemv_pc_pt_r1_bf16();" if "flydsl_linear_i4_w4a8_gemv_pc_pt_r1_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_gemv_pc_a128_bf16();" if "flydsl_linear_i4_w4a8_gemv_pc_a128_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_gemv_g32_a128_r2_bf16();" if "flydsl_linear_i4_w4a8_gemv_g32_a128_r2_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_gemv_g32_a128_bf16();" if "flydsl_linear_i4_w4a8_gemv_g32_a128_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_gemv_g32_a32_bf16();" if "flydsl_linear_i4_w4a8_gemv_g32_a32_bf16" in entry_ids else ""}
+}}
+
+static void unload_i4_gemv_all_bf16() {{
+    unload_flydsl_linear_i4_w4a8_gemv_bf16();
+    {"unload_flydsl_linear_i4_w4a8_gemv_pc_pt_r2_bf16();" if "flydsl_linear_i4_w4a8_gemv_pc_pt_r2_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_gemv_pc_pt_r1_bf16();" if "flydsl_linear_i4_w4a8_gemv_pc_pt_r1_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_gemv_pc_a128_bf16();" if "flydsl_linear_i4_w4a8_gemv_pc_a128_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_gemv_g32_a128_r2_bf16();" if "flydsl_linear_i4_w4a8_gemv_g32_a128_r2_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_gemv_g32_a128_bf16();" if "flydsl_linear_i4_w4a8_gemv_g32_a128_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_gemv_g32_a32_bf16();" if "flydsl_linear_i4_w4a8_gemv_g32_a32_bf16" in entry_ids else ""}
+}}
+
+static void init_act_rwht_quant_a8_pair_bf16() {{
+    init_flydsl_act_rwht_quant_a8_g_bf16();
+    init_flydsl_act_rwht_quant_a8_pt_bf16();
+}}
+
+static void unload_act_rwht_quant_a8_pair_bf16() {{
+    unload_flydsl_act_rwht_quant_a8_g_bf16();
+    unload_flydsl_act_rwht_quant_a8_pt_bf16();
+}}
+
+static Status launch_act_rwht_quant_a8_pair_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    size_t x_numel = 0;
+    if (Status st = xd.numel(x_numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+    if (M == 0 || K == 0) return Status::ok();
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
+    int32_t rc = 0;
+    if (eff_ag == 32 || eff_ag == 128) {{
+        rc = {qg_sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], M, K, eff_ag, sum_g, rot_block, rot_seed, ctx.stream);
+    }} else {{
+        rc = {qpt_sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], M, K, sum_g, rot_block, rot_seed, ctx.stream);
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "act_rwht_quant_a8 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+
+static void init_linear_i4_w4a8_gemv_pair_bf16() {{
+    init_act_rwht_quant_a8_pair_bf16();
+    init_i4_gemv_all_bf16();
+}}
+
+static void unload_linear_i4_w4a8_gemv_pair_bf16() {{
+    unload_act_rwht_quant_a8_pair_bf16();
+    unload_i4_gemv_all_bf16();
+}}
+
+static Status launch_linear_i4_w4a8_preq_gemv_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[3];
+    const int32_t M = static_cast<int32_t>(xqd.dims[0]);
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    const int32_t K = static_cast<int32_t>(wd.dims[1]);
+    if (M == 0 || N == 0 || K == 0) return Status::ok();
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const int32_t rc = call_best_i4_gemv_bf16(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+        M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i4_w4a8_preq gemv failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+
+static Status launch_linear_i4_w4a8_common(void* const* bufs, const LaunchContext& ctx, bool use_wmma) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[1];
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    size_t x_numel = 0;
+    if (Status st = xd.numel(x_numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    if (M == 0 || N == 0 || K == 0) return Status::ok();
+
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
+
+    const size_t xq_b = loom_align256(static_cast<size_t>(M) * static_cast<size_t>(K / 4) * sizeof(int32_t));
+    const size_t xs_b = loom_align256(static_cast<size_t>(M) * static_cast<size_t>(K / eff_ag) * sizeof(float));
+    const size_t need = linear_i4_w4a8_workspace_bytes(M, K, w_g, eff_ag);
+    if (!ctx.workspace || ctx.workspace_bytes < need) {{
+        return Status::error(StatusCode::OutOfMemory, "linear_i4_w4a8 workspace too small");
+    }}
+    uint8_t* base = static_cast<uint8_t*>(ctx.workspace);
+    void* x_q = base;
+    void* x_s = base + xq_b;
+    void* x_sum = base + xq_b + xs_b;
+
+    int32_t rc = 0;
+    if (eff_ag == 32 || eff_ag == 128) {{
+        rc = {qg_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, eff_ag, sum_g, rot_block, rot_seed, ctx.stream);
+    }} else {{
+        rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, sum_g, rot_block, rot_seed, ctx.stream);
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "act_rwht_quant_a8 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    if (use_wmma) {{
+"""
+    if has_wmma:
+        wm_pc = _sym_or_fallback("flydsl_linear_i4_w4a8_wmma_pc_pt_bf16", wm_sym)
+        wm_pc128 = _sym_or_fallback("flydsl_linear_i4_w4a8_wmma_pc_a128_bf16", wm_sym)
+        wm_g128 = _sym_or_fallback("flydsl_linear_i4_w4a8_wmma_g32_a128_bf16", wm_sym)
+        wm_g32 = _sym_or_fallback("flydsl_linear_i4_w4a8_wmma_g32_a32_bf16", wm_sym)
+        out += f"""        if (w_g == K && eff_ag == K) {{
+            rc = {wm_pc}_call(x_q, x_s, x_sum, bufs[1], bufs[2], bufs[3], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+        }} else if (w_g == K && eff_ag == 128) {{
+            rc = {wm_pc128}_call(x_q, x_s, x_sum, bufs[1], bufs[2], bufs[3], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+        }} else if (w_g == 32 && eff_ag == 128) {{
+            rc = {wm_g128}_call(x_q, x_s, x_sum, bufs[1], bufs[2], bufs[3], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+        }} else if (w_g == 32 && eff_ag == 32) {{
+            rc = {wm_g32}_call(x_q, x_s, x_sum, bufs[1], bufs[2], bufs[3], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+        }} else {{
+            rc = {wm_sym}_call(x_q, x_s, x_sum, bufs[1], bufs[2], bufs[3], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+        }}
+"""
+    else:
+        out += """        return Status::error(StatusCode::Unsupported, "linear_i4_w4a8 wmma not linked");
+"""
+    out += """    } else {
+        rc = call_best_i4_gemv_bf16(x_q, x_s, x_sum, bufs[1], bufs[2], bufs[3], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }
+    if (rc != FLYDSL_AOT_SUCCESS) {
+        return Status::error(StatusCode::BackendError, "linear_i4_w4a8 compute failed (rc=" + std::to_string(rc) + ")");
+    }
+    return Status::ok();
+}
+
+static Status launch_linear_i4_w4a8_gemv_pair_bf16(void* const* bufs, const LaunchContext& ctx) {
+    return launch_linear_i4_w4a8_common(bufs, ctx, false);
+}
+"""
+    if has_wmma:
+        wm_pc = _sym_or_fallback("flydsl_linear_i4_w4a8_wmma_pc_pt_bf16", wm_sym)
+        wm_pc128 = _sym_or_fallback("flydsl_linear_i4_w4a8_wmma_pc_a128_bf16", wm_sym)
+        wm_g128 = _sym_or_fallback("flydsl_linear_i4_w4a8_wmma_g32_a128_bf16", wm_sym)
+        wm_g32 = _sym_or_fallback("flydsl_linear_i4_w4a8_wmma_g32_a32_bf16", wm_sym)
+        out += f"""
+static void init_i4_wmma_all_bf16() {{
+    init_flydsl_linear_i4_w4a8_wmma_bf16();
+    {"init_flydsl_linear_i4_w4a8_wmma_pc_pt_bf16();" if "flydsl_linear_i4_w4a8_wmma_pc_pt_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_wmma_pc_a128_bf16();" if "flydsl_linear_i4_w4a8_wmma_pc_a128_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_wmma_g32_a128_bf16();" if "flydsl_linear_i4_w4a8_wmma_g32_a128_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_wmma_g32_a32_bf16();" if "flydsl_linear_i4_w4a8_wmma_g32_a32_bf16" in entry_ids else ""}
+}}
+
+static void unload_i4_wmma_all_bf16() {{
+    unload_flydsl_linear_i4_w4a8_wmma_bf16();
+    {"unload_flydsl_linear_i4_w4a8_wmma_pc_pt_bf16();" if "flydsl_linear_i4_w4a8_wmma_pc_pt_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_wmma_pc_a128_bf16();" if "flydsl_linear_i4_w4a8_wmma_pc_a128_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_wmma_g32_a128_bf16();" if "flydsl_linear_i4_w4a8_wmma_g32_a128_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_wmma_g32_a32_bf16();" if "flydsl_linear_i4_w4a8_wmma_g32_a32_bf16" in entry_ids else ""}
+}}
+
+static void init_linear_i4_w4a8_wmma_pair_bf16() {{
+    init_act_rwht_quant_a8_pair_bf16();
+    init_i4_wmma_all_bf16();
+}}
+
+static void unload_linear_i4_w4a8_wmma_pair_bf16() {{
+    unload_act_rwht_quant_a8_pair_bf16();
+    unload_i4_wmma_all_bf16();
+}}
+
+static Status launch_linear_i4_w4a8_wmma_pair_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    return launch_linear_i4_w4a8_common(bufs, ctx, true);
+}}
+
+static Status launch_linear_i4_w4a8_preq_wmma_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[3];
+    const int32_t M = static_cast<int32_t>(xqd.dims[0]);
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    const int32_t K = static_cast<int32_t>(wd.dims[1]);
+    if (M == 0 || N == 0 || K == 0) return Status::ok();
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    int32_t rc = 0;
+    if (w_g == K && eff_ag == K) {{
+        rc = {wm_pc}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == K && eff_ag == 128) {{
+        rc = {wm_pc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == 32 && eff_ag == 128) {{
+        rc = {wm_g128}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == 32 && eff_ag == 32) {{
+        rc = {wm_g32}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else {{
+        rc = {wm_sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i4_w4a8_preq wmma failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    if has_rms:
+        out += f"""
+static Status launch_rmsnorm_rwht_quant_a8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    size_t x_numel = 0;
+    if (Status st = xd.numel(x_numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+    if (M == 0 || K == 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
+    const int32_t rc = {rms_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4],
+        M, K, eps, eff_ag, sum_g, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "rmsnorm_rwht_quant_a8 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    if "flydsl_add_rmsnorm_rwht_quant_a8_bf16" in entry_ids:
+        arms_sym = f"loom_aot_flydsl_add_rmsnorm_rwht_quant_a8_bf16_{arch}"
+        out += f"""
+static Status launch_add_rmsnorm_rwht_quant_a8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& hd = ctx.inputs[0];
+    const int32_t K = static_cast<int32_t>(hd.dims[hd.rank - 1]);
+    size_t numel = 0;
+    if (Status st = hd.numel(numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(numel / static_cast<size_t>(K));
+    if (M == 0 || K == 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
+    const int32_t rc = {arms_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        M, K, eps, eff_ag, sum_g, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "add_rmsnorm_rwht_quant_a8 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    if "flydsl_linear_i4_w4a8_qkv_bf16" in entry_ids:
+        qkv_any = f"loom_aot_flydsl_linear_i4_w4a8_qkv_bf16_{arch}"
+        qkv_pc = _sym_or_fallback("flydsl_linear_i4_w4a8_qkv_pc_pt_bf16", qkv_any)
+        qkv_pc128 = _sym_or_fallback("flydsl_linear_i4_w4a8_qkv_pc_a128_bf16", qkv_any)
+        qkv_g128 = _sym_or_fallback("flydsl_linear_i4_w4a8_qkv_g32_a128_bf16", qkv_any)
+        qkv_g32 = _sym_or_fallback("flydsl_linear_i4_w4a8_qkv_g32_a32_bf16", qkv_any)
+        out += f"""
+static void init_i4_qkv_all_bf16() {{
+    init_flydsl_linear_i4_w4a8_qkv_bf16();
+    {"init_flydsl_linear_i4_w4a8_qkv_pc_pt_bf16();" if "flydsl_linear_i4_w4a8_qkv_pc_pt_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_qkv_pc_a128_bf16();" if "flydsl_linear_i4_w4a8_qkv_pc_a128_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_qkv_g32_a128_bf16();" if "flydsl_linear_i4_w4a8_qkv_g32_a128_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_qkv_g32_a32_bf16();" if "flydsl_linear_i4_w4a8_qkv_g32_a32_bf16" in entry_ids else ""}
+}}
+
+static void unload_i4_qkv_all_bf16() {{
+    unload_flydsl_linear_i4_w4a8_qkv_bf16();
+    {"unload_flydsl_linear_i4_w4a8_qkv_pc_pt_bf16();" if "flydsl_linear_i4_w4a8_qkv_pc_pt_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_qkv_pc_a128_bf16();" if "flydsl_linear_i4_w4a8_qkv_pc_a128_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_qkv_g32_a128_bf16();" if "flydsl_linear_i4_w4a8_qkv_g32_a128_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_qkv_g32_a32_bf16();" if "flydsl_linear_i4_w4a8_qkv_g32_a32_bf16" in entry_ids else ""}
+}}
+
+static Status launch_linear_i4_w4a8_qkv_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t NQ = static_cast<int32_t>(ctx.inputs[3].dims[0]);
+    const int32_t NK = static_cast<int32_t>(ctx.inputs[5].dims[0]);
+    const int32_t NV = static_cast<int32_t>(ctx.inputs[7].dims[0]);
+    const int32_t K = static_cast<int32_t>(ctx.inputs[3].dims[1]);
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    int32_t rc = 0;
+    if (w_g == K && eff_ag == K) {{
+        rc = {qkv_pc}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], NQ, NK, NV, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == K && eff_ag == 128) {{
+        rc = {qkv_pc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], NQ, NK, NV, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == 32 && eff_ag == 128) {{
+        rc = {qkv_g128}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], NQ, NK, NV, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == 32 && eff_ag == 32) {{
+        rc = {qkv_g32}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], NQ, NK, NV, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else {{
+        rc = {qkv_any}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], NQ, NK, NV, K, w_g, eff_ag, sum_g, ctx.stream);
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i4_w4a8_qkv failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    if "flydsl_linear_i4_w4a8_gu_silu_bf16" in entry_ids:
+        gu_any = f"loom_aot_flydsl_linear_i4_w4a8_gu_silu_bf16_{arch}"
+        gu_pc = _sym_or_fallback("flydsl_linear_i4_w4a8_gu_silu_pc_pt_bf16", gu_any)
+        gu_pc128 = _sym_or_fallback("flydsl_linear_i4_w4a8_gu_silu_pc_a128_bf16", gu_any)
+        gu_g128 = _sym_or_fallback("flydsl_linear_i4_w4a8_gu_silu_g32_a128_bf16", gu_any)
+        gu_g32 = _sym_or_fallback("flydsl_linear_i4_w4a8_gu_silu_g32_a32_bf16", gu_any)
+        out += f"""
+static void init_i4_gu_silu_all_bf16() {{
+    init_flydsl_linear_i4_w4a8_gu_silu_bf16();
+    {"init_flydsl_linear_i4_w4a8_gu_silu_pc_pt_bf16();" if "flydsl_linear_i4_w4a8_gu_silu_pc_pt_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_gu_silu_pc_a128_bf16();" if "flydsl_linear_i4_w4a8_gu_silu_pc_a128_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_gu_silu_g32_a128_bf16();" if "flydsl_linear_i4_w4a8_gu_silu_g32_a128_bf16" in entry_ids else ""}
+    {"init_flydsl_linear_i4_w4a8_gu_silu_g32_a32_bf16();" if "flydsl_linear_i4_w4a8_gu_silu_g32_a32_bf16" in entry_ids else ""}
+}}
+
+static void unload_i4_gu_silu_all_bf16() {{
+    unload_flydsl_linear_i4_w4a8_gu_silu_bf16();
+    {"unload_flydsl_linear_i4_w4a8_gu_silu_pc_pt_bf16();" if "flydsl_linear_i4_w4a8_gu_silu_pc_pt_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_gu_silu_pc_a128_bf16();" if "flydsl_linear_i4_w4a8_gu_silu_pc_a128_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_gu_silu_g32_a128_bf16();" if "flydsl_linear_i4_w4a8_gu_silu_g32_a128_bf16" in entry_ids else ""}
+    {"unload_flydsl_linear_i4_w4a8_gu_silu_g32_a32_bf16();" if "flydsl_linear_i4_w4a8_gu_silu_g32_a32_bf16" in entry_ids else ""}
+}}
+
+static Status launch_linear_i4_w4a8_gu_silu_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t N = static_cast<int32_t>(ctx.inputs[3].dims[0]);
+    const int32_t K = static_cast<int32_t>(ctx.inputs[3].dims[1]);
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    int32_t rc = 0;
+    if (w_g == K && eff_ag == K) {{
+        rc = {gu_pc}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == K && eff_ag == 128) {{
+        rc = {gu_pc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == 32 && eff_ag == 128) {{
+        rc = {gu_g128}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else if (w_g == 32 && eff_ag == 32) {{
+        rc = {gu_g32}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }} else {{
+        rc = {gu_any}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], N, K, w_g, eff_ag, sum_g, ctx.stream);
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i4_w4a8_gu_silu failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    if {"flydsl_linear_i4_w4a8_gu_silu_q8_g32_a128_bf16", "flydsl_linear_i4_w4a8_gu_silu_q8_g32_a32_bf16", "flydsl_linear_i4_w4a8_gu_silu_q8_pc_a128_bf16"}.issubset(entry_ids):
+        guq_g128 = f"loom_aot_flydsl_linear_i4_w4a8_gu_silu_q8_g32_a128_bf16_{arch}"
+        guq_g32 = f"loom_aot_flydsl_linear_i4_w4a8_gu_silu_q8_g32_a32_bf16_{arch}"
+        guq_pc128 = f"loom_aot_flydsl_linear_i4_w4a8_gu_silu_q8_pc_a128_bf16_{arch}"
+        out += f"""
+static void init_i4_gu_silu_q8_all_bf16() {{
+    init_flydsl_linear_i4_w4a8_gu_silu_q8_g32_a128_bf16();
+    init_flydsl_linear_i4_w4a8_gu_silu_q8_g32_a32_bf16();
+    init_flydsl_linear_i4_w4a8_gu_silu_q8_pc_a128_bf16();
+}}
+
+static void unload_i4_gu_silu_q8_all_bf16() {{
+    unload_flydsl_linear_i4_w4a8_gu_silu_q8_g32_a128_bf16();
+    unload_flydsl_linear_i4_w4a8_gu_silu_q8_g32_a32_bf16();
+    unload_flydsl_linear_i4_w4a8_gu_silu_q8_pc_a128_bf16();
+}}
+
+static Status launch_linear_i4_w4a8_gu_silu_q8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t N = static_cast<int32_t>(ctx.inputs[3].dims[0]);
+    const int32_t K = static_cast<int32_t>(ctx.inputs[3].dims[1]);
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 128));
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const int32_t orb = static_cast<int32_t>(ctx.attrs->get_i64("out_rot_block", 128));
+    const int32_t ors = static_cast<int32_t>(ctx.attrs->get_i64("out_rot_seed", 1337));
+    int32_t rc = 0;
+    if (w_g == 32 && eff_ag == 128 && orb == 128) {{
+        rc = {guq_g128}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], N, K, w_g, eff_ag, sum_g, ors, ctx.stream);
+    }} else if (w_g == 32 && eff_ag == 32 && orb == 0) {{
+        rc = {guq_g32}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], N, K, w_g, eff_ag, sum_g, ors, ctx.stream);
+    }} else if (w_g == K && eff_ag == 128 && orb == 128) {{
+        rc = {guq_pc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], N, K, w_g, eff_ag, sum_g, ors, ctx.stream);
+    }} else {{
+        return Status::error(StatusCode::Unsupported, "linear_i4_w4a8_gu_silu_q8: unsupported mode");
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i4_w4a8_gu_silu_q8 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    return out
+
+
+def _emit_linear_i4_w4a8_reg(entry_ids: set, arch: str) -> str:
+    need = {
+        "flydsl_act_rwht_quant_a8_g_bf16",
+        "flydsl_act_rwht_quant_a8_pt_bf16",
+        "flydsl_linear_i4_w4a8_gemv_bf16",
+    }
+    if not need.issubset(entry_ids):
+        return ""
+    has_wmma = "flydsl_linear_i4_w4a8_wmma_bf16" in entry_ids
+    parts = [f"""    if (const OpSchema* s = opset.resolve("core", "linear_i4_w4a8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i4_w4a8_gemv_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::INT4_SYM_G, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 3 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& xd = (*q.inputs)[0];
+            const TensorDesc& wd = (*q.inputs)[1];
+            const int64_t K = xd.dims[xd.rank - 1];
+            if (K <= 0 || (K % 32) != 0) return false;
+            const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 0) : 0;
+            const int64_t ag = q.attrs ? q.attrs->get_i64("act_group_size", 32) : 32;
+            if ((rb == 128 || ag == 32 || ag == 128) && (K % 128) != 0) return false;
+            return wd.layout == LayoutKind::PackedI4NibbleK;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const TensorDesc& xd = (*q.inputs)[0];
+            const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+            size_t x_numel = 0;
+            if (!xd.numel(x_numel) || K <= 0) return 0;
+            const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+            const int32_t w_g = q.attrs ? static_cast<int32_t>(q.attrs->get_i64("group_size", 32)) : 32;
+            const int32_t a_g = q.attrs ? static_cast<int32_t>(q.attrs->get_i64("act_group_size", 32)) : 32;
+            return linear_i4_w4a8_workspace_bytes(M, K, w_g, a_g);
+        }};
+        ke.launch = launch_linear_i4_w4a8_gemv_pair_bf16;
+        ke.init_module = init_linear_i4_w4a8_gemv_pair_bf16;
+        ke.unload_module = unload_linear_i4_w4a8_gemv_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""", f"""    if (const OpSchema* s = opset.resolve("core", "act_rwht_quant_a8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_act_rwht_quant_a8_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16}};
+        ke.output_dtypes = {{DType::INT32, DType::FP32, DType::INT32}};
+        ke.hip_graph_safe = true;
+        ke.workspace_bytes = 0;
+        ke.priority = 200;
+        ke.launch = launch_act_rwht_quant_a8_pair_bf16;
+        ke.init_module = init_act_rwht_quant_a8_pair_bf16;
+        ke.unload_module = unload_act_rwht_quant_a8_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""", f"""    if (const OpSchema* s = opset.resolve("core", "linear_i4_w4a8_preq", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i4_w4a8_preq_gemv_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT32, DType::INT4_SYM_G, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.workspace_bytes = 0;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            return q.inputs && q.inputs->size() == 5 && (*q.inputs)[3].layout == LayoutKind::PackedI4NibbleK;
+        }};
+        ke.launch = launch_linear_i4_w4a8_preq_gemv_bf16;
+        ke.init_module = init_i4_gemv_all_bf16;
+        ke.unload_module = unload_i4_gemv_all_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}"""]
+    if has_wmma:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "linear_i4_w4a8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i4_w4a8_wmma_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::INT4_SYM_G, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 220;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 3 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& xd = (*q.inputs)[0];
+            const TensorDesc& wd = (*q.inputs)[1];
+            const int64_t K = xd.dims[xd.rank - 1];
+            size_t x_numel = 0;
+            if (!xd.numel(x_numel) || K <= 0 || (K % 32) != 0) return false;
+            const int64_t M = static_cast<int64_t>(x_numel / static_cast<size_t>(K));
+            const int64_t N = wd.dims[0];
+            if (M < 64 || (M % 64) != 0 || N < 64 || (N % 64) != 0) return false;
+            const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 0) : 0;
+            const int64_t ag = q.attrs ? q.attrs->get_i64("act_group_size", 32) : 32;
+            if ((rb == 128 || ag == 32 || ag == 128) && (K % 128) != 0) return false;
+            return wd.layout == LayoutKind::PackedI4NibbleK;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const TensorDesc& xd = (*q.inputs)[0];
+            const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+            size_t x_numel = 0;
+            if (!xd.numel(x_numel) || K <= 0) return 0;
+            const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+            const int32_t w_g = q.attrs ? static_cast<int32_t>(q.attrs->get_i64("group_size", 32)) : 32;
+            const int32_t a_g = q.attrs ? static_cast<int32_t>(q.attrs->get_i64("act_group_size", 32)) : 32;
+            return linear_i4_w4a8_workspace_bytes(M, K, w_g, a_g);
+        }};
+        ke.launch = launch_linear_i4_w4a8_wmma_pair_bf16;
+        ke.init_module = init_linear_i4_w4a8_wmma_pair_bf16;
+        ke.unload_module = unload_linear_i4_w4a8_wmma_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "linear_i4_w4a8_preq", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i4_w4a8_preq_wmma_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT32, DType::INT4_SYM_G, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.workspace_bytes = 0;
+        ke.priority = 220;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 5) return false;
+            const int64_t M = (*q.inputs)[0].dims[0];
+            const int64_t N = (*q.inputs)[3].dims[0];
+            const int64_t K = (*q.inputs)[3].dims[1];
+            return M >= 64 && (M % 64) == 0 && N >= 64 && (N % 64) == 0 && K > 0 && (K % 32) == 0 &&
+                   (*q.inputs)[3].layout == LayoutKind::PackedI4NibbleK;
+        }};
+        ke.launch = launch_linear_i4_w4a8_preq_wmma_bf16;
+        ke.init_module = init_i4_wmma_all_bf16;
+        ke.unload_module = unload_i4_wmma_all_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_rmsnorm_rwht_quant_a8_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "rmsnorm_rwht_quant_a8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_rmsnorm_rwht_quant_a8_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::BF16}};
+        ke.output_dtypes = {{DType::INT32, DType::FP32, DType::INT32}};
+        ke.hip_graph_safe = true;
+        ke.workspace_bytes = 0;
+        ke.priority = 200;
+        ke.launch = launch_rmsnorm_rwht_quant_a8_bf16;
+        ke.init_module = init_flydsl_rmsnorm_rwht_quant_a8_bf16;
+        ke.unload_module = unload_flydsl_rmsnorm_rwht_quant_a8_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_linear_i4_w4a8_qkv_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "linear_i4_w4a8_qkv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i4_w4a8_qkv_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT32, DType::INT4_SYM_G, DType::FP16, DType::INT4_SYM_G, DType::FP16, DType::INT4_SYM_G, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16, DType::BF16, DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.workspace_bytes = 0;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            return q.inputs && q.inputs->size() == 9 && (*q.inputs)[0].dims[0] == 1 &&
+                   (*q.inputs)[3].layout == LayoutKind::PackedI4NibbleK &&
+                   (*q.inputs)[5].layout == LayoutKind::PackedI4NibbleK &&
+                   (*q.inputs)[7].layout == LayoutKind::PackedI4NibbleK;
+        }};
+        ke.launch = launch_linear_i4_w4a8_qkv_bf16;
+        ke.init_module = init_i4_qkv_all_bf16;
+        ke.unload_module = unload_i4_qkv_all_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_linear_i4_w4a8_gu_silu_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "linear_i4_w4a8_gu_silu", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i4_w4a8_gu_silu_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT32, DType::INT4_SYM_G, DType::FP16, DType::INT4_SYM_G, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.workspace_bytes = 0;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            return q.inputs && q.inputs->size() == 7 && (*q.inputs)[0].dims[0] == 1 &&
+                   (*q.inputs)[3].layout == LayoutKind::PackedI4NibbleK &&
+                   (*q.inputs)[5].layout == LayoutKind::PackedI4NibbleK;
+        }};
+        ke.launch = launch_linear_i4_w4a8_gu_silu_bf16;
+        ke.init_module = init_i4_gu_silu_all_bf16;
+        ke.unload_module = unload_i4_gu_silu_all_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_add_rmsnorm_rwht_quant_a8_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "add_rmsnorm_rwht_quant_a8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_add_rmsnorm_rwht_quant_a8_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16}};
+        ke.output_dtypes = {{DType::BF16, DType::INT32, DType::FP32, DType::INT32}};
+        ke.hip_graph_safe = true;
+        ke.workspace_bytes = 0;
+        ke.priority = 200;
+        ke.launch = launch_add_rmsnorm_rwht_quant_a8_bf16;
+        ke.init_module = init_flydsl_add_rmsnorm_rwht_quant_a8_bf16;
+        ke.unload_module = unload_flydsl_add_rmsnorm_rwht_quant_a8_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if {"flydsl_linear_i4_w4a8_gu_silu_q8_g32_a128_bf16", "flydsl_linear_i4_w4a8_gu_silu_q8_g32_a32_bf16", "flydsl_linear_i4_w4a8_gu_silu_q8_pc_a128_bf16"}.issubset(entry_ids):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "linear_i4_w4a8_gu_silu_q8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i4_w4a8_gu_silu_q8_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT32, DType::INT4_SYM_G, DType::FP16, DType::INT4_SYM_G, DType::FP16}};
+        ke.output_dtypes = {{DType::INT32, DType::FP32, DType::INT32}};
+        ke.hip_graph_safe = true;
+        ke.workspace_bytes = 0;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 7 || !q.attrs) return false;
+            const int64_t K = (*q.inputs)[3].dims[1];
+            const int64_t N = (*q.inputs)[3].dims[0];
+            const int64_t wg = q.attrs->get_i64("group_size", 32);
+            const int64_t ag = q.attrs->get_i64("act_group_size", 128);
+            const int64_t owg = q.attrs->get_i64("out_group_size", 32);
+            const int64_t oag = q.attrs->get_i64("out_act_group_size", 128);
+            const int64_t orb = q.attrs->get_i64("out_rot_block", 128);
+            if ((*q.inputs)[0].dims[0] != 1 || (*q.inputs)[3].layout != LayoutKind::PackedI4NibbleK || (*q.inputs)[5].layout != LayoutKind::PackedI4NibbleK) return false;
+            if (wg == 32 && ag == 128 && owg == 32 && oag == 128 && orb == 128 && (N % 128) == 0) return true;
+            if (wg == 32 && ag == 32 && owg == 32 && oag == 32 && orb == 0 && (N % 32) == 0) return true;
+            if (wg == K && ag == 128 && owg == N && oag == 128 && orb == 128 && (N % 128) == 0) return true;
+            return false;
+        }};
+        ke.launch = launch_linear_i4_w4a8_gu_silu_q8_bf16;
+        ke.init_module = init_i4_gu_silu_q8_all_bf16;
+        ke.unload_module = unload_i4_gu_silu_q8_all_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    return "\n".join(parts)
+
+
 def _emit_registration(entries: List[Dict[str, Any]], arch: str, out_dir: Path) -> None:
     hpp = out_dir / f"register_kernels_{arch}.hpp"
     cpp = out_dir / f"register_kernels_{arch}.cpp"
@@ -903,6 +1659,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + prefill_cpp
         + reshape_cpp
         + _emit_kv_i8_cpp(entry_ids, arch)
+        + _emit_linear_i4_w4a8_cpp(entry_ids, arch)
         + "\n} // namespace\n\n"
         + f"Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry& kernels) {{\n"
         + "\n".join(reg_lines)
@@ -912,6 +1669,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + prefill_reg
         + "\n"
         + _emit_kv_i8_reg(entry_ids, arch)
+        + "\n"
+        + _emit_linear_i4_w4a8_reg(entry_ids, arch)
         + "\n"
         + reshape_reg
         + "\n    return Status::ok();\n}\n\n} // namespace loom\n"
@@ -964,6 +1723,9 @@ def main() -> int:
     kvi8_file = kernels_dir / "kv_i8.py"
     if kvi8_file.is_file():
         dep_files.append(kvi8_file.resolve())
+    i4_file = kernels_dir / "linear_i4_w4a8.py"
+    if i4_file.is_file():
+        dep_files.append(i4_file.resolve())
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v1.json (never triggers tuning).

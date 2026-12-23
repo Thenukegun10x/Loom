@@ -46,10 +46,21 @@ enum class DType : uint32_t {
     BF16 = 3,
     INT8 = 4,
     INT32 = 5,
+    // Packed/quantized codecs (>= 100, matching .loom TNDX spec; never renumbered).
+    INT4_SYM_G = 102,
 };
 
 inline constexpr uint32_t dtype_bit(DType dt) {
-    return (dt == DType::Invalid) ? 0u : (1u << static_cast<uint32_t>(dt));
+    switch (dt) {
+    case DType::FP32:       return 1u << 1;
+    case DType::FP16:       return 1u << 2;
+    case DType::BF16:       return 1u << 3;
+    case DType::INT8:       return 1u << 4;
+    case DType::INT32:      return 1u << 5;
+    case DType::INT4_SYM_G: return 1u << 16;
+    case DType::Invalid:
+    default:                return 0u;
+    }
 }
 
 constexpr uint32_t kAllDenseDTypes =
@@ -66,7 +77,10 @@ bool dtype_from_name(std::string_view s, DType& out);
 enum class LayoutKind : uint32_t {
     DenseContiguous = 0,
     Strided = 1,
-    // Reserved >= 100 for future quantized/packed layouts.
+    // Quantized/packed layouts (>= 100, matching .loom TNDX spec).
+    // Two offset-8 nibbles/byte, interleaved 8-elem u32 words:
+    //   lo = w & 0x0F0F0F0F -> [u0,u1,u2,u3], hi = (w>>4) & 0x0F0F0F0F -> [u4,u5,u6,u7].
+    PackedI4NibbleK = 100,
 };
 
 enum class DeviceType : uint32_t {
@@ -95,6 +109,8 @@ struct TensorDesc {
     static TensorDesc make_dense(DType dt, std::initializer_list<int64_t> shape,
                                  uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
     static TensorDesc make_dense_vec(DType dt, const std::vector<int64_t>& shape,
+                                     uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
+    static TensorDesc make_packed_i4(const std::vector<int64_t>& logical_shape,
                                      uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
 
     void fill_contiguous_strides();

@@ -1618,6 +1618,17 @@ from kv_i8 import (
     make_loom_prefill_kv_stats_i8_launcher,
     make_rope_kv_append_i8_launcher,
 )
+from linear_i4_w4a8 import (
+    make_act_rwht_quant_a8_g_launcher,
+    make_act_rwht_quant_a8_pt_launcher,
+    make_add_rmsnorm_rwht_quant_a8_launcher,
+    make_linear_i4_w4a8_gemv_launcher,
+    make_linear_i4_w4a8_gu_silu_launcher,
+    make_linear_i4_w4a8_gu_silu_q8_launcher,
+    make_linear_i4_w4a8_qkv_launcher,
+    make_linear_i4_w4a8_wmma_launcher,
+    make_rmsnorm_rwht_quant_a8_launcher,
+)
 
 FACTORIES = {
     "copy": make_copy_launcher,
@@ -1642,4 +1653,13 @@ FACTORIES = {
     "loom_decode_i8_splitk": make_loom_decode_i8_splitk_launcher,
     "loom_prefill_kv_stats_i8": make_loom_prefill_kv_stats_i8_launcher,
     "loom_prefill_kv_pack_i8": make_loom_prefill_kv_pack_i8_launcher,
+    "act_rwht_quant_a8_g": make_act_rwht_quant_a8_g_launcher,
+    "act_rwht_quant_a8_pt": make_act_rwht_quant_a8_pt_launcher,
+    "rmsnorm_rwht_quant_a8": make_rmsnorm_rwht_quant_a8_launcher,
+    "add_rmsnorm_rwht_quant_a8": make_add_rmsnorm_rwht_quant_a8_launcher,
+    "linear_i4_w4a8_gemv": make_linear_i4_w4a8_gemv_launcher,
+    "linear_i4_w4a8_qkv": make_linear_i4_w4a8_qkv_launcher,
+    "linear_i4_w4a8_gu_silu": make_linear_i4_w4a8_gu_silu_launcher,
+    "linear_i4_w4a8_gu_silu_q8": make_linear_i4_w4a8_gu_silu_q8_launcher,
+    "linear_i4_w4a8_wmma": make_linear_i4_w4a8_wmma_launcher,
 }
