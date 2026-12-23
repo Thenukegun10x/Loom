@@ -1702,10 +1702,14 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
     has_m1 = "flydsl_linear_i8_w8a8_m1_bf16" in entry_ids
     has_sk8 = "flydsl_linear_i8_w8a8_sk8_bf16" in entry_ids
     has_wmma = "flydsl_linear_i8_w8a8_wmma_bf16" in entry_ids
+    has_wmma_s = "flydsl_linear_i8_w8a8_wmma_s_bf16" in entry_ids
+    has_qkv_wmma = "flydsl_linear_i8_w8a8_qkv_wmma_bf16" in entry_ids
     u2_sym = f"loom_aot_flydsl_linear_i8_w8a8_mt8_u2_bf16_{arch}" if has_u2 else gv_sym
     m1_sym = f"loom_aot_flydsl_linear_i8_w8a8_m1_bf16_{arch}" if has_m1 else gv_sym
     sk8_sym = f"loom_aot_flydsl_linear_i8_w8a8_sk8_bf16_{arch}" if has_sk8 else m1_sym
     wmma_sym = f"loom_aot_flydsl_linear_i8_w8a8_wmma_bf16_{arch}" if has_wmma else gv_sym
+    wmma_s_sym = f"loom_aot_flydsl_linear_i8_w8a8_wmma_s_bf16_{arch}" if has_wmma_s else wmma_sym
+    qkv_wmma_sym = f"loom_aot_flydsl_linear_i8_w8a8_qkv_wmma_bf16_{arch}" if has_qkv_wmma else ""
     init_extras = "\n".join(
         f"    init_{kid}();"
         for kid, ok in [
@@ -1713,12 +1717,14 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
             ("flydsl_linear_i8_w8a8_m1_bf16", has_m1),
             ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
             ("flydsl_linear_i8_w8a8_wmma_bf16", has_wmma),
+            ("flydsl_linear_i8_w8a8_wmma_s_bf16", has_wmma_s),
         ]
         if ok
     )
     unload_extras = "\n".join(
         f"    unload_{kid}();"
         for kid, ok in [
+            ("flydsl_linear_i8_w8a8_wmma_s_bf16", has_wmma_s),
             ("flydsl_linear_i8_w8a8_wmma_bf16", has_wmma),
             ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
             ("flydsl_linear_i8_w8a8_m1_bf16", has_m1),
@@ -1788,7 +1794,12 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
     }} else if (M == 1) {{
         rc = {m1_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
     }} else if (M >= 16) {{
-        rc = {wmma_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+        const int64_t grid_l = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(N) + 255) / 256);
+        if (M >= 768 && grid_l >= 128) {{
+            rc = {wmma_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+        }} else {{
+            rc = {wmma_s_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+        }}
     }} else if (w_bytes <= (2u << 20)) {{
         rc = {u2_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
     }} else {{
@@ -1804,9 +1815,13 @@ static void init_linear_i8_w8a8_qkv_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
     init_flydsl_linear_i8_w8a8_qkv_bf16();
 {"    init_flydsl_linear_i8_w8a8_wmma_bf16();" if has_wmma else ""}
+{"    init_flydsl_linear_i8_w8a8_wmma_s_bf16();" if has_wmma_s else ""}
+{"    init_flydsl_linear_i8_w8a8_qkv_wmma_bf16();" if has_qkv_wmma else ""}
 }}
 
 static void unload_linear_i8_w8a8_qkv_pair_bf16() {{
+{"    unload_flydsl_linear_i8_w8a8_qkv_wmma_bf16();" if has_qkv_wmma else ""}
+{"    unload_flydsl_linear_i8_w8a8_wmma_s_bf16();" if has_wmma_s else ""}
 {"    unload_flydsl_linear_i8_w8a8_wmma_bf16();" if has_wmma else ""}
     unload_flydsl_linear_i8_w8a8_qkv_bf16();
     unload_flydsl_act_rwht_quant_a8_pt_bf16();
@@ -1846,13 +1861,20 @@ static Status launch_linear_i8_w8a8_qkv_bf16(void* const* bufs, const LaunchCont
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}
     if (M >= 16) {{
-        rc = {wmma_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[7], M, NQ, K, ctx.stream);
+        {"if (M < 768) {" if has_qkv_wmma else ""}
+        {"    rc = " + qkv_wmma_sym + "_call(x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], M, NQ, NK, NV, K, ctx.stream);" if has_qkv_wmma else ""}
+        {"} else {" if has_qkv_wmma else ""}
+        const int64_t grid_q = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(NQ) + 255) / 256);
+        rc = (M >= 768 && grid_q >= 128)
+            ? {wmma_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[7], M, NQ, K, ctx.stream)
+            : {wmma_s_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[7], M, NQ, K, ctx.stream);
         if (rc == FLYDSL_AOT_SUCCESS) {{
-            rc = {wmma_sym}_call(x_q, x_s, bufs[3], bufs[4], bufs[8], M, NK, K, ctx.stream);
+            rc = {wmma_s_sym}_call(x_q, x_s, bufs[3], bufs[4], bufs[8], M, NK, K, ctx.stream);
         }}
         if (rc == FLYDSL_AOT_SUCCESS) {{
-            rc = {wmma_sym}_call(x_q, x_s, bufs[5], bufs[6], bufs[9], M, NV, K, ctx.stream);
+            rc = {wmma_s_sym}_call(x_q, x_s, bufs[5], bufs[6], bufs[9], M, NV, K, ctx.stream);
         }}
+        {"}" if has_qkv_wmma else ""}
     }} else {{
         rc = loom_aot_flydsl_linear_i8_w8a8_qkv_bf16_{arch}_call(
             x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],

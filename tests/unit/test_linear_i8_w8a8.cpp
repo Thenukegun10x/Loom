@@ -501,13 +501,18 @@ int main() {
     run_case(opset, kernels, 9, 129, 2048);    // multi-tile M, odd N (mt8)
     run_case(opset, kernels, 1, 2048, 8192);   // down projection K=8192 (m1)
     run_case(opset, kernels, 4, 256, 256);     // markov_w2 style small K (mt8_u2)
-    run_case(opset, kernels, 16, 512, 512);    // larger M sanity (wmma)
-    run_case(opset, kernels, 17, 129, 256);    // odd M, odd N tail (wmma)
-    run_case(opset, kernels, 64, 256, 2048);   // aligned tile (wmma)
-    run_case(opset, kernels, 128, 2048, 4096); // prefill o_proj shape (wmma)
+    run_case(opset, kernels, 16, 512, 512);    // larger M sanity (wmma_s)
+    run_case(opset, kernels, 17, 129, 256);    // odd M, odd N tail (wmma_s)
+    run_case(opset, kernels, 64, 256, 2048);   // aligned tile (wmma_s)
+    run_case(opset, kernels, 128, 257, 128);   // k_tiles=1 odd N tail (wmma_s)
+    run_case(opset, kernels, 128, 2048, 4096); // prefill o_proj shape (wmma_s)
+    run_case(opset, kernels, 769, 4099, 256);  // large-tile wmma odd M/N tail (128x256x64 kp128_fnf)
+    run_case(opset, kernels, 1024, 4096, 256); // large-tile wmma aligned (128x256x64 kp128_fnf)
 
     run_qkv_case(opset, kernels, 7, 4096, 256, 256, 2048);
     run_qkv_case(opset, kernels, 128, 4096, 256, 256, 2048);
+    run_qkv_case(opset, kernels, 17, 129, 65, 33, 128);
+    run_qkv_case(opset, kernels, 768, 4096, 256, 256, 256);
     run_qkv_case(opset, kernels, 1, 129, 65, 33, 256);
     run_qkv_case(opset, kernels, 9, 130, 66, 67, 512);
     run_gu_silu_case(opset, kernels, 7, 1024, 2048);
