@@ -2320,6 +2320,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
 
     // 3. Chunked prefill.
     if (s.use_chunked) {
+        size_t last_chunk_row = static_cast<size_t>(s.chunk_size - 1u);
         while (pf_pos + static_cast<size_t>(s.chunk_size) <= req.prompt_ids.size()) {
             if (is_cancelled()) {
                 s.clear_prefix_cache_unlocked();
@@ -2381,9 +2382,99 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             }
             pf_pos += static_cast<size_t>(s.chunk_size);
         }
+        // A large remainder would otherwise run one M=1 decode step per token.
+        // Reuse the captured chunk graph with the real tail rows aligned to the
+        // causal window end, masked pos_ids (-1) for the leading pad rows, and
+        // seq_len set to the true prompt length. Small tails stay on M=1 steps.
+        constexpr size_t kPaddedTailMinTokens = 32;
+        const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
+        if (tail_tokens > 0 && tail_tokens < s.chunk_size && tail_tokens >= kPaddedTailMinTokens) {
+            if (is_cancelled()) {
+                s.clear_prefix_cache_unlocked();
+                out.finish_reason = FinishReason::Cancelled;
+                return Status::ok();
+            }
+            const size_t cs = static_cast<size_t>(s.chunk_size);
+            const size_t cbytes = cs * sizeof(int32_t);
+            // Prefill attention aligns query row 0 to absolute position
+            // max(seq_len - chunk_size, 0).
+            const size_t kv_start = req.prompt_ids.size() > cs
+                                        ? (req.prompt_ids.size() - cs)
+                                        : 0u;
+            const size_t row_off = pf_pos - kv_start;
+            std::vector<int32_t> host_tok(cs, req.prompt_ids[pf_pos]);
+            std::memcpy(host_tok.data() + row_off, req.prompt_ids.data() + pf_pos,
+                        tail_tokens * sizeof(int32_t));
+            if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, host_tok.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded chunk_tok")) {
+                s.clear_prefix_cache_unlocked();
+                return Status::error(StatusCode::BackendError, "H2D padded chunk_tok failed");
+            }
+            std::vector<int32_t> host_pos(cs, -1);
+            for (size_t j = 0; j < tail_tokens; ++j) {
+                host_pos[row_off + j] = static_cast<int32_t>(pf_pos + j);
+            }
+            if (Status st = s.kv.prepare_explicit(host_pos.data(), static_cast<int32_t>(cs),
+                                                  static_cast<int32_t>(req.prompt_ids.size()), s.stream); !st) {
+                s.clear_prefix_cache_unlocked();
+                return st;
+            }
+            if (Status st = s.pf_exec.run(*s.pf_b, s.stream); !st) {
+                s.clear_prefix_cache_unlocked();
+                return st;
+            }
+            last_chunk_row = row_off + tail_tokens - 1u;
+            if (run_draft) {
+                if (!draft_prefix_hit) {
+                    if (static_cast<int64_t>(pf_pos + tail_tokens) > prompt_tail_start) {
+                        std::vector<int32_t> ctx_pos_h(cs, 0), ctx_app_h(cs, -1);
+                        for (size_t j = 0; j < tail_tokens; ++j) {
+                            ctx_pos_h[row_off + j] = ctx_prompt_pos[pf_pos + j];
+                            ctx_app_h[row_off + j] = ctx_prompt_slot[pf_pos + j];
+                        }
+                        if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_pos_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk pos") ||
+                            !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_app_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk append")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D padded ctx_chunk failed");
+                        }
+                        if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                    }
+                } else {
+                    const int64_t old_cur = s.draft_ctx_len;
+                    int64_t drop = 0, new_len = 0;
+                    s.compute_ctx_update(static_cast<int64_t>(pf_pos), static_cast<int64_t>(tail_tokens),
+                                         drop, new_len, planned_pos, planned_slots);
+                    if (drop > 0 && !s.shift_draft_cache(drop, err)) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, err);
+                    }
+                    std::vector<int32_t> ctx_pos_h(cs, 0), ctx_app_h(cs, -1);
+                    for (size_t j = 0; j < tail_tokens; ++j) {
+                        ctx_prompt_pos[pf_pos + j] = planned_pos[j];
+                        ctx_prompt_slot[pf_pos + j] = planned_slots[j];
+                        ctx_pos_h[row_off + j] = planned_pos[j];
+                        ctx_app_h[row_off + j] = planned_slots[j];
+                    }
+                    if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_pos_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk pos") ||
+                        !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_app_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk append")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D padded ctx_chunk failed");
+                    }
+                    if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    s.advance_draft_start(static_cast<int64_t>(pf_pos), static_cast<int64_t>(tail_tokens), old_cur, drop);
+                    s.draft_ctx_len = new_len;
+                }
+            }
+            pf_pos = req.prompt_ids.size();
+        }
         if (pf_pos == req.prompt_ids.size() &&
             !(prefix_hit && prefix_hit_len == static_cast<int64_t>(req.prompt_ids.size()))) {
-            uint8_t* last_row = static_cast<uint8_t*>(s.d_h_chunk) + static_cast<size_t>(s.chunk_size - 1u) * s.h_row_bytes;
+            uint8_t* last_row = static_cast<uint8_t*>(s.d_h_chunk) + last_chunk_row * s.h_row_bytes;
             if (!hip_ok(hipMemcpyAsync(s.d_h_last, last_row, s.h_row_bytes, hipMemcpyDeviceToDevice, s.stream), "D2D h_last")) {
                 s.clear_prefix_cache_unlocked();
                 return Status::error(StatusCode::BackendError, "D2D h_last failed");
