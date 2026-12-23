@@ -1,0 +1,9 @@
+# Python runtime dependencies (Python 3.12)
+# CPU-only PyTorch keeps the install small (no CUDA/HIP wheel bloat).
+--extra-index-url https://download.pytorch.org/whl/cpu
+# FlyDSL is pinned to the local prebuilt wheel (not on PyPI).
+--find-links C:/flyb/wheels
+
+flydsl==0.5.4.dev359
+numpy==2.5.5
+torch==2.16.0+cpu
