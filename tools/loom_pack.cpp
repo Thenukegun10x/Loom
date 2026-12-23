@@ -40,6 +40,36 @@ struct PackQuantArgs {
     bool quant_lm_head = false;
     bool stack_experts = true;
     uint32_t align = kLoomDefaultAlign;
+    // Draft packing (DSpark/DFlash-style): generic config-driven, no hardcoded dims.
+    bool draft_mode = false;
+    std::string fc_tensor; // original fc tensor name to split per target tap (empty = none)
+    uint32_t fc_split = 0; // number of target taps
+};
+
+struct DraftInfo {
+    bool is_dspark = false;
+    std::string arch;
+    uint32_t hidden_size = 0;
+    uint32_t intermediate_size = 0;
+    uint32_t num_layers = 0;
+    uint32_t num_heads = 0;
+    uint32_t num_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t vocab_size = 0;
+    uint32_t draft_vocab_size = 0;
+    uint32_t block_size = 0;
+    uint32_t mask_token_id = 0;
+    uint32_t markov_rank = 0;
+    uint32_t num_target_layers = 0;
+    double rms_norm_eps = 1e-6;
+    double rope_theta = 10000.0;
+    std::string markov_head_type = "vanilla";
+    bool enable_confidence_head = false;
+    bool confidence_head_with_markov = true;
+    bool sample_from_anchor = true;
+    std::vector<uint64_t> target_layer_ids;
+    std::string fc_tensor;
+    uint32_t fc_split = 0;
 };
 
 struct SourceSlice {
@@ -60,6 +90,8 @@ struct PlanJob {
     uint32_t stack_index = 0;
     uint32_t stack_total = 0;
     std::string name;
+    // Optional row-strided source read (for column-sliced derived tensors such as split fc).
+    uint64_t src_row_stride = 0; // 0 = contiguous rows
 };
 
 struct QuantPlan {
@@ -273,10 +305,30 @@ std::vector<int64_t> tensor_shape(const TensorDesc& d) {
     return std::vector<int64_t>(d.dims.begin(), d.dims.begin() + d.rank);
 }
 
-bool should_quantize(const std::string& name, const std::vector<int64_t>& shape, bool quant_lm_head) {
+bool should_quantize(const std::string& name, const std::vector<int64_t>& shape, const PackQuantArgs& qa) {
     if (shape.size() != 2u) return false;
+    if (qa.draft_mode) {
+        if (name.find("embed_tokens") != std::string::npos ||
+            name.find("lm_head") != std::string::npos ||
+            name.find("markov_w1") != std::string::npos ||
+            name.find("confidence_head") != std::string::npos) {
+            return false;
+        }
+        if (name == "fc.weight" || ends_with(name, ".fc.weight")) return false; // split separately per target tap
+        if (name == "markov_head.markov_w2.weight" || ends_with(name, ".markov_head.markov_w2.weight")) {
+            return true;
+        }
+        static const char* const kDraftPatterns[] = {
+            "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+        };
+        if (name.find("layers.") == std::string::npos || !ends_with(name, ".weight")) return false;
+        for (const char* p : kDraftPatterns) {
+            if (name.find(p) != std::string::npos) return true;
+        }
+        return false;
+    }
     if (name == "model.embed_tokens.weight") return false;
-    if (name == "lm_head.weight") return quant_lm_head;
+    if (name == "lm_head.weight") return qa.quant_lm_head;
     if (name.rfind("model.layers.", 0) != 0 || !ends_with(name, ".weight")) return false;
     static const char* const kPatterns[] = {
         "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
@@ -285,6 +337,109 @@ bool should_quantize(const std::string& name, const std::vector<int64_t>& shape,
         if (name.find(p) != std::string::npos) return true;
     }
     return false;
+}
+
+void append_draft_meta(std::vector<std::pair<std::string, LoomMetaValue>>& meta, const DraftInfo& d) {
+    using MV = LoomMetaValue;
+    meta.emplace_back("draft.arch", MV::make_string(d.arch));
+    meta.emplace_back("draft.hidden_size", MV::make_u64(d.hidden_size));
+    meta.emplace_back("draft.intermediate_size", MV::make_u64(d.intermediate_size));
+    meta.emplace_back("draft.num_layers", MV::make_u64(d.num_layers));
+    meta.emplace_back("draft.num_attention_heads", MV::make_u64(d.num_heads));
+    meta.emplace_back("draft.num_kv_heads", MV::make_u64(d.num_kv_heads));
+    meta.emplace_back("draft.head_dim", MV::make_u64(d.head_dim));
+    meta.emplace_back("draft.rms_norm_eps", MV::make_f64(d.rms_norm_eps));
+    meta.emplace_back("draft.rope_theta", MV::make_f64(d.rope_theta));
+    meta.emplace_back("draft.vocab_size", MV::make_u64(d.vocab_size));
+    meta.emplace_back("draft.draft_vocab_size", MV::make_u64(d.draft_vocab_size));
+    meta.emplace_back("draft.block_size", MV::make_u64(d.block_size));
+    meta.emplace_back("draft.mask_token_id", MV::make_u64(d.mask_token_id));
+    meta.emplace_back("draft.markov_rank", MV::make_u64(d.markov_rank));
+    meta.emplace_back("draft.markov_head_type", MV::make_string(d.markov_head_type));
+    meta.emplace_back("draft.enable_confidence_head", MV::make_bool(d.enable_confidence_head));
+    meta.emplace_back("draft.confidence_head_with_markov", MV::make_bool(d.confidence_head_with_markov));
+    meta.emplace_back("draft.sample_from_anchor", MV::make_bool(d.sample_from_anchor));
+    std::string ids;
+    for (size_t i = 0; i < d.target_layer_ids.size(); ++i) {
+        if (i != 0) ids += ",";
+        ids += std::to_string(d.target_layer_ids[i]);
+    }
+    meta.emplace_back("draft.target_layer_ids", MV::make_string(ids));
+    meta.emplace_back("draft.fc_tensor", MV::make_string(d.fc_tensor));
+    meta.emplace_back("draft.fc_split", MV::make_u64(d.fc_split));
+}
+
+bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
+    auto find = [&](const char* key) -> const io_internal::JsonValue* {
+        auto it = obj.find(key);
+        return it == obj.end() ? nullptr : &it->second;
+    };
+    if (const io_internal::JsonValue* a = find("architectures"); a && a->is_array()) {
+        for (const io_internal::JsonValue& elem : std::get<io_internal::JsonArray>(a->v)) {
+            if (elem.is_string()) {
+                d.arch = std::get<std::string>(elem.v);
+                break;
+            }
+        }
+    }
+    if (d.arch.empty()) {
+        if (const io_internal::JsonValue* mt = find("model_type"); mt && mt->is_string()) {
+            d.arch = std::get<std::string>(mt->v);
+        }
+    }
+    const bool has_targets = find("target_layer_ids") != nullptr;
+    const bool has_block = find("block_size") != nullptr;
+    const bool named_dspark = d.arch.find("DSpark") != std::string::npos;
+    d.is_dspark = named_dspark || has_targets || (has_block && find("markov_rank") != nullptr);
+    if (!d.is_dspark) return false;
+
+    (void)io_internal::get_u32(obj, "hidden_size", d.hidden_size);
+    (void)io_internal::get_u32(obj, "intermediate_size", d.intermediate_size);
+    (void)io_internal::get_u32(obj, "num_hidden_layers", d.num_layers);
+    (void)io_internal::get_u32(obj, "num_attention_heads", d.num_heads);
+    if (!io_internal::get_u32(obj, "num_key_value_heads", d.num_kv_heads)) d.num_kv_heads = d.num_heads;
+    if (!io_internal::get_u32(obj, "head_dim", d.head_dim)) {
+        if (d.num_heads > 0 && (d.hidden_size % d.num_heads) == 0) d.head_dim = d.hidden_size / d.num_heads;
+    }
+    (void)io_internal::get_u32(obj, "vocab_size", d.vocab_size);
+    d.draft_vocab_size = d.vocab_size;
+    (void)io_internal::get_u32(obj, "draft_vocab_size", d.draft_vocab_size);
+    if (!io_internal::get_u32(obj, "block_size", d.block_size)) d.block_size = 7;
+    if (!io_internal::get_u32(obj, "mask_token_id", d.mask_token_id)) d.mask_token_id = 5;
+    (void)io_internal::get_u32(obj, "markov_rank", d.markov_rank);
+    d.num_target_layers = d.num_layers;
+    (void)io_internal::get_u32(obj, "num_target_layers", d.num_target_layers);
+    if (const io_internal::JsonValue* v = find("rms_norm_eps"); v && v->is_number()) {
+        d.rms_norm_eps = std::get<double>(v->v);
+    }
+    if (const io_internal::JsonValue* rp = find("rope_parameters"); rp && rp->is_object()) {
+        const auto& ro = std::get<io_internal::JsonObject>(rp->v);
+        auto it = ro.find("rope_theta");
+        if (it != ro.end() && it->second.is_number()) d.rope_theta = std::get<double>(it->second.v);
+    } else if (const io_internal::JsonValue* v = find("rope_theta"); v && v->is_number()) {
+        d.rope_theta = std::get<double>(v->v);
+    }
+    if (const io_internal::JsonValue* v = find("markov_head_type"); v && v->is_string()) {
+        d.markov_head_type = std::get<std::string>(v->v);
+    }
+    if (const io_internal::JsonValue* v = find("enable_confidence_head"); v && v->is_bool()) {
+        d.enable_confidence_head = std::get<bool>(v->v);
+    }
+    if (const io_internal::JsonValue* v = find("confidence_head_with_markov"); v && v->is_bool()) {
+        d.confidence_head_with_markov = std::get<bool>(v->v);
+    }
+    if (const io_internal::JsonValue* v = find("sample_from_anchor"); v && v->is_bool()) {
+        d.sample_from_anchor = std::get<bool>(v->v);
+    }
+    if (const io_internal::JsonValue* v = find("target_layer_ids"); v && v->is_array()) {
+        for (const io_internal::JsonValue& elem : std::get<io_internal::JsonArray>(v->v)) {
+            if (elem.is_number()) {
+                const double td = std::get<double>(elem.v);
+                if (td >= 0.0) d.target_layer_ids.push_back(static_cast<uint64_t>(td));
+            }
+        }
+    }
+    return true;
 }
 
 Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
@@ -296,6 +451,15 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
     std::vector<size_t> regular_indices;
     regular_indices.reserve(entries.size());
     std::map<std::pair<std::string, std::string>, std::vector<std::pair<int64_t, size_t>>> expert_groups;
+    size_t fc_index = SIZE_MAX;
+    if (qa.draft_mode && !qa.fc_tensor.empty() && qa.fc_split > 0) {
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].name == qa.fc_tensor) { fc_index = i; break; }
+        }
+        if (fc_index == SIZE_MAX) {
+            return Status::error(StatusCode::NotFound, "draft fc tensor not found: " + qa.fc_tensor);
+        }
+    }
 
     for (size_t i = 0; i < entries.size(); ++i) {
         std::string prefix, suffix;
@@ -343,6 +507,160 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
 
     uint64_t cursor = 0;
 
+    auto append_quant_unit = [&](const std::string& unit_name, int64_t n, int64_t k,
+                                 const std::vector<SourceSlice>& sources, DType src_dtype,
+                                 bool is_stacked, uint32_t stack_index,
+                                 uint64_t src_row_stride) -> Status {
+        if (n <= 0 || k <= 0) {
+            return Status::error(StatusCode::InvalidArg, "INT4 quantization requires positive shape: " + unit_name);
+        }
+        if (src_dtype != DType::BF16 && src_dtype != DType::FP16 && src_dtype != DType::FP32) {
+            return Status::error(StatusCode::Unsupported,
+                                 "INT4 quantization requires BF16/FP16/FP32 source: " + unit_name);
+        }
+        const int64_t k_req = qa.rot_block == 128u ? 128 : 32;
+        if ((k % k_req) != 0) {
+            return Status::error(StatusCode::InvalidArg,
+                                 unit_name + ": K=" + std::to_string(k) + " must be divisible by " +
+                                     std::to_string(k_req));
+        }
+        const int64_t eff_g = qa.group_size == 0u ? k : static_cast<int64_t>(qa.group_size);
+        if (eff_g <= 0 || (k % eff_g) != 0) {
+            return Status::error(StatusCode::InvalidArg,
+                                 unit_name + ": K=" + std::to_string(k) + " not divisible by group size " +
+                                     std::to_string(eff_g));
+        }
+        const uint64_t e_cnt = static_cast<uint64_t>(sources.size());
+        uint64_t elems = 0, w_per = 0, groups_k = 0, s_per = 0, w_total = 0, s_total = 0;
+        if (!safe_mul_u64(static_cast<uint64_t>(n), static_cast<uint64_t>(k), elems)) {
+            return Status::error(StatusCode::InvalidArg, "tensor element count overflow: " + unit_name);
+        }
+        w_per = elems / 2u;
+        groups_k = static_cast<uint64_t>(k / eff_g);
+        if (!safe_mul_u64(static_cast<uint64_t>(n), groups_k, s_per) ||
+            !safe_mul_u64(s_per, 2u, s_per) ||
+            !safe_mul_u64(w_per, e_cnt, w_total) ||
+            !safe_mul_u64(s_per, e_cnt, s_total)) {
+            return Status::error(StatusCode::InvalidArg, "quantized tensor size overflow: " + unit_name);
+        }
+
+        uint64_t w_off = 0, s_off = 0, w_end = 0;
+        if (!align_up_u64(cursor, qa.align, w_off) ||
+            !safe_add_u64(w_off, w_total, w_end) ||
+            !align_up_u64(w_end, qa.align, s_off) ||
+            !safe_add_u64(s_off, s_total, cursor)) {
+            return Status::error(StatusCode::InvalidArg, "DATA layout offset overflow: " + unit_name);
+        }
+
+        const uint32_t q_idx = static_cast<uint32_t>(plan.qmet_entries.size());
+        LoomTensorEntry wte;
+        wte.name = unit_name;
+        wte.raw_dtype = static_cast<uint32_t>(DType::INT4_SYM_G);
+        wte.dtype = DType::INT4_SYM_G;
+        wte.layout_kind = static_cast<uint32_t>(LayoutKind::PackedI4NibbleK);
+        wte.rank = is_stacked ? 3u : 2u;
+        if (is_stacked) {
+            wte.dims[0] = static_cast<int64_t>(e_cnt);
+            wte.dims[1] = n;
+            wte.dims[2] = k;
+        } else {
+            wte.dims[0] = n;
+            wte.dims[1] = k;
+        }
+        wte.quant_meta_idx = q_idx;
+        wte.shard_index = 0;
+        wte.data_offset = w_off;
+        wte.byte_size = w_total;
+        const uint32_t w_idx = static_cast<uint32_t>(plan.tndx.size());
+        plan.tndx.push_back(std::move(wte));
+
+        const std::string s_name = unit_name + ".scales";
+        LoomTensorEntry ste;
+        ste.name = s_name;
+        ste.raw_dtype = static_cast<uint32_t>(DType::FP16);
+        ste.dtype = DType::FP16;
+        ste.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
+        ste.rank = is_stacked ? 3u : 2u;
+        if (is_stacked) {
+            ste.dims[0] = static_cast<int64_t>(e_cnt);
+            ste.dims[1] = n;
+            ste.dims[2] = k / eff_g;
+        } else {
+            ste.dims[0] = n;
+            ste.dims[1] = k / eff_g;
+        }
+        ste.quant_meta_idx = 0xFFFFFFFFu;
+        ste.shard_index = 0;
+        ste.data_offset = s_off;
+        ste.byte_size = s_total;
+        const uint32_t s_idx = static_cast<uint32_t>(plan.tndx.size());
+        plan.tndx.push_back(std::move(ste));
+
+        const std::string codec = (eff_g == k)
+                                      ? "int4_sym_pc_fp16"
+                                      : ("int4_sym_g" + std::to_string(eff_g) + "_fp16");
+        plan.qmet_entries.push_back(qmet_entry_json(codec, static_cast<uint32_t>(eff_g), qa.qmin,
+                                                    qa.rot_block, qa.rot_seed, s_name));
+
+        PlanJob job;
+        job.quantized = true;
+        job.stacked = is_stacked;
+        job.name = unit_name;
+        job.sources = sources;
+        job.src_dtype = src_dtype;
+        job.shape = {n, k};
+        job.tndx_index = w_idx;
+        job.scale_tndx_index = s_idx;
+        job.eff_g = static_cast<uint32_t>(eff_g);
+        job.stack_index = stack_index;
+        job.stack_total = stack_total;
+        job.src_row_stride = src_row_stride;
+        plan.jobs.push_back(std::move(job));
+
+        uint64_t all_elems = 0, all_bytes = 0;
+        if (!safe_mul_u64(elems, e_cnt, all_elems) ||
+            !safe_add_u64(w_total, s_total, all_bytes) ||
+            plan.total_w_elems > UINT64_MAX - all_elems ||
+            plan.total_w_bytes > UINT64_MAX - all_bytes) {
+            return Status::error(StatusCode::InvalidArg, "quantized stats overflow: " + unit_name);
+        }
+        plan.q_count += e_cnt;
+        plan.total_w_elems += all_elems;
+        plan.total_w_bytes += all_bytes;
+        return Status::ok();
+    };
+
+    auto append_fc_slices = [&](const SafetensorsFileEntry& fe) -> Status {
+        const std::vector<int64_t> shape = tensor_shape(fe.desc);
+        if (shape.size() != 2u) {
+            return Status::error(StatusCode::InvalidArg, "draft fc tensor must be 2D: " + fe.name);
+        }
+        const uint64_t split = qa.fc_split;
+        if (split == 0 || shape[0] <= 0 || shape[1] <= 0 ||
+            (static_cast<uint64_t>(shape[1]) % split) != 0) {
+            return Status::error(StatusCode::InvalidArg,
+                                 "draft fc tensor input dim not divisible by target layer count: " + fe.name);
+        }
+        const size_t elem_size = dtype_size_bytes(fe.desc.dtype);
+        if (elem_size == 0) {
+            return Status::error(StatusCode::Unsupported, "unsupported draft fc dtype: " + fe.name);
+        }
+        const int64_t n = shape[0];
+        const int64_t in_per = static_cast<int64_t>(static_cast<uint64_t>(shape[1]) / split);
+        const uint64_t full_row_bytes = static_cast<uint64_t>(shape[1]) * elem_size;
+        for (uint32_t t = 0; t < qa.fc_split; ++t) {
+            const uint64_t col_off = static_cast<uint64_t>(t) * static_cast<uint64_t>(in_per) * elem_size;
+            std::vector<SourceSlice> sources;
+            sources.push_back(SourceSlice{fe.shard_path, fe.file_offset + col_off, fe.byte_size});
+            const std::string name = fe.name + "." + std::to_string(t);
+            if (Status st = append_quant_unit(name, n, in_per, sources, fe.desc.dtype, false, 0,
+                                              full_row_bytes); !st) {
+                return st;
+            }
+        }
+        return Status::ok();
+    };
+
     auto append_unit = [&](const std::vector<size_t>& members, bool is_stacked,
                            const std::string& unit_name, uint32_t stack_index) -> Status {
         if (members.empty()) return Status::error(StatusCode::Internal, "empty tensor unit");
@@ -350,132 +668,18 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
         const std::vector<int64_t> base_shape = tensor_shape(first.desc);
         const uint64_t e_cnt = static_cast<uint64_t>(members.size());
 
-        if (should_quantize(first.name, base_shape, qa.quant_lm_head)) {
+        if (should_quantize(first.name, base_shape, qa)) {
             if (base_shape.size() != 2u) {
                 return Status::error(StatusCode::InvalidArg, "INT4 quantization requires 2D weights: " + unit_name);
             }
-            const int64_t n = base_shape[0];
-            const int64_t k = base_shape[1];
-            if (n <= 0 || k <= 0) {
-                return Status::error(StatusCode::InvalidArg, "INT4 quantization requires positive shape: " + unit_name);
-            }
-            if (first.desc.dtype != DType::BF16 && first.desc.dtype != DType::FP16 && first.desc.dtype != DType::FP32) {
-                return Status::error(StatusCode::Unsupported,
-                                     "INT4 quantization requires BF16/FP16/FP32 source: " + unit_name);
-            }
-            const int64_t k_req = qa.rot_block == 128u ? 128 : 32;
-            if ((k % k_req) != 0) {
-                return Status::error(StatusCode::InvalidArg,
-                                     unit_name + ": K=" + std::to_string(k) + " must be divisible by " +
-                                         std::to_string(k_req));
-            }
-            const int64_t eff_g = qa.group_size == 0u ? k : static_cast<int64_t>(qa.group_size);
-            if (eff_g <= 0 || (k % eff_g) != 0) {
-                return Status::error(StatusCode::InvalidArg,
-                                     unit_name + ": K=" + std::to_string(k) + " not divisible by group size " +
-                                         std::to_string(eff_g));
-            }
-
-            uint64_t elems = 0, w_per = 0, groups_k = 0, s_per = 0, w_total = 0, s_total = 0;
-            if (!safe_mul_u64(static_cast<uint64_t>(n), static_cast<uint64_t>(k), elems)) {
-                return Status::error(StatusCode::InvalidArg, "tensor element count overflow: " + unit_name);
-            }
-            w_per = elems / 2u;
-            groups_k = static_cast<uint64_t>(k / eff_g);
-            if (!safe_mul_u64(static_cast<uint64_t>(n), groups_k, s_per) ||
-                !safe_mul_u64(s_per, 2u, s_per) ||
-                !safe_mul_u64(w_per, e_cnt, w_total) ||
-                !safe_mul_u64(s_per, e_cnt, s_total)) {
-                return Status::error(StatusCode::InvalidArg, "quantized tensor size overflow: " + unit_name);
-            }
-
-            uint64_t w_off = 0, s_off = 0, w_end = 0;
-            if (!align_up_u64(cursor, qa.align, w_off) ||
-                !safe_add_u64(w_off, w_total, w_end) ||
-                !align_up_u64(w_end, qa.align, s_off) ||
-                !safe_add_u64(s_off, s_total, cursor)) {
-                return Status::error(StatusCode::InvalidArg, "DATA layout offset overflow: " + unit_name);
-            }
-
-            const uint32_t q_idx = static_cast<uint32_t>(plan.qmet_entries.size());
-            LoomTensorEntry wte;
-            wte.name = unit_name;
-            wte.raw_dtype = static_cast<uint32_t>(DType::INT4_SYM_G);
-            wte.dtype = DType::INT4_SYM_G;
-            wte.layout_kind = static_cast<uint32_t>(LayoutKind::PackedI4NibbleK);
-            wte.rank = is_stacked ? 3u : 2u;
-            if (is_stacked) {
-                wte.dims[0] = static_cast<int64_t>(e_cnt);
-                wte.dims[1] = n;
-                wte.dims[2] = k;
-            } else {
-                wte.dims[0] = n;
-                wte.dims[1] = k;
-            }
-            wte.quant_meta_idx = q_idx;
-            wte.shard_index = 0;
-            wte.data_offset = w_off;
-            wte.byte_size = w_total;
-            const uint32_t w_idx = static_cast<uint32_t>(plan.tndx.size());
-            plan.tndx.push_back(std::move(wte));
-
-            const std::string s_name = unit_name + ".scales";
-            LoomTensorEntry ste;
-            ste.name = s_name;
-            ste.raw_dtype = static_cast<uint32_t>(DType::FP16);
-            ste.dtype = DType::FP16;
-            ste.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
-            ste.rank = is_stacked ? 3u : 2u;
-            if (is_stacked) {
-                ste.dims[0] = static_cast<int64_t>(e_cnt);
-                ste.dims[1] = n;
-                ste.dims[2] = k / eff_g;
-            } else {
-                ste.dims[0] = n;
-                ste.dims[1] = k / eff_g;
-            }
-            ste.quant_meta_idx = 0xFFFFFFFFu;
-            ste.shard_index = 0;
-            ste.data_offset = s_off;
-            ste.byte_size = s_total;
-            const uint32_t s_idx = static_cast<uint32_t>(plan.tndx.size());
-            plan.tndx.push_back(std::move(ste));
-
-            const std::string codec = (eff_g == k)
-                                          ? "int4_sym_pc_fp16"
-                                          : ("int4_sym_g" + std::to_string(eff_g) + "_fp16");
-            plan.qmet_entries.push_back(qmet_entry_json(codec, static_cast<uint32_t>(eff_g), qa.qmin,
-                                                        qa.rot_block, qa.rot_seed, s_name));
-
-            PlanJob job;
-            job.quantized = true;
-            job.stacked = is_stacked;
-            job.name = unit_name;
-            job.sources.reserve(members.size());
+            std::vector<SourceSlice> sources;
+            sources.reserve(members.size());
             for (size_t mi : members) {
                 const SafetensorsFileEntry& fe = entries[mi];
-                job.sources.push_back(SourceSlice{fe.shard_path, fe.file_offset, fe.byte_size});
+                sources.push_back(SourceSlice{fe.shard_path, fe.file_offset, fe.byte_size});
             }
-            job.src_dtype = first.desc.dtype;
-            job.shape = {n, k};
-            job.tndx_index = w_idx;
-            job.scale_tndx_index = s_idx;
-            job.eff_g = static_cast<uint32_t>(eff_g);
-            job.stack_index = stack_index;
-            job.stack_total = stack_total;
-            plan.jobs.push_back(std::move(job));
-
-            uint64_t all_elems = 0, all_bytes = 0;
-            if (!safe_mul_u64(elems, e_cnt, all_elems) ||
-                !safe_add_u64(w_total, s_total, all_bytes) ||
-                plan.total_w_elems > UINT64_MAX - all_elems ||
-                plan.total_w_bytes > UINT64_MAX - all_bytes) {
-                return Status::error(StatusCode::InvalidArg, "quantized stats overflow: " + unit_name);
-            }
-            plan.q_count += e_cnt;
-            plan.total_w_elems += all_elems;
-            plan.total_w_bytes += all_bytes;
-            return Status::ok();
+            return append_quant_unit(unit_name, base_shape[0], base_shape[1], sources, first.desc.dtype,
+                                     is_stacked, stack_index, 0);
         }
 
         uint64_t total = 0;
@@ -528,6 +732,10 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
     };
 
     for (size_t idx : regular_indices) {
+        if (idx == fc_index) {
+            if (Status st = append_fc_slices(entries[idx]); !st) return st;
+            continue;
+        }
         if (Status st = append_unit(std::vector<size_t>{idx}, false, entries[idx].name, 0); !st) return st;
     }
     for (size_t gi = 0; gi < stacked_groups.size(); ++gi) {
@@ -621,17 +829,14 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
             return Status::error(StatusCode::Unsupported, "unsupported quantize source dtype: " + job.name);
         }
         const uint64_t rows_per_chunk = std::max<uint64_t>(1, kQuantChunkElements / static_cast<uint64_t>(k));
+        const size_t row_out_bytes = static_cast<size_t>(k) * elem_size;
+        const uint64_t src_stride = job.src_row_stride != 0 ? job.src_row_stride : row_out_bytes;
         std::vector<uint16_t> pending_scales;
         pending_scales.reserve(static_cast<size_t>(ste.byte_size / 2u));
 
         for (const SourceSlice& src : job.sources) {
             std::ifstream* in = nullptr;
             if (Status st = get_shard_reader(readers, src.shard_path, in); !st) return st;
-            in->clear();
-            in->seekg(static_cast<std::streamoff>(src.file_offset), std::ios::beg);
-            if (!*in) {
-                return Status::error(StatusCode::VerifyFailed, "failed seeking shard for: " + job.name);
-            }
             int64_t r = 0;
             while (r < n) {
                 const int64_t rows = static_cast<int64_t>(std::min<uint64_t>(
@@ -642,8 +847,32 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
                     return Status::error(StatusCode::InvalidArg, "quantize chunk size overflow: " + job.name);
                 }
                 raw_chunk.resize(static_cast<size_t>(chunk_bytes));
-                if (!in->read(reinterpret_cast<char*>(raw_chunk.data()), static_cast<std::streamsize>(chunk_bytes))) {
-                    return Status::error(StatusCode::VerifyFailed, "short read while quantizing: " + job.name);
+                if (src_stride == row_out_bytes) {
+                    in->clear();
+                    in->seekg(static_cast<std::streamoff>(src.file_offset +
+                                                          static_cast<uint64_t>(r) * row_out_bytes),
+                              std::ios::beg);
+                    if (!*in) {
+                        return Status::error(StatusCode::VerifyFailed, "failed seeking shard for: " + job.name);
+                    }
+                    if (!in->read(reinterpret_cast<char*>(raw_chunk.data()),
+                                  static_cast<std::streamsize>(chunk_bytes))) {
+                        return Status::error(StatusCode::VerifyFailed, "short read while quantizing: " + job.name);
+                    }
+                } else {
+                    for (int64_t rr = 0; rr < rows; ++rr) {
+                        in->clear();
+                        in->seekg(static_cast<std::streamoff>(
+                                      src.file_offset + static_cast<uint64_t>(r + rr) * src_stride),
+                                  std::ios::beg);
+                        if (!*in ||
+                            !in->read(reinterpret_cast<char*>(raw_chunk.data() +
+                                                              static_cast<size_t>(rr) * row_out_bytes),
+                                      static_cast<std::streamsize>(row_out_bytes))) {
+                            return Status::error(StatusCode::VerifyFailed,
+                                                 "short read while quantizing: " + job.name);
+                        }
+                    }
                 }
                 if (Status st = int4_quantize_chunk(raw_chunk.data(), job.src_dtype, rows, k, qopt,
                                                     packed_words, scales_f16);
@@ -1030,6 +1259,46 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Parse the raw config JSON for optional architecture fields + generic DSpark draft metadata.
+    io_internal::JsonValue cfg_root;
+    bool have_cfg_root = false;
+    if (has_cfg) {
+        std::string ctext;
+        if (io_internal::read_file_text(cfg_path.string(), ctext, 4u * 1024u * 1024u)) {
+            if (Status st = io_internal::JsonParser(ctext).parse(cfg_root); st && cfg_root.is_object()) {
+                have_cfg_root = true;
+            }
+        }
+    }
+    DraftInfo draft_info;
+    if (have_cfg_root) {
+        (void)parse_draft_info(std::get<io_internal::JsonObject>(cfg_root.v), draft_info);
+    }
+    if (draft_info.is_dspark && !draft_info.target_layer_ids.empty()) {
+        static const char* const kFcCandidates[] = {
+            "fc.weight", "model.fc.weight", "encoder.fc.weight", "model.encoder.fc.weight",
+        };
+        for (const char* cand : kFcCandidates) {
+            bool found = false;
+            for (const SafetensorsFileEntry& fe : st_entries) {
+                if (fe.name == cand) { found = true; break; }
+            }
+            if (found) {
+                draft_info.fc_tensor = cand;
+                draft_info.fc_split = static_cast<uint32_t>(draft_info.target_layer_ids.size());
+                break;
+            }
+        }
+    }
+    const bool draft_mode = (role == "draft") || draft_info.is_dspark;
+    if (draft_mode && !quantize) {
+        std::fprintf(stderr, "[loom_pack] draft/DSpark packing requires --quant int4\n");
+        return 2;
+    }
+    qa.draft_mode = draft_mode;
+    qa.fc_tensor = draft_info.fc_tensor;
+    qa.fc_split = draft_info.fc_split;
+
     // 3. Build META section.
     std::vector<std::pair<std::string, LoomMetaValue>> meta;
     if (!model_name.empty()) {
@@ -1103,20 +1372,13 @@ int main(int argc, char** argv) {
     }
     meta.emplace_back("build.source_format", LoomMetaValue::make_string("safetensors"));
     meta.emplace_back("build.created_by", LoomMetaValue::make_string(quantize ? "loom_pack 0.2" : "loom_pack 0.1"));
+    if (draft_mode) {
+        append_draft_meta(meta, draft_info);
+    }
 
-    if (quantize) {
+    if (quantize && have_cfg_root) {
         // Optional MoE/architecture fields, emitted only when present in config.json.
-        io_internal::JsonValue cfg_root;
-        bool have_cfg_root = false;
-        if (has_cfg) {
-            std::string ctext;
-            if (io_internal::read_file_text(cfg_path.string(), ctext, 4u * 1024u * 1024u)) {
-                if (Status st = io_internal::JsonParser(ctext).parse(cfg_root); st && cfg_root.is_object()) {
-                    have_cfg_root = true;
-                }
-            }
-        }
-        if (have_cfg_root) {
+        {
             const auto& obj = std::get<io_internal::JsonObject>(cfg_root.v);
             auto find = [&](const char* key) -> const io_internal::JsonValue* {
                 auto it = obj.find(key);

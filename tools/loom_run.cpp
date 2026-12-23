@@ -117,7 +117,8 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                             void* d_cos,
                             void* d_sin,
                             Graph& out_graph,
-                            std::vector<InputBind>& out_binds) {
+                            std::vector<InputBind>& out_binds,
+                            const std::vector<int32_t>* tap_layers = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -126,6 +127,21 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         out_binds.push_back(InputBind{next_in++, ptr});
         return Status::ok();
     };
+    std::vector<int32_t> tap_list;
+    std::vector<uint32_t> tap_tids;
+    std::vector<int32_t> tap_slot_by_layer;
+    if (tap_layers && !tap_layers->empty()) {
+        tap_list = *tap_layers;
+        tap_tids.assign(tap_list.size(), kInvalidId);
+        tap_slot_by_layer.assign(cfg.num_hidden_layers, -1);
+        for (size_t i = 0; i < tap_list.size(); ++i) {
+            const int32_t l = tap_list[i];
+            if (l < 0 || static_cast<uint32_t>(l) >= cfg.num_hidden_layers) {
+                return Status::error(StatusCode::InvalidArg, "target tap layer id out of range");
+            }
+            tap_slot_by_layer[static_cast<size_t>(l)] = static_cast<int32_t>(i);
+        }
+    }
     auto bind_w = [&](const std::string& wname, uint32_t& tid) -> Status {
         const WeightTensor* wt = weights.find(wname);
         if (!wt) return Status::error(StatusCode::NotFound, "missing weight tensor: " + wname);
@@ -572,6 +588,14 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         }
         pending_res = mlp_out;
         has_pending_res = true;
+        if (!tap_list.empty() && tap_slot_by_layer[l] >= 0) {
+            if (has_pending_res) {
+                if (Status st = gb.add_node("core", "add", {h, pending_res}, 1, AttrMap{}, {}, tmp); !st) return st;
+                h = tmp[0];
+                has_pending_res = false;
+            }
+            tap_tids[static_cast<size_t>(tap_slot_by_layer[l])] = h;
+        }
     }
 
     if (has_pending_res) {
@@ -579,8 +603,19 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         h = tmp[0];
     }
 
+    auto mark_taps = [&]() -> Status {
+        for (size_t i = 0; i < tap_list.size(); ++i) {
+            if (tap_tids[i] == kInvalidId) {
+                return Status::error(StatusCode::Internal, "target tap layer was not captured");
+            }
+            if (Status st = gb.mark_output(tap_tids[i], "tap_l" + std::to_string(tap_list[i])); !st) return st;
+        }
+        return Status::ok();
+    };
+
     if (!emit_lm_head) {
         if (Status st = gb.mark_output(h, "hidden"); !st) return st;
+        if (Status st = mark_taps(); !st) return st;
         return gb.finalize(out_graph);
     }
 
@@ -597,6 +632,7 @@ Status build_decoder_graph(const OpsetRegistry& opset,
     uint32_t logits_tid = 0;
     if (Status st = emit_linear(tmp[0], lm_name, w_lm, logits_tid); !st) return st;
     if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
+    if (Status st = mark_taps(); !st) return st;
     return gb.finalize(out_graph);
 }
 
@@ -658,10 +694,396 @@ Status build_lm_head_graph(const OpsetRegistry& opset,
     return gb.finalize(out_graph);
 }
 
+struct DSparkConfig {
+    std::string arch;
+    int64_t hidden_size = 0;
+    int64_t intermediate_size = 0;
+    int64_t num_layers = 0;
+    int64_t num_heads = 0;
+    int64_t num_kv_heads = 0;
+    int64_t head_dim = 0;
+    int64_t vocab_size = 0;
+    int64_t draft_vocab_size = 0;
+    int64_t block_size = 0;
+    int64_t mask_token_id = 0;
+    int64_t markov_rank = 0;
+    double rms_norm_eps = 1e-6;
+    double rope_theta = 10000.0;
+    std::string markov_head_type = "vanilla";
+    bool enable_confidence_head = false;
+    bool confidence_head_with_markov = true;
+    bool sample_from_anchor = true;
+    std::vector<int32_t> target_layer_ids;
+    std::string fc_tensor;
+    int64_t fc_split = 0;
+};
+
+Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
+    d.arch = c.meta_string("draft.arch", "");
+    d.hidden_size = static_cast<int64_t>(c.meta_u64("draft.hidden_size", 0));
+    d.intermediate_size = static_cast<int64_t>(c.meta_u64("draft.intermediate_size", 0));
+    d.num_layers = static_cast<int64_t>(c.meta_u64("draft.num_layers", 0));
+    d.num_heads = static_cast<int64_t>(c.meta_u64("draft.num_attention_heads", 0));
+    d.num_kv_heads = static_cast<int64_t>(c.meta_u64("draft.num_kv_heads", 0));
+    d.head_dim = static_cast<int64_t>(c.meta_u64("draft.head_dim", 0));
+    d.vocab_size = static_cast<int64_t>(c.meta_u64("draft.vocab_size", 0));
+    d.draft_vocab_size = static_cast<int64_t>(c.meta_u64("draft.draft_vocab_size", 0));
+    d.block_size = static_cast<int64_t>(c.meta_u64("draft.block_size", 0));
+    d.mask_token_id = static_cast<int64_t>(c.meta_u64("draft.mask_token_id", 0));
+    d.markov_rank = static_cast<int64_t>(c.meta_u64("draft.markov_rank", 0));
+    d.rms_norm_eps = c.meta_f64("draft.rms_norm_eps", 1e-6);
+    d.rope_theta = c.meta_f64("draft.rope_theta", 10000.0);
+    d.markov_head_type = c.meta_string("draft.markov_head_type", "vanilla");
+    d.enable_confidence_head = c.meta_bool("draft.enable_confidence_head", false);
+    d.confidence_head_with_markov = c.meta_bool("draft.confidence_head_with_markov", true);
+    d.sample_from_anchor = c.meta_bool("draft.sample_from_anchor", true);
+    d.fc_tensor = c.meta_string("draft.fc_tensor", "");
+    d.fc_split = static_cast<int64_t>(c.meta_u64("draft.fc_split", 0));
+    d.target_layer_ids.clear();
+    const std::string ids = c.meta_string("draft.target_layer_ids", "");
+    size_t pos = 0;
+    while (pos < ids.size()) {
+        size_t comma = ids.find(',', pos);
+        const std::string tok = ids.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!tok.empty()) d.target_layer_ids.push_back(static_cast<int32_t>(std::strtol(tok.c_str(), nullptr, 10)));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if (d.hidden_size <= 0 || d.intermediate_size <= 0 || d.num_layers <= 0 || d.num_heads <= 0 ||
+        d.num_kv_heads <= 0 || d.head_dim <= 0 || d.vocab_size <= 0 || d.draft_vocab_size <= 0 ||
+        d.block_size <= 0 || d.target_layer_ids.empty() || d.fc_tensor.empty() || d.fc_split <= 0) {
+        return Status::error(StatusCode::VerifyFailed, "draft .loom missing required draft.* META fields");
+    }
+    if (d.fc_split != static_cast<int64_t>(d.target_layer_ids.size())) {
+        return Status::error(StatusCode::VerifyFailed, "draft.fc_split must equal len(draft.target_layer_ids)");
+    }
+    if (d.markov_head_type != "vanilla") {
+        return Status::error(StatusCode::Unsupported,
+                             "DSpark markov_head_type '" + d.markov_head_type + "' not supported yet (vanilla only)");
+    }
+    if (!d.sample_from_anchor) {
+        return Status::error(StatusCode::Unsupported, "DSpark sample_from_anchor=false not supported yet");
+    }
+    return Status::ok();
+}
+
+const WeightTensor* find_weight_any(const WeightStore& weights, const std::string& base, std::string* actual = nullptr) {
+    auto try_one = [&](const std::string& n) -> const WeightTensor* {
+        const WeightTensor* wt = weights.find(n);
+        if (wt && actual) *actual = n;
+        return wt;
+    };
+    if (const WeightTensor* wt = try_one(base)) return wt;
+    if (base.rfind("model.", 0) != 0) return try_one("model." + base);
+    return try_one(base.substr(6));
+}
+
+struct DraftGraphIo {
+    GraphBuilder& gb;
+    std::vector<InputBind>& binds;
+    uint32_t next_in = 0;
+
+    Status bind_in(const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    }
+
+    Status bind_weight(const WeightStore& weights, const std::string& base, uint32_t& tid) {
+        std::string actual;
+        const WeightTensor* wt = find_weight_any(weights, base, &actual);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing draft/target weight tensor: " + base);
+        return bind_in(base, wt->desc, wt->device_ptr, tid);
+    }
+
+    Status linear(const WeightStore& weights, const LoomContainer* loom_c,
+                  uint32_t x_tid, const std::string& base_name, uint32_t& out_tid) {
+        std::string actual;
+        const WeightTensor* wt = find_weight_any(weights, base_name, &actual);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing draft/target weight tensor: " + base_name);
+        uint32_t w_tid = 0;
+        if (Status st = bind_weight(weights, base_name, w_tid); !st) return st;
+        std::vector<uint32_t> out;
+        if (wt->desc.dtype == DType::INT4_SYM_G) {
+            if (!loom_c) {
+                return Status::error(StatusCode::VerifyFailed, "INT4 weight requires .loom QMET: " + base_name);
+            }
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(actual);
+            if (!qe || qe->scale_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET entry for INT4 weight: " + actual);
+            }
+            uint32_t ws_tid = 0;
+            if (Status st = bind_weight(weights, qe->scale_tensor, ws_tid); !st) return st;
+            const int64_t wg = static_cast<int64_t>(qe->group_size);
+            const int64_t k_dim = wt->desc.dims[wt->desc.rank - 1];
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            const int64_t ag = (rb == 128 && wg == k_dim) ? 0 : (rb == 128 ? 128 : 32);
+            AttrMap qa;
+            qa.set("trans_b", true);
+            qa.set("group_size", wg);
+            qa.set("act_group_size", ag);
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i4_w4a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, out); !st) return st;
+        } else {
+            AttrMap la;
+            la.set("trans_b", true);
+            if (Status st = gb.add_node("core", "linear", {x_tid, w_tid}, 1, la, {}, out); !st) return st;
+        }
+        out_tid = out[0];
+        return Status::ok();
+    }
+
+    Status rmsnorm(const WeightStore& weights, uint32_t x_tid, const std::string& base_name,
+                   double eps, uint32_t& out_tid) {
+        uint32_t w_tid = 0;
+        if (Status st = bind_weight(weights, base_name, w_tid); !st) return st;
+        AttrMap a;
+        a.set("eps", eps);
+        std::vector<uint32_t> out;
+        if (Status st = gb.add_node("core", "rmsnorm", {x_tid, w_tid}, 1, a, {}, out); !st) return st;
+        out_tid = out[0];
+        return Status::ok();
+    }
+
+    Status reshape(uint32_t x_tid, const std::vector<int64_t>& shape, uint32_t& out_tid) {
+        AttrMap a;
+        a.set("shape", shape);
+        std::vector<uint32_t> out;
+        if (Status st = gb.add_node("core", "reshape", {x_tid}, 1, a, {}, out); !st) return st;
+        out_tid = out[0];
+        return Status::ok();
+    }
+};
+
+Status build_draft_context_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg, const DSparkConfig& dcfg,
+                                 const WeightStore& draft_w, const LoomContainer* draft_loom,
+                                 KvCache& draft_kv, int64_t M, uint32_t rope_rows,
+                                 const std::vector<void*>& tap_ptrs,
+                                 void* safe_pos_ptr, void* append_pos_ptr,
+                                 void* cos_ptr, void* sin_ptr,
+                                 Graph& out_graph, std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    DraftGraphIo io{gb, out_binds};
+    const int64_t n_taps = static_cast<int64_t>(tap_ptrs.size());
+    if (n_taps != dcfg.fc_split) return Status::error(StatusCode::Internal, "draft tap count mismatch");
+    const int64_t H = target_cfg.hidden_size;
+    std::vector<uint32_t> tap_tids(static_cast<size_t>(n_taps));
+    for (int64_t t = 0; t < n_taps; ++t) {
+        if (Status st = io.bind_in("tap" + std::to_string(t), TensorDesc::make_dense(DType::BF16, {M, H}),
+                                   tap_ptrs[static_cast<size_t>(t)], tap_tids[static_cast<size_t>(t)]); !st) {
+            return st;
+        }
+    }
+    uint32_t pos_tid = 0, append_pos_tid = 0, cos_tid = 0, sin_tid = 0;
+    if (Status st = io.bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {M}), safe_pos_ptr, pos_tid); !st) return st;
+    if (Status st = io.bind_in("append_pos_ids", TensorDesc::make_dense(DType::INT32, {M}), append_pos_ptr, append_pos_tid); !st) return st;
+    if (Status st = io.bind_in("cos", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
+                               cos_ptr, cos_tid); !st) return st;
+    if (Status st = io.bind_in("sin", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
+                               sin_ptr, sin_tid); !st) return st;
+
+    std::vector<uint32_t> kc_tids(static_cast<size_t>(dcfg.num_layers));
+    std::vector<uint32_t> vc_tids(static_cast<size_t>(dcfg.num_layers));
+    const TensorDesc kv_desc = draft_kv.kv_desc();
+    for (int64_t l = 0; l < dcfg.num_layers; ++l) {
+        if (Status st = io.bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, draft_kv.layer_k(static_cast<uint32_t>(l)),
+                                   kc_tids[static_cast<size_t>(l)]); !st) return st;
+        if (Status st = io.bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, draft_kv.layer_v(static_cast<uint32_t>(l)),
+                                   vc_tids[static_cast<size_t>(l)]); !st) return st;
+    }
+
+    uint32_t acc = 0;
+    for (int64_t t = 0; t < n_taps; ++t) {
+        uint32_t part = 0;
+        const std::string fc_name = dcfg.fc_tensor + "." + std::to_string(t);
+        if (Status st = io.linear(draft_w, draft_loom, tap_tids[static_cast<size_t>(t)], fc_name, part); !st) return st;
+        if (t == 0) {
+            acc = part;
+        } else {
+            AttrMap aa;
+            std::vector<uint32_t> sum;
+            if (Status st = gb.add_node("core", "add", {acc, part}, 1, aa, {}, sum); !st) return st;
+            acc = sum[0];
+        }
+    }
+    uint32_t g = 0;
+    if (Status st = io.rmsnorm(draft_w, acc, "hidden_norm.weight", dcfg.rms_norm_eps, g); !st) return st;
+
+    AttrMap rope_attrs;
+    rope_attrs.set("head_dim", dcfg.head_dim);
+    rope_attrs.set("interleaved", false);
+    const std::vector<int64_t> kv_shape = {M, dcfg.num_kv_heads, dcfg.head_dim};
+    for (int64_t l = 0; l < dcfg.num_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".self_attn.";
+        uint32_t k_raw = 0, v_raw = 0;
+        if (Status st = io.linear(draft_w, draft_loom, g, p + "k_proj.weight", k_raw); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, g, p + "v_proj.weight", v_raw); !st) return st;
+        uint32_t k3 = 0, v3 = 0;
+        if (Status st = io.reshape(k_raw, kv_shape, k3); !st) return st;
+        if (Status st = io.reshape(v_raw, kv_shape, v3); !st) return st;
+        uint32_t k_norm = 0;
+        if (Status st = io.rmsnorm(draft_w, k3, p + "k_norm.weight", dcfg.rms_norm_eps, k_norm); !st) return st;
+        std::vector<uint32_t> rope_out;
+        if (Status st = gb.add_node("core", "rope", {k_norm, k_norm, cos_tid, sin_tid, pos_tid}, 2, rope_attrs, {}, rope_out); !st) return st;
+        const uint32_t k_rope = rope_out[1];
+        std::vector<uint32_t> kv_out;
+        if (Status st = gb.add_node("core", "kv_append",
+                                    {k_rope, v3, kc_tids[static_cast<size_t>(l)], vc_tids[static_cast<size_t>(l)], append_pos_tid},
+                                    0, AttrMap{}, {}, kv_out); !st) return st;
+    }
+    if (Status st = gb.mark_output(g, "ctx_out"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg, const DSparkConfig& dcfg,
+                               const WeightStore& draft_w, const LoomContainer* draft_loom,
+                               const WeightStore& target_w,
+                               KvCache& draft_kv, uint32_t rope_rows,
+                               void* block_tok_ptr, void* block_pos_ptr, void* block_seq_ptr,
+                               void* cos_ptr, void* sin_ptr,
+                               Graph& out_graph, std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    DraftGraphIo io{gb, out_binds};
+    const int64_t B = dcfg.block_size;
+    if (dcfg.hidden_size != static_cast<int64_t>(target_cfg.hidden_size)) {
+        return Status::error(StatusCode::Unsupported, "DSpark draft hidden_size must equal target hidden_size");
+    }
+    uint32_t cos_tid = 0, sin_tid = 0, tok_tid = 0, pos_tid = 0, seq_tid = 0;
+    if (Status st = io.bind_in("cos", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
+                               cos_ptr, cos_tid); !st) return st;
+    if (Status st = io.bind_in("sin", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
+                               sin_ptr, sin_tid); !st) return st;
+    if (Status st = io.bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {B}), block_tok_ptr, tok_tid); !st) return st;
+    if (Status st = io.bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {B}), block_pos_ptr, pos_tid); !st) return st;
+    if (Status st = io.bind_in("block_seq_len", TensorDesc::make_dense(DType::INT32, {1}), block_seq_ptr, seq_tid); !st) return st;
+    std::vector<uint32_t> kc_tids(static_cast<size_t>(dcfg.num_layers));
+    std::vector<uint32_t> vc_tids(static_cast<size_t>(dcfg.num_layers));
+    const TensorDesc kv_desc = draft_kv.kv_desc();
+    for (int64_t l = 0; l < dcfg.num_layers; ++l) {
+        if (Status st = io.bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, draft_kv.layer_k(static_cast<uint32_t>(l)),
+                                   kc_tids[static_cast<size_t>(l)]); !st) return st;
+        if (Status st = io.bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, draft_kv.layer_v(static_cast<uint32_t>(l)),
+                                   vc_tids[static_cast<size_t>(l)]); !st) return st;
+    }
+    uint32_t w_emb = 0;
+    if (Status st = io.bind_weight(target_w, "model.embed_tokens.weight", w_emb); !st) return st;
+    std::vector<uint32_t> emb_out;
+    if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, emb_out); !st) return st;
+    uint32_t x = emb_out[0];
+
+    AttrMap rope_attrs, sdpa_attrs;
+    rope_attrs.set("head_dim", dcfg.head_dim);
+    rope_attrs.set("interleaved", false);
+    sdpa_attrs.set("scale", 0.0);
+    sdpa_attrs.set("causal", false);
+
+    for (int64_t l = 0; l < dcfg.num_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        uint32_t xn = 0;
+        if (Status st = io.rmsnorm(draft_w, x, p + "input_layernorm.weight", dcfg.rms_norm_eps, xn); !st) return st;
+        uint32_t q_raw = 0, k_raw = 0, v_raw = 0;
+        if (Status st = io.linear(draft_w, draft_loom, xn, p + "self_attn.q_proj.weight", q_raw); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, xn, p + "self_attn.k_proj.weight", k_raw); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, xn, p + "self_attn.v_proj.weight", v_raw); !st) return st;
+        uint32_t q3 = 0, k3 = 0, v3 = 0;
+        if (Status st = io.reshape(q_raw, std::vector<int64_t>{B, dcfg.num_heads, dcfg.head_dim}, q3); !st) return st;
+        if (Status st = io.reshape(k_raw, std::vector<int64_t>{B, dcfg.num_kv_heads, dcfg.head_dim}, k3); !st) return st;
+        if (Status st = io.reshape(v_raw, std::vector<int64_t>{B, dcfg.num_kv_heads, dcfg.head_dim}, v3); !st) return st;
+        uint32_t q_n = 0, k_n = 0;
+        if (Status st = io.rmsnorm(draft_w, q3, p + "self_attn.q_norm.weight", dcfg.rms_norm_eps, q_n); !st) return st;
+        if (Status st = io.rmsnorm(draft_w, k3, p + "self_attn.k_norm.weight", dcfg.rms_norm_eps, k_n); !st) return st;
+        std::vector<uint32_t> rope_out;
+        if (Status st = gb.add_node("core", "rope_kv_append",
+                                    {q_n, k_n, v3, cos_tid, sin_tid, pos_tid,
+                                     kc_tids[static_cast<size_t>(l)], vc_tids[static_cast<size_t>(l)]},
+                                    1, rope_attrs, {}, rope_out); !st) return st;
+        const uint32_t q_rot = rope_out[0];
+        std::vector<uint32_t> attn_out;
+        if (Status st = gb.add_node("core", "sdpa", {q_rot, kc_tids[static_cast<size_t>(l)],
+                                                     vc_tids[static_cast<size_t>(l)], seq_tid},
+                                    1, sdpa_attrs, {}, attn_out); !st) return st;
+        uint32_t attn_flat = 0, o_proj = 0, x_o = 0;
+        if (Status st = io.reshape(attn_out[0], std::vector<int64_t>{B, dcfg.num_heads * dcfg.head_dim}, attn_flat); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, attn_flat, p + "self_attn.o_proj.weight", o_proj); !st) return st;
+        std::vector<uint32_t> add_out;
+        if (Status st = gb.add_node("core", "add", {x, o_proj}, 1, AttrMap{}, {}, add_out); !st) return st;
+        x_o = add_out[0];
+        uint32_t xn2 = 0;
+        if (Status st = io.rmsnorm(draft_w, x_o, p + "post_attention_layernorm.weight", dcfg.rms_norm_eps, xn2); !st) return st;
+        uint32_t gate = 0, up = 0;
+        if (Status st = io.linear(draft_w, draft_loom, xn2, p + "mlp.gate_proj.weight", gate); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, xn2, p + "mlp.up_proj.weight", up); !st) return st;
+        std::vector<uint32_t> sm_out;
+        if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm_out); !st) return st;
+        uint32_t down = 0;
+        if (Status st = io.linear(draft_w, draft_loom, sm_out[0], p + "mlp.down_proj.weight", down); !st) return st;
+        std::vector<uint32_t> add2;
+        if (Status st = gb.add_node("core", "add", {x_o, down}, 1, AttrMap{}, {}, add2); !st) return st;
+        x = add2[0];
+    }
+    uint32_t hn = 0;
+    if (Status st = io.rmsnorm(draft_w, x, "norm.weight", dcfg.rms_norm_eps, hn); !st) return st;
+    if (Status st = gb.mark_output(hn, "hidden"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+constexpr int64_t kPadLmM = 16;
+Status build_lmhead_pad_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg, const DSparkConfig& dcfg,
+                              const WeightStore& target_w, const LoomContainer* target_loom,
+                              bool apply_norm, void* hidden_ptr,
+                              Graph& out_graph, std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    DraftGraphIo io{gb, out_binds};
+    if (dcfg.hidden_size != static_cast<int64_t>(target_cfg.hidden_size)) {
+        return Status::error(StatusCode::Unsupported, "draft hidden_size must equal target hidden_size");
+    }
+    uint32_t h_tid = 0;
+    if (Status st = io.bind_in("hidden_pad", TensorDesc::make_dense(DType::BF16, {kPadLmM, dcfg.hidden_size}),
+                               hidden_ptr, h_tid); !st) return st;
+    uint32_t x_tid = h_tid;
+    if (apply_norm) {
+        if (Status st = io.rmsnorm(target_w, h_tid, "model.norm.weight", target_cfg.rms_norm_eps, x_tid); !st) return st;
+    }
+    const std::string lm_name = target_cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
+    uint32_t logits = 0;
+    if (Status st = io.linear(target_w, target_loom, x_tid, lm_name, logits); !st) return st;
+    if (Status st = gb.mark_output(logits, "logits"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+Status build_draft_markov_step_graph(const OpsetRegistry& opset, const DSparkConfig& dcfg,
+                                     const WeightStore& draft_w, const LoomContainer* draft_loom,
+                                     void* base_row_ptr, void* prev_id_ptr,
+                                     Graph& out_graph, std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    DraftGraphIo io{gb, out_binds};
+    if (dcfg.markov_rank <= 0) return Status::error(StatusCode::InvalidArg, "markov_rank must be > 0");
+    uint32_t prev_tid = 0, base_tid = 0;
+    if (Status st = io.bind_in("prev_token_id", TensorDesc::make_dense(DType::INT32, {1}), prev_id_ptr, prev_tid); !st) return st;
+    if (Status st = io.bind_in("base_logits", TensorDesc::make_dense(DType::BF16, {1, dcfg.draft_vocab_size}),
+                               base_row_ptr, base_tid); !st) return st;
+    uint32_t w1_tid = 0;
+    if (Status st = io.bind_weight(draft_w, "markov_head.markov_w1.weight", w1_tid); !st) return st;
+    std::vector<uint32_t> emb_out;
+    if (Status st = gb.add_node("core", "embedding", {w1_tid, prev_tid}, 1, AttrMap{}, {}, emb_out); !st) return st;
+    uint32_t bias_tid = 0;
+    if (Status st = io.linear(draft_w, draft_loom, emb_out[0], "markov_head.markov_w2.weight", bias_tid); !st) return st;
+    std::vector<uint32_t> sum_out;
+    if (Status st = gb.add_node("core", "add", {base_tid, bias_tid}, 1, AttrMap{}, {}, sum_out); !st) return st;
+    if (Status st = gb.mark_output(sum_out[0], "logits"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string model_dir = "MiniCPM5-Raw";
+    std::string draft_model_path;
     std::string vision_path;
     std::string kv_dtype_str = "bf16";
     std::string prompt_csv = "0";
@@ -676,6 +1098,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--draft" && i + 1 < argc) draft_model_path = argv[++i];
         else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
         else if (a == "--kv-dtype" && i + 1 < argc) kv_dtype_str = argv[++i];
         else if (a == "--act-group" && i + 1 < argc) act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
@@ -754,9 +1177,55 @@ int main(int argc, char** argv) {
                  weights.tensor_count(), static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
                  load_ms, loom_weights ? " [loom]" : " [safetensors]");
 
+    // Optional DSpark draft companion (.loom packed with draft.* META + split fc).
+    std::unique_ptr<LoomContainer> draft_loom;
+    DSparkConfig dcfg;
+    const WeightStore* draft_weights = nullptr;
+    bool use_draft = false;
+    if (!draft_model_path.empty()) {
+        draft_loom = std::make_unique<LoomContainer>();
+        if (Status st = LoomContainer::open_and_load_file(draft_model_path, *draft_loom); !st) {
+            std::fprintf(stderr, "[loom_run] draft load failed: %s\n", st.message.c_str());
+            return 1;
+        }
+        if (loom_weights) {
+            if (Status st = draft_loom->validate_companion(*loom_weights); !st) {
+                std::fprintf(stderr, "[loom_run] draft companion invalid: %s\n", st.message.c_str());
+                return 1;
+            }
+        }
+        if (Status st = load_dspark_config(*draft_loom, dcfg); !st) {
+            std::fprintf(stderr, "[loom_run] draft config: %s\n", st.message.c_str());
+            return 1;
+        }
+        if (dcfg.hidden_size != static_cast<int64_t>(cfg.hidden_size) ||
+            dcfg.draft_vocab_size != static_cast<int64_t>(cfg.vocab_size)) {
+            std::fprintf(stderr, "[loom_run] draft/target mismatch: hidden %lld vs %u, vocab %lld vs %u\n",
+                         static_cast<long long>(dcfg.hidden_size), cfg.hidden_size,
+                         static_cast<long long>(dcfg.draft_vocab_size), cfg.vocab_size);
+            return 1;
+        }
+        for (int32_t tid : dcfg.target_layer_ids) {
+            if (tid < 0 || static_cast<uint32_t>(tid) >= cfg.num_hidden_layers) {
+                std::fprintf(stderr, "[loom_run] draft target_layer_id %d out of range (%u layers)\n",
+                             tid, cfg.num_hidden_layers);
+                return 1;
+            }
+        }
+        draft_weights = draft_loom.get();
+        use_draft = true;
+        std::fprintf(stderr, "[loom_run] DSpark draft: arch=%s L=%lld hidden=%lld block=%lld taps=%zu markov_rank=%lld (%.2f MB)\n",
+                     dcfg.arch.c_str(), static_cast<long long>(dcfg.num_layers),
+                     static_cast<long long>(dcfg.hidden_size), static_cast<long long>(dcfg.block_size),
+                     dcfg.target_layer_ids.size(), static_cast<long long>(dcfg.markov_rank),
+                     static_cast<double>(draft_loom->vram_bytes()) / (1024.0 * 1024.0));
+    }
+    const uint32_t spec_slack = use_draft ? static_cast<uint32_t>(dcfg.block_size + 2) : 0u;
+    const uint32_t kv_seq_cap = max_seq + spec_slack;
+
     KvCacheConfig kv_cfg;
     kv_cfg.num_layers = cfg.num_hidden_layers;
-    kv_cfg.max_seq_len = max_seq;
+    kv_cfg.max_seq_len = kv_seq_cap;
     kv_cfg.num_kv_heads = cfg.num_key_value_heads;
     kv_cfg.head_dim = cfg.head_dim;
     if (kv_dtype_str == "int8" || kv_dtype_str == "i8") {
@@ -768,6 +1237,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     kv_cfg.max_batch_tokens = std::max<uint32_t>(16u, chunk_size);
+    if (use_draft) {
+        kv_cfg.max_batch_tokens = std::max<uint32_t>(
+            kv_cfg.max_batch_tokens, static_cast<uint32_t>(dcfg.block_size + 1));
+    }
     KvCache kv;
     if (Status st = KvCache::create(kv_cfg, kv); !st) {
         std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
@@ -775,7 +1248,7 @@ int main(int argc, char** argv) {
     }
 
     std::vector<uint16_t> h_cos, h_sin;
-    build_rope_tables_bf16(max_seq, cfg.head_dim, cfg.rope_theta, h_cos, h_sin);
+    build_rope_tables_bf16(kv_seq_cap, cfg.head_dim, cfg.rope_theta, h_cos, h_sin);
     const size_t cs_bytes = h_cos.size() * sizeof(uint16_t);
     const size_t logits_bytes = static_cast<size_t>(cfg.vocab_size) * sizeof(uint16_t);
     const size_t h_row_bytes = static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t);
@@ -799,6 +1272,115 @@ int main(int argc, char** argv) {
         }
     }
 
+    // DSpark draft state/buffers (only when --draft is supplied).
+    std::vector<void*> draft_allocs;
+    std::vector<void*> draft_kv_ptrs;
+    const int64_t draft_B = use_draft ? dcfg.block_size : 0;
+    const int64_t verify_M = use_draft ? draft_B + 1 : 0;
+    std::vector<void*> tap_decode(static_cast<size_t>(use_draft ? dcfg.target_layer_ids.size() : 0), nullptr);
+    std::vector<void*> tap_chunk;
+    std::vector<void*> tap_verify(static_cast<size_t>(use_draft ? dcfg.target_layer_ids.size() : 0), nullptr);
+    void* d_verify_tok = nullptr;
+    void* d_verify_logits = nullptr;
+    void* d_verify_hidden = nullptr;
+    void* d_verify_hidden_pad = nullptr;
+    void* d_draft_hn = nullptr;
+    void* d_draft_hn_pad = nullptr;
+    void* d_draft_cos = nullptr;
+    void* d_draft_sin = nullptr;
+    void* d_block_tok = nullptr;
+    void* d_block_pos = nullptr;
+    void* d_block_seq = nullptr;
+    void* d_prev_id = nullptr;
+    void* d_ctx_pos_1 = nullptr;
+    void* d_ctx_append_1 = nullptr;
+    void* d_ctx_pos_verify = nullptr;
+    void* d_ctx_append_verify = nullptr;
+    void* d_ctx_pos_chunk = nullptr;
+    void* d_ctx_append_chunk = nullptr;
+    void* d_ctx_out_1 = nullptr;
+    void* d_ctx_out_verify = nullptr;
+    void* d_ctx_out_chunk = nullptr;
+    void* d_draft_base_logits = nullptr;
+    void* d_markov_logits = nullptr;
+    KvCache draft_kv;
+    if (use_draft) {
+        auto draft_alloc = [&](size_t bytes, const char* what) -> void* {
+            void* p = nullptr;
+            if (!hip_ok(hipMalloc(&p, std::max<size_t>(bytes, 256u)), what)) return nullptr;
+            draft_allocs.push_back(p);
+            return p;
+        };
+        const size_t n_taps = dcfg.target_layer_ids.size();
+        for (size_t t = 0; t < n_taps; ++t) {
+            tap_decode[t] = draft_alloc(h_row_bytes, "tap_decode");
+            tap_verify[t] = draft_alloc(static_cast<size_t>(verify_M) * h_row_bytes, "tap_verify");
+            if (!tap_decode[t] || !tap_verify[t]) return 1;
+        }
+        if (use_chunked) {
+            tap_chunk.resize(n_taps, nullptr);
+            for (size_t t = 0; t < n_taps; ++t) {
+                tap_chunk[t] = draft_alloc(static_cast<size_t>(chunk_size) * h_row_bytes, "tap_chunk");
+                if (!tap_chunk[t]) return 1;
+            }
+        }
+        d_verify_tok = draft_alloc(static_cast<size_t>(verify_M) * sizeof(int32_t), "d_verify_tok");
+        d_verify_logits = draft_alloc(16u * cfg.vocab_size * sizeof(uint16_t), "d_verify_logits");
+        d_verify_hidden = draft_alloc(static_cast<size_t>(verify_M) * h_row_bytes, "d_verify_hidden");
+        d_verify_hidden_pad = draft_alloc(16u * h_row_bytes, "d_verify_hidden_pad");
+        d_draft_hn = draft_alloc(static_cast<size_t>(draft_B) * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t), "d_draft_hn");
+        d_draft_hn_pad = draft_alloc(16u * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t), "d_draft_hn_pad");
+        const size_t dcs_bytes = static_cast<size_t>(kv_seq_cap) * (dcfg.head_dim / 2) * sizeof(uint16_t);
+        d_draft_cos = draft_alloc(dcs_bytes, "d_draft_cos");
+        d_draft_sin = draft_alloc(dcs_bytes, "d_draft_sin");
+        d_block_tok = draft_alloc(static_cast<size_t>(draft_B) * sizeof(int32_t), "d_block_tok");
+        d_block_pos = draft_alloc(static_cast<size_t>(draft_B) * sizeof(int32_t), "d_block_pos");
+        d_block_seq = draft_alloc(sizeof(int32_t), "d_block_seq");
+        d_prev_id = draft_alloc(sizeof(int32_t), "d_prev_id");
+        d_ctx_pos_1 = draft_alloc(sizeof(int32_t), "d_ctx_pos_1");
+        d_ctx_append_1 = draft_alloc(sizeof(int32_t), "d_ctx_append_1");
+        d_ctx_pos_verify = draft_alloc(static_cast<size_t>(verify_M) * sizeof(int32_t), "d_ctx_pos_verify");
+        d_ctx_append_verify = draft_alloc(static_cast<size_t>(verify_M) * sizeof(int32_t), "d_ctx_append_verify");
+        d_ctx_out_1 = draft_alloc(static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t), "d_ctx_out_1");
+        d_ctx_out_verify = draft_alloc(static_cast<size_t>(verify_M) * dcfg.hidden_size * sizeof(uint16_t), "d_ctx_out_verify");
+        if (use_chunked) {
+            d_ctx_pos_chunk = draft_alloc(static_cast<size_t>(chunk_size) * sizeof(int32_t), "d_ctx_pos_chunk");
+            d_ctx_append_chunk = draft_alloc(static_cast<size_t>(chunk_size) * sizeof(int32_t), "d_ctx_append_chunk");
+            d_ctx_out_chunk = draft_alloc(static_cast<size_t>(chunk_size) * dcfg.hidden_size * sizeof(uint16_t), "d_ctx_out_chunk");
+        }
+        d_draft_base_logits = draft_alloc(16u * static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t), "d_draft_base_logits");
+        d_markov_logits = draft_alloc(static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t), "d_markov_logits");
+        if (!d_verify_tok || !d_verify_logits || !d_verify_hidden || !d_verify_hidden_pad ||
+            !d_draft_hn || !d_draft_hn_pad ||
+            !d_draft_cos || !d_draft_sin || !d_block_tok ||
+            !d_block_pos || !d_block_seq || !d_prev_id || !d_ctx_pos_1 || !d_ctx_append_1 ||
+            !d_ctx_pos_verify || !d_ctx_append_verify || !d_ctx_out_1 || !d_ctx_out_verify ||
+            !d_draft_base_logits || !d_markov_logits ||
+            (use_chunked && (!d_ctx_pos_chunk || !d_ctx_append_chunk || !d_ctx_out_chunk))) {
+            return 1;
+        }
+        std::vector<uint16_t> h_dcos, h_dsin;
+        build_rope_tables_bf16(kv_seq_cap, static_cast<uint32_t>(dcfg.head_dim), dcfg.rope_theta, h_dcos, h_dsin);
+        if (!hip_ok(hipMemcpy(d_draft_cos, h_dcos.data(), h_dcos.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "H2D draft cos") ||
+            !hip_ok(hipMemcpy(d_draft_sin, h_dsin.data(), h_dsin.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "H2D draft sin") ||
+            !hip_ok(hipMemset(d_verify_hidden_pad, 0, 16u * h_row_bytes), "zero verify hidden pad") ||
+            !hip_ok(hipMemset(d_draft_hn_pad, 0, 16u * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t)), "zero draft hn pad")) {
+            return 1;
+        }
+        KvCacheConfig dkv_cfg;
+        dkv_cfg.num_layers = static_cast<uint32_t>(dcfg.num_layers);
+        dkv_cfg.max_seq_len = kv_seq_cap;
+        dkv_cfg.num_kv_heads = static_cast<uint32_t>(dcfg.num_kv_heads);
+        dkv_cfg.head_dim = static_cast<uint32_t>(dcfg.head_dim);
+        dkv_cfg.dtype = DType::BF16;
+        dkv_cfg.max_batch_tokens = std::max<uint32_t>(
+            16u, static_cast<uint32_t>(std::max<int64_t>(dcfg.block_size, verify_M)));
+        if (Status st = KvCache::create(dkv_cfg, draft_kv); !st) {
+            std::fprintf(stderr, "[loom_run] draft KV create: %s\n", st.message.c_str());
+            return 1;
+        }
+    }
+
     OpsetRegistry opset;
     if (!register_core_opset_v1(opset) || !register_core_opset_v2(opset)) return 1;
     KernelRegistry kernels;
@@ -808,12 +1390,15 @@ int main(int argc, char** argv) {
     }
     kernels.init_modules();
 
+    const std::vector<int32_t>* tap_layers_ptr = use_draft ? &dcfg.target_layer_ids : nullptr;
     Graph g;
     std::vector<InputBind> binds;
-    if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, max_seq, 1u, true, d_tok, d_cos, d_sin, g, binds); !st) {
+    if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, kv_seq_cap, 1u, true,
+                                        d_tok, d_cos, d_sin, g, binds, tap_layers_ptr); !st) {
         std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
         return 1;
     }
+    const size_t n_taps = use_draft ? dcfg.target_layer_ids.size() : 0u;
 
     CompileOptions opts;
     opts.device = DeviceType::Hip;
@@ -836,6 +1421,11 @@ int main(int argc, char** argv) {
         if (Status st = b.set_input(ib.idx, ib.ptr); !st) return 1;
     }
     if (Status st = b.set_output(0, d_logits); !st) return 1;
+    if (use_draft) {
+        for (size_t t = 0; t < n_taps; ++t) {
+            if (Status st = b.set_output(static_cast<uint32_t>(1 + t), tap_decode[t]); !st) return 1;
+        }
+    }
 
     hipStream_t stream = nullptr;
     if (!hip_ok(hipStreamCreate(&stream), "hipStreamCreate")) return 1;
@@ -849,7 +1439,8 @@ int main(int argc, char** argv) {
     if (use_chunked) {
         Graph pg, lg;
         std::vector<InputBind> pbinds, lbinds;
-        if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, max_seq, chunk_size, false, d_chunk_tok, d_cos, d_sin, pg, pbinds); !st) {
+        if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, kv_seq_cap, chunk_size, false,
+                                            d_chunk_tok, d_cos, d_sin, pg, pbinds, tap_layers_ptr); !st) {
             std::fprintf(stderr, "[loom_run] prefill graph build: %s\n", st.message.c_str());
             return 1;
         }
@@ -862,6 +1453,11 @@ int main(int argc, char** argv) {
             if (Status st = pf_b->set_input(ib.idx, ib.ptr); !st) return 1;
         }
         if (Status st = pf_b->set_output(0, d_h_chunk); !st) return 1;
+        if (use_draft) {
+            for (size_t t = 0; t < n_taps; ++t) {
+                if (Status st = pf_b->set_output(static_cast<uint32_t>(1 + t), tap_chunk[t]); !st) return 1;
+            }
+        }
         if (Status st = pf_exec.capture(*pf_b, stream); !st) {
             std::fprintf(stderr, "[loom_run] prefill capture failed: %s\n", st.message.c_str());
             return 1;
@@ -878,6 +1474,171 @@ int main(int argc, char** argv) {
                      chunk_size, pf_exec.node_count(),
                      static_cast<double>(pf_exec.arena_bytes()) / (1024.0 * 1024.0),
                      static_cast<double>(pf_exec.workspace_bytes()) / (1024.0 * 1024.0));
+    }
+
+    // DSpark draft graphs: target verify-with-taps, draft context KV append, draft block, Markov step.
+    Executable vf_exec, vf_lm_exec, ctx1_exec, ctx_verify_exec, ctx_chunk_exec, block_exec, draft_lm_exec;
+    std::unique_ptr<Bindings> vf_b, vf_lm_b, ctx1_b, ctx_verify_b, ctx_chunk_b, block_b, draft_lm_b;
+    std::vector<Executable> markov_execs;
+    std::vector<std::unique_ptr<Bindings>> markov_bs;
+    if (use_draft) {
+        auto compile_capture = [&](Graph& gr, const std::vector<InputBind>& gbinds,
+                                   const std::vector<void*>& outs, Executable& ex,
+                                   std::unique_ptr<Bindings>& bptr) -> Status {
+            if (Status st = Executable::compile(gr, opset, kernels, opts, ex); !st) return st;
+            bptr = std::make_unique<Bindings>(ex);
+            for (const InputBind& ib : gbinds) {
+                if (Status st = bptr->set_input(ib.idx, ib.ptr); !st) return st;
+            }
+            for (size_t oi = 0; oi < outs.size(); ++oi) {
+                if (Status st = bptr->set_output(static_cast<uint32_t>(oi), outs[oi]); !st) return st;
+            }
+            if (Status st = ex.capture(*bptr, stream); !st) return st;
+            return Status::ok();
+        };
+
+        // Target verification graph (M = block_size + 1 tokens): output hidden + tap hidden outputs.
+        // The target LM head runs separately as a 16-row padded WMMA GEMM (M=8 is not tile aligned).
+        {
+            Graph vg;
+            std::vector<InputBind> vbinds;
+            if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, kv_seq_cap,
+                                                static_cast<uint32_t>(verify_M), false, d_verify_tok, d_cos, d_sin,
+                                                vg, vbinds, tap_layers_ptr); !st) {
+                std::fprintf(stderr, "[loom_run] verify graph build: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::vector<void*> vouts;
+            vouts.push_back(d_verify_hidden);
+            for (size_t t = 0; t < n_taps; ++t) vouts.push_back(tap_verify[t]);
+            if (Status st = compile_capture(vg, vbinds, vouts, vf_exec, vf_b); !st) {
+                std::fprintf(stderr, "[loom_run] verify graph compile/capture: %s\n", st.message.c_str());
+                return 1;
+            }
+            Graph vlg;
+            std::vector<InputBind> vlbinds;
+            if (Status st = build_lmhead_pad_graph(opset, cfg, dcfg, weights, loom_weights.get(), true,
+                                                   d_verify_hidden_pad, vlg, vlbinds); !st) {
+                std::fprintf(stderr, "[loom_run] verify lm_head build: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::vector<void*> vlouts = {d_verify_logits};
+            if (Status st = compile_capture(vlg, vlbinds, vlouts, vf_lm_exec, vf_lm_b); !st) {
+                std::fprintf(stderr, "[loom_run] verify lm_head compile/capture: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "[loom_run] draft verify graph (M=%lld): nodes=%zu arena=%.2f MB ws=%.2f MB\n",
+                         static_cast<long long>(verify_M), vf_exec.node_count(),
+                         static_cast<double>(vf_exec.arena_bytes()) / (1024.0 * 1024.0),
+                         static_cast<double>(vf_exec.workspace_bytes()) / (1024.0 * 1024.0));
+        }
+
+        // Draft context KV projection + append graphs (M=1 tail, M=verify_M accepted-prefix refresh).
+        {
+            Graph cg;
+            std::vector<InputBind> cbinds;
+            if (Status st = build_draft_context_graph(opset, cfg, dcfg, *draft_weights, draft_loom.get(),
+                                                      draft_kv, 1, kv_seq_cap, tap_decode,
+                                                      d_ctx_pos_1, d_ctx_append_1, d_draft_cos, d_draft_sin,
+                                                      cg, cbinds); !st) {
+                std::fprintf(stderr, "[loom_run] draft ctx1 build: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::vector<void*> couts = {d_ctx_out_1};
+            if (Status st = compile_capture(cg, cbinds, couts, ctx1_exec, ctx1_b); !st) {
+                std::fprintf(stderr, "[loom_run] draft ctx1 compile/capture: %s\n", st.message.c_str());
+                return 1;
+            }
+        }
+        {
+            Graph cg;
+            std::vector<InputBind> cbinds;
+            if (Status st = build_draft_context_graph(opset, cfg, dcfg, *draft_weights, draft_loom.get(),
+                                                      draft_kv, verify_M, kv_seq_cap, tap_verify,
+                                                      d_ctx_pos_verify, d_ctx_append_verify, d_draft_cos, d_draft_sin,
+                                                      cg, cbinds); !st) {
+                std::fprintf(stderr, "[loom_run] draft ctx_verify build: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::vector<void*> couts = {d_ctx_out_verify};
+            if (Status st = compile_capture(cg, cbinds, couts, ctx_verify_exec, ctx_verify_b); !st) {
+                std::fprintf(stderr, "[loom_run] draft ctx_verify compile/capture: %s\n", st.message.c_str());
+                return 1;
+            }
+        }
+        if (use_chunked) {
+            Graph cg;
+            std::vector<InputBind> cbinds;
+            if (Status st = build_draft_context_graph(opset, cfg, dcfg, *draft_weights, draft_loom.get(),
+                                                      draft_kv, chunk_size, kv_seq_cap, tap_chunk,
+                                                      d_ctx_pos_chunk, d_ctx_append_chunk, d_draft_cos, d_draft_sin,
+                                                      cg, cbinds); !st) {
+                std::fprintf(stderr, "[loom_run] draft ctx_chunk build: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::vector<void*> couts = {d_ctx_out_chunk};
+            if (Status st = compile_capture(cg, cbinds, couts, ctx_chunk_exec, ctx_chunk_b); !st) {
+                std::fprintf(stderr, "[loom_run] draft ctx_chunk compile/capture: %s\n", st.message.c_str());
+                return 1;
+            }
+        }
+
+        // Draft block forward graph (block_size queries; block K/V appended into draft cache scratch rows).
+        {
+            Graph bg;
+            std::vector<InputBind> bbinds;
+            if (Status st = build_draft_block_graph(opset, cfg, dcfg, *draft_weights, draft_loom.get(),
+                                                    weights, draft_kv, kv_seq_cap,
+                                                    d_block_tok, d_block_pos, d_block_seq, d_draft_cos, d_draft_sin,
+                                                    bg, bbinds); !st) {
+                std::fprintf(stderr, "[loom_run] draft block build: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::vector<void*> bouts = {d_draft_hn};
+            if (Status st = compile_capture(bg, bbinds, bouts, block_exec, block_b); !st) {
+                std::fprintf(stderr, "[loom_run] draft block compile/capture: %s\n", st.message.c_str());
+                return 1;
+            }
+            Graph dlg;
+            std::vector<InputBind> dlbinds;
+            if (Status st = build_lmhead_pad_graph(opset, cfg, dcfg, weights, loom_weights.get(), false,
+                                                   d_draft_hn_pad, dlg, dlbinds); !st) {
+                std::fprintf(stderr, "[loom_run] draft lm_head build: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::vector<void*> dlouts = {d_draft_base_logits};
+            if (Status st = compile_capture(dlg, dlbinds, dlouts, draft_lm_exec, draft_lm_b); !st) {
+                std::fprintf(stderr, "[loom_run] draft lm_head compile/capture: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "[loom_run] draft block graph (M=%lld): nodes=%zu arena=%.2f MB ws=%.2f MB\n",
+                         static_cast<long long>(draft_B), block_exec.node_count(),
+                         static_cast<double>(block_exec.arena_bytes()) / (1024.0 * 1024.0),
+                         static_cast<double>(block_exec.workspace_bytes()) / (1024.0 * 1024.0));
+        }
+
+        // Sequential vanilla Markov head step graphs (one per block position; base row i bound separately).
+        if (dcfg.markov_rank > 0) {
+            const size_t B = static_cast<size_t>(draft_B);
+            markov_execs.resize(B);
+            markov_bs.resize(B);
+            const size_t row_bytes_logits = static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t);
+            for (size_t i = 0; i < B; ++i) {
+                Graph mg;
+                std::vector<InputBind> mbinds;
+                void* base_row_ptr = static_cast<uint8_t*>(d_draft_base_logits) + i * row_bytes_logits;
+                if (Status st = build_draft_markov_step_graph(opset, dcfg, *draft_weights, draft_loom.get(),
+                                                              base_row_ptr, d_prev_id, mg, mbinds); !st) {
+                    std::fprintf(stderr, "[loom_run] draft markov step %zu build: %s\n", i, st.message.c_str());
+                    return 1;
+                }
+                std::vector<void*> mouts = {d_markov_logits};
+                if (Status st = compile_capture(mg, mbinds, mouts, markov_execs[i], markov_bs[i]); !st) {
+                    std::fprintf(stderr, "[loom_run] draft markov step %zu compile/capture: %s\n", i, st.message.c_str());
+                    return 1;
+                }
+            }
+        }
     }
 
     std::vector<uint16_t> h_logits(cfg.vocab_size);
@@ -914,6 +1675,8 @@ int main(int argc, char** argv) {
     // Chunked prefill for full chunks of `chunk_size`, M=1 decode graph for remaining tail tokens.
     const auto t_pf0 = std::chrono::steady_clock::now();
     size_t pf_pos = 0;
+    std::vector<int32_t> host_prompt_pos(prompt_ids.size());
+    for (size_t i = 0; i < prompt_ids.size(); ++i) host_prompt_pos[i] = static_cast<int32_t>(i);
     if (use_chunked) {
         while (pf_pos + static_cast<size_t>(chunk_size) <= prompt_ids.size()) {
             const size_t cbytes = static_cast<size_t>(chunk_size) * sizeof(int32_t);
@@ -925,6 +1688,15 @@ int main(int argc, char** argv) {
             if (Status st = pf_exec.run(*pf_b, stream); !st) {
                 std::fprintf(stderr, "[loom_run] prefill run failed: %s\n", st.message.c_str());
                 return 1;
+            }
+            if (use_draft) {
+                const int32_t* pos_src = host_prompt_pos.data() + pf_pos;
+                if (!hip_ok(hipMemcpyAsync(d_ctx_pos_chunk, pos_src, cbytes, hipMemcpyHostToDevice, stream), "H2D ctx_chunk pos") ||
+                    !hip_ok(hipMemcpyAsync(d_ctx_append_chunk, pos_src, cbytes, hipMemcpyHostToDevice, stream), "H2D ctx_chunk append")) return 1;
+                if (Status st = ctx_chunk_exec.run(*ctx_chunk_b, stream); !st) {
+                    std::fprintf(stderr, "[loom_run] draft ctx_chunk run failed: %s\n", st.message.c_str());
+                    return 1;
+                }
             }
             pf_pos += static_cast<size_t>(chunk_size);
         }
@@ -939,6 +1711,15 @@ int main(int argc, char** argv) {
     for (size_t i = pf_pos; i < prompt_ids.size(); ++i) {
         const bool last = (i + 1 == prompt_ids.size());
         if (!step_token(prompt_ids[i], static_cast<int32_t>(i), last)) return 1;
+        if (use_draft) {
+            const int32_t* pos_src = host_prompt_pos.data() + i;
+            if (!hip_ok(hipMemcpyAsync(d_ctx_pos_1, pos_src, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx1 pos") ||
+                !hip_ok(hipMemcpyAsync(d_ctx_append_1, pos_src, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx1 append")) return 1;
+            if (Status st = ctx1_exec.run(*ctx1_b, stream); !st) {
+                std::fprintf(stderr, "[loom_run] draft ctx1 run failed: %s\n", st.message.c_str());
+                return 1;
+            }
+        }
     }
     const auto t_pf1 = std::chrono::steady_clock::now();
     const double pf_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
@@ -953,13 +1734,176 @@ int main(int argc, char** argv) {
     int32_t next_tok = argmax_logits();
     generated.push_back(next_tok);
     int32_t pos = static_cast<int32_t>(prompt_ids.size());
+    int spec_rounds = 0;
+    int spec_accepted = 0;
+    int spec_proposed = 0;
+    double spec_draft_ms = 0.0, spec_markov_ms = 0.0, spec_verify_ms = 0.0, spec_ctx_ms = 0.0;
 
     const auto t_dc0 = std::chrono::steady_clock::now();
-    for (int step = 1; step < max_new; ++step) {
-        if (!ignore_eos && is_eos(next_tok, cfg.eos_token_ids)) break;
-        if (!step_token(next_tok, pos++, true)) return 1;
-        next_tok = argmax_logits();
-        generated.push_back(next_tok);
+    if (!use_draft) {
+        for (int step = 1; step < max_new; ++step) {
+            if (!ignore_eos && is_eos(next_tok, cfg.eos_token_ids)) break;
+            if (!step_token(next_tok, pos++, true)) return 1;
+            next_tok = argmax_logits();
+            generated.push_back(next_tok);
+        }
+    } else {
+        const int64_t B = draft_B;
+        const int64_t V = dcfg.draft_vocab_size;
+        std::vector<uint16_t> h_verify_logits(static_cast<size_t>(verify_M) * static_cast<size_t>(V));
+        std::vector<uint16_t> h_step_logits(static_cast<size_t>(V));
+        std::vector<uint16_t> h_base_logits;
+        if (dcfg.markov_rank <= 0) h_base_logits.resize(static_cast<size_t>(B) * static_cast<size_t>(V));
+        std::vector<int32_t> draft_tokens(static_cast<size_t>(B), 0);
+        std::vector<int32_t> host_block_tok(static_cast<size_t>(B));
+        std::vector<int32_t> host_block_pos(static_cast<size_t>(B));
+        std::vector<int32_t> host_verify_tokens(static_cast<size_t>(verify_M));
+        std::vector<int32_t> host_verify_pos(static_cast<size_t>(verify_M));
+        std::vector<int32_t> host_ctx_pos(static_cast<size_t>(verify_M));
+        std::vector<int32_t> host_ctx_append(static_cast<size_t>(verify_M));
+        auto argmax_row = [](const uint16_t* row, int64_t n) -> int32_t {
+            int32_t best = 0;
+            float best_v = -1e38f;
+            for (int64_t i = 0; i < n; ++i) {
+                const float v = bf16_to_f32(row[i]);
+                if (v > best_v) { best_v = v; best = static_cast<int32_t>(i); }
+            }
+            return best;
+        };
+        int32_t anchor_tok = next_tok;
+        int32_t p = pos;
+        while (static_cast<int>(generated.size()) < max_new) {
+            if (!ignore_eos && is_eos(generated.back(), cfg.eos_token_ids)) break;
+            if (static_cast<int64_t>(p) + verify_M + 1 > static_cast<int64_t>(kv_seq_cap)) break;
+
+            host_block_tok[0] = anchor_tok;
+            for (int64_t i = 1; i < B; ++i) host_block_tok[static_cast<size_t>(i)] = static_cast<int32_t>(dcfg.mask_token_id);
+            for (int64_t i = 0; i < B; ++i) host_block_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
+            if (!hip_ok(hipMemcpyAsync(d_block_tok, host_block_tok.data(), host_block_tok.size() * sizeof(int32_t),
+                                       hipMemcpyHostToDevice, stream), "H2D block_tok") ||
+                !hip_ok(hipMemcpyAsync(d_block_pos, host_block_pos.data(), host_block_pos.size() * sizeof(int32_t),
+                                       hipMemcpyHostToDevice, stream), "H2D block_pos")) return 1;
+            const int32_t block_seq = p + static_cast<int32_t>(B);
+            if (!hip_ok(hipMemcpyAsync(d_block_seq, &block_seq, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D block_seq")) return 1;
+            const auto t_dr0 = std::chrono::steady_clock::now();
+            if (Status st = block_exec.run(*block_b, stream); !st) {
+                std::fprintf(stderr, "[loom_run] draft block run failed: %s\n", st.message.c_str());
+                return 1;
+            }
+            if (!hip_ok(hipMemcpyAsync(d_draft_hn_pad, d_draft_hn,
+                                       static_cast<size_t>(draft_B) * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t),
+                                       hipMemcpyDeviceToDevice, stream), "D2D draft hn pad")) return 1;
+            if (Status st = draft_lm_exec.run(*draft_lm_b, stream); !st) {
+                std::fprintf(stderr, "[loom_run] draft lm_head run failed: %s\n", st.message.c_str());
+                return 1;
+            }
+            const auto t_dr1 = std::chrono::steady_clock::now();
+            spec_draft_ms += std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
+
+            if (dcfg.markov_rank > 0) {
+                for (int64_t i = 0; i < B; ++i) {
+                    const int32_t prev = (i == 0) ? anchor_tok : draft_tokens[static_cast<size_t>(i - 1)];
+                    if (!hip_ok(hipMemcpyAsync(d_prev_id, &prev, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D prev_id")) return 1;
+                    if (Status st = markov_execs[static_cast<size_t>(i)].run(*markov_bs[static_cast<size_t>(i)], stream); !st) {
+                        std::fprintf(stderr, "[loom_run] draft markov run failed: %s\n", st.message.c_str());
+                        return 1;
+                    }
+                    if (!hip_ok(hipMemcpyAsync(h_step_logits.data(), d_markov_logits,
+                                               static_cast<size_t>(V) * sizeof(uint16_t), hipMemcpyDeviceToHost, stream), "D2H markov") ||
+                        !hip_ok(hipStreamSynchronize(stream), "sync markov")) return 1;
+                    draft_tokens[static_cast<size_t>(i)] = argmax_row(h_step_logits.data(), V);
+                }
+            } else {
+                if (!hip_ok(hipMemcpyAsync(h_base_logits.data(), d_draft_base_logits,
+                                           static_cast<size_t>(B) * static_cast<size_t>(V) * sizeof(uint16_t),
+                                           hipMemcpyDeviceToHost, stream), "D2H base logits") ||
+                    !hip_ok(hipStreamSynchronize(stream), "sync base logits")) return 1;
+                for (int64_t i = 0; i < B; ++i) {
+                    draft_tokens[static_cast<size_t>(i)] =
+                        argmax_row(h_base_logits.data() + static_cast<size_t>(i) * static_cast<size_t>(V), V);
+                }
+            }
+            spec_rounds += 1;
+            spec_proposed += static_cast<int>(B);
+            const auto t_mk1 = std::chrono::steady_clock::now();
+            spec_markov_ms += std::chrono::duration<double, std::milli>(t_mk1 - t_dr1).count();
+
+            // Target verification of [anchor, draft...].
+            host_verify_tokens[0] = anchor_tok;
+            for (int64_t i = 0; i < B; ++i) host_verify_tokens[static_cast<size_t>(i + 1)] = draft_tokens[static_cast<size_t>(i)];
+            for (int64_t i = 0; i < verify_M; ++i) host_verify_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
+            if (!hip_ok(hipMemcpyAsync(d_verify_tok, host_verify_tokens.data(),
+                                       static_cast<size_t>(verify_M) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                        "H2D verify_tok")) return 1;
+            if (Status st = kv.prepare_explicit(host_verify_pos.data(), static_cast<int32_t>(verify_M),
+                                                p + static_cast<int32_t>(verify_M), stream); !st) {
+                std::fprintf(stderr, "[loom_run] verify prepare_explicit failed: %s\n", st.message.c_str());
+                return 1;
+            }
+            if (Status st = vf_exec.run(*vf_b, stream); !st) {
+                std::fprintf(stderr, "[loom_run] verify graph run failed: %s\n", st.message.c_str());
+                return 1;
+            }
+            if (!hip_ok(hipMemcpyAsync(d_verify_hidden_pad, d_verify_hidden,
+                                       static_cast<size_t>(verify_M) * h_row_bytes,
+                                       hipMemcpyDeviceToDevice, stream), "D2D verify hidden pad")) return 1;
+            if (Status st = vf_lm_exec.run(*vf_lm_b, stream); !st) {
+                std::fprintf(stderr, "[loom_run] verify lm_head run failed: %s\n", st.message.c_str());
+                return 1;
+            }
+            if (!hip_ok(hipMemcpyAsync(h_verify_logits.data(), d_verify_logits,
+                                       h_verify_logits.size() * sizeof(uint16_t), hipMemcpyDeviceToHost, stream), "D2H verify logits") ||
+                !hip_ok(hipStreamSynchronize(stream), "sync verify logits")) return 1;
+
+            int64_t m = 0;
+            while (m < B) {
+                const int32_t tgt = argmax_row(h_verify_logits.data() +
+                                               static_cast<size_t>(m) * static_cast<size_t>(V), V);
+                if (tgt != draft_tokens[static_cast<size_t>(m)]) break;
+                ++m;
+            }
+            const int32_t bonus = argmax_row(h_verify_logits.data() +
+                                             static_cast<size_t>(m) * static_cast<size_t>(V), V);
+            spec_accepted += static_cast<int>(m);
+            const auto t_vf1 = std::chrono::steady_clock::now();
+            spec_verify_ms += std::chrono::duration<double, std::milli>(t_vf1 - t_mk1).count();
+
+            // Refresh draft context KV for committed rows positions p..p+m (rollback rejected suffix).
+            for (int64_t i = 0; i < verify_M; ++i) {
+                if (i <= m) {
+                    host_ctx_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
+                    host_ctx_append[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
+                } else {
+                    host_ctx_pos[static_cast<size_t>(i)] = 0;
+                    host_ctx_append[static_cast<size_t>(i)] = -1;
+                }
+            }
+            if (!hip_ok(hipMemcpyAsync(d_ctx_pos_verify, host_ctx_pos.data(),
+                                       host_ctx_pos.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx_verify pos") ||
+                !hip_ok(hipMemcpyAsync(d_ctx_append_verify, host_ctx_append.data(),
+                                       host_ctx_append.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx_verify append")) return 1;
+            if (Status st = ctx_verify_exec.run(*ctx_verify_b, stream); !st) {
+                std::fprintf(stderr, "[loom_run] draft ctx_verify run failed: %s\n", st.message.c_str());
+                return 1;
+            }
+            const auto t_ctx1 = std::chrono::steady_clock::now();
+            spec_ctx_ms += std::chrono::duration<double, std::milli>(t_ctx1 - t_vf1).count();
+
+            bool stop = false;
+            for (int64_t i = 0; i < m && static_cast<int>(generated.size()) < max_new; ++i) {
+                const int32_t t = draft_tokens[static_cast<size_t>(i)];
+                generated.push_back(t);
+                if (!ignore_eos && is_eos(t, cfg.eos_token_ids)) { stop = true; break; }
+            }
+            if (!stop && static_cast<int>(generated.size()) < max_new) {
+                generated.push_back(bonus);
+                if (!ignore_eos && is_eos(bonus, cfg.eos_token_ids)) stop = true;
+            }
+            p += static_cast<int32_t>(m + 1);
+            anchor_tok = bonus;
+            if (stop) break;
+        }
+        next_tok = generated.back();
     }
     const auto t_dc1 = std::chrono::steady_clock::now();
     const double dc_ms = std::chrono::duration<double, std::milli>(t_dc1 - t_dc0).count();
@@ -978,6 +1922,19 @@ int main(int argc, char** argv) {
                  dc_ms > 0.0 ? (dc_n * 1000.0 / dc_ms) : 0.0,
                  static_cast<unsigned long long>(pf_exec.hip_graph_replay_count()),
                  static_cast<unsigned long long>(exec.hip_graph_replay_count()));
+
+    if (use_draft) {
+        std::fprintf(stderr,
+                     "[loom_run] DSpark spec: rounds=%d proposed=%d accepted=%d (%.2f tok/round, %.1f%% acceptance)\n"
+                     "[loom_run] DSpark phase avg: draft=%.2f ms markov=%.2f ms verify=%.2f ms ctx=%.2f ms per round\n",
+                     spec_rounds, spec_proposed, spec_accepted,
+                     spec_rounds > 0 ? static_cast<double>(spec_accepted) / spec_rounds : 0.0,
+                     spec_proposed > 0 ? 100.0 * spec_accepted / spec_proposed : 0.0,
+                     spec_rounds > 0 ? spec_draft_ms / spec_rounds : 0.0,
+                     spec_rounds > 0 ? spec_markov_ms / spec_rounds : 0.0,
+                     spec_rounds > 0 ? spec_verify_ms / spec_rounds : 0.0,
+                     spec_rounds > 0 ? spec_ctx_ms / spec_rounds : 0.0);
+    }
 
     if (do_profile) {
         auto dump_prof = [](const char* tag, const std::vector<Executable::NodeProfile>& prof) {
@@ -999,6 +1956,11 @@ int main(int argc, char** argv) {
         std::vector<Executable::NodeProfile> dprof;
         (void)kv.prepare_step(static_cast<int32_t>(prompt_ids.size()), 1, 1, stream);
         if (Status st = exec.profile_nodes(b, stream, 10, dprof); st) dump_prof("decode M=1", dprof);
+        if (use_draft) {
+            std::vector<Executable::NodeProfile> bprof, vprof;
+            if (Status st = block_exec.profile_nodes(*block_b, stream, 5, bprof); st) dump_prof("draft block", bprof);
+            if (Status st = vf_exec.profile_nodes(*vf_b, stream, 5, vprof); st) dump_prof("target verify", vprof);
+        }
     }
 
     if (d_chunk_tok) (void)hipFree(d_chunk_tok);
@@ -1008,6 +1970,9 @@ int main(int argc, char** argv) {
     (void)hipFree(d_cos);
     (void)hipFree(d_sin);
     (void)hipFree(d_logits);
+    for (void* p : draft_allocs) {
+        if (p) (void)hipFree(p);
+    }
     (void)hipStreamDestroy(stream);
     return 0;
 }

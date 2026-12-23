@@ -387,6 +387,131 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --- 2b. Generic DSpark draft pack: split fc per target tap, quantize projections + markov_w2,
+    //        keep embeddings/markov_w1/confidence/norms dense, bind as draft companion.
+    {
+        const std::filesystem::path draft_dir = root / "draft";
+        CHECK(std::filesystem::create_directories(draft_dir));
+        const std::string draft_cfg =
+            "{"
+            "\"architectures\":[\"Qwen3DSparkModel\"],"
+            "\"model_type\":\"qwen3\","
+            "\"hidden_size\":128,"
+            "\"intermediate_size\":128,"
+            "\"num_hidden_layers\":1,"
+            "\"num_attention_heads\":4,"
+            "\"num_key_value_heads\":2,"
+            "\"head_dim\":32,"
+            "\"vocab_size\":32,"
+            "\"draft_vocab_size\":32,"
+            "\"block_size\":7,"
+            "\"mask_token_id\":5,"
+            "\"markov_rank\":128,"
+            "\"markov_head_type\":\"vanilla\","
+            "\"enable_confidence_head\":true,"
+            "\"confidence_head_with_markov\":true,"
+            "\"sample_from_anchor\":true,"
+            "\"rms_norm_eps\":1e-06,"
+            "\"rope_parameters\":{\"rope_theta\":5000000.0,\"rope_type\":\"default\"},"
+            "\"target_layer_ids\":[0,1],"
+            "\"num_target_layers\":2"
+            "}";
+        CHECK(write_text(draft_dir / "config.json", draft_cfg));
+        std::map<std::string, TensorDef> dt;
+        dt["fc.weight"] = make_tensor({128, 256}, 100);
+        dt["hidden_norm.weight"] = make_tensor({128}, 101);
+        dt["norm.weight"] = make_tensor({128}, 102);
+        dt["layers.0.input_layernorm.weight"] = make_tensor({128}, 103);
+        dt["layers.0.post_attention_layernorm.weight"] = make_tensor({128}, 104);
+        dt["layers.0.self_attn.q_proj.weight"] = make_tensor({128, 128}, 105);
+        dt["layers.0.self_attn.k_proj.weight"] = make_tensor({64, 128}, 106);
+        dt["layers.0.self_attn.v_proj.weight"] = make_tensor({64, 128}, 107);
+        dt["layers.0.self_attn.o_proj.weight"] = make_tensor({128, 128}, 108);
+        dt["layers.0.self_attn.q_norm.weight"] = make_tensor({32}, 109);
+        dt["layers.0.self_attn.k_norm.weight"] = make_tensor({32}, 110);
+        dt["layers.0.mlp.gate_proj.weight"] = make_tensor({128, 128}, 111);
+        dt["layers.0.mlp.up_proj.weight"] = make_tensor({128, 128}, 112);
+        dt["layers.0.mlp.down_proj.weight"] = make_tensor({128, 128}, 113);
+        dt["markov_head.markov_w1.weight"] = make_tensor({32, 128}, 114);
+        dt["markov_head.markov_w2.weight"] = make_tensor({32, 128}, 115);
+        dt["confidence_head.proj.weight"] = make_tensor({1, 256}, 116);
+        dt["confidence_head.proj.bias"] = make_tensor({1}, 117);
+        CHECK(write_safetensors(draft_dir / "model.safetensors", dt));
+
+        const std::filesystem::path base_path = root / "packed_q4.loom";
+        const std::filesystem::path draft_out = root / "draft.loom";
+        const std::vector<std::string> args = {
+            "--model-dir", draft_dir.string(), "--out", draft_out.string(),
+            "--role", "draft", "--companion-of", base_path.string(),
+            "--quant", "int4", "--group-size", "32", "--rot-block", "128",
+        };
+        CHECK(run_packer(packer_exe, args) == 0);
+
+        LoomContainer base;
+        CHECK(LoomContainer::open_file(base_path.string(), base).is_ok());
+        LoomContainer d;
+        Status st = LoomContainer::open_file(draft_out.string(), d);
+        CHECK(st.is_ok());
+        if (!st.is_ok()) {
+            std::fprintf(stderr, "open draft draft.loom failed: %s\n", st.message.c_str());
+        } else {
+            CHECK(d.is_companion_only());
+            CHECK(d.role() == "draft");
+            CHECK(d.verify_checksums().is_ok());
+            CHECK(d.validate_companion(base).is_ok());
+            CHECK(d.meta_string("draft.arch") == "Qwen3DSparkModel");
+            CHECK(d.meta_u64("draft.hidden_size") == 128u);
+            CHECK(d.meta_u64("draft.block_size") == 7u);
+            CHECK(d.meta_u64("draft.markov_rank") == 128u);
+            CHECK(d.meta_string("draft.markov_head_type") == "vanilla");
+            CHECK(d.meta_bool("draft.enable_confidence_head", false));
+            CHECK(d.meta_bool("draft.sample_from_anchor", false));
+            CHECK(d.meta_string("draft.target_layer_ids") == "0,1");
+            CHECK(d.meta_string("draft.fc_tensor") == "fc.weight");
+            CHECK(d.meta_u64("draft.fc_split") == 2u);
+            CHECK_NEAR(d.meta_f64("draft.rope_theta"), 5000000.0, 1e-9);
+
+            CHECK(find_entry(d, "fc.weight") == nullptr);
+            const LoomTensorEntry* fc0 = find_entry(d, "fc.weight.0");
+            const LoomTensorEntry* fc1 = find_entry(d, "fc.weight.1");
+            const LoomTensorEntry* fc1s = find_entry(d, "fc.weight.1.scales");
+            CHECK(fc0 != nullptr && fc1 != nullptr && fc1s != nullptr);
+            if (fc0) {
+                CHECK(fc0->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+                CHECK(fc0->layout_kind == static_cast<uint32_t>(LayoutKind::PackedI4NibbleK));
+                CHECK(fc0->rank == 2u && fc0->dims[0] == 128 && fc0->dims[1] == 128);
+                CHECK(fc0->byte_size == 128u * 128u / 2u);
+            }
+            if (fc1s) {
+                CHECK(fc1s->raw_dtype == static_cast<uint32_t>(DType::FP16));
+                CHECK(fc1s->rank == 2u && fc1s->dims[0] == 128 && fc1s->dims[1] == 4);
+            }
+            const LoomTensorEntry* mw1 = find_entry(d, "markov_head.markov_w1.weight");
+            const LoomTensorEntry* mw2 = find_entry(d, "markov_head.markov_w2.weight");
+            const LoomTensorEntry* confw = find_entry(d, "confidence_head.proj.weight");
+            CHECK(mw1 && mw1->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            CHECK(mw2 && mw2->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+            if (mw2) {
+                CHECK(mw2->dims[0] == 32 && mw2->dims[1] == 128);
+                CHECK(mw2->byte_size == 32u * 128u / 2u);
+            }
+            CHECK(confw && confw->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            CHECK(d.quant_entries().size() == 10u);
+            const LoomQuantEntry* qfc = d.find_quant_for_tensor("fc.weight.1");
+            CHECK(qfc != nullptr);
+            if (qfc) {
+                CHECK(qfc->codec == "int4_sym_g32_fp16");
+                CHECK(qfc->scale_tensor == "fc.weight.1.scales");
+                CHECK(qfc->rot_kind == "rwht");
+            }
+            const LoomQuantEntry* qmw2 = d.find_quant_for_tensor("markov_head.markov_w2.weight");
+            CHECK(qmw2 != nullptr);
+            if (qmw2) CHECK(qmw2->scale_tensor == "markov_head.markov_w2.weight.scales");
+            CHECK(d.find_quant_for_tensor("markov_head.markov_w1.weight") == nullptr);
+            CHECK(d.find_quant_for_tensor("confidence_head.proj.weight") == nullptr);
+        }
+    }
+
     // --- 3. CLI validation and temp-file cleanup.
     {
         const std::filesystem::path out_bad_opt = root / "bad_opt.loom";
