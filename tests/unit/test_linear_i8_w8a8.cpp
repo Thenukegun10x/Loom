@@ -500,6 +500,8 @@ int main() {
     run_case(opset, kernels, 8, 2048, 2048);   // DSpark fc_m8 (mt8)
     run_case(opset, kernels, 9, 129, 2048);    // multi-tile M, odd N (mt8)
     run_case(opset, kernels, 1, 2048, 8192);   // down projection K=8192 (m1)
+    run_case(opset, kernels, 1, 2048, 4096);   // o_proj decode (reg32 quant + coalesced gemv)
+    run_case(opset, kernels, 1, 2048, 512);    // shared expert down decode (reg4 + coalesced gemv)
     run_case(opset, kernels, 4, 256, 256);     // markov_w2 style small K (mt8_u2)
     run_case(opset, kernels, 16, 512, 512);    // larger M sanity (wmma_s)
     run_case(opset, kernels, 17, 129, 256);    // odd M, odd N tail (wmma_s)

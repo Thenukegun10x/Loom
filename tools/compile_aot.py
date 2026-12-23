@@ -1709,6 +1709,32 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
     has_qkv_m8 = "flydsl_linear_i8_w8a8_qkv_m8_bf16" in entry_ids
     has_gu_m1 = "flydsl_linear_i8_w8a8_gu_silu_m1_bf16" in entry_ids
     has_gu_m8 = "flydsl_linear_i8_w8a8_gu_silu_m8_bf16" in entry_ids
+    has_reg4 = "flydsl_act_rwht_quant_a8_pt_reg4_bf16" in entry_ids
+    has_reg16 = "flydsl_act_rwht_quant_a8_pt_reg16_bf16" in entry_ids
+    has_reg32 = "flydsl_act_rwht_quant_a8_pt_reg32_bf16" in entry_ids
+    has_coal = "flydsl_linear_i8_w8a8_coal_r2c1_bf16" in entry_ids
+    reg4_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg4_bf16_{arch}" if has_reg4 else qpt_sym
+    reg16_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg16_bf16_{arch}" if has_reg16 else qpt_sym
+    reg32_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg32_bf16_{arch}" if has_reg32 else qpt_sym
+    coal_sym = f"loom_aot_flydsl_linear_i8_w8a8_coal_r2c1_bf16_{arch}" if has_coal else m1_sym
+    reg_init = "\n".join(
+        f"    init_{kid}();"
+        for kid, ok in [
+            ("flydsl_act_rwht_quant_a8_pt_reg4_bf16", has_reg4),
+            ("flydsl_act_rwht_quant_a8_pt_reg16_bf16", has_reg16),
+            ("flydsl_act_rwht_quant_a8_pt_reg32_bf16", has_reg32),
+        ]
+        if ok
+    )
+    reg_unload = "\n".join(
+        f"    unload_{kid}();"
+        for kid, ok in [
+            ("flydsl_act_rwht_quant_a8_pt_reg32_bf16", has_reg32),
+            ("flydsl_act_rwht_quant_a8_pt_reg16_bf16", has_reg16),
+            ("flydsl_act_rwht_quant_a8_pt_reg4_bf16", has_reg4),
+        ]
+        if ok
+    )
     u2_sym = f"loom_aot_flydsl_linear_i8_w8a8_mt8_u2_bf16_{arch}" if has_u2 else gv_sym
     m1_sym = f"loom_aot_flydsl_linear_i8_w8a8_m1_bf16_{arch}" if has_m1 else gv_sym
     sk8_sym = f"loom_aot_flydsl_linear_i8_w8a8_sk8_bf16_{arch}" if has_sk8 else m1_sym
@@ -1731,12 +1757,14 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
             ("flydsl_linear_i8_w8a8_wmma_bf16", has_wmma),
             ("flydsl_linear_i8_w8a8_wmma_s_bf16", has_wmma_s),
             ("flydsl_linear_i8_w8a8_m8r4_bf16", has_m8r4),
+            ("flydsl_linear_i8_w8a8_coal_r2c1_bf16", has_coal),
         ]
         if ok
     )
     unload_extras = "\n".join(
         f"    unload_{kid}();"
         for kid, ok in [
+            ("flydsl_linear_i8_w8a8_coal_r2c1_bf16", has_coal),
             ("flydsl_linear_i8_w8a8_m8r4_bf16", has_m8r4),
             ("flydsl_linear_i8_w8a8_wmma_s_bf16", has_wmma_s),
             ("flydsl_linear_i8_w8a8_wmma_bf16", has_wmma),
@@ -1758,8 +1786,26 @@ static size_t linear_i8_w8a8_workspace_bytes(int32_t M, int32_t K) {{
     return xq_b + xs_b + xsum_b;
 }}
 
+static int32_t linear_i8_w8a8_quant_pt(
+    void* x, void* x_q, void* x_s, void* x_sum,
+    int32_t M, int32_t K, int32_t rot_block, int32_t rot_seed, void* stream) {{
+    // Register-resident per-token quant variants cover the common decode K values;
+    // they skip the unused XSUM reduction. Fall back to the LDS-cached kernel otherwise.
+    if (M == 1 && K <= 1024 && {int(has_reg4)}) {{
+        return {reg4_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
+    }}
+    if (M == 1 && K <= 2048 && {int(has_reg16)}) {{
+        return {reg16_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
+    }}
+    if (M == 1 && K <= 8192 && {int(has_reg32)}) {{
+        return {reg32_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
+    }}
+    return {qpt_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
+}}
+
 static void init_linear_i8_w8a8_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
+{reg_init}
     init_flydsl_linear_i8_w8a8_gemv_bf16();
 {init_extras}
 }}
@@ -1767,6 +1813,7 @@ static void init_linear_i8_w8a8_pair_bf16() {{
 static void unload_linear_i8_w8a8_pair_bf16() {{
 {unload_extras}
     unload_flydsl_linear_i8_w8a8_gemv_bf16();
+{reg_unload}
     unload_flydsl_act_rwht_quant_a8_pt_bf16();
 }}
 
@@ -1798,7 +1845,7 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
     if (rot_block != 0 && rot_block != 128) {{
         return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8: rot_block must be 0 or 128");
     }}
-    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, ctx.stream);
+    int32_t rc = linear_i8_w8a8_quant_pt(bufs[0], x_q, x_s, x_sum, M, K, rot_block, rot_seed, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -1806,7 +1853,7 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
     if (M == 1 && K == 256) {{
         rc = {sk8_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
     }} else if (M == 1) {{
-        rc = {m1_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+        rc = {coal_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
     }} else if (M >= 16) {{
         const int64_t grid_l = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(N) + 255) / 256);
         if (M >= 768 && grid_l >= 128) {{
@@ -1827,6 +1874,7 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
 """ + ("" if "flydsl_linear_i8_w8a8_qkv_bf16" not in entry_ids else f"""
 static void init_linear_i8_w8a8_qkv_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
+{reg_init}
     init_flydsl_linear_i8_w8a8_qkv_bf16();
 {"    init_flydsl_linear_i8_w8a8_qkv_m1_bf16();" if has_qkv_m1 else ""}
 {"    init_flydsl_linear_i8_w8a8_qkv_m8_bf16();" if has_qkv_m8 else ""}
@@ -1842,6 +1890,7 @@ static void unload_linear_i8_w8a8_qkv_pair_bf16() {{
 {"    unload_flydsl_linear_i8_w8a8_qkv_m8_bf16();" if has_qkv_m8 else ""}
 {"    unload_flydsl_linear_i8_w8a8_qkv_m1_bf16();" if has_qkv_m1 else ""}
     unload_flydsl_linear_i8_w8a8_qkv_bf16();
+{reg_unload}
     unload_flydsl_act_rwht_quant_a8_pt_bf16();
 }}
 
@@ -1874,7 +1923,7 @@ static Status launch_linear_i8_w8a8_qkv_bf16(void* const* bufs, const LaunchCont
     if (rot_block != 0 && rot_block != 128) {{
         return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8_qkv: rot_block must be 0 or 128");
     }}
-    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, ctx.stream);
+    int32_t rc = linear_i8_w8a8_quant_pt(bufs[0], x_q, x_s, x_sum, M, K, rot_block, rot_seed, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -1914,6 +1963,7 @@ static Status launch_linear_i8_w8a8_qkv_bf16(void* const* bufs, const LaunchCont
 """) + ("" if "flydsl_linear_i8_w8a8_gu_silu_bf16" not in entry_ids else f"""
 static void init_linear_i8_w8a8_gu_silu_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
+{reg_init}
     init_flydsl_linear_i8_w8a8_gu_silu_bf16();
 {"    init_flydsl_linear_i8_w8a8_gu_silu_m1_bf16();" if has_gu_m1 else ""}
 {"    init_flydsl_linear_i8_w8a8_gu_silu_m8_bf16();" if has_gu_m8 else ""}
@@ -1923,6 +1973,7 @@ static void unload_linear_i8_w8a8_gu_silu_pair_bf16() {{
 {"    unload_flydsl_linear_i8_w8a8_gu_silu_m8_bf16();" if has_gu_m8 else ""}
 {"    unload_flydsl_linear_i8_w8a8_gu_silu_m1_bf16();" if has_gu_m1 else ""}
     unload_flydsl_linear_i8_w8a8_gu_silu_bf16();
+{reg_unload}
     unload_flydsl_act_rwht_quant_a8_pt_bf16();
 }}
 
@@ -1953,7 +2004,7 @@ static Status launch_linear_i8_w8a8_gu_silu_bf16(void* const* bufs, const Launch
     if (rot_block != 0 && rot_block != 128) {{
         return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8_gu_silu: rot_block must be 0 or 128");
     }}
-    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, ctx.stream);
+    int32_t rc = linear_i8_w8a8_quant_pt(bufs[0], x_q, x_s, x_sum, M, K, rot_block, rot_seed, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}

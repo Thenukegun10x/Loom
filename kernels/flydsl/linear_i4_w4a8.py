@@ -458,13 +458,19 @@ def make_act_rwht_quant_a8_g_launcher(dtype_str: str = "bf16"):
     return launch, sample_args
 
 
-def make_act_rwht_quant_a8_pt_launcher(dtype_str: str = "bf16"):
+def make_act_rwht_quant_a8_pt_launcher(
+    dtype_str: str = "bf16",
+    warps_per_cta: int = 16,
+    write_sum: bool = True,
+):
     """Stage 1 (per-token): BF16 [M, K] -> optional RWHT-128 -> INT8x4 [M, K/4],
     FP32 x_scale [M, 1], INT32 x_sum [M, K/sum_g].
     1-pass LDS-cached RWHT for K <= 6144 (24 KB LDS; 16 warps for low K=6144 latency).
+    `warps_per_cta` and `write_sum=False` allow lightweight variants for M=1 INT8 linears
+    that do not consume XSUM.
     """
     assert dtype_str == "bf16"
-    warps_per_cta = 16
+    assert warps_per_cta >= 1 and (warps_per_cta & (warps_per_cta - 1)) == 0
     block_size = warps_per_cta * 32
     BlockMax = fx.coop.BlockReduce[fx.Float32, block_size]
     BlockSumI32 = fx.coop.BlockReduce[fx.Int32, block_size]
@@ -475,7 +481,7 @@ def make_act_rwht_quant_a8_pt_launcher(dtype_str: str = "bf16"):
         red_i: BlockSumI32.SharedStorage
         x_lds: fx.Array[fx.Float32, _LDS_PT_MAX_K, 16]
 
-    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
     def _act_quant_pt_kernel(
         X: fx.Pointer, XQ: fx.Pointer, XS: fx.Pointer, XSUM: fx.Pointer,
         M: fx.Int32, K: fx.Int32, sum_g: fx.Int32, rot_block: fx.Int32, rot_seed: fx.Int32,
@@ -543,23 +549,25 @@ def make_act_rwht_quant_a8_pt_launcher(dtype_str: str = "bf16"):
                 q2 = _quant_i8_elem(v2, inv_scale)
                 q3 = _quant_i8_elem(v3, inv_scale)
                 XQ[m * row_w4 + c_idx * fx.Int32(32) + lane] = _pack_4_i8(q0, q1, q2, q3)
-                ls = (q0 + q1) + (q2 + q3)
-                gs_8 = _group_sum_i32(ls, 8)
-                if sum_g == fx.Int32(32):
-                    if (lane & fx.Int32(7)) == fx.Int32(0):
-                        XSUM[m * (K // fx.Int32(32)) + c_idx * fx.Int32(4) + (lane // fx.Int32(8))] = gs_8
-                elif sum_g == fx.Int32(128):
-                    gs_32 = gs_8 + fx.shuffle_xor(gs_8, 8, width=32)
-                    gs_32 = gs_32 + fx.shuffle_xor(gs_32, 16, width=32)
-                    if lane == fx.Int32(0):
-                        XSUM[m * chunks_per_row + c_idx] = gs_32
-                else:
-                    sum_l = sum_l + ls
+                if const_expr(write_sum):
+                    ls = (q0 + q1) + (q2 + q3)
+                    gs_8 = _group_sum_i32(ls, 8)
+                    if sum_g == fx.Int32(32):
+                        if (lane & fx.Int32(7)) == fx.Int32(0):
+                            XSUM[m * (K // fx.Int32(32)) + c_idx * fx.Int32(4) + (lane // fx.Int32(8))] = gs_8
+                    elif sum_g == fx.Int32(128):
+                        gs_32 = gs_8 + fx.shuffle_xor(gs_8, 8, width=32)
+                        gs_32 = gs_32 + fx.shuffle_xor(gs_32, 16, width=32)
+                        if lane == fx.Int32(0):
+                            XSUM[m * chunks_per_row + c_idx] = gs_32
+                    else:
+                        sum_l = sum_l + ls
 
-            if sum_g != fx.Int32(32) and sum_g != fx.Int32(128):
-                tot_s = BlockSumI32(sum_l, fx.ReductionOp.ADD, storage=smem.red_i)
-                if tid == fx.Int32(0):
-                    XSUM[m] = tot_s
+            if const_expr(write_sum):
+                if sum_g != fx.Int32(32) and sum_g != fx.Int32(128):
+                    tot_s = BlockSumI32(sum_l, fx.ReductionOp.ADD, storage=smem.red_i)
+                    if tid == fx.Int32(0):
+                        XSUM[m] = tot_s
 
     @flyc.jit
     def launch(
@@ -578,6 +586,121 @@ def make_act_rwht_quant_a8_pt_launcher(dtype_str: str = "bf16"):
             flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
             flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
             fx.Int32(4), fx.Int32(2048), fx.Int32(2048),
+            fx.Int32(128), fx.Int32(1337), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_act_rwht_quant_a8_pt_reg_launcher(
+    dtype_str: str = "bf16",
+    warps_per_cta: int = 16,
+):
+    """Register-resident per-token RWHT-128 + A8 quant for M=1 decode.
+
+    Each warp handles up to two 128-element chunks entirely in VGPRs (no LDS
+    round-trip and no XSUM reduction). Valid when K <= warps_per_cta * 256.
+    """
+    assert dtype_str == "bf16"
+    assert warps_per_cta >= 1 and (warps_per_cta & (warps_per_cta - 1)) == 0
+    block_size = warps_per_cta * 32
+    BlockMax = fx.coop.BlockReduce[fx.Float32, block_size]
+
+    @fx.struct
+    class PtRegShared:
+        red_f: BlockMax.SharedStorage
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _act_quant_pt_reg_kernel(
+        X: fx.Pointer, XQ: fx.Pointer, XS: fx.Pointer, XSUM: fx.Pointer,
+        M: fx.Int32, K: fx.Int32, sum_g: fx.Int32, rot_block: fx.Int32, rot_seed: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        chunks_per_row = K // fx.Int32(128)
+        row_w4 = K // fx.Int32(4)
+        smem = fx.SharedAllocator().allocate(PtRegShared).peek()
+
+        if m < M:
+            x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * K, 1)))
+            x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+            atom64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), 16)
+            zero_f = fx.Float32(0.0)
+
+            c0 = warp
+            c1 = warp + fx.Int32(warps_per_cta)
+            ok0 = c0 < chunks_per_row
+            ok1 = c1 < chunks_per_row
+
+            a0 = zero_f
+            a1 = zero_f
+            a2 = zero_f
+            a3 = zero_f
+            b0 = zero_f
+            b1 = zero_f
+            b2 = zero_f
+            b3 = zero_f
+            if ok0:
+                k0 = c0 * fx.Int32(128) + lane * fx.Int32(4)
+                xv = _load_vec(atom64, 4, fx.BFloat16, x_d, m * row_w4 + c0 * fx.Int32(32) + lane)
+                a0, a1, a2, a3 = xv[0].to(fx.Float32), xv[1].to(fx.Float32), xv[2].to(fx.Float32), xv[3].to(fx.Float32)
+                if rot_block == fx.Int32(128):
+                    a0 = _fmix32_sign_flip(a0, k0, rot_seed)
+                    a1 = _fmix32_sign_flip(a1, k0 + fx.Int32(1), rot_seed)
+                    a2 = _fmix32_sign_flip(a2, k0 + fx.Int32(2), rot_seed)
+                    a3 = _fmix32_sign_flip(a3, k0 + fx.Int32(3), rot_seed)
+                    a0, a1, a2, a3 = _fwht128_wave32(a0, a1, a2, a3, lane)
+            if ok1:
+                k1 = c1 * fx.Int32(128) + lane * fx.Int32(4)
+                xv = _load_vec(atom64, 4, fx.BFloat16, x_d, m * row_w4 + c1 * fx.Int32(32) + lane)
+                b0, b1, b2, b3 = xv[0].to(fx.Float32), xv[1].to(fx.Float32), xv[2].to(fx.Float32), xv[3].to(fx.Float32)
+                if rot_block == fx.Int32(128):
+                    b0 = _fmix32_sign_flip(b0, k1, rot_seed)
+                    b1 = _fmix32_sign_flip(b1, k1 + fx.Int32(1), rot_seed)
+                    b2 = _fmix32_sign_flip(b2, k1 + fx.Int32(2), rot_seed)
+                    b3 = _fmix32_sign_flip(b3, k1 + fx.Int32(3), rot_seed)
+                    b0, b1, b2, b3 = _fwht128_wave32(b0, b1, b2, b3, lane)
+
+            la = fx.max(fx.max(fmath.absf(a0), fmath.absf(a1)), fx.max(fmath.absf(a2), fmath.absf(a3)))
+            lb = fx.max(fx.max(fmath.absf(b0), fmath.absf(b1)), fx.max(fmath.absf(b2), fmath.absf(b3)))
+            amax = BlockMax(fx.max(la, lb), fx.ReductionOp.MAX, storage=smem.red_f)
+            scale = amax * fx.Float32(1.0 / 127.0)
+            inv_scale = (amax > zero_f).select(fx.Float32(127.0) / amax, zero_f)
+            if tid == fx.Int32(0):
+                XS[m] = scale
+
+            if ok0:
+                q0 = _quant_i8_elem(a0, inv_scale)
+                q1 = _quant_i8_elem(a1, inv_scale)
+                q2 = _quant_i8_elem(a2, inv_scale)
+                q3 = _quant_i8_elem(a3, inv_scale)
+                XQ[m * row_w4 + c0 * fx.Int32(32) + lane] = _pack_4_i8(q0, q1, q2, q3)
+            if ok1:
+                q0 = _quant_i8_elem(b0, inv_scale)
+                q1 = _quant_i8_elem(b1, inv_scale)
+                q2 = _quant_i8_elem(b2, inv_scale)
+                q3 = _quant_i8_elem(b3, inv_scale)
+                XQ[m * row_w4 + c1 * fx.Int32(32) + lane] = _pack_4_i8(q0, q1, q2, q3)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, XQ: fx.Pointer, XS: fx.Pointer, XSUM: fx.Pointer,
+        M: fx.Int32, K: fx.Int32, sum_g: fx.Int32, rot_block: fx.Int32, rot_seed: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _act_quant_pt_reg_kernel(X, XQ, XS, XSUM, M, K, sum_g, rot_block, rot_seed).launch(
+            grid=(M, 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            fx.Int32(1), fx.Int32(2048), fx.Int32(2048),
             fx.Int32(128), fx.Int32(1337), fx.Stream(None),
         )
 
