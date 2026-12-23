@@ -1,4 +1,4 @@
-"""FlyDSL AOT W8A8 INT8 linear GEMV kernel for AMD gfx1201 (RDNA4, wave32).
+"""FlyDSL AOT W8A8 INT8 linear kernels for AMD gfx1201 (RDNA4, wave32).
 
 Per-channel symmetric INT8 weights (dense row-major [N, K] signed int8 bytes,
 one FP16 scale per output row) with on-the-fly per-token INT8 activation
@@ -9,17 +9,21 @@ Kernel math (M rows, N output rows, K input features, K % 128 == 0):
     acc[m,n]  = sum_k xq[m,k] * w[n,k]                    (exact int32 via sdot4)
     y[m,n]    = bf16(float(acc[m,n]) * xs[m] * ws[n])
 
-Each warp computes one output row for one token (grid = (N/warps, M)).
-LANE WORK: 32-element K chunks are striped across lanes (lane, lane+32, ...);
-each lane loads 8 packed int32 words (32 int8) of x and w per chunk and issues
-8 sdot4 instructions, then the warp reduces the partial sums at the end.
+Variants:
+  - linear_i8_w8a8_gemv (default M-tiled): reuses each loaded weight row across
+    up to m_tile=8 activation rows, keeping exact int32 accumulation and doing
+    a single int32->fp32 scale multiply on lane 0 after warp reduction.
+    Optional unroll_k=2 doubles memory-level parallelism for small-N shapes.
+  - linear_i8_w8a8_smallk: sub-warp (sub_lanes=8, 4 rows/wave32) kernel that
+    avoids idle lanes on small K (fast zero-loop path for K == 256).
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import math as fmath
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import arith, rocdl, scf
+from flydsl._mlir.dialects import arith, gpu, math as mmath, rocdl, scf
 
 
 def _load_vec(copy_atom, vec_w: int, elem_ty, div_tensor, idx):
@@ -33,18 +37,25 @@ def _sdot4_i32(a: fx.Int32, b: fx.Int32, acc: fx.Int32) -> fx.Int32:
     return fx.Int32(rocdl.sdot4(i32_ty, a.ir_value(), b.ir_value(), acc.ir_value(), clamp=False).result)
 
 
+def _dot_k32(x0, x1, w0, w1, acc: fx.Int32) -> fx.Int32:
+    a = acc
+    for j in range_constexpr(4):
+        a = _sdot4_i32(x0[j], w0[j], a)
+    for j in range_constexpr(4):
+        a = _sdot4_i32(x1[j], w1[j], a)
+    return a
+
+
 def _i32_to_f32(x: fx.Int32) -> fx.Float32:
     return fx.Float32(arith.sitofp(ir.F32Type.get(), x.ir_value()))
 
 
-def _fp16_load_f32(ptr: fx.Pointer, idx: fx.Int32) -> fx.Float32:
-    return ptr[idx].to(fx.Float32)
-
-
-def _warp_sum_f32(val: fx.Float32) -> fx.Float32:
+def _group_sum_i32(val: fx.Int32, width: int) -> fx.Int32:
     v = val
-    for d in (16, 8, 4, 2, 1):
+    d = width // 2
+    while d >= 1:
         v = v + fx.shuffle_xor(v, d, width=32)
+        d //= 2
     return v
 
 
@@ -58,25 +69,26 @@ def _scf_for(start: fx.Int32, stop: fx.Int32, step: fx.Int32, inits: list, body_
     for_op = scf.ForOp(lb, ub, st, init_irs)
     with ir.InsertionPoint(for_op.body):
         iv = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
-        iter_args = [
-            fx.Float32(arg) if isinstance(init, fx.Float32) else fx.Int32(arg)
-            for init, arg in zip(inits, for_op.inner_iter_args)
-        ]
+        iter_args = [fx.Int32(arg) for arg in for_op.inner_iter_args]
         nxt = body_fn(iv, iter_args)
         scf.yield_([v.ir_value() for v in nxt])
-    return [
-        fx.Float32(res) if isinstance(init, fx.Float32) else fx.Int32(res)
-        for init, res in zip(inits, for_op.results)
-    ]
+    return [fx.Int32(res) for res in for_op.results]
 
 
 def make_linear_i8_w8a8_gemv_launcher(
     dtype_str: str = "bf16",
+    m_tile: int = 8,
     warps_per_block: int = 4,
-    cache_mod: int = 3,
+    rpw: int = 1,
+    cache_mod: int = 1,
+    ilp: int = 1,
+    unroll_k: int = 1,
 ):
+    """M-tiled INT8 W8A8 sdot4 linear kernel (handles arbitrary M >= 1, N >= 1, K % 128 == 0)."""
     assert dtype_str == "bf16"
+    assert m_tile >= 1 and rpw >= 1 and ilp in (1, 2) and unroll_k in (1, 2)
     block_size = warps_per_block * 32
+    rows_per_cta = warps_per_block * rpw
 
     @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
     def _gemv_i8_kernel(
@@ -86,40 +98,130 @@ def make_linear_i8_w8a8_gemv_launcher(
         tid = fx.thread_idx.x
         warp = tid // fx.Int32(32)
         lane = tid % fx.Int32(32)
-        n = fx.block_idx.x * fx.Int32(warps_per_block) + warp
-        m = fx.block_idx.y
+        n_base = fx.block_idx.x * fx.Int32(rows_per_cta) + warp * fx.Int32(rpw)
+        m_base = fx.block_idx.y * fx.Int32(m_tile)
 
-        if m < M and n < N:
+        if m_base < M and n_base < N:
+            z = fx.Int32(0)
             k_w4 = K // fx.Int32(4)          # int32 words per row (4 int8 per word)
             chunks = K // fx.Int32(32)       # 32-element chunks per row
             w_groups = K // fx.Int32(16)     # 4-word (16-byte) groups per weight row
+            m_max = M - fx.Int32(1)
+            row_ms = [fx.min(m_base + fx.Int32(mt), m_max) for mt in range_constexpr(m_tile)]
 
-            xq_m = XQ + m * k_w4
-            xq_t = fx.rocdl.make_buffer_tensor(fx.make_view(xq_m, fx.make_layout(k_w4, 1)))
-            xq_d = fx.logical_divide(xq_t, fx.make_layout(4, 1))
+            xq_ts = []
+            for mt in range_constexpr(m_tile):
+                xt = fx.rocdl.make_buffer_tensor(fx.make_view(XQ + row_ms[mt] * k_w4, fx.make_layout(k_w4, 1)))
+                xq_ts.append(fx.logical_divide(xt, fx.make_layout(4, 1)))
             w_t = fx.rocdl.make_buffer_tensor(fx.make_view(W, fx.make_layout(N * k_w4, 1)))
             w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
             x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
             w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
 
-            def _chunk_body(g, state):
-                acc = state[0]
-                x0 = _load_vec(x_atom, 4, fx.Int32, xq_d, g * fx.Int32(2))
-                x1 = _load_vec(x_atom, 4, fx.Int32, xq_d, g * fx.Int32(2) + fx.Int32(1))
-                w0 = _load_vec(w_atom, 4, fx.Int32, w_d, n * w_groups + g * fx.Int32(2))
-                w1 = _load_vec(w_atom, 4, fx.Int32, w_d, n * w_groups + g * fx.Int32(2) + fx.Int32(1))
-                a = acc
-                for j in range_constexpr(4):
-                    a = _sdot4_i32(x0[j], w0[j], a)
-                for j in range_constexpr(4):
-                    a = _sdot4_i32(x1[j], w1[j], a)
-                return [a]
+            n_acc = rpw * m_tile
+            if const_expr(ilp == 2):
+                # Dual-accumulator ILP=2 path (best for M=1).
+                fg = (chunks // fx.Int32(64)) * fx.Int32(64)
 
-            res = _scf_for(lane, chunks, fx.Int32(32), [fx.Int32(0)], _chunk_body)
-            partial = _i32_to_f32(res[0]) * XS[m] * _fp16_load_f32(WS, n)
-            total = _warp_sum_f32(partial)
-            if lane == fx.Int32(0):
-                Y[m * N + n] = total.to(fx.BFloat16)
+                def _main_ilp2(gb, state):
+                    a0 = state[:n_acc]
+                    a1 = state[n_acc:]
+                    g0 = gb + lane
+                    g1 = g0 + fx.Int32(32)
+                    w00 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g0 * fx.Int32(2)) for r in range_constexpr(rpw)]
+                    w01 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g0 * fx.Int32(2) + fx.Int32(1)) for r in range_constexpr(rpw)]
+                    w10 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g1 * fx.Int32(2)) for r in range_constexpr(rpw)]
+                    w11 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g1 * fx.Int32(2) + fx.Int32(1)) for r in range_constexpr(rpw)]
+                    na0 = list(a0)
+                    na1 = list(a1)
+                    for mt in range_constexpr(m_tile):
+                        x00 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g0 * fx.Int32(2))
+                        x01 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g0 * fx.Int32(2) + fx.Int32(1))
+                        x10 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g1 * fx.Int32(2))
+                        x11 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g1 * fx.Int32(2) + fx.Int32(1))
+                        for r in range_constexpr(rpw):
+                            idx = r * m_tile + mt
+                            na0[idx] = _dot_k32(x00, x01, w00[r], w01[r], na0[idx])
+                            na1[idx] = _dot_k32(x10, x11, w10[r], w11[r], na1[idx])
+                    return na0 + na1
+
+                res_m = _scf_for(z, fg, fx.Int32(64), [z for _ in range_constexpr(2 * n_acc)], _main_ilp2)
+
+                def _tail_ilp2(g, a0):
+                    w0 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g * fx.Int32(2)) for r in range_constexpr(rpw)]
+                    w1 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g * fx.Int32(2) + fx.Int32(1)) for r in range_constexpr(rpw)]
+                    na = list(a0)
+                    for mt in range_constexpr(m_tile):
+                        x0 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2))
+                        x1 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2) + fx.Int32(1))
+                        for r in range_constexpr(rpw):
+                            idx = r * m_tile + mt
+                            na[idx] = _dot_k32(x0, x1, w0[r], w1[r], na[idx])
+                    return na
+
+                res_a0 = _scf_for(fg + lane, chunks, fx.Int32(32), res_m[:n_acc], _tail_ilp2)
+                accs = [res_a0[i] + res_m[n_acc + i] for i in range_constexpr(n_acc)]
+            elif const_expr(unroll_k == 2):
+                # 2x K-unrolled single-accumulator path (higher MLP for low-CTA small-N shapes).
+                fg = (chunks // fx.Int32(64)) * fx.Int32(64)
+
+                def _u2_body(gb, accs_in):
+                    g0 = gb + lane
+                    g1 = g0 + fx.Int32(32)
+                    w00 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g0 * fx.Int32(2)) for r in range_constexpr(rpw)]
+                    w01 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g0 * fx.Int32(2) + fx.Int32(1)) for r in range_constexpr(rpw)]
+                    w10 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g1 * fx.Int32(2)) for r in range_constexpr(rpw)]
+                    w11 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g1 * fx.Int32(2) + fx.Int32(1)) for r in range_constexpr(rpw)]
+                    na = list(accs_in)
+                    for mt in range_constexpr(m_tile):
+                        x00 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g0 * fx.Int32(2))
+                        x01 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g0 * fx.Int32(2) + fx.Int32(1))
+                        x10 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g1 * fx.Int32(2))
+                        x11 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g1 * fx.Int32(2) + fx.Int32(1))
+                        for r in range_constexpr(rpw):
+                            idx = r * m_tile + mt
+                            na[idx] = _dot_k32(x00, x01, w00[r], w01[r], na[idx])
+                            na[idx] = _dot_k32(x10, x11, w10[r], w11[r], na[idx])
+                    return na
+
+                accs_m = _scf_for(z, fg, fx.Int32(64), [z for _ in range_constexpr(n_acc)], _u2_body)
+
+                def _tail_u2(g, accs_in):
+                    w0 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g * fx.Int32(2)) for r in range_constexpr(rpw)]
+                    w1 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g * fx.Int32(2) + fx.Int32(1)) for r in range_constexpr(rpw)]
+                    na = list(accs_in)
+                    for mt in range_constexpr(m_tile):
+                        x0 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2))
+                        x1 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2) + fx.Int32(1))
+                        for r in range_constexpr(rpw):
+                            na[r * m_tile + mt] = _dot_k32(x0, x1, w0[r], w1[r], na[r * m_tile + mt])
+                    return na
+
+                accs = _scf_for(fg + lane, chunks, fx.Int32(32), accs_m, _tail_u2)
+            else:
+                def _chunk_body(g, accs_in):
+                    w0 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g * fx.Int32(2)) for r in range_constexpr(rpw)]
+                    w1 = [_load_vec(w_atom, 4, fx.Int32, w_d, (n_base + fx.Int32(r)) * w_groups + g * fx.Int32(2) + fx.Int32(1)) for r in range_constexpr(rpw)]
+                    na = list(accs_in)
+                    for mt in range_constexpr(m_tile):
+                        x0 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2))
+                        x1 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2) + fx.Int32(1))
+                        for r in range_constexpr(rpw):
+                            idx = r * m_tile + mt
+                            na[idx] = _dot_k32(x0, x1, w0[r], w1[r], na[idx])
+                    return na
+
+                accs = _scf_for(lane, chunks, fx.Int32(32), [z for _ in range_constexpr(n_acc)], _chunk_body)
+
+            for r in range_constexpr(rpw):
+                n_r = n_base + fx.Int32(r)
+                if n_r < N:
+                    ws_v = WS[n_r].to(fx.Float32)
+                    for mt in range_constexpr(m_tile):
+                        tot = _group_sum_i32(accs[r * m_tile + mt], 32)
+                        m_g = m_base + fx.Int32(mt)
+                        if lane == z and m_g < M:
+                            Y[m_g * N + n_r] = (_i32_to_f32(tot) * XS[m_g] * ws_v).to(fx.BFloat16)
 
     @flyc.jit
     def launch(
@@ -127,8 +229,10 @@ def make_linear_i8_w8a8_gemv_launcher(
         M: fx.Int32, N: fx.Int32, K: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
+        gx = (N + fx.Int32(rows_per_cta - 1)) // fx.Int32(rows_per_cta)
+        gy = (M + fx.Int32(m_tile - 1)) // fx.Int32(m_tile)
         _gemv_i8_kernel(XQ, XS, W, WS, Y, M, N, K).launch(
-            grid=((N + fx.Int32(warps_per_block - 1)) // fx.Int32(warps_per_block), M, 1),
+            grid=(gx, gy, 1),
             block=(block_size, 1, 1),
             stream=stream,
         )
@@ -140,7 +244,573 @@ def make_linear_i8_w8a8_gemv_launcher(
             flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
             flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
             flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
-            fx.Int32(1), fx.Int32(2048), fx.Int32(2048), fx.Stream(None),
+            fx.Int32(7), fx.Int32(8192), fx.Int32(2048), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_linear_i8_w8a8_smallk_launcher(
+    dtype_str: str = "bf16",
+    sub_lanes: int = 8,
+    warps_per_block: int = 8,
+    rpwg: int = 2,
+    cache_mod: int = 3,
+):
+    """Sub-warp INT8 W8A8 kernel: (32 // sub_lanes) rows per wave32, zero idle lanes at K=256."""
+    assert dtype_str == "bf16"
+    assert sub_lanes == 8 and rpwg >= 1
+    groups_per_warp = 32 // sub_lanes
+    rows_per_cta = warps_per_block * groups_per_warp * rpwg
+    block_size = warps_per_block * 32
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _smallk_i8_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        grp = lane // fx.Int32(sub_lanes)
+        sl = lane % fx.Int32(sub_lanes)
+        n_base = fx.block_idx.x * fx.Int32(rows_per_cta) + (warp * fx.Int32(groups_per_warp) + grp) * fx.Int32(rpwg)
+        m = fx.block_idx.y
+
+        if m < M and n_base < N:
+            z = fx.Int32(0)
+            k_w4 = K // fx.Int32(4)
+            w_groups = K // fx.Int32(16)
+            xq_m = XQ + m * k_w4
+            xq_t = fx.rocdl.make_buffer_tensor(fx.make_view(xq_m, fx.make_layout(k_w4, 1)))
+            xq_d = fx.logical_divide(xq_t, fx.make_layout(4, 1))
+            w_t = fx.rocdl.make_buffer_tensor(fx.make_view(W, fx.make_layout(N * k_w4, 1)))
+            w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
+            x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+            xs_v = XS[m]
+
+            if K == fx.Int32(256):
+                x0 = _load_vec(x_atom, 4, fx.Int32, xq_d, sl * fx.Int32(2))
+                x1 = _load_vec(x_atom, 4, fx.Int32, xq_d, sl * fx.Int32(2) + fx.Int32(1))
+                for r in range_constexpr(rpwg):
+                    n_r = n_base + fx.Int32(r)
+                    if n_r < N:
+                        w0 = _load_vec(w_atom, 4, fx.Int32, w_d, n_r * w_groups + sl * fx.Int32(2))
+                        w1 = _load_vec(w_atom, 4, fx.Int32, w_d, n_r * w_groups + sl * fx.Int32(2) + fx.Int32(1))
+                        acc = _dot_k32(x0, x1, w0, w1, z)
+                        tot = _group_sum_i32(acc, sub_lanes)
+                        if sl == z:
+                            Y[m * N + n_r] = (_i32_to_f32(tot) * xs_v * WS[n_r].to(fx.Float32)).to(fx.BFloat16)
+            else:
+                chunks = K // fx.Int32(32)
+
+                def _b(g, st):
+                    x0 = _load_vec(x_atom, 4, fx.Int32, xq_d, g * fx.Int32(2))
+                    x1 = _load_vec(x_atom, 4, fx.Int32, xq_d, g * fx.Int32(2) + fx.Int32(1))
+                    na = list(st)
+                    for r in range_constexpr(rpwg):
+                        n_r = fx.min(n_base + fx.Int32(r), N - fx.Int32(1))
+                        w0 = _load_vec(w_atom, 4, fx.Int32, w_d, n_r * w_groups + g * fx.Int32(2))
+                        w1 = _load_vec(w_atom, 4, fx.Int32, w_d, n_r * w_groups + g * fx.Int32(2) + fx.Int32(1))
+                        na[r] = _dot_k32(x0, x1, w0, w1, na[r])
+                    return na
+
+                res = _scf_for(sl, chunks, fx.Int32(sub_lanes), [z for _ in range_constexpr(rpwg)], _b)
+                for r in range_constexpr(rpwg):
+                    n_r = n_base + fx.Int32(r)
+                    if n_r < N:
+                        tot = _group_sum_i32(res[r], sub_lanes)
+                        if sl == z:
+                            Y[m * N + n_r] = (_i32_to_f32(tot) * xs_v * WS[n_r].to(fx.Float32)).to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (N + fx.Int32(rows_per_cta - 1)) // fx.Int32(rows_per_cta)
+        _smallk_i8_kernel(XQ, XS, W, WS, Y, M, N, K).launch(
+            grid=(gx, M, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            fx.Int32(1), fx.Int32(130560), fx.Int32(256), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def _silu(x: fx.Float32) -> fx.Float32:
+    return x / (fx.Float32(1.0) + fmath.exp(-x))
+
+
+def make_linear_i8_w8a8_gu_silu_launcher(
+    dtype_str: str = "bf16",
+    m_tile: int = 7,
+    warps_per_block: int = 4,
+    cache_mod: int = 3,
+):
+    """Fused M-tiled INT8 W8A8 Gate+Up+SiLU*Up kernel (reuses XQ across gate and up)."""
+    assert dtype_str == "bf16"
+    assert m_tile >= 1
+    block_size = warps_per_block * 32
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _gu_silu_i8_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer,
+        WG: fx.Pointer, WSG: fx.Pointer,
+        WU: fx.Pointer, WSU: fx.Pointer,
+        Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        n = fx.block_idx.x * fx.Int32(warps_per_block) + warp
+        m_base = fx.block_idx.y * fx.Int32(m_tile)
+
+        if m_base < M and n < N:
+            z = fx.Int32(0)
+            k_w4 = K // fx.Int32(4)
+            chunks = K // fx.Int32(32)
+            w_groups = K // fx.Int32(16)
+            m_max = M - fx.Int32(1)
+            row_ms = [fx.min(m_base + fx.Int32(mt), m_max) for mt in range_constexpr(m_tile)]
+            xq_ts = []
+            for mt in range_constexpr(m_tile):
+                xt = fx.rocdl.make_buffer_tensor(fx.make_view(XQ + row_ms[mt] * k_w4, fx.make_layout(k_w4, 1)))
+                xq_ts.append(fx.logical_divide(xt, fx.make_layout(4, 1)))
+            wg_t = fx.rocdl.make_buffer_tensor(fx.make_view(WG, fx.make_layout(N * k_w4, 1)))
+            wg_d = fx.logical_divide(wg_t, fx.make_layout(4, 1))
+            wu_t = fx.rocdl.make_buffer_tensor(fx.make_view(WU, fx.make_layout(N * k_w4, 1)))
+            wu_d = fx.logical_divide(wu_t, fx.make_layout(4, 1))
+            x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+
+            def _body(g, accs_in):
+                gi0 = n * w_groups + g * fx.Int32(2)
+                wg0 = _load_vec(w_atom, 4, fx.Int32, wg_d, gi0)
+                wg1 = _load_vec(w_atom, 4, fx.Int32, wg_d, gi0 + fx.Int32(1))
+                wu0 = _load_vec(w_atom, 4, fx.Int32, wu_d, gi0)
+                wu1 = _load_vec(w_atom, 4, fx.Int32, wu_d, gi0 + fx.Int32(1))
+                na = list(accs_in)
+                for mt in range_constexpr(m_tile):
+                    x0 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2))
+                    x1 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2) + fx.Int32(1))
+                    na[mt] = _dot_k32(x0, x1, wg0, wg1, na[mt])
+                    na[m_tile + mt] = _dot_k32(x0, x1, wu0, wu1, na[m_tile + mt])
+                return na
+
+            accs = _scf_for(lane, chunks, fx.Int32(32), [z for _ in range_constexpr(2 * m_tile)], _body)
+            wsg_v = WSG[n].to(fx.Float32)
+            wsu_v = WSU[n].to(fx.Float32)
+            for mt in range_constexpr(m_tile):
+                tg = _group_sum_i32(accs[mt], 32)
+                tu = _group_sum_i32(accs[m_tile + mt], 32)
+                m_g = m_base + fx.Int32(mt)
+                if lane == z and m_g < M:
+                    xs_v = XS[m_g]
+                    gv = _i32_to_f32(tg) * xs_v * wsg_v
+                    uv = _i32_to_f32(tu) * xs_v * wsu_v
+                    Y[m_g * N + n] = (_silu(gv) * uv).to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer,
+        WG: fx.Pointer, WSG: fx.Pointer,
+        WU: fx.Pointer, WSU: fx.Pointer,
+        Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (N + fx.Int32(warps_per_block - 1)) // fx.Int32(warps_per_block)
+        gy = (M + fx.Int32(m_tile - 1)) // fx.Int32(m_tile)
+        _gu_silu_i8_kernel(XQ, XS, WG, WSG, WU, WSU, Y, M, N, K).launch(
+            grid=(gx, gy, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            fx.Int32(7), fx.Int32(8192), fx.Int32(2048), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_linear_i8_w8a8_qkv_launcher(
+    dtype_str: str = "bf16",
+    m_tile: int = 7,
+    warps_per_block: int = 4,
+    cache_mod: int = 1,
+):
+    """Fused M-tiled INT8 W8A8 Q+K+V projection (single launch across NQ+NK+NV rows)."""
+    assert dtype_str == "bf16"
+    assert m_tile >= 1
+    block_size = warps_per_block * 32
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _qkv_i8_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer,
+        WQ: fx.Pointer, WSQ: fx.Pointer,
+        WK: fx.Pointer, WSK: fx.Pointer,
+        WV: fx.Pointer, WSV: fx.Pointer,
+        YQ: fx.Pointer, YK: fx.Pointer, YV: fx.Pointer,
+        M: fx.Int32, NQ: fx.Int32, NK: fx.Int32, NV: fx.Int32, K: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        g_row = fx.block_idx.x * fx.Int32(warps_per_block) + warp
+        m_base = fx.block_idx.y * fx.Int32(m_tile)
+        ntot = NQ + NK + NV
+
+        if m_base < M and g_row < ntot:
+            is_q = g_row < NQ
+            is_k = (g_row >= NQ) and (g_row < (NQ + NK))
+            n_loc = is_q.select(g_row, is_k.select(g_row - NQ, g_row - NQ - NK))
+            w_ptr = is_q.select(WQ, is_k.select(WK, WV))
+            ws_ptr = is_q.select(WSQ, is_k.select(WSK, WSV))
+            y_ptr = is_q.select(YQ, is_k.select(YK, YV))
+            n_dim = is_q.select(NQ, is_k.select(NK, NV))
+
+            z = fx.Int32(0)
+            k_w4 = K // fx.Int32(4)
+            chunks = K // fx.Int32(32)
+            w_groups = K // fx.Int32(16)
+            m_max = M - fx.Int32(1)
+            row_ms = [fx.min(m_base + fx.Int32(mt), m_max) for mt in range_constexpr(m_tile)]
+            xq_ts = []
+            for mt in range_constexpr(m_tile):
+                xt = fx.rocdl.make_buffer_tensor(fx.make_view(XQ + row_ms[mt] * k_w4, fx.make_layout(k_w4, 1)))
+                xq_ts.append(fx.logical_divide(xt, fx.make_layout(4, 1)))
+            w_t = fx.rocdl.make_buffer_tensor(fx.make_view(w_ptr, fx.make_layout(n_dim * k_w4, 1)))
+            w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
+            x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+
+            def _body(g, accs_in):
+                gi0 = n_loc * w_groups + g * fx.Int32(2)
+                w0 = _load_vec(w_atom, 4, fx.Int32, w_d, gi0)
+                w1 = _load_vec(w_atom, 4, fx.Int32, w_d, gi0 + fx.Int32(1))
+                na = list(accs_in)
+                for mt in range_constexpr(m_tile):
+                    x0 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2))
+                    x1 = _load_vec(x_atom, 4, fx.Int32, xq_ts[mt], g * fx.Int32(2) + fx.Int32(1))
+                    na[mt] = _dot_k32(x0, x1, w0, w1, na[mt])
+                return na
+
+            accs = _scf_for(lane, chunks, fx.Int32(32), [z for _ in range_constexpr(m_tile)], _body)
+            ws_v = ws_ptr[n_loc].to(fx.Float32)
+            for mt in range_constexpr(m_tile):
+                tot = _group_sum_i32(accs[mt], 32)
+                m_g = m_base + fx.Int32(mt)
+                if lane == z and m_g < M:
+                    y_ptr[m_g * n_dim + n_loc] = (_i32_to_f32(tot) * XS[m_g] * ws_v).to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer,
+        WQ: fx.Pointer, WSQ: fx.Pointer,
+        WK: fx.Pointer, WSK: fx.Pointer,
+        WV: fx.Pointer, WSV: fx.Pointer,
+        YQ: fx.Pointer, YK: fx.Pointer, YV: fx.Pointer,
+        M: fx.Int32, NQ: fx.Int32, NK: fx.Int32, NV: fx.Int32, K: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        ntot = NQ + NK + NV
+        gx = (ntot + fx.Int32(warps_per_block - 1)) // fx.Int32(warps_per_block)
+        gy = (M + fx.Int32(m_tile - 1)) // fx.Int32(m_tile)
+        _qkv_i8_kernel(XQ, XS, WQ, WSQ, WK, WSK, WV, WSV, YQ, YK, YV, M, NQ, NK, NV, K).launch(
+            grid=(gx, gy, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            fx.Int32(7), fx.Int32(4096), fx.Int32(256), fx.Int32(256), fx.Int32(2048), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def _wg_barrier():
+    gpu.barrier(address_spaces=ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")]))
+
+
+def _pack_4_i8(v0: fx.Int32, v1: fx.Int32, v2: fx.Int32, v3: fx.Int32) -> fx.Int32:
+    m = fx.Int32(0xFF)
+    return (v0 & m) | ((v1 & m) << fx.Int32(8)) | ((v2 & m) << fx.Int32(16)) | ((v3 & m) << fx.Int32(24))
+
+
+def _quant_i8(x: fx.Float32, inv_scale: fx.Float32) -> fx.Int32:
+    cl = fx.min(fx.max(x * inv_scale, fx.Float32(-127.0)), fx.Float32(127.0))
+    return fx.Float32(mmath.roundeven(cl.ir_value())).to(fx.Int32)
+
+
+def _argmax_pair(va: fx.Float32, ia: fx.Int32, vb: fx.Float32, ib: fx.Int32):
+    take_b = (vb > va) | ((vb == va) & (ib < ia))
+    return take_b.select(vb, va), take_b.select(ib, ia)
+
+
+def _warp_argmax_tie_low(val: fx.Float32, idx: fx.Int32):
+    bv, bi = val, idx
+    for d in (16, 8, 4, 2, 1):
+        ov = fx.shuffle_xor(bv, d, width=32)
+        oi = fx.shuffle_xor(bi, d, width=32)
+        bv, bi = _argmax_pair(bv, bi, ov, oi)
+    return bv, bi
+
+
+def make_markov_i8_w8a8_argmax_part_launcher(
+    dtype_str: str = "bf16",
+    warps_per_block: int = 8,
+    rpwg: int = 2,
+    cache_mod: int = 2,
+    persistent_ctas: int = 256,
+):
+    """Fused Markov step stage 1 (K=256): W1[prev_id] lookup + per-token A8 quant + W2 dot
+    + BF16 base_logits add + CTA argmax (lowest index breaks ties).
+    cache_mod=2 keeps the 32 MB W2 matrix resident in the 64 MB MALL across the 7 steps.
+    """
+    assert dtype_str == "bf16"
+    assert persistent_ctas > 0
+    sub_lanes = 8
+    groups_per_warp = 32 // sub_lanes
+    rows_per_cta = warps_per_block * groups_per_warp * rpwg
+    block_size = warps_per_block * 32
+
+    @fx.struct
+    class MkShared:
+        xq: fx.Array[fx.Int32, 64, 16]
+        xs: fx.Array[fx.Float32, 1, 16]
+        red_v: fx.Array[fx.Float32, warps_per_block, 16]
+        red_i: fx.Array[fx.Int32, warps_per_block, 16]
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _mk_part_kernel(
+        PREV_ID: fx.Pointer, BASE: fx.Pointer,
+        W1: fx.Pointer, W2: fx.Pointer, WS2: fx.Pointer,
+        PART_V: fx.Pointer, PART_I: fx.Pointer,
+        V: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        grp = lane // fx.Int32(sub_lanes)
+        sl = lane % fx.Int32(sub_lanes)
+        z = fx.Int32(0)
+
+        smem = fx.SharedAllocator().allocate(MkShared).peek()
+        xq_lds = smem.xq
+        xs_lds = smem.xs
+        rv_lds = smem.red_v
+        ri_lds = smem.red_i
+
+        # Wave 0 fetches W1[prev_id] (256 BF16 = 8 elems/lane) and quantizes to INT8x4.
+        if warp == z:
+            pid = PREV_ID[z]
+            w1_t = fx.rocdl.make_buffer_tensor(fx.make_view(W1 + pid * fx.Int32(256), fx.make_layout(fx.Int32(256), 1)))
+            w1_d = fx.logical_divide(w1_t, fx.make_layout(8, 1))
+            b128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            xv = _load_vec(b128, 8, fx.BFloat16, w1_d, lane)
+            fs = [xv[j].to(fx.Float32) for j in range_constexpr(8)]
+            la_f = fx.Float32(mmath.absf(fs[0].ir_value()))
+            for j in range_constexpr(1, 8):
+                la_f = fx.max(la_f, fx.Float32(mmath.absf(fs[j].ir_value())))
+            amax = la_f
+            for d in (16, 8, 4, 2, 1):
+                amax = fx.max(amax, fx.shuffle_xor(amax, d, width=32))
+            zf = fx.Float32(0.0)
+            sc = amax * fx.Float32(1.0 / 127.0)
+            inv_sc = (amax > zf).select(fx.Float32(127.0) / amax, zf)
+            if lane == z:
+                xs_lds.ptr[z] = sc
+            qs = [_quant_i8(fs[j], inv_sc) for j in range_constexpr(8)]
+            xq_lds.ptr[lane * fx.Int32(2)] = _pack_4_i8(qs[0], qs[1], qs[2], qs[3])
+            xq_lds.ptr[lane * fx.Int32(2) + fx.Int32(1)] = _pack_4_i8(qs[4], qs[5], qs[6], qs[7])
+
+        _wg_barrier()
+
+        xs_v = xs_lds.ptr[z]
+        xp = xq_lds.ptr + sl * fx.Int32(8)
+        x0 = xp.load(fx.Int32x4)
+        x1 = (xp + fx.Int32(4)).load(fx.Int32x4)
+
+        w2_t = fx.rocdl.make_buffer_tensor(fx.make_view(W2, fx.make_layout(V * fx.Int32(64), 1)))
+        w2_d = fx.logical_divide(w2_t, fx.make_layout(4, 1))
+        w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+        wg = fx.Int32(16)  # K=256 -> 16 groups of 4 int32 words
+        neg_big = fx.Float32(-3.4e38)
+        best_v = neg_big
+        best_i = fx.Int32(0x7FFFFFFF)
+
+        n_ctas = (V + fx.Int32(rows_per_cta - 1)) // fx.Int32(rows_per_cta)
+        idx_ty = ir.IndexType.get()
+        i32_ty = ir.IntegerType.get_signless(32)
+        for_op = scf.ForOp(
+            arith.index_cast(idx_ty, fx.block_idx.x.ir_value()),
+            arith.index_cast(idx_ty, n_ctas.ir_value()),
+            arith.index_cast(idx_ty, fx.Int32(persistent_ctas).ir_value()),
+            [best_v.ir_value(), best_i.ir_value()],
+        )
+        with ir.InsertionPoint(for_op.body):
+            ci = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
+            bv = fx.Float32(for_op.inner_iter_args[0])
+            bi = fx.Int32(for_op.inner_iter_args[1])
+            n_base = ci * fx.Int32(rows_per_cta) + (warp * fx.Int32(groups_per_warp) + grp) * fx.Int32(rpwg)
+            for r in range_constexpr(rpwg):
+                n_r = n_base + fx.Int32(r)
+                if n_r < V:
+                    w0 = _load_vec(w_atom, 4, fx.Int32, w2_d, n_r * wg + sl * fx.Int32(2))
+                    w1 = _load_vec(w_atom, 4, fx.Int32, w2_d, n_r * wg + sl * fx.Int32(2) + fx.Int32(1))
+                    acc = _dot_k32(x0, x1, w0, w1, z)
+                    tot = _group_sum_i32(acc, sub_lanes)
+                    if sl == z:
+                        bias = _i32_to_f32(tot) * xs_v * WS2[n_r].to(fx.Float32)
+                        val = (bias.to(fx.BFloat16).to(fx.Float32) + BASE[n_r].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                        bv, bi = _argmax_pair(bv, bi, val, n_r)
+            scf.yield_([bv.ir_value(), bi.ir_value()])
+        best_v = fx.Float32(for_op.results[0])
+        best_i = fx.Int32(for_op.results[1])
+
+        wv, wi = _warp_argmax_tie_low(best_v, best_i)
+        if lane == z:
+            rv_lds.ptr[warp] = wv
+            ri_lds.ptr[warp] = wi
+        _wg_barrier()
+        if warp == z:
+            lv = (lane < fx.Int32(warps_per_block)).select(rv_lds.ptr[lane], neg_big)
+            li = (lane < fx.Int32(warps_per_block)).select(ri_lds.ptr[lane], fx.Int32(0x7FFFFFFF))
+            cv_f, ci_f = _warp_argmax_tie_low(lv, li)
+            if lane == z:
+                PART_V[fx.block_idx.x] = cv_f
+                PART_I[fx.block_idx.x] = ci_f
+
+    @flyc.jit
+    def launch(
+        PREV_ID: fx.Pointer, BASE: fx.Pointer,
+        W1: fx.Pointer, W2: fx.Pointer, WS2: fx.Pointer,
+        PART_V: fx.Pointer, PART_I: fx.Pointer,
+        V: fx.Int32, stream: fx.Stream = fx.Stream(None),
+    ):
+        _mk_part_kernel(PREV_ID, BASE, W1, W2, WS2, PART_V, PART_I, V).launch(
+            grid=(fx.Int32(persistent_ctas), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            fx.Int32(130560), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_markov_i8_w8a8_argmax_final_launcher(dtype_str: str = "bf16", warps_per_block: int = 8):
+    """Fused Markov step stage 2: single-CTA argmax reduction writing OUT_TOK[0] and NEXT_PREV[0]."""
+    assert dtype_str == "bf16"
+    block_size = warps_per_block * 32
+
+    @fx.struct
+    class FShared:
+        red_v: fx.Array[fx.Float32, warps_per_block, 16]
+        red_i: fx.Array[fx.Int32, warps_per_block, 16]
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _mk_final_kernel(
+        PART_V: fx.Pointer, PART_I: fx.Pointer,
+        OUT_TOK: fx.Pointer, NEXT_PREV: fx.Pointer,
+        n: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        smem = fx.SharedAllocator().allocate(FShared).peek()
+        rv_lds = smem.red_v
+        ri_lds = smem.red_i
+        neg_big = fx.Float32(-3.4e38)
+        idx_ty = ir.IndexType.get()
+        i32_ty = ir.IntegerType.get_signless(32)
+        for_op = scf.ForOp(
+            arith.index_cast(idx_ty, tid.ir_value()),
+            arith.index_cast(idx_ty, n.ir_value()),
+            arith.index_cast(idx_ty, fx.Int32(block_size).ir_value()),
+            [neg_big.ir_value(), fx.Int32(0x7FFFFFFF).ir_value()],
+        )
+        with ir.InsertionPoint(for_op.body):
+            ii = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
+            bv, bi = _argmax_pair(fx.Float32(for_op.inner_iter_args[0]), fx.Int32(for_op.inner_iter_args[1]),
+                                  PART_V[ii], PART_I[ii])
+            scf.yield_([bv.ir_value(), bi.ir_value()])
+        wv, wi = _warp_argmax_tie_low(fx.Float32(for_op.results[0]), fx.Int32(for_op.results[1]))
+        if lane == fx.Int32(0):
+            rv_lds.ptr[warp] = wv
+            ri_lds.ptr[warp] = wi
+        _wg_barrier()
+        if warp == fx.Int32(0):
+            lv = (lane < fx.Int32(warps_per_block)).select(rv_lds.ptr[lane], neg_big)
+            li = (lane < fx.Int32(warps_per_block)).select(ri_lds.ptr[lane], fx.Int32(0x7FFFFFFF))
+            _, ci = _warp_argmax_tie_low(lv, li)
+            if lane == fx.Int32(0):
+                OUT_TOK[fx.Int32(0)] = ci
+                NEXT_PREV[fx.Int32(0)] = ci
+
+    @flyc.jit
+    def launch(
+        PART_V: fx.Pointer, PART_I: fx.Pointer,
+        OUT_TOK: fx.Pointer, NEXT_PREV: fx.Pointer,
+        n: fx.Int32, stream: fx.Stream = fx.Stream(None),
+    ):
+        _mk_final_kernel(PART_V, PART_I, OUT_TOK, NEXT_PREV, n).launch(
+            grid=(1, 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            fx.Int32(256), fx.Stream(None),
         )
 
     return launch, sample_args

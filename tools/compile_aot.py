@@ -1697,6 +1697,30 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
         return ""
     qpt_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_{arch}"
     gv_sym = f"loom_aot_flydsl_linear_i8_w8a8_gemv_bf16_{arch}"
+    has_u2 = "flydsl_linear_i8_w8a8_mt8_u2_bf16" in entry_ids
+    has_m1 = "flydsl_linear_i8_w8a8_m1_bf16" in entry_ids
+    has_sk8 = "flydsl_linear_i8_w8a8_sk8_bf16" in entry_ids
+    u2_sym = f"loom_aot_flydsl_linear_i8_w8a8_mt8_u2_bf16_{arch}" if has_u2 else gv_sym
+    m1_sym = f"loom_aot_flydsl_linear_i8_w8a8_m1_bf16_{arch}" if has_m1 else gv_sym
+    sk8_sym = f"loom_aot_flydsl_linear_i8_w8a8_sk8_bf16_{arch}" if has_sk8 else m1_sym
+    init_extras = "\n".join(
+        f"    init_{kid}();"
+        for kid, ok in [
+            ("flydsl_linear_i8_w8a8_mt8_u2_bf16", has_u2),
+            ("flydsl_linear_i8_w8a8_m1_bf16", has_m1),
+            ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
+        ]
+        if ok
+    )
+    unload_extras = "\n".join(
+        f"    unload_{kid}();"
+        for kid, ok in [
+            ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
+            ("flydsl_linear_i8_w8a8_m1_bf16", has_m1),
+            ("flydsl_linear_i8_w8a8_mt8_u2_bf16", has_u2),
+        ]
+        if ok
+    )
     return f"""
 static size_t linear_i8_w8a8_align256(size_t n) {{
     return (n + 255u) & ~size_t{{255u}};
@@ -1712,9 +1736,11 @@ static size_t linear_i8_w8a8_workspace_bytes(int32_t M, int32_t K) {{
 static void init_linear_i8_w8a8_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
     init_flydsl_linear_i8_w8a8_gemv_bf16();
+{init_extras}
 }}
 
 static void unload_linear_i8_w8a8_pair_bf16() {{
+{unload_extras}
     unload_flydsl_linear_i8_w8a8_gemv_bf16();
     unload_flydsl_act_rwht_quant_a8_pt_bf16();
 }}
@@ -1746,13 +1772,168 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}
-    rc = {gv_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+    const size_t w_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
+    if (M == 1 && K == 256) {{
+        rc = {sk8_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+    }} else if (M == 1) {{
+        rc = {m1_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+    }} else if (w_bytes <= (2u << 20)) {{
+        rc = {u2_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+    }} else {{
+        rc = {gv_sym}_call(x_q, x_s, bufs[1], bufs[2], bufs[3], M, N, K, ctx.stream);
+    }}
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "linear_i8_w8a8 gemv failed (rc=" + std::to_string(rc) + ")");
     }}
     return Status::ok();
 }}
-"""
+""" + ("" if "flydsl_linear_i8_w8a8_qkv_bf16" not in entry_ids else f"""
+static void init_linear_i8_w8a8_qkv_pair_bf16() {{
+    init_flydsl_act_rwht_quant_a8_pt_bf16();
+    init_flydsl_linear_i8_w8a8_qkv_bf16();
+}}
+
+static void unload_linear_i8_w8a8_qkv_pair_bf16() {{
+    unload_flydsl_linear_i8_w8a8_qkv_bf16();
+    unload_flydsl_act_rwht_quant_a8_pt_bf16();
+}}
+
+static Status launch_linear_i8_w8a8_qkv_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    if (K <= 0 || (K % 128) != 0) {{
+        return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8_qkv: K must be a positive multiple of 128");
+    }}
+    size_t x_numel = 0;
+    if (Status st = xd.numel(x_numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+    const int32_t NQ = static_cast<int32_t>(ctx.inputs[1].dims[0]);
+    const int32_t NK = static_cast<int32_t>(ctx.inputs[3].dims[0]);
+    const int32_t NV = static_cast<int32_t>(ctx.inputs[5].dims[0]);
+    if (M == 0 || (NQ + NK + NV) == 0) return Status::ok();
+    const size_t xq_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * static_cast<size_t>(K / 4) * sizeof(int32_t));
+    const size_t xs_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(float));
+    const size_t xsum_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(int32_t));
+    const size_t need = xq_b + xs_b + xsum_b;
+    if (!ctx.workspace || ctx.workspace_bytes < need) {{
+        return Status::error(StatusCode::OutOfMemory, "linear_i8_w8a8_qkv workspace too small");
+    }}
+    uint8_t* base = static_cast<uint8_t*>(ctx.workspace);
+    void* x_q = base;
+    void* x_s = base + xq_b;
+    void* x_sum = base + xq_b + xs_b;
+    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, 0, 1337, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
+    }}
+    rc = loom_aot_flydsl_linear_i8_w8a8_qkv_bf16_{arch}_call(
+        x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        bufs[7], bufs[8], bufs[9], M, NQ, NK, NV, K, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i8_w8a8_qkv failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""") + ("" if "flydsl_linear_i8_w8a8_gu_silu_bf16" not in entry_ids else f"""
+static void init_linear_i8_w8a8_gu_silu_pair_bf16() {{
+    init_flydsl_act_rwht_quant_a8_pt_bf16();
+    init_flydsl_linear_i8_w8a8_gu_silu_bf16();
+}}
+
+static void unload_linear_i8_w8a8_gu_silu_pair_bf16() {{
+    unload_flydsl_linear_i8_w8a8_gu_silu_bf16();
+    unload_flydsl_act_rwht_quant_a8_pt_bf16();
+}}
+
+static Status launch_linear_i8_w8a8_gu_silu_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    if (K <= 0 || (K % 128) != 0) {{
+        return Status::error(StatusCode::InvalidArg, "linear_i8_w8a8_gu_silu: K must be a positive multiple of 128");
+    }}
+    size_t x_numel = 0;
+    if (Status st = xd.numel(x_numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+    const int32_t N = static_cast<int32_t>(ctx.inputs[1].dims[0]);
+    if (M == 0 || N == 0) return Status::ok();
+    const size_t xq_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * static_cast<size_t>(K / 4) * sizeof(int32_t));
+    const size_t xs_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(float));
+    const size_t xsum_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(int32_t));
+    const size_t need = xq_b + xs_b + xsum_b;
+    if (!ctx.workspace || ctx.workspace_bytes < need) {{
+        return Status::error(StatusCode::OutOfMemory, "linear_i8_w8a8_gu_silu workspace too small");
+    }}
+    uint8_t* base = static_cast<uint8_t*>(ctx.workspace);
+    void* x_q = base;
+    void* x_s = base + xq_b;
+    void* x_sum = base + xq_b + xs_b;
+    int32_t rc = {qpt_sym}_call(bufs[0], x_q, x_s, x_sum, M, K, K, 0, 1337, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
+    }}
+    rc = loom_aot_flydsl_linear_i8_w8a8_gu_silu_bf16_{arch}_call(
+        x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i8_w8a8_gu_silu failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""") + ("" if not {"flydsl_markov_i8_w8a8_argmax_part_bf16", "flydsl_markov_i8_w8a8_argmax_final_bf16"}.issubset(entry_ids) else f"""
+static constexpr int32_t kMarkovI8PartCtas = 256;
+
+static size_t markov_i8_w8a8_chain_workspace_bytes() {{
+    const size_t pv_b = linear_i8_w8a8_align256(static_cast<size_t>(kMarkovI8PartCtas) * sizeof(float));
+    const size_t pi_b = linear_i8_w8a8_align256(static_cast<size_t>(kMarkovI8PartCtas) * sizeof(int32_t));
+    const size_t prev_b = linear_i8_w8a8_align256(sizeof(int32_t));
+    return pv_b + pi_b + prev_b;
+}}
+
+static void init_markov_i8_w8a8_chain_bf16() {{
+    init_flydsl_markov_i8_w8a8_argmax_part_bf16();
+    init_flydsl_markov_i8_w8a8_argmax_final_bf16();
+}}
+
+static void unload_markov_i8_w8a8_chain_bf16() {{
+    unload_flydsl_markov_i8_w8a8_argmax_final_bf16();
+    unload_flydsl_markov_i8_w8a8_argmax_part_bf16();
+}}
+
+static Status launch_markov_i8_w8a8_chain_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& bd = ctx.inputs[1];
+    const int32_t B = static_cast<int32_t>(bd.dims[0]);
+    const int32_t V = static_cast<int32_t>(bd.dims[1]);
+    if (B == 0 || V == 0) return Status::ok();
+    const size_t pv_b = linear_i8_w8a8_align256(static_cast<size_t>(kMarkovI8PartCtas) * sizeof(float));
+    const size_t pi_b = linear_i8_w8a8_align256(static_cast<size_t>(kMarkovI8PartCtas) * sizeof(int32_t));
+    const size_t prev_b = linear_i8_w8a8_align256(sizeof(int32_t));
+    if (!ctx.workspace || ctx.workspace_bytes < (pv_b + pi_b + prev_b)) {{
+        return Status::error(StatusCode::OutOfMemory, "markov_i8_w8a8_chain workspace too small");
+    }}
+    uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
+    void* part_v = ws;
+    void* part_i = ws + pv_b;
+    void* cur_prev = ws + pv_b + pi_b;
+    uint8_t* base_ptr = static_cast<uint8_t*>(bufs[1]);
+    uint8_t* out_ptr = static_cast<uint8_t*>(bufs[5]);
+    const size_t row_bytes = static_cast<size_t>(V) * sizeof(uint16_t);
+    for (int32_t i = 0; i < B; ++i) {{
+        void* prev_in = (i == 0) ? bufs[0] : cur_prev;
+        void* base_i = base_ptr + static_cast<size_t>(i) * row_bytes;
+        void* out_i = out_ptr + static_cast<size_t>(i) * sizeof(int32_t);
+        int32_t rc = loom_aot_flydsl_markov_i8_w8a8_argmax_part_bf16_{arch}_call(
+            prev_in, base_i, bufs[2], bufs[3], bufs[4], part_v, part_i, V, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "markov_i8_w8a8_argmax_part failed (rc=" + std::to_string(rc) + ")");
+        }}
+        rc = loom_aot_flydsl_markov_i8_w8a8_argmax_final_bf16_{arch}_call(
+            part_v, part_i, out_i, cur_prev, kMarkovI8PartCtas, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "markov_i8_w8a8_argmax_final failed (rc=" + std::to_string(rc) + ")");
+        }}
+    }}
+    return Status::ok();
+}}
+""")
 
 
 def _emit_linear_i8_w8a8_reg(entry_ids: set, arch: str) -> str:
@@ -1795,7 +1976,124 @@ def _emit_linear_i8_w8a8_reg(entry_ids: set, arch: str) -> str:
         ke.init_module = init_linear_i8_w8a8_pair_bf16;
         ke.unload_module = unload_linear_i8_w8a8_pair_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
-    }}"""
+    }}""" + ("" if "flydsl_linear_i8_w8a8_qkv_bf16" not in entry_ids else f"""
+    if (const OpSchema* s = opset.resolve("core", "linear_i8_w8a8_qkv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i8_w8a8_qkv_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::INT8, DType::FP16, DType::INT8, DType::FP16, DType::INT8, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16, DType::BF16, DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 7 || !q.outputs || q.outputs->size() != 3) return false;
+            const TensorDesc& xd = (*q.inputs)[0];
+            if (xd.dtype != DType::BF16) return false;
+            const int64_t K = xd.dims[xd.rank - 1];
+            if (K <= 0 || (K % 128) != 0) return false;
+            for (size_t i = 0; i < 3; ++i) {{
+                const TensorDesc& wd = (*q.inputs)[1 + i * 2];
+                const TensorDesc& sd = (*q.inputs)[2 + i * 2];
+                if (wd.dtype != DType::INT8 || sd.dtype != DType::FP16) return false;
+                if (wd.layout != LayoutKind::DenseContiguous || sd.layout != LayoutKind::DenseContiguous) return false;
+                if (sd.rank != 1 || sd.dims[0] != wd.dims[0] || wd.dims[1] != K) return false;
+            }}
+            return true;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->empty()) return 0;
+            const TensorDesc& xd = (*q.inputs)[0];
+            size_t x_numel = 0;
+            const int64_t K = xd.dims[xd.rank - 1];
+            if (!xd.numel(x_numel) || K <= 0) return 0;
+            const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+            if (M <= 0) return 0;
+            return linear_i8_w8a8_workspace_bytes(M, static_cast<int32_t>(K));
+        }};
+        ke.launch = launch_linear_i8_w8a8_qkv_bf16;
+        ke.init_module = init_linear_i8_w8a8_qkv_pair_bf16;
+        ke.unload_module = unload_linear_i8_w8a8_qkv_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""") + ("" if "flydsl_linear_i8_w8a8_gu_silu_bf16" not in entry_ids else f"""
+    if (const OpSchema* s = opset.resolve("core", "linear_i8_w8a8_gu_silu", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i8_w8a8_gu_silu_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::INT8, DType::FP16, DType::INT8, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 5 || !q.outputs || q.outputs->size() != 1) return false;
+            const TensorDesc& xd = (*q.inputs)[0];
+            if (xd.dtype != DType::BF16) return false;
+            const int64_t K = xd.dims[xd.rank - 1];
+            if (K <= 0 || (K % 128) != 0) return false;
+            for (size_t i = 0; i < 2; ++i) {{
+                const TensorDesc& wd = (*q.inputs)[1 + i * 2];
+                const TensorDesc& sd = (*q.inputs)[2 + i * 2];
+                if (wd.dtype != DType::INT8 || sd.dtype != DType::FP16) return false;
+                if (wd.layout != LayoutKind::DenseContiguous || sd.layout != LayoutKind::DenseContiguous) return false;
+                if (sd.rank != 1 || sd.dims[0] != wd.dims[0] || wd.dims[1] != K) return false;
+            }}
+            return (*q.inputs)[1].dims[0] == (*q.inputs)[3].dims[0];
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->empty()) return 0;
+            const TensorDesc& xd = (*q.inputs)[0];
+            size_t x_numel = 0;
+            const int64_t K = xd.dims[xd.rank - 1];
+            if (!xd.numel(x_numel) || K <= 0) return 0;
+            const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+            if (M <= 0) return 0;
+            return linear_i8_w8a8_workspace_bytes(M, static_cast<int32_t>(K));
+        }};
+        ke.launch = launch_linear_i8_w8a8_gu_silu_bf16;
+        ke.init_module = init_linear_i8_w8a8_gu_silu_pair_bf16;
+        ke.unload_module = unload_linear_i8_w8a8_gu_silu_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""") + ("" if not {"flydsl_markov_i8_w8a8_argmax_part_bf16", "flydsl_markov_i8_w8a8_argmax_final_bf16"}.issubset(entry_ids) else f"""
+    if (const OpSchema* s = opset.resolve("core", "markov_i8_w8a8_chain", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_markov_i8_w8a8_chain_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::INT32, DType::BF16, DType::BF16, DType::INT8, DType::FP16}};
+        ke.output_dtypes = {{DType::INT32}};
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 5 || !q.outputs || q.outputs->size() != 1) return false;
+            const TensorDesc& prev = (*q.inputs)[0];
+            const TensorDesc& base = (*q.inputs)[1];
+            const TensorDesc& w1 = (*q.inputs)[2];
+            const TensorDesc& w2 = (*q.inputs)[3];
+            const TensorDesc& ws2 = (*q.inputs)[4];
+            if (prev.dtype != DType::INT32 || base.dtype != DType::BF16 ||
+                w1.dtype != DType::BF16 || w2.dtype != DType::INT8 || ws2.dtype != DType::FP16) return false;
+            return prev.rank == 1 && prev.dims[0] == 1 && base.rank == 2 &&
+                   w1.dims[1] == 256 && w2.dims[1] == 256 &&
+                   w1.dims[0] == base.dims[1] && w2.dims[0] == base.dims[1] && ws2.dims[0] == base.dims[1];
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery&) -> size_t {{
+            return markov_i8_w8a8_chain_workspace_bytes();
+        }};
+        ke.launch = launch_markov_i8_w8a8_chain_bf16;
+        ke.init_module = init_markov_i8_w8a8_chain_bf16;
+        ke.unload_module = unload_markov_i8_w8a8_chain_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
 
 
 def _emit_registration(entries: List[Dict[str, Any]], arch: str, out_dir: Path) -> None:

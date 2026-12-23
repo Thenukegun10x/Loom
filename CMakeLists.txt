@@ -151,6 +151,13 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_linear_i4_w4a8_wmma_g32_a128_bf16
     flydsl_linear_i4_w4a8_wmma_g32_a32_bf16
     flydsl_linear_i8_w8a8_gemv_bf16
+    flydsl_linear_i8_w8a8_mt8_u2_bf16
+    flydsl_linear_i8_w8a8_m1_bf16
+    flydsl_linear_i8_w8a8_sk8_bf16
+    flydsl_linear_i8_w8a8_qkv_bf16
+    flydsl_linear_i8_w8a8_gu_silu_bf16
+    flydsl_markov_i8_w8a8_argmax_part_bf16
+    flydsl_markov_i8_w8a8_argmax_final_bf16
     flydsl_split_axis_pair_bf16
     flydsl_split_axis_pair_fp32
     flydsl_split_axis_slice_bf16

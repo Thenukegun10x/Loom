@@ -854,6 +854,72 @@ struct DraftGraphIo {
         return Status::ok();
     }
 
+    bool can_fuse_i8(const WeightStore& weights, const LoomContainer* loom_c,
+                     const std::string& base_name, std::string* out_actual = nullptr,
+                     std::string* out_scale = nullptr) const {
+        if (!loom_c) return false;
+        std::string actual;
+        const WeightTensor* wt = find_weight_any(weights, base_name, &actual);
+        if (!wt || wt->desc.dtype != DType::INT8) return false;
+        const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(actual);
+        if (!qe || qe->scale_tensor.empty()) return false;
+        if (out_actual) *out_actual = actual;
+        if (out_scale) *out_scale = qe->scale_tensor;
+        return true;
+    }
+
+    Status qkv(const WeightStore& weights, const LoomContainer* loom_c, uint32_t x_tid,
+               const std::string& q_name, const std::string& k_name, const std::string& v_name,
+               uint32_t& q_out, uint32_t& k_out, uint32_t& v_out) {
+        std::string qs, ks, vs;
+        if (can_fuse_i8(weights, loom_c, q_name, nullptr, &qs) &&
+            can_fuse_i8(weights, loom_c, k_name, nullptr, &ks) &&
+            can_fuse_i8(weights, loom_c, v_name, nullptr, &vs)) {
+            uint32_t wq=0, wsq=0, wk=0, wsk=0, wv=0, wsv=0;
+            if (Status st = bind_weight(weights, q_name, wq); !st) return st;
+            if (Status st = bind_weight(weights, qs, wsq); !st) return st;
+            if (Status st = bind_weight(weights, k_name, wk); !st) return st;
+            if (Status st = bind_weight(weights, ks, wsk); !st) return st;
+            if (Status st = bind_weight(weights, v_name, wv); !st) return st;
+            if (Status st = bind_weight(weights, vs, wsv); !st) return st;
+            std::vector<uint32_t> outs;
+            if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv",
+                                        {x_tid, wq, wsq, wk, wsk, wv, wsv}, 3, AttrMap{}, {}, outs); !st) return st;
+            q_out = outs[0];
+            k_out = outs[1];
+            v_out = outs[2];
+            return Status::ok();
+        }
+        if (Status st = linear(weights, loom_c, x_tid, q_name, q_out); !st) return st;
+        if (Status st = linear(weights, loom_c, x_tid, k_name, k_out); !st) return st;
+        return linear(weights, loom_c, x_tid, v_name, v_out);
+    }
+
+    Status gu_silu(const WeightStore& weights, const LoomContainer* loom_c, uint32_t x_tid,
+                   const std::string& g_name, const std::string& u_name, uint32_t& out_tid) {
+        std::string gs, us;
+        if (can_fuse_i8(weights, loom_c, g_name, nullptr, &gs) &&
+            can_fuse_i8(weights, loom_c, u_name, nullptr, &us)) {
+            uint32_t wg=0, wsg=0, wu=0, wsu=0;
+            if (Status st = bind_weight(weights, g_name, wg); !st) return st;
+            if (Status st = bind_weight(weights, gs, wsg); !st) return st;
+            if (Status st = bind_weight(weights, u_name, wu); !st) return st;
+            if (Status st = bind_weight(weights, us, wsu); !st) return st;
+            std::vector<uint32_t> outs;
+            if (Status st = gb.add_node("core", "linear_i8_w8a8_gu_silu",
+                                        {x_tid, wg, wsg, wu, wsu}, 1, AttrMap{}, {}, outs); !st) return st;
+            out_tid = outs[0];
+            return Status::ok();
+        }
+        uint32_t gate = 0, up = 0;
+        if (Status st = linear(weights, loom_c, x_tid, g_name, gate); !st) return st;
+        if (Status st = linear(weights, loom_c, x_tid, u_name, up); !st) return st;
+        std::vector<uint32_t> sm_out;
+        if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm_out); !st) return st;
+        out_tid = sm_out[0];
+        return Status::ok();
+    }
+
     Status rmsnorm(const WeightStore& weights, uint32_t x_tid, const std::string& base_name,
                    double eps, uint32_t& out_tid) {
         uint32_t w_tid = 0;
@@ -1011,9 +1077,11 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
         uint32_t xn = 0;
         if (Status st = io.rmsnorm(draft_w, x, p + "input_layernorm.weight", dcfg.rms_norm_eps, xn); !st) return st;
         uint32_t q_raw = 0, k_raw = 0, v_raw = 0;
-        if (Status st = io.linear(draft_w, draft_loom, xn, p + "self_attn.q_proj.weight", q_raw); !st) return st;
-        if (Status st = io.linear(draft_w, draft_loom, xn, p + "self_attn.k_proj.weight", k_raw); !st) return st;
-        if (Status st = io.linear(draft_w, draft_loom, xn, p + "self_attn.v_proj.weight", v_raw); !st) return st;
+        if (Status st = io.qkv(draft_w, draft_loom, xn,
+                               p + "self_attn.q_proj.weight",
+                               p + "self_attn.k_proj.weight",
+                               p + "self_attn.v_proj.weight",
+                               q_raw, k_raw, v_raw); !st) return st;
         uint32_t q3 = 0, k3 = 0, v3 = 0;
         if (Status st = io.reshape(q_raw, std::vector<int64_t>{B, dcfg.num_heads, dcfg.head_dim}, q3); !st) return st;
         if (Status st = io.reshape(k_raw, std::vector<int64_t>{B, dcfg.num_kv_heads, dcfg.head_dim}, k3); !st) return st;
@@ -1046,13 +1114,12 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
         x_o = add_out[0];
         uint32_t xn2 = 0;
         if (Status st = io.rmsnorm(draft_w, x_o, p + "post_attention_layernorm.weight", dcfg.rms_norm_eps, xn2); !st) return st;
-        uint32_t gate = 0, up = 0;
-        if (Status st = io.linear(draft_w, draft_loom, xn2, p + "mlp.gate_proj.weight", gate); !st) return st;
-        if (Status st = io.linear(draft_w, draft_loom, xn2, p + "mlp.up_proj.weight", up); !st) return st;
-        std::vector<uint32_t> sm_out;
-        if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm_out); !st) return st;
+        uint32_t mlp_act = 0;
+        if (Status st = io.gu_silu(draft_w, draft_loom, xn2,
+                                   p + "mlp.gate_proj.weight",
+                                   p + "mlp.up_proj.weight", mlp_act); !st) return st;
         uint32_t down = 0;
-        if (Status st = io.linear(draft_w, draft_loom, sm_out[0], p + "mlp.down_proj.weight", down); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, mlp_act, p + "mlp.down_proj.weight", down); !st) return st;
         std::vector<uint32_t> add2;
         if (Status st = gb.add_node("core", "add", {x_o, down}, 1, AttrMap{}, {}, add2); !st) return st;
         x = add2[0];
@@ -1679,6 +1746,7 @@ int main(int argc, char** argv) {
     void* d_ctx_out_chunk = nullptr;
     void* d_draft_base_logits = nullptr;
     void* d_markov_logits = nullptr;
+    void* d_draft_tokens = nullptr;
     void* d_conf_raw = nullptr;
     KvCache draft_kv;
     if (use_draft) {
@@ -1728,6 +1796,7 @@ int main(int argc, char** argv) {
         }
         d_draft_base_logits = draft_alloc(static_cast<size_t>(pad_lm_m) * static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t), "d_draft_base_logits");
         d_markov_logits = draft_alloc(static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t), "d_markov_logits");
+        d_draft_tokens = draft_alloc(static_cast<size_t>(draft_B) * sizeof(int32_t), "d_draft_tokens");
         if (dcfg.enable_confidence_head && dcfg.markov_rank > 0) {
             d_conf_raw = draft_alloc(16u, "d_conf_raw");
         }
@@ -1872,6 +1941,10 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<Bindings>> vf_bs;
     std::vector<Executable> markov_execs;
     std::vector<std::unique_ptr<Bindings>> markov_bs;
+    Executable markov_chain_exec;
+    std::unique_ptr<Bindings> markov_chain_b;
+    bool use_fast_markov = false;
+    int64_t fast_markov_steps = 0;
     if (use_draft) {
         auto compile_capture = [&](Graph& gr, const std::vector<InputBind>& gbinds,
                                    const std::vector<void*>& outs, Executable& ex,
@@ -2023,28 +2096,76 @@ int main(int argc, char** argv) {
         }
 
         // Sequential vanilla Markov head step graphs (one per block position; base row i bound separately).
+        // When markov_w1 is BF16 [V,256], markov_w2 is INT8 [V,256], and conf_threshold <= 0, use the fused
+        // GPU Markov chain graph (zero intermediate logits write, zero per-step D2H syncs).
         if (dcfg.markov_rank > 0) {
-            const size_t B = static_cast<size_t>(draft_B);
-            markov_execs.resize(B);
-            markov_bs.resize(B);
-            const size_t row_bytes_logits = static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t);
-            for (size_t i = 0; i < B; ++i) {
-                Graph mg;
-                std::vector<InputBind> mbinds;
-                void* base_row_ptr = static_cast<uint8_t*>(d_draft_base_logits) + i * row_bytes_logits;
-                void* hidden_row_ptr = static_cast<uint8_t*>(d_draft_hn_pad) +
-                                       i * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t);
-                if (Status st = build_draft_markov_step_graph(opset, dcfg, *draft_weights, draft_loom.get(),
-                                                              base_row_ptr, d_prev_id, hidden_row_ptr,
-                                                              dcfg.enable_confidence_head, mg, mbinds); !st) {
-                    std::fprintf(stderr, "[loom_run] draft markov step %zu build: %s\n", i, st.message.c_str());
-                    return 1;
+            std::string w2_actual;
+            const WeightTensor* w1_wt = find_weight_any(*draft_weights, "markov_head.markov_w1.weight");
+            const WeightTensor* w2_wt = find_weight_any(*draft_weights, "markov_head.markov_w2.weight", &w2_actual);
+            const LoomQuantEntry* w2_qe = (draft_loom && w2_wt) ? draft_loom->find_quant_for_tensor(w2_actual) : nullptr;
+            const WeightTensor* ws2_wt = (w2_qe && !w2_qe->scale_tensor.empty())
+                                             ? find_weight_any(*draft_weights, w2_qe->scale_tensor) : nullptr;
+            if (conf_threshold <= 0.0 && dcfg.markov_rank == 256 &&
+                w1_wt && w1_wt->desc.dtype == DType::BF16 && w1_wt->desc.dims[1] == 256 &&
+                w2_wt && w2_wt->desc.dtype == DType::INT8 && w2_wt->desc.dims[1] == 256 &&
+                ws2_wt && ws2_wt->desc.dtype == DType::FP16) {
+                fast_markov_steps = std::min<int64_t>(draft_B, draft_cap_limit);
+                Graph mcg;
+                GraphBuilder mgb(opset, "core", 2);
+                std::vector<InputBind> mcbinds;
+                DraftGraphIo mio{mgb, mcbinds};
+                uint32_t prev_tid = 0, base_tid = 0, w1_tid = 0, w2_tid = 0, ws2_tid = 0;
+                if (Status st = mio.bind_in("prev_id", TensorDesc::make_dense(DType::INT32, {1}), d_prev_id, prev_tid); !st) {
+                    std::fprintf(stderr, "[loom_run] fast markov prev_id bind: %s\n", st.message.c_str()); return 1;
                 }
-                std::vector<void*> mouts = {d_markov_logits};
-                if (dcfg.enable_confidence_head) mouts.push_back(d_conf_raw);
-                if (Status st = compile_capture(mg, mbinds, mouts, markov_execs[i], markov_bs[i]); !st) {
-                    std::fprintf(stderr, "[loom_run] draft markov step %zu compile/capture: %s\n", i, st.message.c_str());
-                    return 1;
+                if (Status st = mio.bind_in("base_logits", TensorDesc::make_dense(DType::BF16, {fast_markov_steps, dcfg.draft_vocab_size}),
+                                            d_draft_base_logits, base_tid); !st) {
+                    std::fprintf(stderr, "[loom_run] fast markov base bind: %s\n", st.message.c_str()); return 1;
+                }
+                if (Status st = mio.bind_weight(*draft_weights, "markov_head.markov_w1.weight", w1_tid); !st) return 1;
+                if (Status st = mio.bind_weight(*draft_weights, "markov_head.markov_w2.weight", w2_tid); !st) return 1;
+                if (Status st = mio.bind_weight(*draft_weights, w2_qe->scale_tensor, ws2_tid); !st) return 1;
+                std::vector<uint32_t> mouts_tid;
+                if (Status st = mgb.add_node("core", "markov_i8_w8a8_chain",
+                                             {prev_tid, base_tid, w1_tid, w2_tid, ws2_tid}, 1, AttrMap{}, {}, mouts_tid); !st) {
+                    std::fprintf(stderr, "[loom_run] fast markov node: %s\n", st.message.c_str()); return 1;
+                }
+                if (Status st = mgb.mark_output(mouts_tid[0], "draft_tokens"); !st) return 1;
+                if (Status st = mgb.finalize(mcg); !st) {
+                    std::fprintf(stderr, "[loom_run] fast markov finalize: %s\n", st.message.c_str()); return 1;
+                }
+                std::vector<void*> mcouts = {d_draft_tokens};
+                if (Status st = compile_capture(mcg, mcbinds, mcouts, markov_chain_exec, markov_chain_b); !st) {
+                    std::fprintf(stderr, "[loom_run] fast markov compile/capture: %s\n", st.message.c_str()); return 1;
+                }
+                use_fast_markov = true;
+                std::fprintf(stderr, "[loom_run] fast GPU markov chain: steps=%lld V=%lld hip_graph=%d ws=%.1f KB\n",
+                             static_cast<long long>(fast_markov_steps), static_cast<long long>(dcfg.draft_vocab_size),
+                             markov_chain_exec.hip_graph_eligible() ? 1 : 0,
+                             static_cast<double>(markov_chain_exec.workspace_bytes()) / 1024.0);
+            } else {
+                const size_t B = static_cast<size_t>(draft_B);
+                markov_execs.resize(B);
+                markov_bs.resize(B);
+                const size_t row_bytes_logits = static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t);
+                for (size_t i = 0; i < B; ++i) {
+                    Graph mg;
+                    std::vector<InputBind> mbinds;
+                    void* base_row_ptr = static_cast<uint8_t*>(d_draft_base_logits) + i * row_bytes_logits;
+                    void* hidden_row_ptr = static_cast<uint8_t*>(d_draft_hn_pad) +
+                                           i * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t);
+                    if (Status st = build_draft_markov_step_graph(opset, dcfg, *draft_weights, draft_loom.get(),
+                                                                  base_row_ptr, d_prev_id, hidden_row_ptr,
+                                                                  dcfg.enable_confidence_head, mg, mbinds); !st) {
+                        std::fprintf(stderr, "[loom_run] draft markov step %zu build: %s\n", i, st.message.c_str());
+                        return 1;
+                    }
+                    std::vector<void*> mouts = {d_markov_logits};
+                    if (dcfg.enable_confidence_head) mouts.push_back(d_conf_raw);
+                    if (Status st = compile_capture(mg, mbinds, mouts, markov_execs[i], markov_bs[i]); !st) {
+                        std::fprintf(stderr, "[loom_run] draft markov step %zu compile/capture: %s\n", i, st.message.c_str());
+                        return 1;
+                    }
                 }
             }
         }
@@ -2368,27 +2489,40 @@ int main(int argc, char** argv) {
 
             int64_t proposed_count = 0;
             if (dcfg.markov_rank > 0) {
-                for (int64_t i = 0; i < B && i < draft_cap_limit; ++i) {
-                    const int32_t prev = (i == 0) ? anchor_tok : draft_tokens[static_cast<size_t>(i - 1)];
-                    if (!hip_ok(hipMemcpyAsync(d_prev_id, &prev, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D prev_id")) return 1;
-                    if (Status st = markov_execs[static_cast<size_t>(i)].run(*markov_bs[static_cast<size_t>(i)], stream); !st) {
-                        std::fprintf(stderr, "[loom_run] draft markov run failed: %s\n", st.message.c_str());
+                if (use_fast_markov) {
+                    if (!hip_ok(hipMemcpyAsync(d_prev_id, &anchor_tok, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D prev_id")) return 1;
+                    if (Status st = markov_chain_exec.run(*markov_chain_b, stream); !st) {
+                        std::fprintf(stderr, "[loom_run] draft markov chain run failed: %s\n", st.message.c_str());
                         return 1;
                     }
-                    if (!hip_ok(hipMemcpyAsync(h_step_logits.data(), d_markov_logits,
-                                               static_cast<size_t>(V) * sizeof(uint16_t), hipMemcpyDeviceToHost, stream), "D2H markov")) return 1;
-                    if (dcfg.enable_confidence_head && d_conf_raw) {
-                        if (!hip_ok(hipMemcpyAsync(h_conf_buf.data(), d_conf_raw, sizeof(uint16_t),
-                                                   hipMemcpyDeviceToHost, stream), "D2H confidence")) return 1;
+                    if (!hip_ok(hipMemcpyAsync(draft_tokens.data(), d_draft_tokens,
+                                               static_cast<size_t>(fast_markov_steps) * sizeof(int32_t),
+                                               hipMemcpyDeviceToHost, stream), "D2H draft_tokens") ||
+                        !hip_ok(hipStreamSynchronize(stream), "sync markov")) return 1;
+                    proposed_count = fast_markov_steps;
+                } else {
+                    for (int64_t i = 0; i < B && i < draft_cap_limit; ++i) {
+                        const int32_t prev = (i == 0) ? anchor_tok : draft_tokens[static_cast<size_t>(i - 1)];
+                        if (!hip_ok(hipMemcpyAsync(d_prev_id, &prev, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D prev_id")) return 1;
+                        if (Status st = markov_execs[static_cast<size_t>(i)].run(*markov_bs[static_cast<size_t>(i)], stream); !st) {
+                            std::fprintf(stderr, "[loom_run] draft markov run failed: %s\n", st.message.c_str());
+                            return 1;
+                        }
+                        if (!hip_ok(hipMemcpyAsync(h_step_logits.data(), d_markov_logits,
+                                                   static_cast<size_t>(V) * sizeof(uint16_t), hipMemcpyDeviceToHost, stream), "D2H markov")) return 1;
+                        if (dcfg.enable_confidence_head && d_conf_raw) {
+                            if (!hip_ok(hipMemcpyAsync(h_conf_buf.data(), d_conf_raw, sizeof(uint16_t),
+                                                       hipMemcpyDeviceToHost, stream), "D2H confidence")) return 1;
+                        }
+                        if (!hip_ok(hipStreamSynchronize(stream), "sync markov")) return 1;
+                        if (dcfg.enable_confidence_head && d_conf_raw && conf_threshold > 0.0) {
+                            const float raw_conf = bf16_to_f32(h_conf_buf[0]);
+                            const float conf = 1.0f / (1.0f + std::exp(-raw_conf));
+                            if (conf < conf_threshold) break;
+                        }
+                        draft_tokens[static_cast<size_t>(i)] = argmax_row(h_step_logits.data(), V);
+                        proposed_count = i + 1;
                     }
-                    if (!hip_ok(hipStreamSynchronize(stream), "sync markov")) return 1;
-                    if (dcfg.enable_confidence_head && d_conf_raw && conf_threshold > 0.0) {
-                        const float raw_conf = bf16_to_f32(h_conf_buf[0]);
-                        const float conf = 1.0f / (1.0f + std::exp(-raw_conf));
-                        if (conf < conf_threshold) break;
-                    }
-                    draft_tokens[static_cast<size_t>(i)] = argmax_row(h_step_logits.data(), V);
-                    proposed_count = i + 1;
                 }
             } else {
                 if (!hip_ok(hipMemcpyAsync(h_base_logits.data(), d_draft_base_logits,

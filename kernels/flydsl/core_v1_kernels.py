@@ -1629,7 +1629,14 @@ from linear_i4_w4a8 import (
     make_linear_i4_w4a8_wmma_launcher,
     make_rmsnorm_rwht_quant_a8_launcher,
 )
-from linear_i8_w8a8 import make_linear_i8_w8a8_gemv_launcher
+from linear_i8_w8a8 import (
+    make_linear_i8_w8a8_gemv_launcher,
+    make_linear_i8_w8a8_gu_silu_launcher,
+    make_linear_i8_w8a8_qkv_launcher,
+    make_linear_i8_w8a8_smallk_launcher,
+    make_markov_i8_w8a8_argmax_final_launcher,
+    make_markov_i8_w8a8_argmax_part_launcher,
+)
 from moe_v2 import (
     make_moe_align_sort_launcher,
     make_moe_i4_w4a8_down_launcher,
@@ -1676,6 +1683,11 @@ FACTORIES = {
     "linear_i4_w4a8_gu_silu_q8": make_linear_i4_w4a8_gu_silu_q8_launcher,
     "linear_i4_w4a8_wmma": make_linear_i4_w4a8_wmma_launcher,
     "linear_i8_w8a8_gemv": make_linear_i8_w8a8_gemv_launcher,
+    "linear_i8_w8a8_smallk": make_linear_i8_w8a8_smallk_launcher,
+    "linear_i8_w8a8_qkv": make_linear_i8_w8a8_qkv_launcher,
+    "linear_i8_w8a8_gu_silu": make_linear_i8_w8a8_gu_silu_launcher,
+    "markov_i8_w8a8_argmax_part": make_markov_i8_w8a8_argmax_part_launcher,
+    "markov_i8_w8a8_argmax_final": make_markov_i8_w8a8_argmax_final_launcher,
     "split_axis_pair": make_split_axis_pair_launcher,
     "split_axis_slice": make_split_axis_slice_launcher,
     "sigmoid_mul": make_sigmoid_mul_launcher,
