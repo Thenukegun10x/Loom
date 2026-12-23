@@ -18,6 +18,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -60,6 +61,7 @@ struct DraftInfo {
     uint32_t block_size = 0;
     uint32_t mask_token_id = 0;
     uint32_t markov_rank = 0;
+    uint32_t context_window = 0; // 0 = full context (runtime applies default drafter window)
     uint32_t num_target_layers = 0;
     double rms_norm_eps = 1e-6;
     double rope_theta = 10000.0;
@@ -308,9 +310,9 @@ std::vector<int64_t> tensor_shape(const TensorDesc& d) {
 bool should_quantize(const std::string& name, const std::vector<int64_t>& shape, const PackQuantArgs& qa) {
     if (shape.size() != 2u) return false;
     if (qa.draft_mode) {
-        if (name.find("embed_tokens") != std::string::npos ||
-            name.find("lm_head") != std::string::npos ||
-            name.find("markov_w1") != std::string::npos ||
+        if (name.find("embed_tokens") != std::string::npos) return false;
+        if (name.find("lm_head") != std::string::npos) return qa.quant_lm_head;
+        if (name.find("markov_w1") != std::string::npos ||
             name.find("confidence_head") != std::string::npos) {
             return false;
         }
@@ -355,6 +357,7 @@ void append_draft_meta(std::vector<std::pair<std::string, LoomMetaValue>>& meta,
     meta.emplace_back("draft.block_size", MV::make_u64(d.block_size));
     meta.emplace_back("draft.mask_token_id", MV::make_u64(d.mask_token_id));
     meta.emplace_back("draft.markov_rank", MV::make_u64(d.markov_rank));
+    meta.emplace_back("draft.context_window", MV::make_u64(d.context_window));
     meta.emplace_back("draft.markov_head_type", MV::make_string(d.markov_head_type));
     meta.emplace_back("draft.enable_confidence_head", MV::make_bool(d.enable_confidence_head));
     meta.emplace_back("draft.confidence_head_with_markov", MV::make_bool(d.confidence_head_with_markov));
@@ -407,6 +410,13 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
     if (!io_internal::get_u32(obj, "block_size", d.block_size)) d.block_size = 7;
     if (!io_internal::get_u32(obj, "mask_token_id", d.mask_token_id)) d.mask_token_id = 5;
     (void)io_internal::get_u32(obj, "markov_rank", d.markov_rank);
+    for (const char* wk : {"context_window", "draft_window", "sliding_window", "dspark_window"}) {
+        const io_internal::JsonValue* wv = find(wk);
+        if (wv && wv->is_number()) {
+            const double wd = std::get<double>(wv->v);
+            if (wd > 0.0) { d.context_window = static_cast<uint32_t>(wd); break; }
+        }
+    }
     d.num_target_layers = d.num_layers;
     (void)io_internal::get_u32(obj, "num_target_layers", d.num_target_layers);
     if (const io_internal::JsonValue* v = find("rms_norm_eps"); v && v->is_number()) {
@@ -440,6 +450,95 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
         }
     }
     return true;
+}
+
+bool replace_suffix_token(std::string& name, std::string_view from, std::string_view to) {
+    const size_t pos = name.rfind(from);
+    if (pos == std::string::npos) return false;
+    name.replace(pos, from.size(), to);
+    return true;
+}
+
+// Normalizes draft checkpoint naming into the canonical Loom draft weight names:
+// - fused qkv_proj.weight -> q_proj/k_proj/v_proj (row-contiguous splits)
+// - fused gate_up_proj.weight -> gate_proj/up_proj (row-contiguous splits)
+// - confidence_head.proj.weight [1, H+R] -> proj_h [1, H] + proj_m [1, R]
+void normalize_draft_entries(const std::vector<SafetensorsFileEntry>& entries, const DraftInfo& d,
+                             std::vector<SafetensorsFileEntry>& out) {
+    out.clear();
+    out.reserve(entries.size() + 8u);
+    std::set<std::string> names;
+    for (const auto& e : entries) names.insert(e.name);
+    auto make_slice = [&](const SafetensorsFileEntry& fe, const std::string& new_name,
+                          int64_t row_start, int64_t rows, int64_t k, size_t elem_size) {
+        SafetensorsFileEntry ne;
+        ne.name = new_name;
+        ne.shard_path = fe.shard_path;
+        ne.desc = TensorDesc::make_dense_vec(fe.desc.dtype, {rows, k}, fe.desc.align_bytes);
+        ne.file_offset = fe.file_offset + static_cast<uint64_t>(row_start) * static_cast<uint64_t>(k) * elem_size;
+        ne.byte_size = static_cast<uint64_t>(rows) * static_cast<uint64_t>(k) * elem_size;
+        out.push_back(std::move(ne));
+    };
+    for (const auto& fe : entries) {
+        const size_t elem_size = dtype_size_bytes(fe.desc.dtype);
+        const std::vector<int64_t> shp = tensor_shape(fe.desc);
+        // Fused QKV projection.
+        if (fe.name.find("self_attn.qkv_proj.weight") != std::string::npos && shp.size() == 2u && elem_size > 0) {
+            std::string qn = fe.name, kn = fe.name, vn = fe.name;
+            (void)replace_suffix_token(qn, "qkv_proj.weight", "q_proj.weight");
+            (void)replace_suffix_token(kn, "qkv_proj.weight", "k_proj.weight");
+            (void)replace_suffix_token(vn, "qkv_proj.weight", "v_proj.weight");
+            if (names.count(qn) || names.count(kn) || names.count(vn)) {
+                out.push_back(fe);
+                continue;
+            }
+            const int64_t q_dim = static_cast<int64_t>(d.num_heads) * static_cast<int64_t>(d.head_dim);
+            const int64_t kv_dim = static_cast<int64_t>(d.num_kv_heads) * static_cast<int64_t>(d.head_dim);
+            if (q_dim > 0 && kv_dim > 0 && shp[0] == q_dim + 2 * kv_dim) {
+                make_slice(fe, qn, 0, q_dim, shp[1], elem_size);
+                make_slice(fe, kn, q_dim, kv_dim, shp[1], elem_size);
+                make_slice(fe, vn, q_dim + kv_dim, kv_dim, shp[1], elem_size);
+                continue;
+            }
+        }
+        // Fused Gate+Up projection.
+        if (fe.name.find("mlp.gate_up_proj.weight") != std::string::npos && shp.size() == 2u && elem_size > 0) {
+            std::string gn = fe.name, un = fe.name;
+            (void)replace_suffix_token(gn, "gate_up_proj.weight", "gate_proj.weight");
+            (void)replace_suffix_token(un, "gate_up_proj.weight", "up_proj.weight");
+            if (names.count(gn) || names.count(un)) {
+                out.push_back(fe);
+                continue;
+            }
+            const int64_t inter = static_cast<int64_t>(d.intermediate_size);
+            if (inter > 0 && shp[0] == 2 * inter) {
+                make_slice(fe, gn, 0, inter, shp[1], elem_size);
+                make_slice(fe, un, inter, inter, shp[1], elem_size);
+                continue;
+            }
+        }
+        // Confidence head: split concatenated [hidden ; markov_embed] weight columns.
+        if (d.enable_confidence_head && d.confidence_head_with_markov && d.markov_rank > 0 &&
+            !fe.name.empty() && ends_with(fe.name, "confidence_head.proj.weight") &&
+            shp.size() == 2u && shp[0] == 1 && elem_size > 0 &&
+            shp[1] == static_cast<int64_t>(d.hidden_size) + static_cast<int64_t>(d.markov_rank)) {
+            std::string hn = fe.name, mn = fe.name;
+            (void)replace_suffix_token(hn, "confidence_head.proj.weight", "confidence_head.proj_h.weight");
+            (void)replace_suffix_token(mn, "confidence_head.proj.weight", "confidence_head.proj_m.weight");
+            SafetensorsFileEntry h = fe, m = fe;
+            h.name = hn;
+            h.desc = TensorDesc::make_dense_vec(fe.desc.dtype, {1, static_cast<int64_t>(d.hidden_size)}, fe.desc.align_bytes);
+            h.byte_size = static_cast<uint64_t>(d.hidden_size) * elem_size;
+            m.name = mn;
+            m.desc = TensorDesc::make_dense_vec(fe.desc.dtype, {1, static_cast<int64_t>(d.markov_rank)}, fe.desc.align_bytes);
+            m.file_offset = fe.file_offset + static_cast<uint64_t>(d.hidden_size) * elem_size;
+            m.byte_size = static_cast<uint64_t>(d.markov_rank) * elem_size;
+            out.push_back(std::move(h));
+            out.push_back(std::move(m));
+            continue;
+        }
+        out.push_back(fe);
+    }
 }
 
 Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
@@ -1419,7 +1518,12 @@ int main(int argc, char** argv) {
     // Quantized INT4 path: build plan, emit QMET, stream quantized tensors into DATA.
     if (quantize) {
         QuantPlan plan;
-        if (Status st = build_quant_plan(st_entries, qa, plan); !st) {
+        std::vector<SafetensorsFileEntry> plan_entries;
+        if (qa.draft_mode) {
+            normalize_draft_entries(st_entries, draft_info, plan_entries);
+        }
+        const std::vector<SafetensorsFileEntry>& entries_for_plan = qa.draft_mode ? plan_entries : st_entries;
+        if (Status st = build_quant_plan(entries_for_plan, qa, plan); !st) {
             std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
             return 1;
         }

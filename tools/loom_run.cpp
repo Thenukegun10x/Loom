@@ -707,6 +707,8 @@ struct DSparkConfig {
     int64_t block_size = 0;
     int64_t mask_token_id = 0;
     int64_t markov_rank = 0;
+    int64_t context_window = 0; // 0 = unlimited (runtime auto/default applies separately)
+    int64_t lm_head_pad_m = 16;
     double rms_norm_eps = 1e-6;
     double rope_theta = 10000.0;
     std::string markov_head_type = "vanilla";
@@ -731,6 +733,7 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
     d.block_size = static_cast<int64_t>(c.meta_u64("draft.block_size", 0));
     d.mask_token_id = static_cast<int64_t>(c.meta_u64("draft.mask_token_id", 0));
     d.markov_rank = static_cast<int64_t>(c.meta_u64("draft.markov_rank", 0));
+    d.context_window = static_cast<int64_t>(c.meta_u64("draft.context_window", 0));
     d.rms_norm_eps = c.meta_f64("draft.rms_norm_eps", 1e-6);
     d.rope_theta = c.meta_f64("draft.rope_theta", 10000.0);
     d.markov_head_type = c.meta_string("draft.markov_head_type", "vanilla");
@@ -764,6 +767,8 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
     if (!d.sample_from_anchor) {
         return Status::error(StatusCode::Unsupported, "DSpark sample_from_anchor=false not supported yet");
     }
+    const int64_t needed_pad = std::max<int64_t>(d.block_size, d.block_size + 1);
+    d.lm_head_pad_m = std::max<int64_t>(16, ((needed_pad + 15) / 16) * 16);
     return Status::ok();
 }
 
@@ -941,23 +946,25 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
                                const WeightStore& draft_w, const LoomContainer* draft_loom,
                                const WeightStore& target_w,
                                KvCache& draft_kv, uint32_t rope_rows,
-                               void* block_tok_ptr, void* block_pos_ptr, void* block_seq_ptr,
-                               void* cos_ptr, void* sin_ptr,
+                               void* block_tok_ptr, void* block_abs_pos_ptr, void* block_store_pos_ptr,
+                               void* block_seq_ptr, void* cos_ptr, void* sin_ptr,
                                Graph& out_graph, std::vector<InputBind>& out_binds) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
     const int64_t B = dcfg.block_size;
-    if (dcfg.hidden_size != static_cast<int64_t>(target_cfg.hidden_size)) {
-        return Status::error(StatusCode::Unsupported, "DSpark draft hidden_size must equal target hidden_size");
+    const bool own_embed = find_weight_any(draft_w, "embed_tokens.weight") != nullptr;
+    if (!own_embed && dcfg.hidden_size != static_cast<int64_t>(target_cfg.hidden_size)) {
+        return Status::error(StatusCode::Unsupported, "shared target embedding requires draft hidden_size == target hidden_size");
     }
-    uint32_t cos_tid = 0, sin_tid = 0, tok_tid = 0, pos_tid = 0, seq_tid = 0;
+    uint32_t cos_tid = 0, sin_tid = 0, tok_tid = 0, pos_tid = 0, store_tid = 0, seq_tid = 0;
     if (Status st = io.bind_in("cos", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
                                cos_ptr, cos_tid); !st) return st;
     if (Status st = io.bind_in("sin", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
                                sin_ptr, sin_tid); !st) return st;
     if (Status st = io.bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {B}), block_tok_ptr, tok_tid); !st) return st;
-    if (Status st = io.bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {B}), block_pos_ptr, pos_tid); !st) return st;
+    if (Status st = io.bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {B}), block_abs_pos_ptr, pos_tid); !st) return st;
+    if (Status st = io.bind_in("store_pos_ids", TensorDesc::make_dense(DType::INT32, {B}), block_store_pos_ptr, store_tid); !st) return st;
     if (Status st = io.bind_in("block_seq_len", TensorDesc::make_dense(DType::INT32, {1}), block_seq_ptr, seq_tid); !st) return st;
     std::vector<uint32_t> kc_tids(static_cast<size_t>(dcfg.num_layers));
     std::vector<uint32_t> vc_tids(static_cast<size_t>(dcfg.num_layers));
@@ -969,7 +976,11 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
                                    vc_tids[static_cast<size_t>(l)]); !st) return st;
     }
     uint32_t w_emb = 0;
-    if (Status st = io.bind_weight(target_w, "model.embed_tokens.weight", w_emb); !st) return st;
+    if (own_embed) {
+        if (Status st = io.bind_weight(draft_w, "embed_tokens.weight", w_emb); !st) return st;
+    } else {
+        if (Status st = io.bind_weight(target_w, "model.embed_tokens.weight", w_emb); !st) return st;
+    }
     std::vector<uint32_t> emb_out;
     if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, emb_out); !st) return st;
     uint32_t x = emb_out[0];
@@ -995,12 +1006,19 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
         uint32_t q_n = 0, k_n = 0;
         if (Status st = io.rmsnorm(draft_w, q3, p + "self_attn.q_norm.weight", dcfg.rms_norm_eps, q_n); !st) return st;
         if (Status st = io.rmsnorm(draft_w, k3, p + "self_attn.k_norm.weight", dcfg.rms_norm_eps, k_n); !st) return st;
-        std::vector<uint32_t> rope_out;
-        if (Status st = gb.add_node("core", "rope_kv_append",
-                                    {q_n, k_n, v3, cos_tid, sin_tid, pos_tid,
-                                     kc_tids[static_cast<size_t>(l)], vc_tids[static_cast<size_t>(l)]},
-                                    1, rope_attrs, {}, rope_out); !st) return st;
-        const uint32_t q_rot = rope_out[0];
+        uint32_t q_rot = 0, k_rot = 0;
+        {
+            std::vector<uint32_t> rope_out;
+            if (Status st = gb.add_node("core", "rope", {q_n, k_n, cos_tid, sin_tid, pos_tid}, 2, rope_attrs, {}, rope_out); !st) return st;
+            q_rot = rope_out[0];
+            k_rot = rope_out[1];
+        }
+        {
+            std::vector<uint32_t> kv_out;
+            if (Status st = gb.add_node("core", "kv_append",
+                                        {k_rot, v3, kc_tids[static_cast<size_t>(l)], vc_tids[static_cast<size_t>(l)], store_tid},
+                                        0, AttrMap{}, {}, kv_out); !st) return st;
+        }
         std::vector<uint32_t> attn_out;
         if (Status st = gb.add_node("core", "sdpa", {q_rot, kc_tids[static_cast<size_t>(l)],
                                                      vc_tids[static_cast<size_t>(l)], seq_tid},
@@ -1030,43 +1048,44 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
     return gb.finalize(out_graph);
 }
 
-constexpr int64_t kPadLmM = 16;
 Status build_lmhead_pad_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg, const DSparkConfig& dcfg,
-                              const WeightStore& target_w, const LoomContainer* target_loom,
+                              const WeightStore& norm_w, const WeightStore& head_w, const LoomContainer* head_loom,
                               bool apply_norm, void* hidden_ptr,
                               Graph& out_graph, std::vector<InputBind>& out_binds) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
-    if (dcfg.hidden_size != static_cast<int64_t>(target_cfg.hidden_size)) {
-        return Status::error(StatusCode::Unsupported, "draft hidden_size must equal target hidden_size");
-    }
     uint32_t h_tid = 0;
-    if (Status st = io.bind_in("hidden_pad", TensorDesc::make_dense(DType::BF16, {kPadLmM, dcfg.hidden_size}),
+    if (Status st = io.bind_in("hidden_pad", TensorDesc::make_dense(DType::BF16, {dcfg.lm_head_pad_m, dcfg.hidden_size}),
                                hidden_ptr, h_tid); !st) return st;
     uint32_t x_tid = h_tid;
     if (apply_norm) {
-        if (Status st = io.rmsnorm(target_w, h_tid, "model.norm.weight", target_cfg.rms_norm_eps, x_tid); !st) return st;
+        if (Status st = io.rmsnorm(norm_w, h_tid, "model.norm.weight", target_cfg.rms_norm_eps, x_tid); !st) return st;
     }
     const std::string lm_name = target_cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
     uint32_t logits = 0;
-    if (Status st = io.linear(target_w, target_loom, x_tid, lm_name, logits); !st) return st;
+    if (Status st = io.linear(head_w, head_loom, x_tid, lm_name, logits); !st) return st;
     if (Status st = gb.mark_output(logits, "logits"); !st) return st;
     return gb.finalize(out_graph);
 }
 
 Status build_draft_markov_step_graph(const OpsetRegistry& opset, const DSparkConfig& dcfg,
                                      const WeightStore& draft_w, const LoomContainer* draft_loom,
-                                     void* base_row_ptr, void* prev_id_ptr,
+                                     void* base_row_ptr, void* prev_id_ptr, void* hidden_row_ptr,
+                                     bool emit_confidence,
                                      Graph& out_graph, std::vector<InputBind>& out_binds) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
     if (dcfg.markov_rank <= 0) return Status::error(StatusCode::InvalidArg, "markov_rank must be > 0");
-    uint32_t prev_tid = 0, base_tid = 0;
+    uint32_t prev_tid = 0, base_tid = 0, hidden_tid = 0;
     if (Status st = io.bind_in("prev_token_id", TensorDesc::make_dense(DType::INT32, {1}), prev_id_ptr, prev_tid); !st) return st;
     if (Status st = io.bind_in("base_logits", TensorDesc::make_dense(DType::BF16, {1, dcfg.draft_vocab_size}),
                                base_row_ptr, base_tid); !st) return st;
+    if (emit_confidence && dcfg.enable_confidence_head) {
+        if (Status st = io.bind_in("hidden_row", TensorDesc::make_dense(DType::BF16, {1, dcfg.hidden_size}),
+                                   hidden_row_ptr, hidden_tid); !st) return st;
+    }
     uint32_t w1_tid = 0;
     if (Status st = io.bind_weight(draft_w, "markov_head.markov_w1.weight", w1_tid); !st) return st;
     std::vector<uint32_t> emb_out;
@@ -1076,7 +1095,212 @@ Status build_draft_markov_step_graph(const OpsetRegistry& opset, const DSparkCon
     std::vector<uint32_t> sum_out;
     if (Status st = gb.add_node("core", "add", {base_tid, bias_tid}, 1, AttrMap{}, {}, sum_out); !st) return st;
     if (Status st = gb.mark_output(sum_out[0], "logits"); !st) return st;
+
+    if (emit_confidence && dcfg.enable_confidence_head) {
+        uint32_t conf = 0;
+        if (dcfg.confidence_head_with_markov && dcfg.markov_rank > 0 &&
+            find_weight_any(draft_w, "confidence_head.proj_h.weight") != nullptr) {
+            uint32_t ch = 0, cm = 0;
+            if (Status st = io.linear(draft_w, draft_loom, hidden_tid, "confidence_head.proj_h.weight", ch); !st) return st;
+            if (Status st = io.linear(draft_w, draft_loom, emb_out[0], "confidence_head.proj_m.weight", cm); !st) return st;
+            std::vector<uint32_t> sum_c;
+            if (Status st = gb.add_node("core", "add", {ch, cm}, 1, AttrMap{}, {}, sum_c); !st) return st;
+            conf = sum_c[0];
+        } else {
+            if (Status st = io.linear(draft_w, draft_loom, hidden_tid, "confidence_head.proj.weight", conf); !st) return st;
+        }
+        // Confidence bias is a scalar [1]; bind its storage as a [1,1] tensor and add elementwise.
+        if (const WeightTensor* bias_w = find_weight_any(draft_w, "confidence_head.proj.bias")) {
+            uint32_t b_tid = 0;
+            if (Status st = io.bind_in("confidence_bias", TensorDesc::make_dense(bias_w->desc.dtype, {1, 1}),
+                                       bias_w->device_ptr, b_tid); !st) return st;
+            std::vector<uint32_t> with_bias;
+            if (Status st = gb.add_node("core", "add", {conf, b_tid}, 1, AttrMap{}, {}, with_bias); !st) return st;
+            conf = with_bias[0];
+        }
+        if (Status st = gb.mark_output(conf, "confidence_raw"); !st) return st;
+    }
     return gb.finalize(out_graph);
+}
+
+bool prefix_cache_save(const std::string& path, const KvCache& kv, const ModelConfig& cfg,
+                       const KvCache* draft_kv, const DSparkConfig* dcfg, uint32_t draft_ctx_len,
+                       const std::vector<int32_t>& prompt_ids, const std::vector<uint16_t>& h_logits) {
+    if (path.empty() || prompt_ids.empty()) return true;
+    if (kv.is_int8()) {
+        std::fprintf(stderr, "[loom_run] prefix cache save unsupported for int8 target KV cache\n");
+        return false;
+    }
+    struct Header {
+        char magic[8];
+        uint32_t version;
+        uint32_t dtype;
+        uint32_t target_layers, target_kv_heads, target_head_dim, target_hidden, vocab, target_align;
+        uint32_t draft_layers, draft_kv_heads, draft_head_dim, draft_hidden, draft_vocab;
+        uint32_t prefix_len, draft_ctx_len;
+        uint32_t reserved0, reserved1;
+    } hdr{};
+    std::memcpy(hdr.magic, "LOOMKV01", 8);
+    hdr.version = 1;
+    hdr.dtype = static_cast<uint32_t>(cfg.dtype);
+    hdr.target_layers = cfg.num_hidden_layers;
+    hdr.target_kv_heads = cfg.num_key_value_heads;
+    hdr.target_head_dim = cfg.head_dim;
+    hdr.target_hidden = cfg.hidden_size;
+    hdr.vocab = cfg.vocab_size;
+    hdr.target_align = kv.config().max_seq_len;
+    hdr.prefix_len = static_cast<uint32_t>(prompt_ids.size());
+    if (draft_kv && dcfg) {
+        hdr.draft_layers = static_cast<uint32_t>(dcfg->num_layers);
+        hdr.draft_kv_heads = static_cast<uint32_t>(dcfg->num_kv_heads);
+        hdr.draft_head_dim = static_cast<uint32_t>(dcfg->head_dim);
+        hdr.draft_hidden = static_cast<uint32_t>(dcfg->hidden_size);
+        hdr.draft_vocab = static_cast<uint32_t>(dcfg->draft_vocab_size);
+        hdr.draft_ctx_len = draft_ctx_len;
+    }
+    const size_t elem = dtype_size_bytes(cfg.dtype);
+    const size_t t_row = static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * elem;
+    const std::string tmp = path + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char*>(prompt_ids.data()),
+              static_cast<std::streamsize>(prompt_ids.size() * sizeof(int32_t)));
+    out.write(reinterpret_cast<const char*>(h_logits.data()),
+              static_cast<std::streamsize>(h_logits.size() * sizeof(uint16_t)));
+    std::vector<uint8_t> layer_buf;
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        const size_t bytes = static_cast<size_t>(prompt_ids.size()) * t_row;
+        layer_buf.resize(bytes);
+        if (hipMemcpy(layer_buf.data(), kv.layer_k(l), bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        out.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(bytes));
+        if (hipMemcpy(layer_buf.data(), kv.layer_v(l), bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        out.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(bytes));
+    }
+    if (draft_kv && dcfg && hdr.draft_ctx_len > 0) {
+        const size_t d_row = static_cast<size_t>(dcfg->num_kv_heads) * static_cast<size_t>(dcfg->head_dim) * 2u;
+        const size_t bytes = static_cast<size_t>(hdr.draft_ctx_len) * d_row;
+        layer_buf.resize(bytes);
+        for (int64_t l = 0; l < dcfg->num_layers; ++l) {
+            if (hipMemcpy(layer_buf.data(), draft_kv->layer_k(static_cast<uint32_t>(l)), bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                out.close();
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+            out.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(bytes));
+            if (hipMemcpy(layer_buf.data(), draft_kv->layer_v(static_cast<uint32_t>(l)), bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                out.close();
+                std::error_code ec;
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+            out.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(bytes));
+        }
+    }
+    out.close();
+    if (!out) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, path, ec);
+    }
+    return !ec;
+}
+
+bool prefix_cache_load(const std::string& path, KvCache& kv, const ModelConfig& cfg,
+                       KvCache* draft_kv, const DSparkConfig* dcfg, int64_t draft_window_eff,
+                       const std::vector<int32_t>& prompt_ids, std::vector<uint16_t>& h_logits,
+                       int64_t& hit_len_out, int64_t& draft_ctx_len_out) {
+    hit_len_out = 0;
+    draft_ctx_len_out = 0;
+    if (path.empty() || prompt_ids.empty()) return false;
+    if (kv.is_int8()) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    struct Header {
+        char magic[8];
+        uint32_t version;
+        uint32_t dtype;
+        uint32_t target_layers, target_kv_heads, target_head_dim, target_hidden, vocab, target_align;
+        uint32_t draft_layers, draft_kv_heads, draft_head_dim, draft_hidden, draft_vocab;
+        uint32_t prefix_len, draft_ctx_len;
+        uint32_t reserved0, reserved1;
+    } hdr{};
+    if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+    if (std::memcmp(hdr.magic, "LOOMKV01", 8) != 0 || hdr.version != 1) return false;
+    if (hdr.dtype != static_cast<uint32_t>(cfg.dtype) ||
+        hdr.target_layers != cfg.num_hidden_layers ||
+        hdr.target_kv_heads != cfg.num_key_value_heads ||
+        hdr.target_head_dim != cfg.head_dim ||
+        hdr.target_hidden != cfg.hidden_size ||
+        hdr.vocab != cfg.vocab_size) {
+        return false;
+    }
+    if (dcfg && draft_kv) {
+        if (hdr.draft_layers != static_cast<uint32_t>(dcfg->num_layers) ||
+            hdr.draft_kv_heads != static_cast<uint32_t>(dcfg->num_kv_heads) ||
+            hdr.draft_head_dim != static_cast<uint32_t>(dcfg->head_dim) ||
+            hdr.draft_hidden != static_cast<uint32_t>(dcfg->hidden_size) ||
+            hdr.draft_vocab != static_cast<uint32_t>(dcfg->draft_vocab_size)) {
+            return false;
+        }
+    }
+    if (hdr.prefix_len == 0 || hdr.prefix_len > static_cast<uint32_t>(prompt_ids.size())) return false;
+    std::vector<int32_t> ids(hdr.prefix_len);
+    if (!in.read(reinterpret_cast<char*>(ids.data()),
+                 static_cast<std::streamsize>(ids.size() * sizeof(int32_t)))) return false;
+    if (!std::equal(ids.begin(), ids.end(), prompt_ids.begin())) return false;
+    const int64_t expected_dcover = dcfg ? std::min<int64_t>(hdr.prefix_len, draft_window_eff) : 0;
+    if (dcfg && static_cast<int64_t>(hdr.draft_ctx_len) != expected_dcover) {
+        return false;
+    }
+    if (!in.read(reinterpret_cast<char*>(h_logits.data()),
+                 static_cast<std::streamsize>(h_logits.size() * sizeof(uint16_t)))) return false;
+    const size_t elem = dtype_size_bytes(cfg.dtype);
+    const size_t t_row = static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * elem;
+    std::vector<uint8_t> layer_buf;
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        const size_t bytes = static_cast<size_t>(hdr.prefix_len) * t_row;
+        layer_buf.resize(bytes);
+        if (!in.read(reinterpret_cast<char*>(layer_buf.data()), static_cast<std::streamsize>(bytes))) return false;
+        if (hipMemcpy(kv.layer_k(l), layer_buf.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+        if (!in.read(reinterpret_cast<char*>(layer_buf.data()), static_cast<std::streamsize>(bytes))) return false;
+        if (hipMemcpy(kv.layer_v(l), layer_buf.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+    }
+    if (draft_kv && dcfg) {
+        const size_t d_row = static_cast<size_t>(dcfg->num_kv_heads) * static_cast<size_t>(dcfg->head_dim) * 2u;
+        const uint32_t rows = hdr.draft_ctx_len;
+        if (rows > 0) {
+            const size_t bytes = static_cast<size_t>(rows) * d_row;
+            layer_buf.resize(bytes);
+            for (int64_t l = 0; l < dcfg->num_layers; ++l) {
+                if (!in.read(reinterpret_cast<char*>(layer_buf.data()), static_cast<std::streamsize>(bytes))) return false;
+                if (hipMemcpy(draft_kv->layer_k(static_cast<uint32_t>(l)), layer_buf.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+                if (!in.read(reinterpret_cast<char*>(layer_buf.data()), static_cast<std::streamsize>(bytes))) return false;
+                if (hipMemcpy(draft_kv->layer_v(static_cast<uint32_t>(l)), layer_buf.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+            }
+        }
+    }
+    hit_len_out = static_cast<int64_t>(hdr.prefix_len);
+    draft_ctx_len_out = static_cast<int64_t>(hdr.draft_ctx_len);
+    return true;
 }
 
 } // namespace
@@ -1090,6 +1314,10 @@ int main(int argc, char** argv) {
     std::string dump_logits_path;
     int max_new = 32;
     int32_t act_group = -1; // -1 = auto from QMET (rot+g32->128, rot+pc->0, unrot->32)
+    int32_t draft_window_cli = -1; // -1 auto (meta or default 4096), 0 unlimited, >0 explicit tokens
+    int32_t draft_cap_cli = -1;    // -1 = full block_size, else max proposals per round (1..block_size)
+    double conf_threshold = 0.0;   // >0 enables DSpark confidence-scheduled proposal truncation
+    std::string prefix_cache_path;
     uint32_t max_seq = 4096;
     uint32_t chunk_size = 128;
     bool ignore_eos = false;
@@ -1099,6 +1327,10 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft" && i + 1 < argc) draft_model_path = argv[++i];
+        else if (a == "--draft-window" && i + 1 < argc) draft_window_cli = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
+        else if (a == "--draft-cap" && i + 1 < argc) draft_cap_cli = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
+        else if (a == "--conf-threshold" && i + 1 < argc) conf_threshold = std::strtod(argv[++i], nullptr);
+        else if (a == "--prefix-cache" && i + 1 < argc) prefix_cache_path = argv[++i];
         else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
         else if (a == "--kv-dtype" && i + 1 < argc) kv_dtype_str = argv[++i];
         else if (a == "--act-group" && i + 1 < argc) act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
@@ -1198,10 +1430,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[loom_run] draft config: %s\n", st.message.c_str());
             return 1;
         }
-        if (dcfg.hidden_size != static_cast<int64_t>(cfg.hidden_size) ||
-            dcfg.draft_vocab_size != static_cast<int64_t>(cfg.vocab_size)) {
-            std::fprintf(stderr, "[loom_run] draft/target mismatch: hidden %lld vs %u, vocab %lld vs %u\n",
-                         static_cast<long long>(dcfg.hidden_size), cfg.hidden_size,
+        draft_weights = draft_loom.get();
+        const bool draft_own_embed = find_weight_any(*draft_weights, "embed_tokens.weight") != nullptr;
+        const bool draft_own_lm = find_weight_any(*draft_weights, "lm_head.weight") != nullptr;
+        if ((!draft_own_embed || !draft_own_lm) &&
+            dcfg.hidden_size != static_cast<int64_t>(cfg.hidden_size)) {
+            std::fprintf(stderr, "[loom_run] draft/target mismatch: draft hidden %lld needs own embed+lm_head (target %u)\n",
+                         static_cast<long long>(dcfg.hidden_size), cfg.hidden_size);
+            return 1;
+        }
+        if (dcfg.draft_vocab_size != static_cast<int64_t>(cfg.vocab_size)) {
+            std::fprintf(stderr, "[loom_run] draft/target mismatch: draft vocab %lld vs target %u (pruned-vocab remap unsupported)\n",
                          static_cast<long long>(dcfg.draft_vocab_size), cfg.vocab_size);
             return 1;
         }
@@ -1212,16 +1451,56 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        draft_weights = draft_loom.get();
         use_draft = true;
-        std::fprintf(stderr, "[loom_run] DSpark draft: arch=%s L=%lld hidden=%lld block=%lld taps=%zu markov_rank=%lld (%.2f MB)\n",
+        std::fprintf(stderr, "[loom_run] DSpark draft: arch=%s L=%lld hidden=%lld block=%lld taps=%zu markov_rank=%lld own_embed=%d own_lm_head=%d (%.2f MB)\n",
                      dcfg.arch.c_str(), static_cast<long long>(dcfg.num_layers),
                      static_cast<long long>(dcfg.hidden_size), static_cast<long long>(dcfg.block_size),
                      dcfg.target_layer_ids.size(), static_cast<long long>(dcfg.markov_rank),
+                     draft_own_embed ? 1 : 0, draft_own_lm ? 1 : 0,
                      static_cast<double>(draft_loom->vram_bytes()) / (1024.0 * 1024.0));
     }
     const uint32_t spec_slack = use_draft ? static_cast<uint32_t>(dcfg.block_size + 2) : 0u;
     const uint32_t kv_seq_cap = max_seq + spec_slack;
+    int64_t draft_window_eff = static_cast<int64_t>(kv_seq_cap);
+    if (use_draft) {
+        if (draft_window_cli == 0) {
+            draft_window_eff = static_cast<int64_t>(kv_seq_cap);
+        } else if (draft_window_cli > 0) {
+            draft_window_eff = draft_window_cli;
+        } else if (dcfg.context_window > 0) {
+            draft_window_eff = dcfg.context_window;
+        } else {
+            draft_window_eff = 4096; // DeepSpec/DSpark drafter window protocol default
+        }
+        if (draft_window_eff < dcfg.block_size + 1) draft_window_eff = dcfg.block_size + 1;
+        if (draft_window_eff > static_cast<int64_t>(kv_seq_cap)) draft_window_eff = static_cast<int64_t>(kv_seq_cap);
+        std::fprintf(stderr, "[loom_run] DSpark drafter window: %lld context tokens%s\n",
+                     static_cast<long long>(draft_window_eff),
+                     draft_window_eff >= static_cast<int64_t>(kv_seq_cap) ? " (unlimited)" : "");
+    }
+    const uint32_t draft_kv_cap = use_draft
+        ? static_cast<uint32_t>(std::min<int64_t>(kv_seq_cap, draft_window_eff + dcfg.block_size + 2))
+        : 0u;
+    const uint32_t pad_lm_m = use_draft ? static_cast<uint32_t>(dcfg.lm_head_pad_m) : 0u;
+    int64_t draft_cap_limit = use_draft ? dcfg.block_size : 0;
+    if (use_draft) {
+        if (draft_cap_cli >= 0) {
+            if (draft_cap_cli < 1 || static_cast<int64_t>(draft_cap_cli) > dcfg.block_size) {
+                std::fprintf(stderr, "[loom_run] --draft-cap must be in [1, block_size=%lld]\n",
+                             static_cast<long long>(dcfg.block_size));
+                return 2;
+            }
+            draft_cap_limit = draft_cap_cli;
+        }
+        if (conf_threshold < 0.0 || conf_threshold > 1.0) {
+            std::fprintf(stderr, "[loom_run] --conf-threshold must be in [0, 1]\n");
+            return 2;
+        }
+        if (conf_threshold > 0.0 && (!dcfg.enable_confidence_head || dcfg.markov_rank <= 0)) {
+            std::fprintf(stderr, "[loom_run] --conf-threshold requires an enabled confidence head + markov chain\n");
+            return 2;
+        }
+    }
 
     KvCacheConfig kv_cfg;
     kv_cfg.num_layers = cfg.num_hidden_layers;
@@ -1290,7 +1569,9 @@ int main(int argc, char** argv) {
     void* d_draft_sin = nullptr;
     void* d_block_tok = nullptr;
     void* d_block_pos = nullptr;
+    void* d_block_store_pos = nullptr;
     void* d_block_seq = nullptr;
+    void* d_shift_tmp = nullptr;
     void* d_prev_id = nullptr;
     void* d_ctx_pos_1 = nullptr;
     void* d_ctx_append_1 = nullptr;
@@ -1303,6 +1584,7 @@ int main(int argc, char** argv) {
     void* d_ctx_out_chunk = nullptr;
     void* d_draft_base_logits = nullptr;
     void* d_markov_logits = nullptr;
+    void* d_conf_raw = nullptr;
     KvCache draft_kv;
     if (use_draft) {
         auto draft_alloc = [&](size_t bytes, const char* what) -> void* {
@@ -1325,16 +1607,17 @@ int main(int argc, char** argv) {
             }
         }
         d_verify_tok = draft_alloc(static_cast<size_t>(verify_M) * sizeof(int32_t), "d_verify_tok");
-        d_verify_logits = draft_alloc(16u * cfg.vocab_size * sizeof(uint16_t), "d_verify_logits");
+        d_verify_logits = draft_alloc(static_cast<size_t>(pad_lm_m) * cfg.vocab_size * sizeof(uint16_t), "d_verify_logits");
         d_verify_hidden = draft_alloc(static_cast<size_t>(verify_M) * h_row_bytes, "d_verify_hidden");
-        d_verify_hidden_pad = draft_alloc(16u * h_row_bytes, "d_verify_hidden_pad");
+        d_verify_hidden_pad = draft_alloc(static_cast<size_t>(pad_lm_m) * h_row_bytes, "d_verify_hidden_pad");
         d_draft_hn = draft_alloc(static_cast<size_t>(draft_B) * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t), "d_draft_hn");
-        d_draft_hn_pad = draft_alloc(16u * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t), "d_draft_hn_pad");
+        d_draft_hn_pad = draft_alloc(static_cast<size_t>(pad_lm_m) * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t), "d_draft_hn_pad");
         const size_t dcs_bytes = static_cast<size_t>(kv_seq_cap) * (dcfg.head_dim / 2) * sizeof(uint16_t);
         d_draft_cos = draft_alloc(dcs_bytes, "d_draft_cos");
         d_draft_sin = draft_alloc(dcs_bytes, "d_draft_sin");
         d_block_tok = draft_alloc(static_cast<size_t>(draft_B) * sizeof(int32_t), "d_block_tok");
         d_block_pos = draft_alloc(static_cast<size_t>(draft_B) * sizeof(int32_t), "d_block_pos");
+        d_block_store_pos = draft_alloc(static_cast<size_t>(draft_B) * sizeof(int32_t), "d_block_store_pos");
         d_block_seq = draft_alloc(sizeof(int32_t), "d_block_seq");
         d_prev_id = draft_alloc(sizeof(int32_t), "d_prev_id");
         d_ctx_pos_1 = draft_alloc(sizeof(int32_t), "d_ctx_pos_1");
@@ -1348,28 +1631,39 @@ int main(int argc, char** argv) {
             d_ctx_append_chunk = draft_alloc(static_cast<size_t>(chunk_size) * sizeof(int32_t), "d_ctx_append_chunk");
             d_ctx_out_chunk = draft_alloc(static_cast<size_t>(chunk_size) * dcfg.hidden_size * sizeof(uint16_t), "d_ctx_out_chunk");
         }
-        d_draft_base_logits = draft_alloc(16u * static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t), "d_draft_base_logits");
+        d_draft_base_logits = draft_alloc(static_cast<size_t>(pad_lm_m) * static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t), "d_draft_base_logits");
         d_markov_logits = draft_alloc(static_cast<size_t>(dcfg.draft_vocab_size) * sizeof(uint16_t), "d_markov_logits");
+        if (dcfg.enable_confidence_head && dcfg.markov_rank > 0) {
+            d_conf_raw = draft_alloc(16u, "d_conf_raw");
+        }
+        if (draft_window_eff < static_cast<int64_t>(kv_seq_cap)) {
+            const size_t kv_row_bytes = static_cast<size_t>(dcfg.num_kv_heads) *
+                                        static_cast<size_t>(dcfg.head_dim) * sizeof(uint16_t);
+            const size_t shift_rows = static_cast<size_t>(std::min<int64_t>(draft_window_eff, draft_kv_cap));
+            d_shift_tmp = draft_alloc(shift_rows * kv_row_bytes, "d_shift_tmp");
+        }
         if (!d_verify_tok || !d_verify_logits || !d_verify_hidden || !d_verify_hidden_pad ||
             !d_draft_hn || !d_draft_hn_pad ||
             !d_draft_cos || !d_draft_sin || !d_block_tok ||
+            !d_block_store_pos ||
             !d_block_pos || !d_block_seq || !d_prev_id || !d_ctx_pos_1 || !d_ctx_append_1 ||
             !d_ctx_pos_verify || !d_ctx_append_verify || !d_ctx_out_1 || !d_ctx_out_verify ||
             !d_draft_base_logits || !d_markov_logits ||
-            (use_chunked && (!d_ctx_pos_chunk || !d_ctx_append_chunk || !d_ctx_out_chunk))) {
+            (use_chunked && (!d_ctx_pos_chunk || !d_ctx_append_chunk || !d_ctx_out_chunk)) ||
+            (dcfg.enable_confidence_head && dcfg.markov_rank > 0 && !d_conf_raw)) {
             return 1;
         }
         std::vector<uint16_t> h_dcos, h_dsin;
         build_rope_tables_bf16(kv_seq_cap, static_cast<uint32_t>(dcfg.head_dim), dcfg.rope_theta, h_dcos, h_dsin);
         if (!hip_ok(hipMemcpy(d_draft_cos, h_dcos.data(), h_dcos.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "H2D draft cos") ||
             !hip_ok(hipMemcpy(d_draft_sin, h_dsin.data(), h_dsin.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "H2D draft sin") ||
-            !hip_ok(hipMemset(d_verify_hidden_pad, 0, 16u * h_row_bytes), "zero verify hidden pad") ||
-            !hip_ok(hipMemset(d_draft_hn_pad, 0, 16u * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t)), "zero draft hn pad")) {
+            !hip_ok(hipMemset(d_verify_hidden_pad, 0, static_cast<size_t>(pad_lm_m) * h_row_bytes), "zero verify hidden pad") ||
+            !hip_ok(hipMemset(d_draft_hn_pad, 0, static_cast<size_t>(pad_lm_m) * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t)), "zero draft hn pad")) {
             return 1;
         }
         KvCacheConfig dkv_cfg;
         dkv_cfg.num_layers = static_cast<uint32_t>(dcfg.num_layers);
-        dkv_cfg.max_seq_len = kv_seq_cap;
+        dkv_cfg.max_seq_len = draft_kv_cap;
         dkv_cfg.num_kv_heads = static_cast<uint32_t>(dcfg.num_kv_heads);
         dkv_cfg.head_dim = static_cast<uint32_t>(dcfg.head_dim);
         dkv_cfg.dtype = DType::BF16;
@@ -1477,8 +1771,10 @@ int main(int argc, char** argv) {
     }
 
     // DSpark draft graphs: target verify-with-taps, draft context KV append, draft block, Markov step.
-    Executable vf_exec, vf_lm_exec, ctx1_exec, ctx_verify_exec, ctx_chunk_exec, block_exec, draft_lm_exec;
-    std::unique_ptr<Bindings> vf_b, vf_lm_b, ctx1_b, ctx_verify_b, ctx_chunk_b, block_b, draft_lm_b;
+    Executable vf_lm_exec, ctx1_exec, ctx_verify_exec, ctx_chunk_exec, block_exec, draft_lm_exec;
+    std::unique_ptr<Bindings> vf_lm_b, ctx1_b, ctx_verify_b, ctx_chunk_b, block_b, draft_lm_b;
+    std::vector<Executable> vf_execs;
+    std::vector<std::unique_ptr<Bindings>> vf_bs;
     std::vector<Executable> markov_execs;
     std::vector<std::unique_ptr<Bindings>> markov_bs;
     if (use_draft) {
@@ -1497,27 +1793,34 @@ int main(int argc, char** argv) {
             return Status::ok();
         };
 
-        // Target verification graph (M = block_size + 1 tokens): output hidden + tap hidden outputs.
-        // The target LM head runs separately as a 16-row padded WMMA GEMM (M=8 is not tile aligned).
+        // Target verification graphs for every M in [1, verify_M] (confidence/cap scheduling picks M).
+        // The target LM head runs once as a padded pad_lm_m-row WMMA GEMM.
         {
-            Graph vg;
-            std::vector<InputBind> vbinds;
-            if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, kv_seq_cap,
-                                                static_cast<uint32_t>(verify_M), false, d_verify_tok, d_cos, d_sin,
-                                                vg, vbinds, tap_layers_ptr); !st) {
-                std::fprintf(stderr, "[loom_run] verify graph build: %s\n", st.message.c_str());
-                return 1;
-            }
-            std::vector<void*> vouts;
-            vouts.push_back(d_verify_hidden);
-            for (size_t t = 0; t < n_taps; ++t) vouts.push_back(tap_verify[t]);
-            if (Status st = compile_capture(vg, vbinds, vouts, vf_exec, vf_b); !st) {
-                std::fprintf(stderr, "[loom_run] verify graph compile/capture: %s\n", st.message.c_str());
-                return 1;
+            vf_execs.resize(static_cast<size_t>(verify_M));
+            vf_bs.resize(static_cast<size_t>(verify_M));
+            for (int64_t mv = 1; mv <= verify_M; ++mv) {
+                Graph vg;
+                std::vector<InputBind> vbinds;
+                if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, kv_seq_cap,
+                                                    static_cast<uint32_t>(mv), false, d_verify_tok, d_cos, d_sin,
+                                                    vg, vbinds, tap_layers_ptr); !st) {
+                    std::fprintf(stderr, "[loom_run] verify graph M=%lld build: %s\n",
+                                 static_cast<long long>(mv), st.message.c_str());
+                    return 1;
+                }
+                std::vector<void*> vouts;
+                vouts.push_back(d_verify_hidden);
+                for (size_t t = 0; t < n_taps; ++t) vouts.push_back(tap_verify[t]);
+                if (Status st = compile_capture(vg, vbinds, vouts, vf_execs[static_cast<size_t>(mv - 1)],
+                                                vf_bs[static_cast<size_t>(mv - 1)]); !st) {
+                    std::fprintf(stderr, "[loom_run] verify graph M=%lld compile/capture: %s\n",
+                                 static_cast<long long>(mv), st.message.c_str());
+                    return 1;
+                }
             }
             Graph vlg;
             std::vector<InputBind> vlbinds;
-            if (Status st = build_lmhead_pad_graph(opset, cfg, dcfg, weights, loom_weights.get(), true,
+            if (Status st = build_lmhead_pad_graph(opset, cfg, dcfg, weights, weights, loom_weights.get(), true,
                                                    d_verify_hidden_pad, vlg, vlbinds); !st) {
                 std::fprintf(stderr, "[loom_run] verify lm_head build: %s\n", st.message.c_str());
                 return 1;
@@ -1527,10 +1830,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[loom_run] verify lm_head compile/capture: %s\n", st.message.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "[loom_run] draft verify graph (M=%lld): nodes=%zu arena=%.2f MB ws=%.2f MB\n",
-                         static_cast<long long>(verify_M), vf_exec.node_count(),
-                         static_cast<double>(vf_exec.arena_bytes()) / (1024.0 * 1024.0),
-                         static_cast<double>(vf_exec.workspace_bytes()) / (1024.0 * 1024.0));
+            std::fprintf(stderr, "[loom_run] draft verify graphs (M=1..%lld): nodes(M=%lld)=%zu arena=%.2f MB ws=%.2f MB\n",
+                         static_cast<long long>(verify_M), static_cast<long long>(verify_M),
+                         vf_execs.back().node_count(),
+                         static_cast<double>(vf_execs.back().arena_bytes()) / (1024.0 * 1024.0),
+                         static_cast<double>(vf_execs.back().workspace_bytes()) / (1024.0 * 1024.0));
         }
 
         // Draft context KV projection + append graphs (M=1 tail, M=verify_M accepted-prefix refresh).
@@ -1589,8 +1893,8 @@ int main(int argc, char** argv) {
             std::vector<InputBind> bbinds;
             if (Status st = build_draft_block_graph(opset, cfg, dcfg, *draft_weights, draft_loom.get(),
                                                     weights, draft_kv, kv_seq_cap,
-                                                    d_block_tok, d_block_pos, d_block_seq, d_draft_cos, d_draft_sin,
-                                                    bg, bbinds); !st) {
+                                                    d_block_tok, d_block_pos, d_block_store_pos, d_block_seq,
+                                                    d_draft_cos, d_draft_sin, bg, bbinds); !st) {
                 std::fprintf(stderr, "[loom_run] draft block build: %s\n", st.message.c_str());
                 return 1;
             }
@@ -1601,7 +1905,13 @@ int main(int argc, char** argv) {
             }
             Graph dlg;
             std::vector<InputBind> dlbinds;
-            if (Status st = build_lmhead_pad_graph(opset, cfg, dcfg, weights, loom_weights.get(), false,
+            const WeightStore* draft_head_w = &weights;
+            const LoomContainer* draft_head_loom = loom_weights.get();
+            if (find_weight_any(*draft_weights, "lm_head.weight") != nullptr) {
+                draft_head_w = draft_weights;
+                draft_head_loom = draft_loom.get();
+            }
+            if (Status st = build_lmhead_pad_graph(opset, cfg, dcfg, weights, *draft_head_w, draft_head_loom, false,
                                                    d_draft_hn_pad, dlg, dlbinds); !st) {
                 std::fprintf(stderr, "[loom_run] draft lm_head build: %s\n", st.message.c_str());
                 return 1;
@@ -1627,12 +1937,16 @@ int main(int argc, char** argv) {
                 Graph mg;
                 std::vector<InputBind> mbinds;
                 void* base_row_ptr = static_cast<uint8_t*>(d_draft_base_logits) + i * row_bytes_logits;
+                void* hidden_row_ptr = static_cast<uint8_t*>(d_draft_hn_pad) +
+                                       i * static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t);
                 if (Status st = build_draft_markov_step_graph(opset, dcfg, *draft_weights, draft_loom.get(),
-                                                              base_row_ptr, d_prev_id, mg, mbinds); !st) {
+                                                              base_row_ptr, d_prev_id, hidden_row_ptr,
+                                                              dcfg.enable_confidence_head, mg, mbinds); !st) {
                     std::fprintf(stderr, "[loom_run] draft markov step %zu build: %s\n", i, st.message.c_str());
                     return 1;
                 }
                 std::vector<void*> mouts = {d_markov_logits};
+                if (dcfg.enable_confidence_head) mouts.push_back(d_conf_raw);
                 if (Status st = compile_capture(mg, mbinds, mouts, markov_execs[i], markov_bs[i]); !st) {
                     std::fprintf(stderr, "[loom_run] draft markov step %zu compile/capture: %s\n", i, st.message.c_str());
                     return 1;
@@ -1675,8 +1989,82 @@ int main(int argc, char** argv) {
     // Chunked prefill for full chunks of `chunk_size`, M=1 decode graph for remaining tail tokens.
     const auto t_pf0 = std::chrono::steady_clock::now();
     size_t pf_pos = 0;
-    std::vector<int32_t> host_prompt_pos(prompt_ids.size());
-    for (size_t i = 0; i < prompt_ids.size(); ++i) host_prompt_pos[i] = static_cast<int32_t>(i);
+    int64_t draft_ctx_len = 0; // occupied context rows in draft cache (0..draft_window_eff)
+    const int64_t draft_kv_row_bytes =
+        static_cast<int64_t>(dcfg.num_kv_heads) * dcfg.head_dim * 2;
+    auto shift_draft_cache = [&](int64_t drop) -> bool {
+        if (drop <= 0) return true;
+        if (drop >= draft_ctx_len) return true;
+        if (!d_shift_tmp) {
+            std::fprintf(stderr, "[loom_run] draft window shift requested without scratch buffer\n");
+            return false;
+        }
+        const size_t bytes = static_cast<size_t>(draft_ctx_len - drop) * static_cast<size_t>(draft_kv_row_bytes);
+        for (int64_t l = 0; l < dcfg.num_layers; ++l) {
+            void* bases[2] = {draft_kv.layer_k(static_cast<uint32_t>(l)), draft_kv.layer_v(static_cast<uint32_t>(l))};
+            for (void* base : bases) {
+                uint8_t* p = static_cast<uint8_t*>(base);
+                if (!hip_ok(hipMemcpyAsync(d_shift_tmp, p + static_cast<size_t>(drop) * draft_kv_row_bytes,
+                                           bytes, hipMemcpyDeviceToDevice, stream), "D2D draft window shift out")) return false;
+                if (!hip_ok(hipMemcpyAsync(p, d_shift_tmp, bytes, hipMemcpyDeviceToDevice, stream), "D2D draft window shift in")) return false;
+            }
+        }
+        return true;
+    };
+    auto compute_ctx_update = [&](int64_t abs_start, int64_t n, int64_t& drop_out, int64_t& new_len_out,
+                                  std::vector<int32_t>& rope_pos, std::vector<int32_t>& slots) {
+        const int64_t cur = draft_ctx_len;
+        int64_t drop = std::max<int64_t>(0, cur + n - draft_window_eff);
+        if (drop > cur) drop = cur;
+        const int64_t kept = cur - drop;
+        const int64_t capacity = draft_window_eff - kept;
+        const int64_t skip = (n > capacity) ? (n - capacity) : 0;
+        drop_out = drop;
+        new_len_out = kept + (n - skip);
+        rope_pos.assign(static_cast<size_t>(n), 0);
+        slots.assign(static_cast<size_t>(n), -1);
+        for (int64_t r = 0; r < n; ++r) {
+            rope_pos[static_cast<size_t>(r)] = static_cast<int32_t>(abs_start + r);
+            slots[static_cast<size_t>(r)] =
+                (r < skip) ? -1 : static_cast<int32_t>(kept + (r - skip));
+        }
+    };
+    int64_t prompt_tail_start = 0;
+    if (use_draft) {
+        prompt_tail_start = std::max<int64_t>(0, static_cast<int64_t>(prompt_ids.size()) - draft_window_eff);
+    } else {
+        prompt_tail_start = 0;
+    }
+    std::vector<int32_t> ctx_prompt_pos(prompt_ids.size());
+    std::vector<int32_t> ctx_prompt_slot(prompt_ids.size(), -1);
+    if (use_draft) {
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            ctx_prompt_pos[i] = static_cast<int32_t>(i);
+            ctx_prompt_slot[i] = (static_cast<int64_t>(i) >= prompt_tail_start)
+                                     ? static_cast<int32_t>(static_cast<int64_t>(i) - prompt_tail_start)
+                                     : -1;
+        }
+    }
+    bool prefix_cache_hit = false;
+    int64_t prefix_hit_len = 0;
+    std::vector<int32_t> planned_pos, planned_slots;
+    if (!prefix_cache_path.empty()) {
+        int64_t loaded_draft_ctx = 0;
+        prefix_cache_hit = prefix_cache_load(prefix_cache_path, kv, cfg,
+                                             use_draft ? &draft_kv : nullptr,
+                                             use_draft ? &dcfg : nullptr,
+                                             draft_window_eff, prompt_ids, h_logits,
+                                             prefix_hit_len, loaded_draft_ctx);
+        if (prefix_cache_hit) {
+            pf_pos = static_cast<size_t>(prefix_hit_len);
+            if (use_draft) draft_ctx_len = loaded_draft_ctx;
+            std::fprintf(stderr, "[loom_run] prefix cache HIT: %lld tokens%s\n",
+                         static_cast<long long>(prefix_hit_len),
+                         prefix_hit_len == static_cast<int64_t>(prompt_ids.size()) ? " (full prompt)" : "");
+        } else {
+            std::fprintf(stderr, "[loom_run] prefix cache miss: %s\n", prefix_cache_path.c_str());
+        }
+    }
     if (use_chunked) {
         while (pf_pos + static_cast<size_t>(chunk_size) <= prompt_ids.size()) {
             const size_t cbytes = static_cast<size_t>(chunk_size) * sizeof(int32_t);
@@ -1690,17 +2078,41 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (use_draft) {
-                const int32_t* pos_src = host_prompt_pos.data() + pf_pos;
-                if (!hip_ok(hipMemcpyAsync(d_ctx_pos_chunk, pos_src, cbytes, hipMemcpyHostToDevice, stream), "H2D ctx_chunk pos") ||
-                    !hip_ok(hipMemcpyAsync(d_ctx_append_chunk, pos_src, cbytes, hipMemcpyHostToDevice, stream), "H2D ctx_chunk append")) return 1;
-                if (Status st = ctx_chunk_exec.run(*ctx_chunk_b, stream); !st) {
-                    std::fprintf(stderr, "[loom_run] draft ctx_chunk run failed: %s\n", st.message.c_str());
-                    return 1;
+                if (!prefix_cache_hit) {
+                    if (static_cast<int64_t>(pf_pos + chunk_size) > prompt_tail_start) {
+                        if (!hip_ok(hipMemcpyAsync(d_ctx_pos_chunk, ctx_prompt_pos.data() + pf_pos, cbytes,
+                                                   hipMemcpyHostToDevice, stream), "H2D ctx_chunk pos") ||
+                            !hip_ok(hipMemcpyAsync(d_ctx_append_chunk, ctx_prompt_slot.data() + pf_pos, cbytes,
+                                                   hipMemcpyHostToDevice, stream), "H2D ctx_chunk append")) return 1;
+                        if (Status st = ctx_chunk_exec.run(*ctx_chunk_b, stream); !st) {
+                            std::fprintf(stderr, "[loom_run] draft ctx_chunk run failed: %s\n", st.message.c_str());
+                            return 1;
+                        }
+                    }
+                } else {
+                    int64_t drop = 0, new_len = 0;
+                    compute_ctx_update(static_cast<int64_t>(pf_pos), static_cast<int64_t>(chunk_size),
+                                       drop, new_len, planned_pos, planned_slots);
+                    if (drop > 0 && !shift_draft_cache(drop)) return 1;
+                    for (uint32_t ci = 0; ci < chunk_size; ++ci) {
+                        ctx_prompt_pos[pf_pos + ci] = planned_pos[ci];
+                        ctx_prompt_slot[pf_pos + ci] = planned_slots[ci];
+                    }
+                    if (!hip_ok(hipMemcpyAsync(d_ctx_pos_chunk, ctx_prompt_pos.data() + pf_pos, cbytes,
+                                               hipMemcpyHostToDevice, stream), "H2D ctx_chunk pos") ||
+                        !hip_ok(hipMemcpyAsync(d_ctx_append_chunk, ctx_prompt_slot.data() + pf_pos, cbytes,
+                                               hipMemcpyHostToDevice, stream), "H2D ctx_chunk append")) return 1;
+                    if (Status st = ctx_chunk_exec.run(*ctx_chunk_b, stream); !st) {
+                        std::fprintf(stderr, "[loom_run] draft ctx_chunk run failed: %s\n", st.message.c_str());
+                        return 1;
+                    }
+                    draft_ctx_len = new_len;
                 }
             }
             pf_pos += static_cast<size_t>(chunk_size);
         }
-        if (pf_pos == prompt_ids.size()) {
+        if (pf_pos == prompt_ids.size() &&
+            !(prefix_cache_hit && prefix_hit_len == static_cast<int64_t>(prompt_ids.size()))) {
             uint8_t* last_row = static_cast<uint8_t*>(d_h_chunk) + static_cast<size_t>(chunk_size - 1u) * h_row_bytes;
             if (!hip_ok(hipMemcpyAsync(d_h_last, last_row, h_row_bytes, hipMemcpyDeviceToDevice, stream), "D2D h_last")) return 1;
             if (Status st = lm_exec.run(*lm_b, stream); !st) return 1;
@@ -1711,18 +2123,49 @@ int main(int argc, char** argv) {
     for (size_t i = pf_pos; i < prompt_ids.size(); ++i) {
         const bool last = (i + 1 == prompt_ids.size());
         if (!step_token(prompt_ids[i], static_cast<int32_t>(i), last)) return 1;
-        if (use_draft) {
-            const int32_t* pos_src = host_prompt_pos.data() + i;
-            if (!hip_ok(hipMemcpyAsync(d_ctx_pos_1, pos_src, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx1 pos") ||
-                !hip_ok(hipMemcpyAsync(d_ctx_append_1, pos_src, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx1 append")) return 1;
+        if (!use_draft) {
+            // no draft context to refresh
+        } else if (!prefix_cache_hit) {
+            if (ctx_prompt_slot[i] >= 0) {
+                if (!hip_ok(hipMemcpyAsync(d_ctx_pos_1, &ctx_prompt_pos[i], sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx1 pos") ||
+                    !hip_ok(hipMemcpyAsync(d_ctx_append_1, &ctx_prompt_slot[i], sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx1 append")) return 1;
+                if (Status st = ctx1_exec.run(*ctx1_b, stream); !st) {
+                    std::fprintf(stderr, "[loom_run] draft ctx1 run failed: %s\n", st.message.c_str());
+                    return 1;
+                }
+            }
+        } else {
+            int64_t drop = 0, new_len = 0;
+            compute_ctx_update(static_cast<int64_t>(i), 1, drop, new_len, planned_pos, planned_slots);
+            if (drop > 0 && !shift_draft_cache(drop)) return 1;
+            ctx_prompt_pos[i] = planned_pos[0];
+            ctx_prompt_slot[i] = planned_slots[0];
+            if (!hip_ok(hipMemcpyAsync(d_ctx_pos_1, &ctx_prompt_pos[i], sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx1 pos") ||
+                !hip_ok(hipMemcpyAsync(d_ctx_append_1, &ctx_prompt_slot[i], sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D ctx1 append")) return 1;
             if (Status st = ctx1_exec.run(*ctx1_b, stream); !st) {
                 std::fprintf(stderr, "[loom_run] draft ctx1 run failed: %s\n", st.message.c_str());
                 return 1;
             }
+            draft_ctx_len = new_len;
         }
+    }
+    if (use_draft && !prefix_cache_hit) {
+        draft_ctx_len = std::min<int64_t>(static_cast<int64_t>(prompt_ids.size()), draft_window_eff);
     }
     const auto t_pf1 = std::chrono::steady_clock::now();
     const double pf_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+    if (!prefix_cache_path.empty()) {
+        if (prefix_cache_save(prefix_cache_path, kv, cfg,
+                              use_draft ? &draft_kv : nullptr,
+                              use_draft ? &dcfg : nullptr,
+                              static_cast<uint32_t>(draft_ctx_len),
+                              prompt_ids, h_logits)) {
+            std::fprintf(stderr, "[loom_run] prefix cache saved: %s (%zu tokens, draft_ctx=%lld)\n",
+                         prefix_cache_path.c_str(), prompt_ids.size(), static_cast<long long>(draft_ctx_len));
+        } else {
+            std::fprintf(stderr, "[loom_run] prefix cache save failed: %s\n", prefix_cache_path.c_str());
+        }
+    }
 
     if (!dump_logits_path.empty()) {
         std::ofstream out(dump_logits_path, std::ios::binary);
@@ -1752,15 +2195,18 @@ int main(int argc, char** argv) {
         const int64_t V = dcfg.draft_vocab_size;
         std::vector<uint16_t> h_verify_logits(static_cast<size_t>(verify_M) * static_cast<size_t>(V));
         std::vector<uint16_t> h_step_logits(static_cast<size_t>(V));
+        std::vector<uint16_t> h_conf_buf(1, 0);
         std::vector<uint16_t> h_base_logits;
         if (dcfg.markov_rank <= 0) h_base_logits.resize(static_cast<size_t>(B) * static_cast<size_t>(V));
         std::vector<int32_t> draft_tokens(static_cast<size_t>(B), 0);
         std::vector<int32_t> host_block_tok(static_cast<size_t>(B));
         std::vector<int32_t> host_block_pos(static_cast<size_t>(B));
+        std::vector<int32_t> host_block_store(static_cast<size_t>(B));
         std::vector<int32_t> host_verify_tokens(static_cast<size_t>(verify_M));
         std::vector<int32_t> host_verify_pos(static_cast<size_t>(verify_M));
         std::vector<int32_t> host_ctx_pos(static_cast<size_t>(verify_M));
         std::vector<int32_t> host_ctx_append(static_cast<size_t>(verify_M));
+        std::vector<int32_t> planned_pos, planned_slots;
         auto argmax_row = [](const uint16_t* row, int64_t n) -> int32_t {
             int32_t best = 0;
             float best_v = -1e38f;
@@ -1779,11 +2225,14 @@ int main(int argc, char** argv) {
             host_block_tok[0] = anchor_tok;
             for (int64_t i = 1; i < B; ++i) host_block_tok[static_cast<size_t>(i)] = static_cast<int32_t>(dcfg.mask_token_id);
             for (int64_t i = 0; i < B; ++i) host_block_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
+            for (int64_t i = 0; i < B; ++i) host_block_store[static_cast<size_t>(i)] = static_cast<int32_t>(draft_ctx_len + i);
             if (!hip_ok(hipMemcpyAsync(d_block_tok, host_block_tok.data(), host_block_tok.size() * sizeof(int32_t),
                                        hipMemcpyHostToDevice, stream), "H2D block_tok") ||
                 !hip_ok(hipMemcpyAsync(d_block_pos, host_block_pos.data(), host_block_pos.size() * sizeof(int32_t),
-                                       hipMemcpyHostToDevice, stream), "H2D block_pos")) return 1;
-            const int32_t block_seq = p + static_cast<int32_t>(B);
+                                       hipMemcpyHostToDevice, stream), "H2D block_pos") ||
+                !hip_ok(hipMemcpyAsync(d_block_store_pos, host_block_store.data(), host_block_store.size() * sizeof(int32_t),
+                                       hipMemcpyHostToDevice, stream), "H2D block_store_pos")) return 1;
+            const int32_t block_seq = static_cast<int32_t>(draft_ctx_len) + static_cast<int32_t>(B);
             if (!hip_ok(hipMemcpyAsync(d_block_seq, &block_seq, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D block_seq")) return 1;
             const auto t_dr0 = std::chrono::steady_clock::now();
             if (Status st = block_exec.run(*block_b, stream); !st) {
@@ -1800,8 +2249,9 @@ int main(int argc, char** argv) {
             const auto t_dr1 = std::chrono::steady_clock::now();
             spec_draft_ms += std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
 
+            int64_t proposed_count = 0;
             if (dcfg.markov_rank > 0) {
-                for (int64_t i = 0; i < B; ++i) {
+                for (int64_t i = 0; i < B && i < draft_cap_limit; ++i) {
                     const int32_t prev = (i == 0) ? anchor_tok : draft_tokens[static_cast<size_t>(i - 1)];
                     if (!hip_ok(hipMemcpyAsync(d_prev_id, &prev, sizeof(int32_t), hipMemcpyHostToDevice, stream), "H2D prev_id")) return 1;
                     if (Status st = markov_execs[static_cast<size_t>(i)].run(*markov_bs[static_cast<size_t>(i)], stream); !st) {
@@ -1809,54 +2259,71 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     if (!hip_ok(hipMemcpyAsync(h_step_logits.data(), d_markov_logits,
-                                               static_cast<size_t>(V) * sizeof(uint16_t), hipMemcpyDeviceToHost, stream), "D2H markov") ||
-                        !hip_ok(hipStreamSynchronize(stream), "sync markov")) return 1;
+                                               static_cast<size_t>(V) * sizeof(uint16_t), hipMemcpyDeviceToHost, stream), "D2H markov")) return 1;
+                    if (dcfg.enable_confidence_head && d_conf_raw) {
+                        if (!hip_ok(hipMemcpyAsync(h_conf_buf.data(), d_conf_raw, sizeof(uint16_t),
+                                                   hipMemcpyDeviceToHost, stream), "D2H confidence")) return 1;
+                    }
+                    if (!hip_ok(hipStreamSynchronize(stream), "sync markov")) return 1;
+                    if (dcfg.enable_confidence_head && d_conf_raw && conf_threshold > 0.0) {
+                        const float raw_conf = bf16_to_f32(h_conf_buf[0]);
+                        const float conf = 1.0f / (1.0f + std::exp(-raw_conf));
+                        if (conf < conf_threshold) break;
+                    }
                     draft_tokens[static_cast<size_t>(i)] = argmax_row(h_step_logits.data(), V);
+                    proposed_count = i + 1;
                 }
             } else {
                 if (!hip_ok(hipMemcpyAsync(h_base_logits.data(), d_draft_base_logits,
                                            static_cast<size_t>(B) * static_cast<size_t>(V) * sizeof(uint16_t),
                                            hipMemcpyDeviceToHost, stream), "D2H base logits") ||
                     !hip_ok(hipStreamSynchronize(stream), "sync base logits")) return 1;
-                for (int64_t i = 0; i < B; ++i) {
+                proposed_count = std::min<int64_t>(B, draft_cap_limit);
+                for (int64_t i = 0; i < proposed_count; ++i) {
                     draft_tokens[static_cast<size_t>(i)] =
                         argmax_row(h_base_logits.data() + static_cast<size_t>(i) * static_cast<size_t>(V), V);
                 }
             }
             spec_rounds += 1;
-            spec_proposed += static_cast<int>(B);
+            spec_proposed += static_cast<int>(proposed_count);
             const auto t_mk1 = std::chrono::steady_clock::now();
             spec_markov_ms += std::chrono::duration<double, std::milli>(t_mk1 - t_dr1).count();
 
-            // Target verification of [anchor, draft...].
+            // Target verification of [anchor, draft...] with M = proposed_count + 1.
+            const int64_t verify_n = proposed_count + 1;
             host_verify_tokens[0] = anchor_tok;
-            for (int64_t i = 0; i < B; ++i) host_verify_tokens[static_cast<size_t>(i + 1)] = draft_tokens[static_cast<size_t>(i)];
-            for (int64_t i = 0; i < verify_M; ++i) host_verify_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
+            for (int64_t i = 0; i < proposed_count; ++i) {
+                host_verify_tokens[static_cast<size_t>(i + 1)] = draft_tokens[static_cast<size_t>(i)];
+            }
+            for (int64_t i = 0; i < verify_n; ++i) host_verify_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
             if (!hip_ok(hipMemcpyAsync(d_verify_tok, host_verify_tokens.data(),
-                                       static_cast<size_t>(verify_M) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
+                                       static_cast<size_t>(verify_n) * sizeof(int32_t), hipMemcpyHostToDevice, stream),
                         "H2D verify_tok")) return 1;
-            if (Status st = kv.prepare_explicit(host_verify_pos.data(), static_cast<int32_t>(verify_M),
-                                                p + static_cast<int32_t>(verify_M), stream); !st) {
+            if (Status st = kv.prepare_explicit(host_verify_pos.data(), static_cast<int32_t>(verify_n),
+                                                p + static_cast<int32_t>(verify_n), stream); !st) {
                 std::fprintf(stderr, "[loom_run] verify prepare_explicit failed: %s\n", st.message.c_str());
                 return 1;
             }
-            if (Status st = vf_exec.run(*vf_b, stream); !st) {
-                std::fprintf(stderr, "[loom_run] verify graph run failed: %s\n", st.message.c_str());
+            if (Status st = vf_execs[static_cast<size_t>(proposed_count)].run(
+                    *vf_bs[static_cast<size_t>(proposed_count)], stream); !st) {
+                std::fprintf(stderr, "[loom_run] verify graph M=%lld run failed: %s\n",
+                             static_cast<long long>(verify_n), st.message.c_str());
                 return 1;
             }
             if (!hip_ok(hipMemcpyAsync(d_verify_hidden_pad, d_verify_hidden,
-                                       static_cast<size_t>(verify_M) * h_row_bytes,
+                                       static_cast<size_t>(verify_n) * h_row_bytes,
                                        hipMemcpyDeviceToDevice, stream), "D2D verify hidden pad")) return 1;
             if (Status st = vf_lm_exec.run(*vf_lm_b, stream); !st) {
                 std::fprintf(stderr, "[loom_run] verify lm_head run failed: %s\n", st.message.c_str());
                 return 1;
             }
             if (!hip_ok(hipMemcpyAsync(h_verify_logits.data(), d_verify_logits,
-                                       h_verify_logits.size() * sizeof(uint16_t), hipMemcpyDeviceToHost, stream), "D2H verify logits") ||
+                                       static_cast<size_t>(verify_n) * static_cast<size_t>(V) * sizeof(uint16_t),
+                                       hipMemcpyDeviceToHost, stream), "D2H verify logits") ||
                 !hip_ok(hipStreamSynchronize(stream), "sync verify logits")) return 1;
 
             int64_t m = 0;
-            while (m < B) {
+            while (m < proposed_count) {
                 const int32_t tgt = argmax_row(h_verify_logits.data() +
                                                static_cast<size_t>(m) * static_cast<size_t>(V), V);
                 if (tgt != draft_tokens[static_cast<size_t>(m)]) break;
@@ -1868,11 +2335,16 @@ int main(int argc, char** argv) {
             const auto t_vf1 = std::chrono::steady_clock::now();
             spec_verify_ms += std::chrono::duration<double, std::milli>(t_vf1 - t_mk1).count();
 
-            // Refresh draft context KV for committed rows positions p..p+m (rollback rejected suffix).
+            // Refresh draft context KV for committed rows positions p..p+m (rollback rejected suffix),
+            // sliding the drafter context window when it overflows.
+            const int64_t accepted_rows = m + 1;
+            int64_t ctx_drop = 0, ctx_new_len = 0;
+            compute_ctx_update(p, accepted_rows, ctx_drop, ctx_new_len, planned_pos, planned_slots);
+            if (ctx_drop > 0 && !shift_draft_cache(ctx_drop)) return 1;
             for (int64_t i = 0; i < verify_M; ++i) {
-                if (i <= m) {
-                    host_ctx_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
-                    host_ctx_append[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
+                if (i < accepted_rows) {
+                    host_ctx_pos[static_cast<size_t>(i)] = planned_pos[static_cast<size_t>(i)];
+                    host_ctx_append[static_cast<size_t>(i)] = planned_slots[static_cast<size_t>(i)];
                 } else {
                     host_ctx_pos[static_cast<size_t>(i)] = 0;
                     host_ctx_append[static_cast<size_t>(i)] = -1;
@@ -1886,6 +2358,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[loom_run] draft ctx_verify run failed: %s\n", st.message.c_str());
                 return 1;
             }
+            draft_ctx_len = ctx_new_len;
             const auto t_ctx1 = std::chrono::steady_clock::now();
             spec_ctx_ms += std::chrono::duration<double, std::milli>(t_ctx1 - t_vf1).count();
 
@@ -1959,7 +2432,7 @@ int main(int argc, char** argv) {
         if (use_draft) {
             std::vector<Executable::NodeProfile> bprof, vprof;
             if (Status st = block_exec.profile_nodes(*block_b, stream, 5, bprof); st) dump_prof("draft block", bprof);
-            if (Status st = vf_exec.profile_nodes(*vf_b, stream, 5, vprof); st) dump_prof("target verify", vprof);
+            if (Status st = vf_execs.back().profile_nodes(*vf_bs.back(), stream, 5, vprof); st) dump_prof("target verify", vprof);
         }
     }
 

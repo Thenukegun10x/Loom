@@ -488,14 +488,16 @@ int main(int argc, char** argv) {
             }
             const LoomTensorEntry* mw1 = find_entry(d, "markov_head.markov_w1.weight");
             const LoomTensorEntry* mw2 = find_entry(d, "markov_head.markov_w2.weight");
-            const LoomTensorEntry* confw = find_entry(d, "confidence_head.proj.weight");
+            const LoomTensorEntry* confh = find_entry(d, "confidence_head.proj_h.weight");
+            const LoomTensorEntry* confm = find_entry(d, "confidence_head.proj_m.weight");
             CHECK(mw1 && mw1->raw_dtype == static_cast<uint32_t>(DType::BF16));
             CHECK(mw2 && mw2->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
             if (mw2) {
                 CHECK(mw2->dims[0] == 32 && mw2->dims[1] == 128);
                 CHECK(mw2->byte_size == 32u * 128u / 2u);
             }
-            CHECK(confw && confw->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            CHECK(confh && confh->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            CHECK(confm && confm->raw_dtype == static_cast<uint32_t>(DType::BF16));
             CHECK(d.quant_entries().size() == 10u);
             const LoomQuantEntry* qfc = d.find_quant_for_tensor("fc.weight.1");
             CHECK(qfc != nullptr);
@@ -509,6 +511,96 @@ int main(int argc, char** argv) {
             if (qmw2) CHECK(qmw2->scale_tensor == "markov_head.markov_w2.weight.scales");
             CHECK(d.find_quant_for_tensor("markov_head.markov_w1.weight") == nullptr);
             CHECK(d.find_quant_for_tensor("confidence_head.proj.weight") == nullptr);
+        }
+    }
+
+    // --- 2c. Fused QKV/Gate+Up normalization, confidence split, own embed/head, context_window META.
+    {
+        const std::filesystem::path fdir = root / "draft_fused";
+        CHECK(std::filesystem::create_directories(fdir));
+        const std::string fcfg =
+            "{"
+            "\"architectures\":[\"Qwen3DSparkModel\"],"
+            "\"model_type\":\"qwen3\","
+            "\"hidden_size\":128,"
+            "\"intermediate_size\":128,"
+            "\"num_hidden_layers\":1,"
+            "\"num_attention_heads\":4,"
+            "\"num_key_value_heads\":2,"
+            "\"head_dim\":32,"
+            "\"vocab_size\":32,"
+            "\"draft_vocab_size\":32,"
+            "\"block_size\":7,"
+            "\"mask_token_id\":5,"
+            "\"markov_rank\":128,"
+            "\"markov_head_type\":\"vanilla\","
+            "\"enable_confidence_head\":true,"
+            "\"confidence_head_with_markov\":true,"
+            "\"sample_from_anchor\":true,"
+            "\"context_window\":64,"
+            "\"rms_norm_eps\":1e-06,"
+            "\"rope_parameters\":{\"rope_theta\":5000000.0,\"rope_type\":\"default\"},"
+            "\"target_layer_ids\":[0,1],"
+            "\"num_target_layers\":2"
+            "}";
+        CHECK(write_text(fdir / "config.json", fcfg));
+        std::map<std::string, TensorDef> ft;
+        ft["fc.weight"] = make_tensor({128, 256}, 200);
+        ft["hidden_norm.weight"] = make_tensor({128}, 201);
+        ft["norm.weight"] = make_tensor({128}, 202);
+        ft["embed_tokens.weight"] = make_tensor({32, 128}, 203);
+        ft["lm_head.weight"] = make_tensor({32, 128}, 204);
+        ft["layers.0.input_layernorm.weight"] = make_tensor({128}, 205);
+        ft["layers.0.post_attention_layernorm.weight"] = make_tensor({128}, 206);
+        ft["layers.0.self_attn.qkv_proj.weight"] = make_tensor({256, 128}, 207);
+        ft["layers.0.self_attn.o_proj.weight"] = make_tensor({128, 128}, 208);
+        ft["layers.0.self_attn.q_norm.weight"] = make_tensor({32}, 209);
+        ft["layers.0.self_attn.k_norm.weight"] = make_tensor({32}, 210);
+        ft["layers.0.mlp.gate_up_proj.weight"] = make_tensor({256, 128}, 211);
+        ft["layers.0.mlp.down_proj.weight"] = make_tensor({128, 128}, 212);
+        ft["markov_head.markov_w1.weight"] = make_tensor({32, 128}, 213);
+        ft["markov_head.markov_w2.weight"] = make_tensor({32, 128}, 214);
+        ft["confidence_head.proj.weight"] = make_tensor({1, 256}, 215);
+        ft["confidence_head.proj.bias"] = make_tensor({1}, 216);
+        CHECK(write_safetensors(fdir / "model.safetensors", ft));
+
+        const std::filesystem::path fout = root / "draft_fused.loom";
+        const std::vector<std::string> args = {
+            "--model-dir", fdir.string(), "--out", fout.string(),
+            "--role", "draft", "--companion-of", (root / "packed_q4.loom").string(),
+            "--quant", "int4", "--group-size", "32", "--rot-block", "128",
+        };
+        CHECK(run_packer(packer_exe, args) == 0);
+        LoomContainer d;
+        Status st = LoomContainer::open_file(fout.string(), d);
+        CHECK(st.is_ok());
+        if (st.is_ok()) {
+            CHECK(d.meta_u64("draft.context_window") == 64u);
+            CHECK(find_entry(d, "layers.0.self_attn.qkv_proj.weight") == nullptr);
+            CHECK(find_entry(d, "layers.0.mlp.gate_up_proj.weight") == nullptr);
+            for (const char* n : {"layers.0.self_attn.q_proj.weight", "layers.0.self_attn.k_proj.weight",
+                                  "layers.0.self_attn.v_proj.weight", "layers.0.mlp.gate_proj.weight",
+                                  "layers.0.mlp.up_proj.weight"}) {
+                const LoomTensorEntry* te = find_entry(d, n);
+                CHECK(te != nullptr);
+                if (te) {
+                    CHECK(te->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+                    CHECK(te->rank == 2u);
+                }
+            }
+            const LoomTensorEntry* kp = find_entry(d, "layers.0.mlp.gate_proj.weight");
+            const LoomTensorEntry* up = find_entry(d, "layers.0.mlp.up_proj.weight");
+            CHECK(kp && up && kp->dims[0] == 128 && up->dims[0] == 128);
+            CHECK(find_entry(d, "confidence_head.proj.weight") == nullptr);
+            const LoomTensorEntry* ch = find_entry(d, "confidence_head.proj_h.weight");
+            const LoomTensorEntry* cm = find_entry(d, "confidence_head.proj_m.weight");
+            CHECK(ch && cm && ch->dims[0] == 1 && ch->dims[1] == 128 && cm->dims[0] == 1 && cm->dims[1] == 128);
+            CHECK(ch && ch->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            const LoomTensorEntry* emb = find_entry(d, "embed_tokens.weight");
+            const LoomTensorEntry* lmh = find_entry(d, "lm_head.weight");
+            CHECK(emb && emb->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            CHECK(lmh && lmh->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            CHECK(d.quant_entries().size() == 10u);
         }
     }
 
