@@ -412,6 +412,125 @@ Status Executable::run_linear(const Bindings& bindings, void* stream) {
     return Status::ok();
 }
 
+Status Executable::profile_nodes(const Bindings& bindings, void* stream, int iters,
+                                 std::vector<NodeProfile>& out_summary) {
+    out_summary.clear();
+    if (!bindings.is_complete()) {
+        return Status::error(StatusCode::InvalidArg, "bindings are incomplete");
+    }
+    if (iters <= 0) iters = 1;
+#if LOOM_HAS_HIP
+    hipStream_t hs = static_cast<hipStream_t>(stream);
+    // Warm up once before timing.
+    if (Status st = run_linear(bindings, stream); !st) return st;
+    if (hipStreamSynchronize(hs) != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "profile warmup sync failed");
+    }
+    std::vector<hipEvent_t> evs(nodes_.size() + 1, nullptr);
+    for (auto& ev : evs) {
+        if (hipEventCreate(&ev) != hipSuccess) {
+            for (auto x : evs) if (x) (void)hipEventDestroy(x);
+            return Status::error(StatusCode::BackendError, "hipEventCreate failed");
+        }
+    }
+    auto enqueue_all = [&]() -> Status {
+        (void)hipEventRecordWithFlags(evs[0], hs, hipEventRecordExternal);
+        for (size_t i = 0; i < nodes_.size(); ++i) {
+            const CompiledNode& cn = nodes_[i];
+            const size_t nbuf = cn.buffer_slots.size();
+            for (size_t b = 0; b < nbuf; ++b) {
+                const BufferSlot& slot = cn.buffer_slots[b];
+                if (slot.kind == SlotKind::ExternalInput) flat_buffers_[b] = bindings.inputs()[slot.index];
+                else if (slot.kind == SlotKind::ExternalOutput) flat_buffers_[b] = bindings.outputs()[slot.index];
+                else flat_buffers_[b] = static_cast<uint8_t*>(arena_ptr_) + slot.offset;
+            }
+            LaunchContext ctx;
+            ctx.stream = stream;
+            ctx.workspace = workspace_ptr_;
+            ctx.workspace_bytes = cn.workspace_bytes;
+            ctx.inputs = cn.input_descs.data();
+            ctx.num_inputs = static_cast<uint32_t>(cn.input_descs.size());
+            ctx.outputs = cn.output_descs.data();
+            ctx.num_outputs = static_cast<uint32_t>(cn.output_descs.size());
+            ctx.attrs = &cn.attrs;
+            if (Status st = cn.kernel->launch(flat_buffers_.data(), ctx); !st) return st;
+            (void)hipEventRecordWithFlags(evs[i + 1], hs, hipEventRecordExternal);
+        }
+        return Status::ok();
+    };
+    hipGraph_t pg = nullptr;
+    hipGraphExec_t pge = nullptr;
+    bool use_graph = false;
+    if (hip_graph_eligible_ && hipStreamBeginCapture(hs, hipStreamCaptureModeGlobal) == hipSuccess) {
+        Status cst = enqueue_all();
+        if (hipStreamEndCapture(hs, &pg) == hipSuccess && cst && pg &&
+            hipGraphInstantiate(&pge, pg, nullptr, nullptr, 0) == hipSuccess && pge) {
+            use_graph = true;
+            // Warm up graph once.
+            if (hipGraphLaunch(pge, hs) != hipSuccess || hipStreamSynchronize(hs) != hipSuccess) {
+                use_graph = false;
+            }
+        }
+    }
+    std::vector<double> node_ms(nodes_.size(), 0.0);
+    for (int it = 0; it < iters; ++it) {
+        if (use_graph) {
+            if (hipGraphLaunch(pge, hs) != hipSuccess) {
+                (void)hipGraphExecDestroy(pge);
+                (void)hipGraphDestroy(pg);
+                for (auto x : evs) (void)hipEventDestroy(x);
+                return Status::error(StatusCode::BackendError, "profile hipGraphLaunch failed");
+            }
+        } else {
+            if (Status st = enqueue_all(); !st) {
+                if (pge) (void)hipGraphExecDestroy(pge);
+                if (pg) (void)hipGraphDestroy(pg);
+                for (auto x : evs) (void)hipEventDestroy(x);
+                return st;
+            }
+        }
+        if (hipStreamSynchronize(hs) != hipSuccess) {
+            if (pge) (void)hipGraphExecDestroy(pge);
+            if (pg) (void)hipGraphDestroy(pg);
+            for (auto x : evs) (void)hipEventDestroy(x);
+            return Status::error(StatusCode::BackendError, "profile sync failed");
+        }
+        for (size_t i = 0; i < nodes_.size(); ++i) {
+            float ms = 0.0f;
+            (void)hipEventElapsedTime(&ms, evs[i], evs[i + 1]);
+            node_ms[i] += static_cast<double>(ms);
+        }
+    }
+    if (pge) (void)hipGraphExecDestroy(pge);
+    if (pg) (void)hipGraphDestroy(pg);
+    for (auto x : evs) (void)hipEventDestroy(x);
+    std::unordered_map<std::string, size_t> bucket;
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+        const CompiledNode& cn = nodes_[i];
+        std::string lbl = cn.qualified_name + " (" + (cn.kernel ? cn.kernel->variant_id : "?") + ")";
+        if (cn.qualified_name.find("linear") != std::string::npos && !cn.input_descs.empty() && !cn.output_descs.empty()) {
+            const auto& xd = cn.input_descs[0];
+            const auto& yd = cn.output_descs[0];
+            lbl += " [" + std::to_string(xd.dims[0]) + "x" + std::to_string(xd.dims[xd.rank - 1]) + "->" + std::to_string(yd.dims[yd.rank - 1]) + "]";
+        }
+        auto it = bucket.find(lbl);
+        if (it == bucket.end()) {
+            bucket[lbl] = out_summary.size();
+            out_summary.push_back(NodeProfile{lbl, 1u, node_ms[i] / iters});
+        } else {
+            out_summary[it->second].count += 1u;
+            out_summary[it->second].total_ms += node_ms[i] / iters;
+        }
+    }
+    std::sort(out_summary.begin(), out_summary.end(),
+              [](const NodeProfile& a, const NodeProfile& b) { return a.total_ms > b.total_ms; });
+    return Status::ok();
+#else
+    (void)stream; (void)iters;
+    return Status::error(StatusCode::Unsupported, "HIP disabled");
+#endif
+}
+
 Status Executable::capture(const Bindings& bindings, void* stream) {
     if (!bindings.is_complete()) {
         return Status::error(StatusCode::InvalidArg, "bindings are incomplete");

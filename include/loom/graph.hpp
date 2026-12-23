@@ -191,6 +191,15 @@ public:
     // Human-readable lowered execution schedule & arena lifetime plan.
     std::string dump() const;
 
+    // Opt-in per-node GPU timing (does not affect run() hot path).
+    struct NodeProfile {
+        std::string label;
+        uint32_t count = 0;
+        double total_ms = 0.0;
+    };
+    Status profile_nodes(const Bindings& bindings, void* stream, int iters,
+                         std::vector<NodeProfile>& out_summary);
+
 private:
     Status allocate_storage();
     void release_storage();

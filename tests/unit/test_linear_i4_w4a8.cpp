@@ -528,7 +528,7 @@ void run_act_quant_preq_wmma_case(const OpsetRegistry& opset, const KernelRegist
     opts.enable_hip_graph = true;
     Executable exec;
     CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
-    CHECK(exec.dump().find("flydsl_linear_i4_w4a8_preq_wmma_bf16") != std::string::npos);
+    if (M >= 64) CHECK(exec.dump().find("flydsl_linear_i4_w4a8_preq_wmma_bf16") != std::string::npos);
 
     Bindings b(exec);
     CHECK(b.set_input(0, d_x).is_ok());
@@ -605,6 +605,8 @@ int main() {
     run_case(opset, kernels, 128, 128, 256, 256, 128, 128, 1337, true);
     run_act_quant_preq_wmma_case(opset, kernels, 128, 128, 256, 32, 128, 128, 1337);
     run_act_quant_preq_wmma_case(opset, kernels, 128, 128, 256, 256, 0, 128, 1337);
+    run_act_quant_preq_wmma_case(opset, kernels, 6, 512, 2048, 2048, 128, 128, 1337);
+    run_act_quant_preq_wmma_case(opset, kernels, 128, 512, 2048, 2048, 128, 128, 1337);
 
     // Phase-3 fusions: add_rmsnorm_rwht_quant_a8 + linear_i4_w4a8_gu_silu_q8 -> preq down_proj.
     auto run_phase3_fusion = [&](int NGU, int K, int wg, int ag, int rb, int owg, int oag, int orb) {
@@ -734,6 +736,7 @@ int main() {
     run_phase3_fusion(256, 256, 32, 128, 128, 32, 128, 128);
     run_phase3_fusion(256, 256, 32, 32, 0, 32, 32, 0);
     run_phase3_fusion(256, 256, 256, 128, 128, 256, 128, 128);
+    run_phase3_fusion(512, 2048, 2048, 128, 128, 512, 128, 128);
 
     TEST_MAIN_END();
 }

@@ -1632,7 +1632,9 @@ from linear_i4_w4a8 import (
 from moe_v2 import (
     make_moe_align_sort_launcher,
     make_moe_i4_w4a8_down_launcher,
+    make_moe_i4_w4a8_down_wmma_launcher,
     make_moe_i4_w4a8_gu_silu_q8_launcher,
+    make_moe_i4_w4a8_gu_silu_q8_wmma_launcher,
     make_moe_topk_route_launcher,
     make_moe_weighted_reduce_launcher,
     make_sigmoid_mul_launcher,
@@ -1678,6 +1680,8 @@ FACTORIES = {
     "moe_topk_route": make_moe_topk_route_launcher,
     "moe_align_sort": make_moe_align_sort_launcher,
     "moe_i4_w4a8_gu_silu_q8": make_moe_i4_w4a8_gu_silu_q8_launcher,
+    "moe_i4_w4a8_gu_silu_q8_wmma": make_moe_i4_w4a8_gu_silu_q8_wmma_launcher,
     "moe_i4_w4a8_down": make_moe_i4_w4a8_down_launcher,
+    "moe_i4_w4a8_down_wmma": make_moe_i4_w4a8_down_wmma_launcher,
     "moe_weighted_reduce": make_moe_weighted_reduce_launcher,
 }

@@ -1393,10 +1393,17 @@ static Status launch_moe_weighted_reduce_{dt}(void* const* bufs, const LaunchCon
         "flydsl_moe_i4_gu_q8_grp_g32_a32_bf16",
         "flydsl_moe_i4_gu_q8_grp_pc_a128_bf16",
     ]
+    gu_wm_ids = [
+        "flydsl_moe_i4_gu_q8_wmma_g32_a128_bf16",
+        "flydsl_moe_i4_gu_q8_wmma_pc_a128_bf16",
+    ]
+    has_gu_wm = all(_has(k) for k in gu_wm_ids)
     if all(_has(k) for k in gu_ids):
         dg128, dg32, dpc128, gg128, gg32, gpc128 = [f"loom_aot_{k}_{arch}" for k in gu_ids]
-        inits = " ".join(f"init_{k}();" for k in gu_ids)
-        unloads = " ".join(f"unload_{k}();" for k in gu_ids)
+        wgg128 = f"loom_aot_{gu_wm_ids[0]}_{arch}" if has_gu_wm else gg128
+        wgpc128 = f"loom_aot_{gu_wm_ids[1]}_{arch}" if has_gu_wm else gpc128
+        inits = " ".join(f"init_{k}();" for k in (gu_ids + (gu_wm_ids if has_gu_wm else [])))
+        unloads = " ".join(f"unload_{k}();" for k in (gu_ids + (gu_wm_ids if has_gu_wm else [])))
         parts.append(f"""
 static void init_moe_i4_gu_q8_bf16() {{ {inits} }}
 static void unload_moe_i4_gu_q8_bf16() {{ {unloads} }}
@@ -1417,10 +1424,12 @@ static Status launch_moe_i4_gu_q8_bf16(void* const* bufs, const LaunchContext& c
     void* p_sts = grouped ? bufs[8] : bufs[3];
     void* p_eo = grouped ? bufs[9] : bufs[3];
     const size_t ob = grouped ? 10u : 8u;
+    const bool use_wmma = grouped && ((k_dim % 128) == 0) && ((i_dim % 128) == 0) && (m_i >= 4);
     int32_t rc = 0;
     if (wg == 32 && ag == 128) {{
         rc = grouped
-            ? {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
+            ? (use_wmma ? {wgg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
+                        : {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream))
             : {dg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream);
     }} else if (wg == 32 && ag == 32) {{
         rc = grouped
@@ -1428,7 +1437,8 @@ static Status launch_moe_i4_gu_q8_bf16(void* const* bufs, const LaunchContext& c
             : {dg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream);
     }} else if (wg == k_dim && ag == 128) {{
         rc = grouped
-            ? {gpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
+            ? (use_wmma ? {wgpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
+                        : {gpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream))
             : {dpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream);
     }} else {{
         return Status::error(StatusCode::Unsupported, "moe_i4_w4a8_gu_silu_q8: unsupported (wg, ag) mode");
@@ -1448,10 +1458,18 @@ static Status launch_moe_i4_gu_q8_bf16(void* const* bufs, const LaunchContext& c
         "flydsl_moe_i4_down_grp_pc_a128_bf16",
         "flydsl_moe_i4_down_grp_pc_pt_bf16",
     ]
+    dn_wm_ids = [
+        "flydsl_moe_i4_down_wmma_g32_a128_bf16",
+        "flydsl_moe_i4_down_wmma_g32_a32_bf16",
+        "flydsl_moe_i4_down_wmma_pc_a128_bf16",
+        "flydsl_moe_i4_down_wmma_pc_pt_bf16",
+    ]
+    has_dn_wm = all(_has(k) for k in dn_wm_ids)
     if all(_has(k) for k in dn_ids):
         dg128, dg32, dpc128, dpcpt, gg128, gg32, gpc128, gpcpt = [f"loom_aot_{k}_{arch}" for k in dn_ids]
-        inits = " ".join(f"init_{k}();" for k in dn_ids)
-        unloads = " ".join(f"unload_{k}();" for k in dn_ids)
+        wgg128, wgg32, wgpc128, wgpcpt = ([f"loom_aot_{k}_{arch}" for k in dn_wm_ids] if has_dn_wm else [gg128, gg32, gpc128, gpcpt])
+        inits = " ".join(f"init_{k}();" for k in (dn_ids + (dn_wm_ids if has_dn_wm else [])))
+        unloads = " ".join(f"unload_{k}();" for k in (dn_ids + (dn_wm_ids if has_dn_wm else [])))
         parts.append(f"""
 static void init_moe_i4_down_bf16() {{ {inits} }}
 static void unload_moe_i4_down_bf16() {{ {unloads} }}
@@ -1471,22 +1489,27 @@ static Status launch_moe_i4_down_bf16(void* const* bufs, const LaunchContext& ct
     void* p_sts = grouped ? bufs[6] : bufs[3];
     void* p_eo = grouped ? bufs[7] : bufs[3];
     void* p_y = bufs[grouped ? 8 : 6];
+    const bool use_wmma = grouped && ((k_dim % 128) == 0) && ((h_dim % 128) == 0) && (m_i >= 4);
     int32_t rc = 0;
     if (wg == 32 && ag == 128) {{
         rc = grouped
-            ? {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+            ? (use_wmma ? {wgg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+                        : {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
             : {dg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
     }} else if (wg == 32 && ag == 32) {{
         rc = grouped
-            ? {gg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+            ? (use_wmma ? {wgg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+                        : {gg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
             : {dg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
     }} else if (wg == k_dim && ag == 128) {{
         rc = grouped
-            ? {gpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+            ? (use_wmma ? {wgpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+                        : {gpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
             : {dpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
     }} else if (wg == k_dim && ag == k_dim) {{
         rc = grouped
-            ? {gpcpt}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+            ? (use_wmma ? {wgpcpt}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+                        : {gpcpt}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
             : {dpcpt}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
     }} else {{
         return Status::error(StatusCode::Unsupported, "moe_i4_w4a8_down: unsupported (wg, ag) mode");

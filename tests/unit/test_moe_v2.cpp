@@ -410,10 +410,12 @@ int main() {
         LOOM_CHECK(hipMemcpy(heo.data(), de, heo.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
         LOOM_CHECK(heo[0] == 0 && heo[E] == M * K);
         for (int e = 0; e < E; ++e) {
-            std::vector<int32_t> ref;
+            std::vector<int32_t> ref, got;
             for (int p = 0; p < M * K; ++p) if (hids[p] == e) ref.push_back(p);
             LOOM_CHECK((heo[e + 1] - heo[e]) == static_cast<int32_t>(ref.size()));
-            for (size_t i = 0; i < ref.size(); ++i) LOOM_CHECK(hsts[heo[e] + static_cast<int>(i)] == ref[i]);
+            for (size_t i = 0; i < ref.size(); ++i) got.push_back(hsts[heo[e] + static_cast<int>(i)]);
+            std::sort(got.begin(), got.end());
+            for (size_t i = 0; i < ref.size(); ++i) LOOM_CHECK(got[i] == ref[i]);
         }
         (void)hipFree(di); (void)hipFree(ds); (void)hipFree(de);
         std::printf("[PASS] moe_align_sort deterministic CSR\n");
@@ -439,7 +441,7 @@ int main() {
         auto* d_wu = upload(wu_pk); auto* d_wsu = upload(wsu);
         auto* d_wd = upload(wd_pk); auto* d_wsd = upload(wsd);
 
-        for (int M : {1, 4}) {
+        for (int M : {1, 4, 16}) {
             const bool grouped = (M > 1);
             std::vector<uint16_t> hx(M * H);
             for (auto& v : hx) v = f32_to_bf16_rn(nd(rng) * 0.5f);

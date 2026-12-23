@@ -253,13 +253,14 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         if (Status st = bind_w(un, w_u); !st) return st;
         if (Status st = bind_w(dn, w_d); !st) return st;
         I4Meta mg, mu, md;
-        const bool has_gu = get_i4_meta(gn, mg) && get_i4_meta(un, mu) && same_i4_cfg(mg, mu) &&
+        const bool want_grp_act = use_preq_x && (mx.ag == 128);
+        const bool has_gu = get_i4_meta(gn, mg, want_grp_act) && get_i4_meta(un, mu, want_grp_act) && same_i4_cfg(mg, mu) &&
                             (mg.wt->desc.dims[1] % 128) == 0;
         if (use_preq_x && has_gu && same_i4_cfg(mx, mg)) {
             uint32_t wsg = 0, wsu = 0;
             if (Status st = bind_w(mg.qe->scale_tensor, wsg); !st) return st;
             if (Status st = bind_w(mu.qe->scale_tensor, wsu); !st) return st;
-            const bool has_d = get_i4_meta(dn, md);
+            const bool has_d = get_i4_meta(dn, md, want_grp_act);
             const int64_t gn_dim = mg.wt->desc.dims[0];
             const int64_t gk_dim = mg.wt->desc.dims[1];
             const bool can_gu_q8 =
@@ -670,6 +671,7 @@ int main(int argc, char** argv) {
     uint32_t max_seq = 4096;
     uint32_t chunk_size = 128;
     bool ignore_eos = false;
+    bool do_profile = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -683,6 +685,7 @@ int main(int argc, char** argv) {
         else if (a == "--chunk-size" && i + 1 < argc) chunk_size = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--ignore-eos") ignore_eos = true;
+        else if (a == "--profile") do_profile = true;
     }
 
     const std::vector<int32_t> prompt_ids = parse_csv_ids(prompt_csv);
@@ -975,6 +978,28 @@ int main(int argc, char** argv) {
                  dc_ms > 0.0 ? (dc_n * 1000.0 / dc_ms) : 0.0,
                  static_cast<unsigned long long>(pf_exec.hip_graph_replay_count()),
                  static_cast<unsigned long long>(exec.hip_graph_replay_count()));
+
+    if (do_profile) {
+        auto dump_prof = [](const char* tag, const std::vector<Executable::NodeProfile>& prof) {
+            double sum = 0.0;
+            for (const auto& p : prof) sum += p.total_ms;
+            std::fprintf(stderr, "\n[profile %s] total=%.3f ms (sum of events)\n", tag, sum);
+            for (const auto& p : prof) {
+                std::fprintf(stderr, "  %6.3f ms (%5.1f%%) x%3u (avg %6.2f us)  %s\n",
+                             p.total_ms, sum > 0.0 ? 100.0 * p.total_ms / sum : 0.0,
+                             p.count, p.count > 0 ? p.total_ms * 1000.0 / p.count : 0.0,
+                             p.label.c_str());
+            }
+        };
+        if (use_chunked) {
+            std::vector<Executable::NodeProfile> pprof;
+            (void)kv.prepare_step(0, static_cast<int32_t>(chunk_size), static_cast<int32_t>(chunk_size), stream);
+            if (Status st = pf_exec.profile_nodes(*pf_b, stream, 5, pprof); st) dump_prof("prefill M=chunk", pprof);
+        }
+        std::vector<Executable::NodeProfile> dprof;
+        (void)kv.prepare_step(static_cast<int32_t>(prompt_ids.size()), 1, 1, stream);
+        if (Status st = exec.profile_nodes(b, stream, 10, dprof); st) dump_prof("decode M=1", dprof);
+    }
 
     if (d_chunk_tok) (void)hipFree(d_chunk_tok);
     if (d_h_chunk) (void)hipFree(d_h_chunk);
