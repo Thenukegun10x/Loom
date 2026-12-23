@@ -296,11 +296,35 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
         cfg.model_type = std::get<std::string>(v->v);
     }
     if (!get_u32(obj, "hidden_size", cfg.hidden_size) ||
-        !get_u32(obj, "intermediate_size", cfg.intermediate_size) ||
         !get_u32(obj, "num_hidden_layers", cfg.num_hidden_layers) ||
         !get_u32(obj, "num_attention_heads", cfg.num_attention_heads) ||
         !get_u32(obj, "vocab_size", cfg.vocab_size)) {
         return Status::error(StatusCode::VerifyFailed, "config.json missing required model dimensions");
+    }
+    (void)get_u32(obj, "intermediate_size", cfg.intermediate_size);
+    (void)get_u32(obj, "moe_intermediate_size", cfg.moe_intermediate_size);
+    if (cfg.intermediate_size == 0 && cfg.moe_intermediate_size == 0) {
+        return Status::error(StatusCode::VerifyFailed, "config.json missing intermediate_size / moe_intermediate_size");
+    }
+    if (!get_u32(obj, "n_routed_experts", cfg.num_experts)) {
+        (void)get_u32(obj, "num_experts", cfg.num_experts);
+    }
+    (void)get_u32(obj, "num_experts_per_tok", cfg.num_experts_per_tok);
+    (void)get_u32(obj, "n_shared_experts", cfg.n_shared_experts);
+    if (!get_u32(obj, "first_k_dense_replace", cfg.first_k_dense_replace)) {
+        (void)get_u32(obj, "num_dense_layers", cfg.first_k_dense_replace);
+    }
+    if (const JsonValue* v = root.get("use_gated_attention"); v && v->is_bool()) {
+        cfg.use_gated_attention = std::get<bool>(v->v);
+    }
+    if (const JsonValue* v = root.get("routed_scaling_factor"); v && v->is_number()) {
+        cfg.routed_scaling_factor = std::get<double>(v->v);
+    }
+    if (const JsonValue* v = root.get("norm_topk_prob"); v && v->is_bool()) {
+        cfg.norm_topk_prob = std::get<bool>(v->v);
+    }
+    if (const JsonValue* v = root.get("scoring_func"); v && v->is_string()) {
+        cfg.router_score_fn = std::get<std::string>(v->v);
     }
     if (!get_u32(obj, "num_key_value_heads", cfg.num_key_value_heads)) {
         cfg.num_key_value_heads = cfg.num_attention_heads;

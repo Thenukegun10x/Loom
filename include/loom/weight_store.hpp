@@ -26,6 +26,15 @@ struct ModelConfig {
     double rms_norm_eps = 1e-6;
     double rope_theta = 10000.0;
     bool tie_word_embeddings = false;
+    bool use_gated_attention = false;
+    uint32_t num_experts = 0;
+    uint32_t num_experts_per_tok = 0;
+    uint32_t moe_intermediate_size = 0;
+    uint32_t n_shared_experts = 0;
+    uint32_t first_k_dense_replace = 0;
+    double routed_scaling_factor = 1.0;
+    bool norm_topk_prob = true;
+    std::string router_score_fn; // "" = auto ("sigmoid" if router bias exists, else "softmax")
     int32_t bos_token_id = 0;
     std::vector<int32_t> eos_token_ids;
     DType dtype = DType::BF16;

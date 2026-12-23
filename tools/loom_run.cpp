@@ -104,20 +104,20 @@ struct InputBind {
     void* ptr = nullptr;
 };
 
-Status build_llama_graph(const OpsetRegistry& opset,
-                          const ModelConfig& cfg,
-                          const WeightStore& weights,
-                          const LoomContainer* loom_c,
-                          int32_t act_group_override,
-                          KvCache& kv,
-                          uint32_t max_seq,
-                          uint32_t M,
-                          bool emit_lm_head,
-                          void* d_tok_ids,
-                          void* d_cos,
-                          void* d_sin,
-                          Graph& out_graph,
-                          std::vector<InputBind>& out_binds) {
+Status build_decoder_graph(const OpsetRegistry& opset,
+                            const ModelConfig& cfg,
+                            const WeightStore& weights,
+                            const LoomContainer* loom_c,
+                            int32_t act_group_override,
+                            KvCache& kv,
+                            uint32_t max_seq,
+                            uint32_t M,
+                            bool emit_lm_head,
+                            void* d_tok_ids,
+                            void* d_cos,
+                            void* d_sin,
+                            Graph& out_graph,
+                            std::vector<InputBind>& out_binds) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -146,13 +146,13 @@ Status build_llama_graph(const OpsetRegistry& opset,
             uint32_t ws_tid = 0;
             if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
             const int64_t wg = static_cast<int64_t>(qe->group_size);
-            const int64_t k_dim = wt->desc.dims[1];
+            const int64_t k_dim = wt->desc.dims[wt->desc.rank - 1];
             const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
             int64_t ag = act_group_override;
             if (ag < 0) {
-                if (rb == 128 && wg == k_dim) ag = 0;     // 4 bpw pc + RWHT-128: pure i32 inner loop!
-                else if (rb == 128) ag = 128;             // g32 + RWHT-128: best KL (0.167)!
-                else ag = 32;                             // unrotated g32: 6.7x lower act error!
+                if (rb == 128 && wg == k_dim) ag = 0;
+                else if (rb == 128) ag = 128;
+                else ag = 32;
             }
             AttrMap qa;
             qa.set("trans_b", true);
@@ -171,10 +171,10 @@ Status build_llama_graph(const OpsetRegistry& opset,
 
     const DType dt = cfg.dtype;
     const int64_t Mi = static_cast<int64_t>(M);
-    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
     const int64_t HQ = static_cast<int64_t>(cfg.num_attention_heads);
     const int64_t HKV = static_cast<int64_t>(cfg.num_key_value_heads);
     const int64_t D = static_cast<int64_t>(cfg.head_dim);
+    const int64_t Q_DIM = HQ * D;
     const int64_t half_d = D / 2;
 
     uint32_t tok_id = 0, pos_ids = 0, seq_len = 0, cos_t = 0, sin_t = 0;
@@ -201,10 +201,15 @@ Status build_llama_graph(const OpsetRegistry& opset,
     sdpa_attrs.set("scale", 0.0);
     AttrMap r_q_attrs;
     r_q_attrs.set("shape", std::vector<int64_t>{Mi, HQ, D});
+    AttrMap r_qg_attrs;
+    r_qg_attrs.set("shape", std::vector<int64_t>{Mi, HQ, D * 2});
+    AttrMap split_qg_attrs;
+    split_qg_attrs.set("axis", static_cast<int64_t>(2));
+    split_qg_attrs.set("sizes", std::vector<int64_t>{D, D});
     AttrMap r_kv_attrs;
     r_kv_attrs.set("shape", std::vector<int64_t>{Mi, HKV, D});
     AttrMap r_flat_attrs;
-    r_flat_attrs.set("shape", std::vector<int64_t>{Mi, H});
+    r_flat_attrs.set("shape", std::vector<int64_t>{Mi, Q_DIM});
 
     const TensorDesc kv_desc = kv.kv_desc();
 
@@ -216,26 +221,95 @@ Status build_llama_graph(const OpsetRegistry& opset,
         int64_t rb = 0;
         int64_t seed = 1337;
     };
-    auto get_i4_meta = [&](const std::string& wname, I4Meta& m) -> bool {
+    auto get_i4_meta = [&](const std::string& wname, I4Meta& m, bool force_grouped_act = false) -> bool {
         m.wt = weights.find(wname);
         if (!m.wt || m.wt->desc.dtype != DType::INT4_SYM_G || !loom_c) return false;
         m.qe = loom_c->find_quant_for_tensor(wname);
         if (!m.qe || m.qe->scale_tensor.empty()) return false;
         m.wg = static_cast<int64_t>(m.qe->group_size);
-        const int64_t k_dim = m.wt->desc.dims[1];
+        const int64_t k_dim = m.wt->desc.dims[m.wt->desc.rank - 1];
         m.rb = (m.qe->rot_kind == "rwht") ? static_cast<int64_t>(m.qe->rot_block) : 0;
         m.ag = act_group_override;
         if (m.ag < 0) {
-            if (m.rb == 128 && m.wg == k_dim) m.ag = 0;
+            if (m.rb == 128 && m.wg == k_dim) m.ag = force_grouped_act ? 128 : 0;
             else if (m.rb == 128) m.ag = 128;
             else m.ag = 32;
+        } else if (force_grouped_act && m.ag == 0) {
+            m.ag = 128;
         }
         m.seed = static_cast<int64_t>(m.qe->rot_seed);
         return true;
     };
     auto same_i4_cfg = [](const I4Meta& a, const I4Meta& b) -> bool {
         return a.wg == b.wg && a.ag == b.ag && a.rb == b.rb && a.seed == b.seed &&
-               a.wt->desc.dims[1] == b.wt->desc.dims[1];
+               a.wt->desc.dims[a.wt->desc.rank - 1] == b.wt->desc.dims[b.wt->desc.rank - 1];
+    };
+
+    auto emit_dense_mlp = [&](const std::string& gn, const std::string& un, const std::string& dn,
+                              bool use_preq_x, uint32_t xq_in, uint32_t xs_in, uint32_t xsum_in,
+                              const I4Meta& mx, uint32_t x_bf16, uint32_t& out_tid) -> Status {
+        uint32_t w_g = 0, w_u = 0, w_d = 0;
+        if (Status st = bind_w(gn, w_g); !st) return st;
+        if (Status st = bind_w(un, w_u); !st) return st;
+        if (Status st = bind_w(dn, w_d); !st) return st;
+        I4Meta mg, mu, md;
+        const bool has_gu = get_i4_meta(gn, mg) && get_i4_meta(un, mu) && same_i4_cfg(mg, mu) &&
+                            (mg.wt->desc.dims[1] % 128) == 0;
+        if (use_preq_x && has_gu && same_i4_cfg(mx, mg)) {
+            uint32_t wsg = 0, wsu = 0;
+            if (Status st = bind_w(mg.qe->scale_tensor, wsg); !st) return st;
+            if (Status st = bind_w(mu.qe->scale_tensor, wsu); !st) return st;
+            const bool has_d = get_i4_meta(dn, md);
+            const int64_t gn_dim = mg.wt->desc.dims[0];
+            const int64_t gk_dim = mg.wt->desc.dims[1];
+            const bool can_gu_q8 =
+                (M == 1u) && has_d &&
+                ((mg.wg == 32 && mg.ag == 128 && md.wg == 32 && md.ag == 128 && md.rb == 128 && (gn_dim % 128) == 0) ||
+                 (mg.wg == 32 && mg.ag == 32 && md.wg == 32 && md.ag == 32 && md.rb == 0 && (gn_dim % 32) == 0) ||
+                 (mg.wg == gk_dim && mg.ag == 128 && md.wg == gn_dim && md.ag == 128 && md.rb == 128 && (gn_dim % 128) == 0));
+            if (can_gu_q8) {
+                uint32_t wsd = 0;
+                if (Status st = bind_w(md.qe->scale_tensor, wsd); !st) return st;
+                AttrMap guqa;
+                guqa.set("group_size", mg.wg);
+                guqa.set("act_group_size", mg.ag);
+                guqa.set("out_group_size", md.wg);
+                guqa.set("out_act_group_size", md.ag);
+                guqa.set("out_rot_block", md.rb);
+                guqa.set("out_rot_seed", md.seed);
+                std::vector<uint32_t> ox3;
+                if (Status st = gb.add_node("core", "linear_i4_w4a8_gu_silu_q8", {xq_in, xs_in, xsum_in, w_g, wsg, w_u, wsu}, 3, guqa, {}, ox3); !st) return st;
+                AttrMap da;
+                da.set("group_size", md.wg);
+                da.set("act_group_size", md.ag);
+                da.set("trans_b", true);
+                if (Status st = gb.add_node("core", "linear_i4_w4a8_preq", {ox3[0], ox3[1], ox3[2], w_d, wsd}, 1, da, {}, tmp); !st) return st;
+                out_tid = tmp[0];
+                return Status::ok();
+            }
+            AttrMap pa;
+            pa.set("group_size", mg.wg);
+            pa.set("act_group_size", mg.ag);
+            uint32_t mlp_mid = 0;
+            if (M == 1u) {
+                if (Status st = gb.add_node("core", "linear_i4_w4a8_gu_silu", {xq_in, xs_in, xsum_in, w_g, wsg, w_u, wsu}, 1, pa, {}, tmp); !st) return st;
+                mlp_mid = tmp[0];
+            } else {
+                pa.set("trans_b", true);
+                if (Status st = gb.add_node("core", "linear_i4_w4a8_preq", {xq_in, xs_in, xsum_in, w_g, wsg}, 1, pa, {}, tmp); !st) return st;
+                const uint32_t gate = tmp[0];
+                if (Status st = gb.add_node("core", "linear_i4_w4a8_preq", {xq_in, xs_in, xsum_in, w_u, wsu}, 1, pa, {}, tmp); !st) return st;
+                const uint32_t up = tmp[0];
+                if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, tmp); !st) return st;
+                mlp_mid = tmp[0];
+            }
+            return emit_linear(mlp_mid, dn, w_d, out_tid);
+        }
+        uint32_t gate = 0, up = 0;
+        if (Status st = emit_linear(x_bf16, gn, w_g, gate); !st) return st;
+        if (Status st = emit_linear(x_bf16, un, w_u, up); !st) return st;
+        if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, tmp); !st) return st;
+        return emit_linear(tmp[0], dn, w_d, out_tid);
     };
 
     bool has_pending_res = false;
@@ -243,25 +317,18 @@ Status build_llama_graph(const OpsetRegistry& opset,
 
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
         const std::string p = "model.layers." + std::to_string(l) + ".";
-        uint32_t w_n1 = 0, w_q = 0, w_k = 0, w_v = 0, w_o = 0;
-        uint32_t w_n2 = 0, w_g = 0, w_u = 0, w_d = 0;
+        uint32_t w_n1 = 0, w_q = 0, w_k = 0, w_v = 0, w_o = 0, w_n2 = 0;
         uint32_t kc = 0, vc = 0;
         const std::string qn = p + "self_attn.q_proj.weight";
         const std::string kn = p + "self_attn.k_proj.weight";
         const std::string vn = p + "self_attn.v_proj.weight";
         const std::string on = p + "self_attn.o_proj.weight";
-        const std::string gn = p + "mlp.gate_proj.weight";
-        const std::string un = p + "mlp.up_proj.weight";
-        const std::string dn = p + "mlp.down_proj.weight";
         if (Status st = bind_w(p + "input_layernorm.weight", w_n1); !st) return st;
         if (Status st = bind_w(qn, w_q); !st) return st;
         if (Status st = bind_w(kn, w_k); !st) return st;
         if (Status st = bind_w(vn, w_v); !st) return st;
         if (Status st = bind_w(on, w_o); !st) return st;
         if (Status st = bind_w(p + "post_attention_layernorm.weight", w_n2); !st) return st;
-        if (Status st = bind_w(gn, w_g); !st) return st;
-        if (Status st = bind_w(un, w_u); !st) return st;
-        if (Status st = bind_w(dn, w_d); !st) return st;
         if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, kv.layer_k(l), kc); !st) return st;
         if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, kv.layer_v(l), vc); !st) return st;
         uint32_t ks = 0, vs = 0;
@@ -270,6 +337,9 @@ Status build_llama_graph(const OpsetRegistry& opset,
             if (Status st = bind_in("l" + std::to_string(l) + ".k_scale", kvs_desc, kv.layer_k_scale(l), ks); !st) return st;
             if (Status st = bind_in("l" + std::to_string(l) + ".v_scale", kvs_desc, kv.layer_v_scale(l), vs); !st) return st;
         }
+
+        const WeightTensor* wt_q = weights.find(qn);
+        const bool is_gated_attn = wt_q && (wt_q->desc.dims[0] == Q_DIM * 2);
 
         uint32_t q_lin = 0, k_lin = 0, v_lin = 0;
         I4Meta mq, mk, mv;
@@ -327,8 +397,17 @@ Status build_llama_graph(const OpsetRegistry& opset,
             if (Status st = emit_linear(n1, vn, w_v, v_lin); !st) return st;
         }
 
-        if (Status st = gb.add_node("core", "reshape", {q_lin}, 1, r_q_attrs, {}, tmp); !st) return st;
-        const uint32_t q3 = tmp[0];
+        uint32_t q3 = 0, attn_gate = 0;
+        if (is_gated_attn) {
+            if (Status st = gb.add_node("core", "reshape", {q_lin}, 1, r_qg_attrs, {}, tmp); !st) return st;
+            std::vector<uint32_t> qg_out;
+            if (Status st = gb.add_node("core", "split_axis", {tmp[0]}, 2, split_qg_attrs, {}, qg_out); !st) return st;
+            q3 = qg_out[0];
+            attn_gate = qg_out[1];
+        } else {
+            if (Status st = gb.add_node("core", "reshape", {q_lin}, 1, r_q_attrs, {}, tmp); !st) return st;
+            q3 = tmp[0];
+        }
         if (Status st = gb.add_node("core", "reshape", {k_lin}, 1, r_kv_attrs, {}, tmp); !st) return st;
         const uint32_t k3 = tmp[0];
         if (Status st = gb.add_node("core", "reshape", {v_lin}, 1, r_kv_attrs, {}, tmp); !st) return st;
@@ -342,78 +421,29 @@ Status build_llama_graph(const OpsetRegistry& opset,
             if (Status st = gb.add_node("core", "rope_kv_append", {q3, k3, v3, cos_t, sin_t, pos_ids, kc, vc}, 1, rope_attrs, {}, q_rot); !st) return st;
             if (Status st = gb.add_node("core", "sdpa", {q_rot[0], kc, vc, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
         }
-        if (Status st = gb.add_node("core", "reshape", {tmp[0]}, 1, r_flat_attrs, {}, tmp); !st) return st;
+        uint32_t attn_out = tmp[0];
+        if (is_gated_attn) {
+            if (Status st = gb.add_node("core", "sigmoid_mul", {attn_out, attn_gate}, 1, AttrMap{}, {}, tmp); !st) return st;
+            attn_out = tmp[0];
+        }
+        if (Status st = gb.add_node("core", "reshape", {attn_out}, 1, r_flat_attrs, {}, tmp); !st) return st;
         uint32_t o_lin = 0;
         if (Status st = emit_linear(tmp[0], on, w_o, o_lin); !st) return st;
         pending_res = o_lin;
         has_pending_res = true;
 
-        I4Meta mg, mu, md;
-        const bool can_gu = get_i4_meta(gn, mg) && get_i4_meta(un, mu) && same_i4_cfg(mg, mu) &&
-                            (mg.wt->desc.dims[1] % 128) == 0;
-        uint32_t down = 0;
-        if (can_gu) {
-            uint32_t wsg = 0, wsu = 0;
-            if (Status st = bind_w(mg.qe->scale_tensor, wsg); !st) return st;
-            if (Status st = bind_w(mu.qe->scale_tensor, wsu); !st) return st;
-            AttrMap rq_attrs;
-            rq_attrs.set("eps", cfg.rms_norm_eps);
-            rq_attrs.set("group_size", mg.wg);
-            rq_attrs.set("act_group_size", mg.ag);
-            rq_attrs.set("rot_block", mg.rb);
-            rq_attrs.set("rot_seed", mg.seed);
-            std::vector<uint32_t> q4o;
-            if (Status st = gb.add_node("core", "add_rmsnorm_rwht_quant_a8", {h, pending_res, w_n2}, 4, rq_attrs, {}, q4o); !st) return st;
-            h = q4o[0];
-            has_pending_res = false;
-            const uint32_t xq = q4o[1], xs = q4o[2], xsum = q4o[3];
+        // Dynamic FFN selection: MoE if `mlp.gate.weight` exists, else dense SwiGLU.
+        const std::string router_n = p + "mlp.gate.weight";
+        const std::string rbias_n = p + "mlp.gate.e_score_correction_bias";
+        const std::string eg_n = p + "mlp.experts.gate_proj.weight";
+        const std::string eu_n = p + "mlp.experts.up_proj.weight";
+        const std::string ed_n = p + "mlp.experts.down_proj.weight";
+        const std::string sg_n = p + "mlp.shared_experts.gate_proj.weight";
+        const std::string su_n = p + "mlp.shared_experts.up_proj.weight";
+        const std::string sd_n = p + "mlp.shared_experts.down_proj.weight";
 
-            const bool has_d = get_i4_meta(dn, md);
-            const int64_t gn_dim = mg.wt->desc.dims[0];
-            const int64_t gk_dim = mg.wt->desc.dims[1];
-            const bool can_gu_q8 =
-                (M == 1u) && has_d &&
-                ((mg.wg == 32 && mg.ag == 128 && md.wg == 32 && md.ag == 128 && md.rb == 128 && (gn_dim % 128) == 0) ||
-                 (mg.wg == 32 && mg.ag == 32 && md.wg == 32 && md.ag == 32 && md.rb == 0 && (gn_dim % 32) == 0) ||
-                 (mg.wg == gk_dim && mg.ag == 128 && md.wg == gn_dim && md.ag == 128 && md.rb == 128 && (gn_dim % 128) == 0));
-            if (can_gu_q8) {
-                uint32_t wsd = 0;
-                if (Status st = bind_w(md.qe->scale_tensor, wsd); !st) return st;
-                AttrMap guqa;
-                guqa.set("group_size", mg.wg);
-                guqa.set("act_group_size", mg.ag);
-                guqa.set("out_group_size", md.wg);
-                guqa.set("out_act_group_size", md.ag);
-                guqa.set("out_rot_block", md.rb);
-                guqa.set("out_rot_seed", md.seed);
-                std::vector<uint32_t> ox3;
-                if (Status st = gb.add_node("core", "linear_i4_w4a8_gu_silu_q8", {xq, xs, xsum, w_g, wsg, w_u, wsu}, 3, guqa, {}, ox3); !st) return st;
-                AttrMap da;
-                da.set("group_size", md.wg);
-                da.set("act_group_size", md.ag);
-                da.set("trans_b", true);
-                if (Status st = gb.add_node("core", "linear_i4_w4a8_preq", {ox3[0], ox3[1], ox3[2], w_d, wsd}, 1, da, {}, tmp); !st) return st;
-                down = tmp[0];
-            } else {
-                AttrMap pa;
-                pa.set("group_size", mg.wg);
-                pa.set("act_group_size", mg.ag);
-                uint32_t mlp_mid = 0;
-                if (M == 1u) {
-                    if (Status st = gb.add_node("core", "linear_i4_w4a8_gu_silu", {xq, xs, xsum, w_g, wsg, w_u, wsu}, 1, pa, {}, tmp); !st) return st;
-                    mlp_mid = tmp[0];
-                } else {
-                    pa.set("trans_b", true);
-                    if (Status st = gb.add_node("core", "linear_i4_w4a8_preq", {xq, xs, xsum, w_g, wsg}, 1, pa, {}, tmp); !st) return st;
-                    const uint32_t gate = tmp[0];
-                    if (Status st = gb.add_node("core", "linear_i4_w4a8_preq", {xq, xs, xsum, w_u, wsu}, 1, pa, {}, tmp); !st) return st;
-                    const uint32_t up = tmp[0];
-                    if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, tmp); !st) return st;
-                    mlp_mid = tmp[0];
-                }
-                if (Status st = emit_linear(mlp_mid, dn, w_d, down); !st) return st;
-            }
-        } else {
+        uint32_t mlp_out = 0;
+        if (weights.find(router_n) != nullptr) {
             if (has_pending_res) {
                 if (Status st = gb.add_node("core", "add", {h, pending_res}, 1, AttrMap{}, {}, tmp); !st) return st;
                 h = tmp[0];
@@ -421,13 +451,125 @@ Status build_llama_graph(const OpsetRegistry& opset,
             }
             if (Status st = gb.add_node("core", "rmsnorm", {h, w_n2}, 1, norm_attrs, {}, tmp); !st) return st;
             const uint32_t n2 = tmp[0];
-            uint32_t gate = 0, up = 0;
-            if (Status st = emit_linear(n2, gn, w_g, gate); !st) return st;
-            if (Status st = emit_linear(n2, un, w_u, up); !st) return st;
-            if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, tmp); !st) return st;
-            if (Status st = emit_linear(tmp[0], dn, w_d, down); !st) return st;
+
+            uint32_t w_r = 0;
+            if (Status st = bind_w(router_n, w_r); !st) return st;
+            uint32_t r_logits = 0;
+            if (Status st = emit_linear(n2, router_n, w_r, r_logits); !st) return st;
+
+            const bool has_rbias = (weights.find(rbias_n) != nullptr);
+            std::vector<uint32_t> route_ins = {r_logits};
+            if (has_rbias) {
+                uint32_t w_rb = 0;
+                if (Status st = bind_w(rbias_n, w_rb); !st) return st;
+                route_ins.push_back(w_rb);
+            }
+            const WeightTensor* wt_eg = weights.find(eg_n);
+            if (!wt_eg || wt_eg->desc.rank != 3) {
+                return Status::error(StatusCode::NotFound, "MoE layer requires stacked 3D expert tensor: " + eg_n);
+            }
+            const int64_t num_e = wt_eg->desc.dims[0];
+            const int64_t top_k = cfg.num_experts_per_tok > 0 ? static_cast<int64_t>(cfg.num_experts_per_tok) : 1;
+            const std::string score_fn = cfg.router_score_fn.empty() ? (has_rbias ? "sigmoid" : "softmax") : cfg.router_score_fn;
+            AttrMap ra;
+            ra.set("top_k", top_k);
+            ra.set("score_fn", score_fn);
+            ra.set("norm_topk_prob", cfg.norm_topk_prob);
+            ra.set("route_scale", cfg.routed_scaling_factor);
+            std::vector<uint32_t> route_out;
+            if (Status st = gb.add_node("core", "moe_topk_route", route_ins, 2, ra, {}, route_out); !st) return st;
+            const uint32_t topk_ids = route_out[0];
+            const uint32_t topk_w = route_out[1];
+
+            I4Meta meg, meu, med;
+            if (!get_i4_meta(eg_n, meg, true) || !get_i4_meta(eu_n, meu, true) || !get_i4_meta(ed_n, med, true) ||
+                !same_i4_cfg(meg, meu)) {
+                return Status::error(StatusCode::Unsupported, "MoE layer requires matching INT4 stacked experts: " + p);
+            }
+            uint32_t w_eg = 0, w_eu = 0, w_ed = 0, ws_eg = 0, ws_eu = 0, ws_ed = 0;
+            if (Status st = bind_w(eg_n, w_eg); !st) return st;
+            if (Status st = bind_w(eu_n, w_eu); !st) return st;
+            if (Status st = bind_w(ed_n, w_ed); !st) return st;
+            if (Status st = bind_w(meg.qe->scale_tensor, ws_eg); !st) return st;
+            if (Status st = bind_w(meu.qe->scale_tensor, ws_eu); !st) return st;
+            if (Status st = bind_w(med.qe->scale_tensor, ws_ed); !st) return st;
+
+            AttrMap aq_attrs;
+            aq_attrs.set("group_size", meg.wg);
+            aq_attrs.set("act_group_size", meg.ag);
+            aq_attrs.set("rot_block", meg.rb);
+            aq_attrs.set("rot_seed", meg.seed);
+            std::vector<uint32_t> xq3;
+            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {n2}, 3, aq_attrs, {}, xq3); !st) return st;
+
+            std::vector<uint32_t> gu_ins = {xq3[0], xq3[1], xq3[2], topk_ids, w_eg, ws_eg, w_eu, ws_eu};
+            std::vector<uint32_t> eo_pair;
+            if (M > 1u) {
+                AttrMap aa;
+                aa.set("num_experts", num_e);
+                if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
+                gu_ins.push_back(eo_pair[0]);
+                gu_ins.push_back(eo_pair[1]);
+            }
+            AttrMap guqa;
+            guqa.set("group_size", meg.wg);
+            guqa.set("act_group_size", meg.ag);
+            guqa.set("out_group_size", med.wg);
+            guqa.set("out_act_group_size", med.ag);
+            guqa.set("out_rot_block", med.rb);
+            guqa.set("out_rot_seed", med.seed);
+            std::vector<uint32_t> ox3;
+            if (Status st = gb.add_node("core", "moe_i4_w4a8_gu_silu_q8", gu_ins, 3, guqa, {}, ox3); !st) return st;
+
+            std::vector<uint32_t> dn_ins = {ox3[0], ox3[1], ox3[2], topk_ids, w_ed, ws_ed};
+            if (M > 1u) {
+                dn_ins.push_back(eo_pair[0]);
+                dn_ins.push_back(eo_pair[1]);
+            }
+            AttrMap dna;
+            dna.set("group_size", med.wg);
+            dna.set("act_group_size", med.ag);
+            dna.set("trans_b", true);
+            if (Status st = gb.add_node("core", "moe_i4_w4a8_down", dn_ins, 1, dna, {}, tmp); !st) return st;
+            if (Status st = gb.add_node("core", "moe_weighted_reduce", {tmp[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
+            mlp_out = tmp[0];
+
+            if (weights.find(sg_n) != nullptr) {
+                uint32_t shared_out = 0;
+                if (Status st = emit_dense_mlp(sg_n, su_n, sd_n, true, xq3[0], xq3[1], xq3[2], meg, n2, shared_out); !st) return st;
+                if (Status st = gb.add_node("core", "add", {mlp_out, shared_out}, 1, AttrMap{}, {}, tmp); !st) return st;
+                mlp_out = tmp[0];
+            }
+        } else {
+            const std::string gn = p + "mlp.gate_proj.weight";
+            const std::string un = p + "mlp.up_proj.weight";
+            const std::string dn = p + "mlp.down_proj.weight";
+            I4Meta mg, mu;
+            const bool can_gu = get_i4_meta(gn, mg) && get_i4_meta(un, mu) && same_i4_cfg(mg, mu) &&
+                                (mg.wt->desc.dims[1] % 128) == 0;
+            if (can_gu) {
+                AttrMap rq_attrs;
+                rq_attrs.set("eps", cfg.rms_norm_eps);
+                rq_attrs.set("group_size", mg.wg);
+                rq_attrs.set("act_group_size", mg.ag);
+                rq_attrs.set("rot_block", mg.rb);
+                rq_attrs.set("rot_seed", mg.seed);
+                std::vector<uint32_t> q4o;
+                if (Status st = gb.add_node("core", "add_rmsnorm_rwht_quant_a8", {h, pending_res, w_n2}, 4, rq_attrs, {}, q4o); !st) return st;
+                h = q4o[0];
+                has_pending_res = false;
+                if (Status st = emit_dense_mlp(gn, un, dn, true, q4o[1], q4o[2], q4o[3], mg, h, mlp_out); !st) return st;
+            } else {
+                if (has_pending_res) {
+                    if (Status st = gb.add_node("core", "add", {h, pending_res}, 1, AttrMap{}, {}, tmp); !st) return st;
+                    h = tmp[0];
+                    has_pending_res = false;
+                }
+                if (Status st = gb.add_node("core", "rmsnorm", {h, w_n2}, 1, norm_attrs, {}, tmp); !st) return st;
+                if (Status st = emit_dense_mlp(gn, un, dn, false, 0, 0, 0, I4Meta{}, tmp[0], mlp_out); !st) return st;
+            }
         }
-        pending_res = down;
+        pending_res = mlp_out;
         has_pending_res = true;
     }
 
@@ -665,7 +807,7 @@ int main(int argc, char** argv) {
 
     Graph g;
     std::vector<InputBind> binds;
-    if (Status st = build_llama_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, max_seq, 1u, true, d_tok, d_cos, d_sin, g, binds); !st) {
+    if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, max_seq, 1u, true, d_tok, d_cos, d_sin, g, binds); !st) {
         std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
         return 1;
     }
@@ -704,7 +846,7 @@ int main(int argc, char** argv) {
     if (use_chunked) {
         Graph pg, lg;
         std::vector<InputBind> pbinds, lbinds;
-        if (Status st = build_llama_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, max_seq, chunk_size, false, d_chunk_tok, d_cos, d_sin, pg, pbinds); !st) {
+        if (Status st = build_decoder_graph(opset, cfg, weights, loom_weights.get(), act_group, kv, max_seq, chunk_size, false, d_chunk_tok, d_cos, d_sin, pg, pbinds); !st) {
             std::fprintf(stderr, "[loom_run] prefill graph build: %s\n", st.message.c_str());
             return 1;
         }

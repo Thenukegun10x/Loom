@@ -379,7 +379,8 @@ static Status launch_loom_prefill_i8_kv_i8_pair_bf16(void* const* bufs, const La
     const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
                                          : (1.0f / std::sqrt(static_cast<float>(D)));
     const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
-    const int32_t n_q_tiles = (M * 8 + 127) / 128;
+    const int32_t gqa = HQ / HKV;
+    const int32_t n_q_tiles = (M * gqa + 127) / 128;
     const int32_t swizzle = loom_prefill_choose_swizzle(s_pad, HKV, n_q_tiles);
     const float sm_scale_log2 = scale * 1.4426950408889634f;
 
@@ -476,7 +477,7 @@ def _emit_kv_i8_reg(entry_ids: set, arch: str) -> str:
             if (kd.dims[0] < 1 || kd.dims[0] > 65536 || qd.dims[0] > kd.dims[0]) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
-            return hkv > 0 && (hq % hkv) == 0 && (hq / hkv) == 8;
+            return hkv > 0 && (hq % hkv) == 0;
         }};
         ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
             if (!q.inputs || q.inputs->size() < 2) return 0;
@@ -1247,6 +1248,423 @@ def _emit_linear_i4_w4a8_reg(entry_ids: set, arch: str) -> str:
     return "\n".join(parts)
 
 
+def _emit_moe_v2_cpp(entry_ids: set, arch: str) -> str:
+    parts: List[str] = []
+
+    def _has(kid: str) -> bool:
+        return kid in entry_ids
+
+    # 1. split_axis (2-way fused + 3..8-way slice copy)
+    for dt in ("bf16", "fp32"):
+        p2 = f"flydsl_split_axis_pair_{dt}"
+        ps = f"flydsl_split_axis_slice_{dt}"
+        if _has(p2) and _has(ps):
+            sp2 = f"loom_aot_{p2}_{arch}"
+            sps = f"loom_aot_{ps}_{arch}"
+            parts.append(f"""
+static void init_moe_split_axis_{dt}() {{
+    init_{p2}();
+    init_{ps}();
+}}
+static void unload_moe_split_axis_{dt}() {{
+    unload_{p2}();
+    unload_{ps}();
+}}
+static Status launch_split_axis_{dt}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    int64_t axis = ctx.attrs->get_i64("axis", 0);
+    if (axis < 0) axis += static_cast<int64_t>(x.rank);
+    const auto* sizes = ctx.attrs->get_i64_array("sizes");
+    if (!sizes || sizes->size() < 2) {{
+        return Status::error(StatusCode::InvalidArg, "split_axis: invalid sizes");
+    }}
+    int64_t outer = 1, inner = 1;
+    for (int64_t i = 0; i < axis; ++i) outer *= x.dims[static_cast<size_t>(i)];
+    for (int64_t i = axis + 1; i < static_cast<int64_t>(x.rank); ++i) inner *= x.dims[static_cast<size_t>(i)];
+    if (sizes->size() == 2) {{
+        int32_t rc = {sp2}_call(bufs[0], bufs[1], bufs[2],
+            static_cast<int32_t>(outer), static_cast<int32_t>((*sizes)[0]),
+            static_cast<int32_t>((*sizes)[1]), static_cast<int32_t>(inner), ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "split_axis_pair failed (rc=" + std::to_string(rc) + ")");
+        return Status::ok();
+    }}
+    int32_t s_total = static_cast<int32_t>(x.dims[static_cast<size_t>(axis)]);
+    int32_t s_off = 0;
+    for (size_t i = 0; i < sizes->size(); ++i) {{
+        int32_t s_out = static_cast<int32_t>((*sizes)[i]);
+        int32_t rc = {sps}_call(bufs[0], bufs[1 + i],
+            static_cast<int32_t>(outer), s_total, s_off, s_out, static_cast<int32_t>(inner), ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "split_axis_slice failed (rc=" + std::to_string(rc) + ")");
+        s_off += s_out;
+    }}
+    return Status::ok();
+}}""")
+
+    # 2. sigmoid_mul
+    for dt in ("bf16", "fp32"):
+        kid = f"flydsl_sigmoid_mul_{dt}"
+        if _has(kid):
+            sym = f"loom_aot_{kid}_{arch}"
+            parts.append(f"""
+static void init_moe_sigmoid_mul_{dt}() {{ init_{kid}(); }}
+static void unload_moe_sigmoid_mul_{dt}() {{ unload_{kid}(); }}
+static Status launch_sigmoid_mul_{dt}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& a = ctx.inputs[0];
+    const TensorDesc& b = ctx.inputs[1];
+    size_t n_total = 0;
+    if (Status st = a.numel(n_total); !st) return st;
+    int32_t last_d = static_cast<int32_t>(a.dims[a.rank - 1]);
+    int32_t bc = (b.dims[b.rank - 1] == 1 && last_d > 1) ? 1 : 0;
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], static_cast<int32_t>(n_total), last_d, bc, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "sigmoid_mul failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    # 3. moe_topk_route
+    for dt in ("bf16", "fp32"):
+        kid = f"flydsl_moe_topk_route_{dt}"
+        if _has(kid):
+            sym = f"loom_aot_{kid}_{arch}"
+            parts.append(f"""
+static void init_moe_topk_route_{dt}() {{ init_{kid}(); }}
+static void unload_moe_topk_route_{dt}() {{ unload_{kid}(); }}
+static Status launch_moe_topk_route_{dt}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& logits = ctx.inputs[0];
+    const bool has_bias = (ctx.num_inputs == 2);
+    void* p_l = bufs[0];
+    void* p_bf = has_bias && ctx.inputs[1].dtype == DType::FP32 ? bufs[1] : p_l;
+    void* p_bs = has_bias && ctx.inputs[1].dtype != DType::FP32 ? bufs[1] : p_l;
+    void* p_ids = bufs[has_bias ? 2 : 1];
+    void* p_w = bufs[has_bias ? 3 : 2];
+    const std::string_view sf = ctx.attrs->get_string("score_fn", "softmax");
+    int32_t score_mode = (sf == "sigmoid") ? 1 : 0;
+    int32_t bias_mode = !has_bias ? 0 : (ctx.inputs[1].dtype == DType::FP32 ? 1 : 2);
+    int32_t norm_topk = ctx.attrs->get_bool("norm_topk_prob", true) ? 1 : 0;
+    int32_t rc = {sym}_call(p_l, p_bf, p_bs, p_ids, p_w,
+        static_cast<int32_t>(logits.dims[0]), static_cast<int32_t>(logits.dims[1]),
+        static_cast<int32_t>(ctx.attrs->get_i64("top_k", 1)),
+        score_mode, bias_mode, norm_topk,
+        static_cast<float>(ctx.attrs->get_f64("route_scale", 1.0)),
+        static_cast<float>(ctx.attrs->get_f64("norm_eps", 1e-20)),
+        ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_topk_route failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    # 4. moe_align_sort
+    if _has("flydsl_moe_align_sort_int32"):
+        sym = f"loom_aot_flydsl_moe_align_sort_int32_{arch}"
+        parts.append(f"""
+static void init_moe_align_sort() {{ init_flydsl_moe_align_sort_int32(); }}
+static void unload_moe_align_sort() {{ unload_flydsl_moe_align_sort_int32(); }}
+static Status launch_moe_align_sort(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[0];
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2],
+        static_cast<int32_t>(ids.dims[0] * ids.dims[1]),
+        static_cast<int32_t>(ctx.attrs->get_i64("num_experts", 1)),
+        ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_align_sort failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    # 5. moe_weighted_reduce
+    for dt in ("bf16", "fp32"):
+        kid = f"flydsl_moe_weighted_reduce_{dt}"
+        if _has(kid):
+            sym = f"loom_aot_{kid}_{arch}"
+            parts.append(f"""
+static void init_moe_weighted_reduce_{dt}() {{ init_{kid}(); }}
+static void unload_moe_weighted_reduce_{dt}() {{ unload_{kid}(); }}
+static Status launch_moe_weighted_reduce_{dt}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2],
+        static_cast<int32_t>(x.dims[0]), static_cast<int32_t>(x.dims[1]),
+        static_cast<int32_t>(x.dims[2]), ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_weighted_reduce failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    # 6. moe_i4_w4a8_gu_silu_q8 (direct + grouped)
+    gu_ids = [
+        "flydsl_moe_i4_gu_q8_g32_a128_bf16",
+        "flydsl_moe_i4_gu_q8_g32_a32_bf16",
+        "flydsl_moe_i4_gu_q8_pc_a128_bf16",
+        "flydsl_moe_i4_gu_q8_grp_g32_a128_bf16",
+        "flydsl_moe_i4_gu_q8_grp_g32_a32_bf16",
+        "flydsl_moe_i4_gu_q8_grp_pc_a128_bf16",
+    ]
+    if all(_has(k) for k in gu_ids):
+        dg128, dg32, dpc128, gg128, gg32, gpc128 = [f"loom_aot_{k}_{arch}" for k in gu_ids]
+        inits = " ".join(f"init_{k}();" for k in gu_ids)
+        unloads = " ".join(f"unload_{k}();" for k in gu_ids)
+        parts.append(f"""
+static void init_moe_i4_gu_q8_bf16() {{ {inits} }}
+static void unload_moe_i4_gu_q8_bf16() {{ {unloads} }}
+static Status launch_moe_i4_gu_q8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const bool grouped = (ctx.num_inputs == 10);
+    const TensorDesc& ids = ctx.inputs[3];
+    const TensorDesc& wg_t = ctx.inputs[4];
+    int32_t m_i = static_cast<int32_t>(ids.dims[0]);
+    int32_t top_k = static_cast<int32_t>(ids.dims[1]);
+    int32_t e_i = static_cast<int32_t>(wg_t.dims[0]);
+    int32_t i_dim = static_cast<int32_t>(wg_t.dims[1]);
+    int32_t k_dim = static_cast<int32_t>(wg_t.dims[2]);
+    int32_t wg = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 128));
+    int32_t ag = (raw_ag <= 0) ? k_dim : raw_ag;
+    int32_t sg = (wg < ag) ? wg : ag;
+    int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("out_rot_seed", 1337));
+    void* p_sts = grouped ? bufs[8] : bufs[3];
+    void* p_eo = grouped ? bufs[9] : bufs[3];
+    const size_t ob = grouped ? 10u : 8u;
+    int32_t rc = 0;
+    if (wg == 32 && ag == 128) {{
+        rc = grouped
+            ? {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
+            : {dg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream);
+    }} else if (wg == 32 && ag == 32) {{
+        rc = grouped
+            ? {gg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
+            : {dg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream);
+    }} else if (wg == k_dim && ag == 128) {{
+        rc = grouped
+            ? {gpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
+            : {dpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream);
+    }} else {{
+        return Status::error(StatusCode::Unsupported, "moe_i4_w4a8_gu_silu_q8: unsupported (wg, ag) mode");
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_i4_w4a8_gu_silu_q8 failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    # 7. moe_i4_w4a8_down (direct + grouped)
+    dn_ids = [
+        "flydsl_moe_i4_down_g32_a128_bf16",
+        "flydsl_moe_i4_down_g32_a32_bf16",
+        "flydsl_moe_i4_down_pc_a128_bf16",
+        "flydsl_moe_i4_down_pc_pt_bf16",
+        "flydsl_moe_i4_down_grp_g32_a128_bf16",
+        "flydsl_moe_i4_down_grp_g32_a32_bf16",
+        "flydsl_moe_i4_down_grp_pc_a128_bf16",
+        "flydsl_moe_i4_down_grp_pc_pt_bf16",
+    ]
+    if all(_has(k) for k in dn_ids):
+        dg128, dg32, dpc128, dpcpt, gg128, gg32, gpc128, gpcpt = [f"loom_aot_{k}_{arch}" for k in dn_ids]
+        inits = " ".join(f"init_{k}();" for k in dn_ids)
+        unloads = " ".join(f"unload_{k}();" for k in dn_ids)
+        parts.append(f"""
+static void init_moe_i4_down_bf16() {{ {inits} }}
+static void unload_moe_i4_down_bf16() {{ {unloads} }}
+static Status launch_moe_i4_down_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const bool grouped = (ctx.num_inputs == 8);
+    const TensorDesc& ids = ctx.inputs[3];
+    const TensorDesc& wd_t = ctx.inputs[4];
+    int32_t m_i = static_cast<int32_t>(ids.dims[0]);
+    int32_t top_k = static_cast<int32_t>(ids.dims[1]);
+    int32_t e_i = static_cast<int32_t>(wd_t.dims[0]);
+    int32_t h_dim = static_cast<int32_t>(wd_t.dims[1]);
+    int32_t k_dim = static_cast<int32_t>(wd_t.dims[2]);
+    int32_t wg = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 128));
+    int32_t ag = (raw_ag <= 0) ? k_dim : raw_ag;
+    int32_t sg = (wg < ag) ? wg : ag;
+    void* p_sts = grouped ? bufs[6] : bufs[3];
+    void* p_eo = grouped ? bufs[7] : bufs[3];
+    void* p_y = bufs[grouped ? 8 : 6];
+    int32_t rc = 0;
+    if (wg == 32 && ag == 128) {{
+        rc = grouped
+            ? {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+            : {dg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
+    }} else if (wg == 32 && ag == 32) {{
+        rc = grouped
+            ? {gg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+            : {dg32}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
+    }} else if (wg == k_dim && ag == 128) {{
+        rc = grouped
+            ? {gpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+            : {dpc128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
+    }} else if (wg == k_dim && ag == k_dim) {{
+        rc = grouped
+            ? {gpcpt}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+            : {dpcpt}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
+    }} else {{
+        return Status::error(StatusCode::Unsupported, "moe_i4_w4a8_down: unsupported (wg, ag) mode");
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_i4_w4a8_down failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    return "\n".join(parts)
+
+
+def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
+    parts: List[str] = []
+
+    def _has(kid: str) -> bool:
+        return kid in entry_ids
+
+    for dt, dt_cpp in (("bf16", "DType::BF16"), ("fp32", "DType::FP32")):
+        if _has(f"flydsl_split_axis_pair_{dt}") and _has(f"flydsl_split_axis_slice_{dt}"):
+            for nout in range(2, 9):
+                outs = ", ".join([dt_cpp] * nout)
+                parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "split_axis", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_split_axis_{nout}_{dt}";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.input_dtypes = {{{dt_cpp}}};
+        ke.output_dtypes = {{{outs}}};
+        ke.launch = launch_split_axis_{dt};
+        ke.init_module = init_moe_split_axis_{dt};
+        ke.unload_module = unload_moe_split_axis_{dt};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    for dt, dt_cpp in (("bf16", "DType::BF16"), ("fp32", "DType::FP32")):
+        if _has(f"flydsl_sigmoid_mul_{dt}"):
+            parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sigmoid_mul", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_sigmoid_mul_{dt}";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.input_dtypes = {{{dt_cpp}, {dt_cpp}}};
+        ke.output_dtypes = {{{dt_cpp}}};
+        ke.launch = launch_sigmoid_mul_{dt};
+        ke.init_module = init_moe_sigmoid_mul_{dt};
+        ke.unload_module = unload_moe_sigmoid_mul_{dt};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    for dt, dt_cpp in (("bf16", "DType::BF16"), ("fp32", "DType::FP32")):
+        if _has(f"flydsl_moe_topk_route_{dt}"):
+            sigs = [
+                (f"{{{dt_cpp}}}", "nobias"),
+                (f"{{{dt_cpp}, DType::FP32}}", "bias_f32"),
+            ]
+            if dt != "fp32":
+                sigs.append((f"{{{dt_cpp}, {dt_cpp}}}", f"bias_{dt}"))
+            for in_s, tag in sigs:
+                parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_topk_route", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_topk_route_{dt}_{tag}";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.input_dtypes = {in_s};
+        ke.output_dtypes = {{DType::INT32, DType::FP32}};
+        ke.launch = launch_moe_topk_route_{dt};
+        ke.init_module = init_moe_topk_route_{dt};
+        ke.unload_module = unload_moe_topk_route_{dt};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    if _has("flydsl_moe_align_sort_int32"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_align_sort", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_align_sort_int32";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::INT32}};
+        ke.output_dtypes = {{DType::INT32, DType::INT32}};
+        ke.launch = launch_moe_align_sort;
+        ke.init_module = init_moe_align_sort;
+        ke.unload_module = unload_moe_align_sort;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    for dt, dt_cpp in (("bf16", "DType::BF16"), ("fp32", "DType::FP32")):
+        if _has(f"flydsl_moe_weighted_reduce_{dt}"):
+            parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_weighted_reduce", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_weighted_reduce_{dt}";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.input_dtypes = {{{dt_cpp}, DType::FP32}};
+        ke.output_dtypes = {{{dt_cpp}}};
+        ke.launch = launch_moe_weighted_reduce_{dt};
+        ke.init_module = init_moe_weighted_reduce_{dt};
+        ke.unload_module = unload_moe_weighted_reduce_{dt};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    gu_ids = {
+        "flydsl_moe_i4_gu_q8_g32_a128_bf16",
+        "flydsl_moe_i4_gu_q8_g32_a32_bf16",
+        "flydsl_moe_i4_gu_q8_pc_a128_bf16",
+        "flydsl_moe_i4_gu_q8_grp_g32_a128_bf16",
+        "flydsl_moe_i4_gu_q8_grp_g32_a32_bf16",
+        "flydsl_moe_i4_gu_q8_grp_pc_a128_bf16",
+    }
+    if gu_ids.issubset(entry_ids):
+        for in_s, tag in (
+            ("{DType::INT32, DType::FP32, DType::INT32, DType::INT32, DType::INT4_SYM_G, DType::FP16, DType::INT4_SYM_G, DType::FP16}", "direct"),
+            ("{DType::INT32, DType::FP32, DType::INT32, DType::INT32, DType::INT4_SYM_G, DType::FP16, DType::INT4_SYM_G, DType::FP16, DType::INT32, DType::INT32}", "grouped"),
+        ):
+            parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_i4_w4a8_gu_silu_q8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_i4_gu_q8_{tag}_bf16";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.input_dtypes = {in_s};
+        ke.output_dtypes = {{DType::INT32, DType::FP32, DType::INT32}};
+        ke.launch = launch_moe_i4_gu_q8_bf16;
+        ke.init_module = init_moe_i4_gu_q8_bf16;
+        ke.unload_module = unload_moe_i4_gu_q8_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    dn_ids = {
+        "flydsl_moe_i4_down_g32_a128_bf16",
+        "flydsl_moe_i4_down_g32_a32_bf16",
+        "flydsl_moe_i4_down_pc_a128_bf16",
+        "flydsl_moe_i4_down_pc_pt_bf16",
+        "flydsl_moe_i4_down_grp_g32_a128_bf16",
+        "flydsl_moe_i4_down_grp_g32_a32_bf16",
+        "flydsl_moe_i4_down_grp_pc_a128_bf16",
+        "flydsl_moe_i4_down_grp_pc_pt_bf16",
+    }
+    if dn_ids.issubset(entry_ids):
+        for in_s, tag in (
+            ("{DType::INT32, DType::FP32, DType::INT32, DType::INT32, DType::INT4_SYM_G, DType::FP16}", "direct"),
+            ("{DType::INT32, DType::FP32, DType::INT32, DType::INT32, DType::INT4_SYM_G, DType::FP16, DType::INT32, DType::INT32}", "grouped"),
+        ):
+            parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_i4_w4a8_down", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_i4_down_{tag}_bf16";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.input_dtypes = {in_s};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.launch = launch_moe_i4_down_bf16;
+        ke.init_module = init_moe_i4_down_bf16;
+        ke.unload_module = unload_moe_i4_down_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    return "\n".join(parts)
+
+
 def _emit_registration(entries: List[Dict[str, Any]], arch: str, out_dir: Path) -> None:
     hpp = out_dir / f"register_kernels_{arch}.hpp"
     cpp = out_dir / f"register_kernels_{arch}.cpp"
@@ -1581,7 +1999,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
     const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
                                          : (1.0f / std::sqrt(static_cast<float>(D)));
     const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
-    const int32_t n_q_tiles = (M * 8 + 127) / 128;
+    const int32_t gqa = HQ / HKV;
+    const int32_t n_q_tiles = (M * gqa + 127) / 128;
     const int32_t swizzle = loom_prefill_choose_swizzle(s_pad, HKV, n_q_tiles);
     const float sm_scale_log2 = scale * 1.4426950408889634f;
 
@@ -1637,7 +2056,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
             if (kd.dims[0] < 1 || kd.dims[0] > 65536 || qd.dims[0] > kd.dims[0]) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
-            return hkv > 0 && (hq % hkv) == 0 && (hq / hkv) == 8;
+            return hkv > 0 && (hq % hkv) == 0;
         }};
         ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
             if (!q.inputs || q.inputs->size() < 2) return 0;
@@ -1660,6 +2079,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + reshape_cpp
         + _emit_kv_i8_cpp(entry_ids, arch)
         + _emit_linear_i4_w4a8_cpp(entry_ids, arch)
+        + _emit_moe_v2_cpp(entry_ids, arch)
         + "\n} // namespace\n\n"
         + f"Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry& kernels) {{\n"
         + "\n".join(reg_lines)
@@ -1671,6 +2091,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_kv_i8_reg(entry_ids, arch)
         + "\n"
         + _emit_linear_i4_w4a8_reg(entry_ids, arch)
+        + "\n"
+        + _emit_moe_v2_reg(entry_ids, arch)
         + "\n"
         + reshape_reg
         + "\n    return Status::ok();\n}\n\n} // namespace loom\n"
@@ -1726,6 +2148,9 @@ def main() -> int:
     i4_file = kernels_dir / "linear_i4_w4a8.py"
     if i4_file.is_file():
         dep_files.append(i4_file.resolve())
+    moe_file = kernels_dir / "moe_v2.py"
+    if moe_file.is_file():
+        dep_files.append(moe_file.resolve())
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v1.json (never triggers tuning).

@@ -1392,9 +1392,18 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     cfg.rms_norm_eps = meta_f64("model.rms_norm_eps", 1e-6);
     cfg.rope_theta = meta_f64("model.rope_theta", 10000.0);
     cfg.tie_word_embeddings = meta_bool("model.tie_word_embeddings", false);
+    cfg.use_gated_attention = meta_bool("model.use_gated_attention", false);
+    cfg.num_experts = static_cast<uint32_t>(meta_u64("model.num_experts", 0));
+    cfg.num_experts_per_tok = static_cast<uint32_t>(meta_u64("model.num_experts_per_tok", 0));
+    cfg.moe_intermediate_size = static_cast<uint32_t>(meta_u64("model.moe_intermediate_size", 0));
+    cfg.n_shared_experts = static_cast<uint32_t>(meta_u64("model.n_shared_experts", 0));
+    cfg.first_k_dense_replace = static_cast<uint32_t>(meta_u64("model.first_k_dense_replace", 0));
+    cfg.routed_scaling_factor = meta_f64("model.routed_scaling_factor", 1.0);
+    cfg.norm_topk_prob = meta_bool("model.norm_topk_prob", true);
+    cfg.router_score_fn = meta_string("model.router_score_fn", "");
 
-    if (cfg.hidden_size == 0 || cfg.intermediate_size == 0 || cfg.num_hidden_layers == 0 ||
-        cfg.num_attention_heads == 0 || cfg.vocab_size == 0) {
+    if (cfg.hidden_size == 0 || (cfg.intermediate_size == 0 && cfg.moe_intermediate_size == 0) ||
+        cfg.num_hidden_layers == 0 || cfg.num_attention_heads == 0 || cfg.vocab_size == 0) {
         return Status::error(StatusCode::VerifyFailed, "loom META missing required model dimensions");
     }
     if (cfg.head_dim == 0) {

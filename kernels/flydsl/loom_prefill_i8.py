@@ -474,14 +474,12 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
     Layout: Q and Out are [M, HQ, 128] BF16 (token-major, matching Loom core.sdpa).
     """
     assert dtype_str == "bf16"
-    assert gqa_ratio == 8 and n_waves in (4, 8)
+    assert gqa_ratio >= 1 and n_waves in (4, 8)
 
-    G = gqa_ratio
     D = 128
     BR = n_waves * 16
     N_THR = n_waves * 32
     BLK = _BLK
-    assert BR % G == 0
 
     K_WORDS_PER_ROW = 32
     K_LDS_STRIDE = K_WORDS_PER_ROW + 2
@@ -548,6 +546,7 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
         q_tile = (causal != 0).select(n_q_tiles - fx.Int32(1) - q_tile_raw, q_tile_raw)
 
         packed_row = q_tile * fx.Int32(BR) + wave_id * fx.Int32(16) + lw
+        G = HQ // HKV
         q_pos = packed_row // G
         qh = kvh * G + (packed_row - q_pos * G)
         q_valid = q_pos < S_q

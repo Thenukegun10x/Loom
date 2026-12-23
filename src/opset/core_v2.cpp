@@ -968,7 +968,499 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         out.push_back(TensorDesc::make_dense(DType::INT32, {1, n / osg}));
         return Status::ok();
     };
-    return registry.register_op(std::move(guq));
+    if (Status st = registry.register_op(std::move(guq)); !st) return st;
+
+    // Additive v2 op: core.split_axis@v2 splits a dense tensor along `axis` by `sizes[]`.
+    // Reused by gated attention ([M, H, 2*D] -> Q, G), fused QKV, linear-attn splits, etc.
+    OpSchema spl;
+    spl.domain = "core";
+    spl.name = "split_axis";
+    spl.since_version = 2;
+    spl.min_inputs = 1;
+    spl.max_inputs = 1;
+    spl.min_outputs = 2;
+    spl.max_outputs = 8;
+    spl.inputs = {{"x", kAllDenseDTypes, false, false}};
+    spl.outputs = {
+        {"y0", kAllDenseDTypes, false, false},
+        {"y1", kAllDenseDTypes, false, false},
+        {"y2", kAllDenseDTypes, true, false},
+        {"y3", kAllDenseDTypes, true, false},
+        {"y4", kAllDenseDTypes, true, false},
+        {"y5", kAllDenseDTypes, true, false},
+        {"y6", kAllDenseDTypes, true, false},
+        {"y7", kAllDenseDTypes, true, false},
+    };
+    spl.attrs = {
+        {"axis", AttrKind::I64, true, false, {}},
+        {"sizes", AttrKind::I64Array, true, false, {}},
+    };
+    spl.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    auto resolve_split = [](const OpCallView& c, int64_t& axis_out, const std::vector<int64_t>*& sizes_out) -> Status {
+        const TensorDesc& x = c.inputs[0];
+        if (x.rank == 0 || x.layout != LayoutKind::DenseContiguous) {
+            return Status::error(StatusCode::VerifyFailed, "core.split_axis@v2: x must be dense contiguous rank >= 1");
+        }
+        int64_t axis = c.attrs.get_i64("axis", 0);
+        if (axis < 0) axis += static_cast<int64_t>(x.rank);
+        if (axis < 0 || axis >= static_cast<int64_t>(x.rank)) {
+            return Status::error(StatusCode::VerifyFailed, "core.split_axis@v2: axis out of range");
+        }
+        const auto* sizes = c.attrs.get_i64_array("sizes");
+        if (!sizes || sizes->size() < 2 || sizes->size() > 8) {
+            return Status::error(StatusCode::VerifyFailed, "core.split_axis@v2: sizes must have 2..8 entries");
+        }
+        int64_t total = 0;
+        for (int64_t sz : *sizes) {
+            if (sz <= 0) return Status::error(StatusCode::VerifyFailed, "core.split_axis@v2: split sizes must be > 0");
+            total += sz;
+        }
+        if (total != x.dims[static_cast<size_t>(axis)]) {
+            return Status::error(StatusCode::VerifyFailed, "core.split_axis@v2: sum(sizes) must equal x.dims[axis]");
+        }
+        axis_out = axis;
+        sizes_out = sizes;
+        return Status::ok();
+    };
+    spl.verify = [resolve_split](const OpCallView& c) {
+        int64_t axis = 0;
+        const std::vector<int64_t>* sizes = nullptr;
+        if (Status st = resolve_split(c, axis, sizes); !st) return st;
+        if (!c.explicit_outputs.empty()) {
+            if (c.explicit_outputs.size() != sizes->size()) {
+                return Status::error(StatusCode::VerifyFailed, "core.split_axis@v2: output count must match sizes length");
+            }
+            const TensorDesc& x = c.inputs[0];
+            for (size_t i = 0; i < sizes->size(); ++i) {
+                std::vector<int64_t> sh(x.dims.begin(), x.dims.begin() + x.rank);
+                sh[static_cast<size_t>(axis)] = (*sizes)[i];
+                if (!TensorDesc::make_dense_vec(x.dtype, sh, x.align_bytes).same_shape_and_dtype(c.explicit_outputs[i])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.split_axis@v2: output shape/dtype mismatch");
+                }
+            }
+        }
+        return Status::ok();
+    };
+    spl.infer_outputs = [resolve_split](const OpCallView& c, std::vector<TensorDesc>& out) {
+        int64_t axis = 0;
+        const std::vector<int64_t>* sizes = nullptr;
+        if (Status st = resolve_split(c, axis, sizes); !st) return st;
+        const TensorDesc& x = c.inputs[0];
+        out.clear();
+        out.reserve(sizes->size());
+        for (int64_t sz : *sizes) {
+            std::vector<int64_t> sh(x.dims.begin(), x.dims.begin() + x.rank);
+            sh[static_cast<size_t>(axis)] = sz;
+            out.push_back(TensorDesc::make_dense_vec(x.dtype, sh, x.align_bytes));
+        }
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(spl)); !st) return st;
+
+    // Additive v2 op: core.sigmoid_mul@v2 computes y = a * sigmoid(b) in FP32.
+    // Supports same-shape elementwise gating and trailing-dim-1 broadcast (per-head gating).
+    OpSchema smul;
+    smul.domain = "core";
+    smul.name = "sigmoid_mul";
+    smul.since_version = 2;
+    smul.min_inputs = 2;
+    smul.max_inputs = 2;
+    smul.min_outputs = 1;
+    smul.max_outputs = 1;
+    smul.inputs = {
+        {"a", kFloatDTypes, false, false},
+        {"b", kFloatDTypes, false, false},
+    };
+    smul.outputs = {{"y", kFloatDTypes, false, false}};
+    smul.aliasing_hints = {{0, 0}};
+    smul.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    smul.verify = [](const OpCallView& c) {
+        const TensorDesc& a = c.inputs[0];
+        const TensorDesc& b = c.inputs[1];
+        if (a.dtype != b.dtype || a.rank == 0 || a.rank != b.rank) {
+            return Status::error(StatusCode::VerifyFailed, "core.sigmoid_mul@v2: a/b must share rank and dtype");
+        }
+        for (uint32_t i = 0; i + 1 < a.rank; ++i) {
+            if (a.dims[i] != b.dims[i]) {
+                return Status::error(StatusCode::VerifyFailed, "core.sigmoid_mul@v2: leading dims must match");
+            }
+        }
+        if (b.dims[a.rank - 1] != a.dims[a.rank - 1] && b.dims[a.rank - 1] != 1) {
+            return Status::error(StatusCode::VerifyFailed, "core.sigmoid_mul@v2: b last dim must match a or equal 1");
+        }
+        if (!c.explicit_outputs.empty() && !a.same_shape_and_dtype(c.explicit_outputs[0])) {
+            return Status::error(StatusCode::VerifyFailed, "core.sigmoid_mul@v2: output must match a");
+        }
+        return Status::ok();
+    };
+    smul.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(c.inputs[0]);
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(smul)); !st) return st;
+
+    // Additive v2 op: core.moe_topk_route@v2 computes general MoE top-k routing.
+    // Supports sigmoid/softmax scoring, optional additive score correction bias (used
+    // strictly for top-k selection, while weights gather unbiased scores), optional
+    // top-k renormalization, and route_scale.
+    OpSchema mroute;
+    mroute.domain = "core";
+    mroute.name = "moe_topk_route";
+    mroute.since_version = 2;
+    mroute.min_inputs = 1;
+    mroute.max_inputs = 2;
+    mroute.min_outputs = 2;
+    mroute.max_outputs = 2;
+    mroute.inputs = {
+        {"logits", kFloatDTypes, false, false},
+        {"bias", kFloatDTypes, true, false},
+    };
+    mroute.outputs = {
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"topk_weights", dtype_bit(DType::FP32), false, false},
+    };
+    mroute.attrs = {
+        {"top_k", AttrKind::I64, true, false, {}},
+        {"score_fn", AttrKind::String, false, true, std::string("softmax")},
+        {"norm_topk_prob", AttrKind::Bool, false, true, true},
+        {"route_scale", AttrKind::F64, false, true, 1.0},
+        {"norm_eps", AttrKind::F64, false, true, 1e-20},
+    };
+    mroute.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mroute.verify = [](const OpCallView& c) {
+        const TensorDesc& l = c.inputs[0];
+        if (l.rank != 2 || l.dims[0] <= 0 || l.dims[1] <= 0 || l.dims[1] > 1024) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_topk_route@v2: logits must be [M, E] with 1 <= E <= 1024");
+        }
+        const int64_t top_k = c.attrs.get_i64("top_k", 0);
+        if (top_k <= 0 || top_k > l.dims[1] || top_k > 32) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_topk_route@v2: top_k must be in [1, min(E, 32)]");
+        }
+        const std::string_view sf = c.attrs.get_string("score_fn", "softmax");
+        if (sf != "softmax" && sf != "sigmoid") {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_topk_route@v2: score_fn must be 'softmax' or 'sigmoid'");
+        }
+        if (c.inputs.size() == 2) {
+            const TensorDesc& b = c.inputs[1];
+            if (b.rank != 1 || b.dims[0] != l.dims[1] || (b.dtype != DType::FP32 && b.dtype != l.dtype)) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_topk_route@v2: bias must be FP32/logits-dtype [E]");
+            }
+        }
+        if (!c.explicit_outputs.empty()) {
+            if (c.explicit_outputs.size() != 2 ||
+                !TensorDesc::make_dense(DType::INT32, {l.dims[0], top_k}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                !TensorDesc::make_dense(DType::FP32, {l.dims[0], top_k}).same_shape_and_dtype(c.explicit_outputs[1])) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_topk_route@v2: output shape/dtype mismatch");
+            }
+        }
+        return Status::ok();
+    };
+    mroute.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        const int64_t m = c.inputs[0].dims[0];
+        const int64_t k = c.attrs.get_i64("top_k", 1);
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::INT32, {m, k}));
+        out.push_back(TensorDesc::make_dense(DType::FP32, {m, k}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mroute)); !st) return st;
+
+    // Additive v2 op: core.moe_align_sort@v2 groups [M, K] expert assignments into CSR
+    // arrays (sorted_tok_slot [M*K], expert_offsets [E+1]) on GPU without host sync.
+    OpSchema malign;
+    malign.domain = "core";
+    malign.name = "moe_align_sort";
+    malign.since_version = 2;
+    malign.min_inputs = 1;
+    malign.max_inputs = 1;
+    malign.min_outputs = 2;
+    malign.max_outputs = 2;
+    malign.inputs = {{"topk_ids", dtype_bit(DType::INT32), false, false}};
+    malign.outputs = {
+        {"sorted_tok_slot", dtype_bit(DType::INT32), false, false},
+        {"expert_offsets", dtype_bit(DType::INT32), false, false},
+    };
+    malign.attrs = {{"num_experts", AttrKind::I64, true, false, {}}};
+    malign.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    malign.verify = [](const OpCallView& c) {
+        const TensorDesc& ids = c.inputs[0];
+        const int64_t ne = c.attrs.get_i64("num_experts", 0);
+        if (ids.rank != 2 || ids.dims[0] <= 0 || ids.dims[1] <= 0 || ne <= 0 || ne > 1024) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_align_sort@v2: invalid topk_ids or num_experts (1..1024)");
+        }
+        const int64_t total = ids.dims[0] * ids.dims[1];
+        if (!c.explicit_outputs.empty()) {
+            if (c.explicit_outputs.size() != 2 ||
+                !TensorDesc::make_dense(DType::INT32, {total}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                !TensorDesc::make_dense(DType::INT32, {ne + 1}).same_shape_and_dtype(c.explicit_outputs[1])) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_align_sort@v2: output shape/dtype mismatch");
+            }
+        }
+        return Status::ok();
+    };
+    malign.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        const int64_t total = c.inputs[0].dims[0] * c.inputs[0].dims[1];
+        const int64_t ne = c.attrs.get_i64("num_experts", 1);
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::INT32, {total}));
+        out.push_back(TensorDesc::make_dense(DType::INT32, {ne + 1}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(malign)); !st) return st;
+
+    auto verify_moe_i4_w = [](const TensorDesc& w, const TensorDesc& ws, int64_t k_dim, int64_t w_g, const char* tag) -> Status {
+        if (w.rank != 3 || ws.rank != 3) {
+            return Status::error(StatusCode::VerifyFailed, std::string(tag) + ": expert weights/scales must be rank 3 [E, N, K]");
+        }
+        if (w.dims[0] <= 0 || w.dims[1] <= 0 || w.dims[2] != k_dim) {
+            return Status::error(StatusCode::VerifyFailed, std::string(tag) + ": expert weight shape mismatch");
+        }
+        if (w_g <= 0 || (k_dim % w_g) != 0 || (w_g != 32 && w_g != 128 && w_g != k_dim)) {
+            return Status::error(StatusCode::VerifyFailed, std::string(tag) + ": group_size must be 32, 128, or K");
+        }
+        if (ws.dims[0] != w.dims[0] || ws.dims[1] != w.dims[1] || ws.dims[2] != (k_dim / w_g)) {
+            return Status::error(StatusCode::VerifyFailed, std::string(tag) + ": expert w_scale shape mismatch");
+        }
+        return Status::ok();
+    };
+
+    // Additive v2 op: core.moe_i4_w4a8_gu_silu_q8@v2 computes stacked MoE
+    // Gate+Up+SiLU*Mul -> optional RWHT-128 -> A8 quant for INT4 W4A8 experts [E, I, H].
+    // Optional inputs sorted_tok_slot [M*K] and expert_offsets [E+1] enable grouped execution.
+    OpSchema mguq;
+    mguq.domain = "core";
+    mguq.name = "moe_i4_w4a8_gu_silu_q8";
+    mguq.since_version = 2;
+    mguq.min_inputs = 8;
+    mguq.max_inputs = 10;
+    mguq.min_outputs = 3;
+    mguq.max_outputs = 3;
+    mguq.inputs = {
+        {"x_q", dtype_bit(DType::INT32), false, false},
+        {"x_scale", dtype_bit(DType::FP32), false, false},
+        {"x_sum", dtype_bit(DType::INT32), false, false},
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"wg", dtype_bit(DType::INT4_SYM_G), false, false},
+        {"wsg", dtype_bit(DType::FP16), false, false},
+        {"wu", dtype_bit(DType::INT4_SYM_G), false, false},
+        {"wsu", dtype_bit(DType::FP16), false, false},
+        {"sorted_tok_slot", dtype_bit(DType::INT32), true, false},
+        {"expert_offsets", dtype_bit(DType::INT32), true, false},
+    };
+    mguq.outputs = {
+        {"ox_q", dtype_bit(DType::INT32), false, false},
+        {"ox_scale", dtype_bit(DType::FP32), false, false},
+        {"ox_sum", dtype_bit(DType::INT32), false, false},
+    };
+    mguq.attrs = {
+        {"group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+        {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(128)},
+        {"out_group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+        {"out_act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(128)},
+        {"out_rot_block", AttrKind::I64, false, true, static_cast<int64_t>(128)},
+        {"out_rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+    };
+    mguq.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mguq.verify = [verify_moe_i4_w](const OpCallView& c) {
+        const TensorDesc& xq = c.inputs[0];
+        const TensorDesc& xs = c.inputs[1];
+        const TensorDesc& xsum = c.inputs[2];
+        const TensorDesc& ids = c.inputs[3];
+        const TensorDesc& wg = c.inputs[4];
+        const TensorDesc& wsg = c.inputs[5];
+        const TensorDesc& wu = c.inputs[6];
+        const TensorDesc& wsu = c.inputs[7];
+        if (xq.rank != 2 || xs.rank != 2 || xsum.rank != 2 || ids.rank != 2) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: x/ids must be rank 2");
+        }
+        const int64_t m = xq.dims[0];
+        const int64_t top_k = ids.dims[1];
+        const int64_t k_dim = wg.dims[2];
+        const int64_t i_dim = wg.dims[1];
+        const int64_t e_dim = wg.dims[0];
+        if (ids.dims[0] != m || top_k <= 0 || k_dim <= 0 || (k_dim % 128) != 0 || xq.dims[1] != k_dim / 4) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: x/ids/K shape mismatch");
+        }
+        const int64_t g_w = c.attrs.get_i64("group_size", 32);
+        const int64_t raw_ag = c.attrs.get_i64("act_group_size", 128);
+        const int64_t eff_ag = (raw_ag <= 0) ? k_dim : raw_ag;
+        if (eff_ag <= 0 || (k_dim % eff_ag) != 0 || (eff_ag != 32 && eff_ag != 128 && eff_ag != k_dim)) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: invalid act_group_size");
+        }
+        if (Status st = verify_moe_i4_w(wg, wsg, k_dim, g_w, "core.moe_i4_w4a8_gu_silu_q8@v2"); !st) return st;
+        if (Status st = verify_moe_i4_w(wu, wsu, k_dim, g_w, "core.moe_i4_w4a8_gu_silu_q8@v2"); !st) return st;
+        if (!wg.same_shape(wu) || (i_dim % 32) != 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: gate/up shapes must match and I%32==0");
+        }
+        const int64_t sum_g = (g_w < eff_ag) ? g_w : eff_ag;
+        if (xs.dims[0] != m || xs.dims[1] != k_dim / eff_ag || xsum.dims[0] != m || xsum.dims[1] != k_dim / sum_g) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: x_scale/x_sum shape mismatch");
+        }
+        if (c.inputs.size() == 9) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: provide both sorted_tok_slot and expert_offsets");
+        }
+        if (c.inputs.size() == 10) {
+            const TensorDesc& sts = c.inputs[8];
+            const TensorDesc& eo = c.inputs[9];
+            if (sts.rank != 1 || sts.dims[0] != m * top_k || eo.rank != 1 || eo.dims[0] != e_dim + 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: sorted_tok_slot/expert_offsets mismatch");
+            }
+        }
+        const int64_t owg = c.attrs.get_i64("out_group_size", 32);
+        const int64_t raw_oag = c.attrs.get_i64("out_act_group_size", 128);
+        const int64_t oag = (raw_oag <= 0) ? i_dim : raw_oag;
+        const int64_t orb = c.attrs.get_i64("out_rot_block", 128);
+        if ((oag != 32 && oag != 128) || (orb != 0 && (orb != 128 || (i_dim % 128) != 0))) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: invalid out_act_group_size/out_rot_block");
+        }
+        const int64_t osg = (owg < oag) ? owg : oag;
+        if (osg <= 0 || (i_dim % osg) != 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: invalid out_group_size");
+        }
+        if (!c.explicit_outputs.empty()) {
+            const int64_t pairs = m * top_k;
+            if (c.explicit_outputs.size() != 3 ||
+                !TensorDesc::make_dense(DType::INT32, {pairs, i_dim / 4}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                !TensorDesc::make_dense(DType::FP32, {pairs, i_dim / oag}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                !TensorDesc::make_dense(DType::INT32, {pairs, i_dim / osg}).same_shape_and_dtype(c.explicit_outputs[2])) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_gu_silu_q8@v2: output mismatch");
+            }
+        }
+        return Status::ok();
+    };
+    mguq.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        const int64_t pairs = c.inputs[3].dims[0] * c.inputs[3].dims[1];
+        const int64_t i_dim = c.inputs[4].dims[1];
+        const int64_t owg = c.attrs.get_i64("out_group_size", 32);
+        const int64_t raw_oag = c.attrs.get_i64("out_act_group_size", 128);
+        const int64_t oag = (raw_oag <= 0) ? i_dim : raw_oag;
+        const int64_t osg = (owg < oag) ? owg : oag;
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::INT32, {pairs, i_dim / 4}));
+        out.push_back(TensorDesc::make_dense(DType::FP32, {pairs, i_dim / oag}));
+        out.push_back(TensorDesc::make_dense(DType::INT32, {pairs, i_dim / osg}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mguq)); !st) return st;
+
+    // Additive v2 op: core.moe_i4_w4a8_down@v2 projects per-pair quantized activations
+    // [M*K, I/4] through stacked INT4 experts [E, H, I] -> [M, K, H] BF16.
+    OpSchema mdown;
+    mdown.domain = "core";
+    mdown.name = "moe_i4_w4a8_down";
+    mdown.since_version = 2;
+    mdown.min_inputs = 6;
+    mdown.max_inputs = 8;
+    mdown.min_outputs = 1;
+    mdown.max_outputs = 1;
+    mdown.inputs = {
+        {"x_q", dtype_bit(DType::INT32), false, false},
+        {"x_scale", dtype_bit(DType::FP32), false, false},
+        {"x_sum", dtype_bit(DType::INT32), false, false},
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"wd", dtype_bit(DType::INT4_SYM_G), false, false},
+        {"wsd", dtype_bit(DType::FP16), false, false},
+        {"sorted_tok_slot", dtype_bit(DType::INT32), true, false},
+        {"expert_offsets", dtype_bit(DType::INT32), true, false},
+    };
+    mdown.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+    mdown.attrs = {
+        {"group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+        {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(128)},
+        {"trans_b", AttrKind::Bool, false, true, true},
+    };
+    mdown.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mdown.verify = [verify_moe_i4_w](const OpCallView& c) {
+        if (!c.attrs.get_bool("trans_b", true)) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down@v2: trans_b must be true");
+        }
+        const TensorDesc& xq = c.inputs[0];
+        const TensorDesc& xs = c.inputs[1];
+        const TensorDesc& xsum = c.inputs[2];
+        const TensorDesc& ids = c.inputs[3];
+        const TensorDesc& wd = c.inputs[4];
+        const TensorDesc& wsd = c.inputs[5];
+        if (xq.rank != 2 || xs.rank != 2 || xsum.rank != 2 || ids.rank != 2) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down@v2: x/ids must be rank 2");
+        }
+        const int64_t m = ids.dims[0];
+        const int64_t top_k = ids.dims[1];
+        const int64_t pairs = m * top_k;
+        const int64_t e_dim = wd.dims[0];
+        const int64_t h_dim = wd.dims[1];
+        const int64_t k_dim = wd.dims[2];
+        if (xq.dims[0] != pairs || k_dim <= 0 || (k_dim % 32) != 0 || xq.dims[1] != k_dim / 4) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down@v2: x_q/ids/K shape mismatch");
+        }
+        const int64_t g_w = c.attrs.get_i64("group_size", 32);
+        const int64_t raw_ag = c.attrs.get_i64("act_group_size", 128);
+        const int64_t eff_ag = (raw_ag <= 0) ? k_dim : raw_ag;
+        if (eff_ag <= 0 || (k_dim % eff_ag) != 0 || (eff_ag != 32 && eff_ag != 128 && eff_ag != k_dim)) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down@v2: invalid act_group_size");
+        }
+        if (Status st = verify_moe_i4_w(wd, wsd, k_dim, g_w, "core.moe_i4_w4a8_down@v2"); !st) return st;
+        const int64_t sum_g = (g_w < eff_ag) ? g_w : eff_ag;
+        if (xs.dims[0] != pairs || xs.dims[1] != k_dim / eff_ag || xsum.dims[0] != pairs || xsum.dims[1] != k_dim / sum_g) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down@v2: scale/sum shape mismatch");
+        }
+        if (c.inputs.size() == 7) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down@v2: provide both sorted_tok_slot and expert_offsets");
+        }
+        if (c.inputs.size() == 8) {
+            const TensorDesc& sts = c.inputs[6];
+            const TensorDesc& eo = c.inputs[7];
+            if (sts.rank != 1 || sts.dims[0] != pairs || eo.rank != 1 || eo.dims[0] != e_dim + 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down@v2: sorted_tok_slot/expert_offsets mismatch");
+            }
+        }
+        if (!c.explicit_outputs.empty() &&
+            !TensorDesc::make_dense(DType::BF16, {m, top_k, h_dim}).same_shape_and_dtype(c.explicit_outputs[0])) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down@v2: output mismatch");
+        }
+        return Status::ok();
+    };
+    mdown.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[3].dims[0], c.inputs[3].dims[1], c.inputs[4].dims[1]}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mdown)); !st) return st;
+
+    // Additive v2 op: core.moe_weighted_reduce@v2 deterministically reduces
+    // y[m, h] = sum_{k=0}^{K-1} weights[m, k] * x[m, k, h] in FP32.
+    OpSchema mred;
+    mred.domain = "core";
+    mred.name = "moe_weighted_reduce";
+    mred.since_version = 2;
+    mred.min_inputs = 2;
+    mred.max_inputs = 2;
+    mred.min_outputs = 1;
+    mred.max_outputs = 1;
+    mred.inputs = {
+        {"x", kFloatDTypes, false, false},
+        {"weights", dtype_bit(DType::FP32), false, false},
+    };
+    mred.outputs = {{"y", kFloatDTypes, false, false}};
+    mred.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mred.verify = [](const OpCallView& c) {
+        const TensorDesc& x = c.inputs[0];
+        const TensorDesc& w = c.inputs[1];
+        if (x.rank != 3 || w.rank != 2 || x.dims[0] != w.dims[0] || x.dims[1] != w.dims[1]) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_weighted_reduce@v2: x must be [M, K, H] and weights FP32[M, K]");
+        }
+        if (!c.explicit_outputs.empty() &&
+            !TensorDesc::make_dense(x.dtype, {x.dims[0], x.dims[2]}).same_shape_and_dtype(c.explicit_outputs[0])) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_weighted_reduce@v2: output must be [M, H] matching x dtype");
+        }
+        return Status::ok();
+    };
+    mred.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(c.inputs[0].dtype, {c.inputs[0].dims[0], c.inputs[0].dims[2]}));
+        return Status::ok();
+    };
+    return registry.register_op(std::move(mred));
 }
 
 } // namespace loom

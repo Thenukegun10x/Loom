@@ -1629,6 +1629,16 @@ from linear_i4_w4a8 import (
     make_linear_i4_w4a8_wmma_launcher,
     make_rmsnorm_rwht_quant_a8_launcher,
 )
+from moe_v2 import (
+    make_moe_align_sort_launcher,
+    make_moe_i4_w4a8_down_launcher,
+    make_moe_i4_w4a8_gu_silu_q8_launcher,
+    make_moe_topk_route_launcher,
+    make_moe_weighted_reduce_launcher,
+    make_sigmoid_mul_launcher,
+    make_split_axis_pair_launcher,
+    make_split_axis_slice_launcher,
+)
 
 FACTORIES = {
     "copy": make_copy_launcher,
@@ -1662,4 +1672,12 @@ FACTORIES = {
     "linear_i4_w4a8_gu_silu": make_linear_i4_w4a8_gu_silu_launcher,
     "linear_i4_w4a8_gu_silu_q8": make_linear_i4_w4a8_gu_silu_q8_launcher,
     "linear_i4_w4a8_wmma": make_linear_i4_w4a8_wmma_launcher,
+    "split_axis_pair": make_split_axis_pair_launcher,
+    "split_axis_slice": make_split_axis_slice_launcher,
+    "sigmoid_mul": make_sigmoid_mul_launcher,
+    "moe_topk_route": make_moe_topk_route_launcher,
+    "moe_align_sort": make_moe_align_sort_launcher,
+    "moe_i4_w4a8_gu_silu_q8": make_moe_i4_w4a8_gu_silu_q8_launcher,
+    "moe_i4_w4a8_down": make_moe_i4_w4a8_down_launcher,
+    "moe_weighted_reduce": make_moe_weighted_reduce_launcher,
 }

@@ -149,6 +149,31 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_linear_i4_w4a8_wmma_pc_a128_bf16
     flydsl_linear_i4_w4a8_wmma_g32_a128_bf16
     flydsl_linear_i4_w4a8_wmma_g32_a32_bf16
+    flydsl_split_axis_pair_bf16
+    flydsl_split_axis_pair_fp32
+    flydsl_split_axis_slice_bf16
+    flydsl_split_axis_slice_fp32
+    flydsl_sigmoid_mul_bf16
+    flydsl_sigmoid_mul_fp32
+    flydsl_moe_topk_route_bf16
+    flydsl_moe_topk_route_fp32
+    flydsl_moe_align_sort_int32
+    flydsl_moe_weighted_reduce_bf16
+    flydsl_moe_weighted_reduce_fp32
+    flydsl_moe_i4_gu_q8_g32_a128_bf16
+    flydsl_moe_i4_gu_q8_g32_a32_bf16
+    flydsl_moe_i4_gu_q8_pc_a128_bf16
+    flydsl_moe_i4_gu_q8_grp_g32_a128_bf16
+    flydsl_moe_i4_gu_q8_grp_g32_a32_bf16
+    flydsl_moe_i4_gu_q8_grp_pc_a128_bf16
+    flydsl_moe_i4_down_g32_a128_bf16
+    flydsl_moe_i4_down_g32_a32_bf16
+    flydsl_moe_i4_down_pc_a128_bf16
+    flydsl_moe_i4_down_pc_pt_bf16
+    flydsl_moe_i4_down_grp_g32_a128_bf16
+    flydsl_moe_i4_down_grp_g32_a32_bf16
+    flydsl_moe_i4_down_grp_pc_a128_bf16
+    flydsl_moe_i4_down_grp_pc_pt_bf16
   )
 
   if(WIN32)
@@ -194,6 +219,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/rope_kv.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/kv_i8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/linear_i4_w4a8.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/moe_v2.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -319,6 +345,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_linear_i4_w4a8 PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_linear_i4_w4a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_linear_i4_w4a8 COMMAND test_linear_i4_w4a8)
+
+    add_executable(test_moe_v2 tests/unit/test_moe_v2.cpp)
+    target_link_libraries(test_moe_v2 PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_moe_v2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_moe_v2 COMMAND test_moe_v2)
 
     add_executable(test_loom_container tests/unit/test_loom_container.cpp)
     target_link_libraries(test_loom_container PRIVATE loom_io loom_core hip::host)

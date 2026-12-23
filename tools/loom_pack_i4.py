@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import struct
 import time
 import uuid
@@ -293,6 +294,28 @@ def should_quantize(name: str, shape: List[int], quant_lm_head: bool) -> bool:
     return any(p in name for p in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"))
 
 
+_EXPERT_RE = re.compile(r"^(.+\.experts)\.(\d+)\.(.+)$")
+
+
+def _load_weight_f32(raw: np.ndarray, st_dt: str, shape: List[int]) -> torch.Tensor:
+    if st_dt == "BF16":
+        return torch.from_numpy(np.array(raw.view(np.uint16), copy=True)).view(torch.bfloat16).reshape(shape).float()
+    if st_dt == "F16":
+        return torch.from_numpy(np.array(raw.view(np.float16), copy=True)).reshape(shape).float()
+    if st_dt == "F32":
+        return torch.from_numpy(np.array(raw.view(np.float32), copy=True)).reshape(shape)
+    raise ValueError(f"Unsupported source dtype {st_dt}")
+
+
+def _write_aligned(df, cursor: int, payload: bytes, align: int) -> Tuple[int, int]:
+    aligned = _align_up(cursor, align)
+    if aligned > cursor:
+        df.write(b"\x00" * (aligned - cursor))
+        cursor = aligned
+    df.write(payload)
+    return aligned, cursor + len(payload)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", type=Path, required=True)
@@ -303,6 +326,7 @@ def main() -> int:
     parser.add_argument("--qmin", type=int, default=-8, choices=[-8, -7])
     parser.add_argument("--mse-clip", action="store_true", help="MSE-optimal clipping scale search")
     parser.add_argument("--quant-lm-head", action="store_true", help="Also quantize lm_head.weight")
+    parser.add_argument("--no-stack-experts", action="store_true", help="Disable generic MoE expert stacking")
     parser.add_argument("--align", type=int, default=256)
     parser.add_argument("--embed-tokenizer", action="store_true")
     parser.add_argument("--no-checksums", action="store_true")
@@ -321,9 +345,14 @@ def main() -> int:
     if not args.no_checksums and not do_crc:
         print("[loom_pack_i4] note: no native crc32c module installed; writing with checksums disabled (use loom_pack or pip install crc32c if desired)")
 
-    # Build META.
+    # Build META (only emit optional architecture fields when present in config.json).
     eos_raw = cfg.get("eos_token_id", [1])
     eos_list = [int(x) for x in (eos_raw if isinstance(eos_raw, list) else [eos_raw])]
+    rope_theta = cfg.get("rope_theta")
+    if rope_theta is None and isinstance(cfg.get("rope_parameters"), dict):
+        rope_theta = cfg["rope_parameters"].get("rope_theta", 10000.0)
+    if rope_theta is None:
+        rope_theta = 10000.0
     codec_tag = "int4_sym_pc_fp16" if args.group_size == 0 else f"int4_sym_g{args.group_size}_fp16"
     meta_items: List[Tuple[str, int, object]] = [
         ("model.name", 5, args.model_dir.name),
@@ -334,13 +363,13 @@ def main() -> int:
         ("model.quant_rot_seed", 1, args.rot_seed),
         ("model.context_length", 1, cfg.get("max_position_embeddings", 4096)),
         ("model.hidden_size", 1, cfg["hidden_size"]),
-        ("model.intermediate_size", 1, cfg["intermediate_size"]),
+        ("model.intermediate_size", 1, cfg.get("intermediate_size", 0)),
         ("model.num_layers", 1, cfg["num_hidden_layers"]),
         ("model.num_attention_heads", 1, cfg["num_attention_heads"]),
         ("model.num_kv_heads", 1, cfg.get("num_key_value_heads", cfg["num_attention_heads"])),
         ("model.head_dim", 1, cfg.get("head_dim", cfg["hidden_size"] // cfg["num_attention_heads"])),
-        ("model.rms_norm_eps", 3, cfg.get("rms_norm_eps", 1e-6)),
-        ("model.rope_theta", 3, cfg.get("rope_theta", 10000.0)),
+        ("model.rms_norm_eps", 3, cfg.get("rms_norm_eps", cfg.get("norm_eps", 1e-6))),
+        ("model.rope_theta", 3, float(rope_theta)),
         ("model.vocab_size", 1, cfg["vocab_size"]),
         ("model.tie_word_embeddings", 4, bool(cfg.get("tie_word_embeddings", False))),
         ("model.bos_token_id", 1, int(cfg.get("bos_token_id", 0))),
@@ -349,8 +378,57 @@ def main() -> int:
         ("split.index", 1, 0),
         ("split.count", 1, 1),
         ("build.source_format", 5, "safetensors"),
-        ("build.created_by", 5, "loom_pack_i4 0.1"),
+        ("build.created_by", 5, "loom_pack_i4 0.2"),
     ]
+    if "use_gated_attention" in cfg:
+        meta_items.append(("model.use_gated_attention", 4, bool(cfg["use_gated_attention"])))
+    num_experts = cfg.get("n_routed_experts", cfg.get("num_experts"))
+    if num_experts is not None:
+        meta_items.append(("model.num_experts", 1, int(num_experts)))
+    if "num_experts_per_tok" in cfg:
+        meta_items.append(("model.num_experts_per_tok", 1, int(cfg["num_experts_per_tok"])))
+    if "moe_intermediate_size" in cfg:
+        meta_items.append(("model.moe_intermediate_size", 1, int(cfg["moe_intermediate_size"])))
+    if "n_shared_experts" in cfg:
+        meta_items.append(("model.n_shared_experts", 1, int(cfg["n_shared_experts"])))
+    first_dense = cfg.get("first_k_dense_replace", cfg.get("num_dense_layers"))
+    if first_dense is not None:
+        meta_items.append(("model.first_k_dense_replace", 1, int(first_dense)))
+    if "routed_scaling_factor" in cfg:
+        meta_items.append(("model.routed_scaling_factor", 3, float(cfg["routed_scaling_factor"])))
+    if "norm_topk_prob" in cfg:
+        meta_items.append(("model.norm_topk_prob", 4, bool(cfg["norm_topk_prob"])))
+    if "scoring_func" in cfg:
+        meta_items.append(("model.router_score_fn", 5, str(cfg["scoring_func"])))
+
+    # Group contiguous *.experts.<id>.<suffix> tensors generically when stacking is enabled.
+    expert_groups: Dict[Tuple[str, str], List[Tuple[int, tuple]]] = {}
+    regular_entries = []
+    for entry in st_entries:
+        name = entry[0]
+        m = None if args.no_stack_experts else _EXPERT_RE.match(name)
+        if m:
+            key = (m.group(1), m.group(3))
+            expert_groups.setdefault(key, []).append((int(m.group(2)), entry))
+        else:
+            regular_entries.append(entry)
+
+    # Validate expert groups are contiguous 0..E-1 with consistent dtype/shape.
+    stacked_groups: List[Tuple[str, List[tuple]]] = []
+    for (prefix, suffix), items in sorted(expert_groups.items()):
+        items.sort(key=lambda x: x[0])
+        ids = [x[0] for x in items]
+        if ids != list(range(len(items))):
+            # Non-contiguous numbering: fall back to keeping them unstacked.
+            for _, e in items:
+                regular_entries.append(e)
+            continue
+        first_dt, first_shape = items[0][1][2], items[0][1][3]
+        if any(e[2] != first_dt or e[3] != first_shape for _, e in items):
+            for _, e in items:
+                regular_entries.append(e)
+            continue
+        stacked_groups.append((f"{prefix}.{suffix}", [e for _, e in items]))
 
     # Quantize linear weights and stage aligned payloads to a temporary DATA file to keep RAM low.
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -363,24 +441,18 @@ def main() -> int:
     total_w_elems = 0
     total_w_bytes = 0
 
-    with open(tmp_data, "wb") as df:
-        for name, spath, st_dt, shape, foff, nbytes in st_entries:
-            if spath not in mmap_cache:
-                mmap_cache[spath] = np.memmap(spath, dtype=np.uint8, mode="r")
-            raw = mmap_cache[spath][foff : foff + nbytes]
+    def _get_raw(spath: Path, foff: int, nbytes: int) -> np.ndarray:
+        if spath not in mmap_cache:
+            mmap_cache[spath] = np.memmap(spath, dtype=np.uint8, mode="r")
+        return mmap_cache[spath][foff : foff + nbytes]
 
+    with open(tmp_data, "wb") as df:
+        for name, spath, st_dt, shape, foff, nbytes in regular_entries:
+            raw = _get_raw(spath, foff, nbytes)
             if should_quantize(name, shape, args.quant_lm_head):
                 n_out, k_in = shape
                 assert k_in % (128 if args.rot_block == 128 else 32) == 0, f"{name}: K={k_in} unsupported"
-                if st_dt == "BF16":
-                    w_f32 = torch.from_numpy(np.array(raw.view(np.uint16), copy=True)).view(torch.bfloat16).reshape(n_out, k_in).float()
-                elif st_dt == "F16":
-                    w_f32 = torch.from_numpy(np.array(raw.view(np.float16), copy=True)).reshape(n_out, k_in).float()
-                elif st_dt == "F32":
-                    w_f32 = torch.from_numpy(np.array(raw.view(np.float32), copy=True)).reshape(n_out, k_in)
-                else:
-                    raise ValueError(f"Unsupported source dtype {st_dt} for {name}")
-
+                w_f32 = _load_weight_f32(raw, st_dt, shape)
                 if args.rot_block == 128:
                     w_f32 = apply_rwht_blocks(w_f32, H128, args.rot_seed)
 
@@ -401,59 +473,128 @@ def main() -> int:
                     ),
                 })
 
-                # Write packed INT4 tensor
-                aligned = _align_up(data_cursor, args.align)
-                if aligned > data_cursor:
-                    df.write(b"\x00" * (aligned - data_cursor))
-                    data_cursor = aligned
-                df.write(w_bytes)
+                w_off, data_cursor = _write_aligned(df, data_cursor, w_bytes, args.align)
                 tndx.append({
                     "name": name,
                     "raw_dtype": DTYPE_INT4_SYM_G,
                     "layout_kind": LAYOUT_PACKED_I4,
                     "dims": [n_out, k_in],
                     "quant_meta_idx": q_idx,
-                    "data_offset": data_cursor,
+                    "data_offset": w_off,
                     "byte_size": len(w_bytes),
                 })
-                data_cursor += len(w_bytes)
-
-                # Write FP16 scale tensor
-                aligned = _align_up(data_cursor, args.align)
-                if aligned > data_cursor:
-                    df.write(b"\x00" * (aligned - data_cursor))
-                    data_cursor = aligned
-                df.write(s_bytes)
+                s_off, data_cursor = _write_aligned(df, data_cursor, s_bytes, args.align)
                 tndx.append({
                     "name": s_name,
                     "raw_dtype": DTYPE_FP16,
                     "layout_kind": LAYOUT_DENSE,
                     "dims": [n_out, k_in // eff_g],
                     "quant_meta_idx": 0xFFFFFFFF,
-                    "data_offset": data_cursor,
+                    "data_offset": s_off,
                     "byte_size": len(s_bytes),
                 })
-                data_cursor += len(s_bytes)
                 q_count += 1
                 total_w_elems += n_out * k_in
                 total_w_bytes += len(w_bytes) + len(s_bytes)
             else:
                 raw_dt, _ = _ST_DTYPE_MAP[st_dt]
-                aligned = _align_up(data_cursor, args.align)
-                if aligned > data_cursor:
-                    df.write(b"\x00" * (aligned - data_cursor))
-                    data_cursor = aligned
-                df.write(raw.tobytes())
+                r_off, data_cursor = _write_aligned(df, data_cursor, raw.tobytes(), args.align)
                 tndx.append({
                     "name": name,
                     "raw_dtype": raw_dt,
                     "layout_kind": LAYOUT_DENSE,
                     "dims": shape,
                     "quant_meta_idx": 0xFFFFFFFF,
-                    "data_offset": data_cursor,
+                    "data_offset": r_off,
                     "byte_size": nbytes,
                 })
-                data_cursor += nbytes
+
+        # Write stacked 3D MoE expert tensors [E, N, K] (+ .scales [E, N, K/G]).
+        for g_idx, (stacked_name, members) in enumerate(stacked_groups):
+            e_cnt = len(members)
+            st_dt = members[0][2]
+            shape = members[0][3]
+            if should_quantize(members[0][0], shape, args.quant_lm_head):
+                n_out, k_in = shape
+                assert k_in % (128 if args.rot_block == 128 else 32) == 0, f"{stacked_name}: K={k_in} unsupported"
+                w_off = _align_up(data_cursor, args.align)
+                if w_off > data_cursor:
+                    df.write(b"\x00" * (w_off - data_cursor))
+                    data_cursor = w_off
+                scale_chunks: List[bytes] = []
+                w_total = 0
+                eff_g = k_in
+                for _, spath, m_dt, m_shape, foff, nbytes in members:
+                    raw = _get_raw(spath, foff, nbytes)
+                    w_f32 = _load_weight_f32(raw, m_dt, m_shape)
+                    if args.rot_block == 128:
+                        w_f32 = apply_rwht_blocks(w_f32, H128, args.rot_seed)
+                    wb, sb, eff_g = quantize_sym_int4(w_f32, args.group_size, args.qmin, 7, args.mse_clip)
+                    df.write(wb)
+                    w_total += len(wb)
+                    scale_chunks.append(sb)
+                data_cursor += w_total
+                s_bytes = b"".join(scale_chunks)
+                s_name = f"{stacked_name}.scales"
+                q_idx = len(qmet_entries)
+                qmet_entries.append({
+                    "codec": "int4_sym_pc_fp16" if eff_g == k_in else f"int4_sym_g{eff_g}_fp16",
+                    "group_size": eff_g,
+                    "qmin": args.qmin,
+                    "qmax": 7,
+                    "offset": 8,
+                    "pack": "i4_interleave8_u32",
+                    "scale_tensor": s_name,
+                    "rotation": (
+                        {"kind": "rwht", "block": 128, "seed": args.rot_seed, "folded_offline": True}
+                        if args.rot_block == 128 else {"kind": "none"}
+                    ),
+                })
+                tndx.append({
+                    "name": stacked_name,
+                    "raw_dtype": DTYPE_INT4_SYM_G,
+                    "layout_kind": LAYOUT_PACKED_I4,
+                    "dims": [e_cnt, n_out, k_in],
+                    "quant_meta_idx": q_idx,
+                    "data_offset": w_off,
+                    "byte_size": w_total,
+                })
+                s_off, data_cursor = _write_aligned(df, data_cursor, s_bytes, args.align)
+                tndx.append({
+                    "name": s_name,
+                    "raw_dtype": DTYPE_FP16,
+                    "layout_kind": LAYOUT_DENSE,
+                    "dims": [e_cnt, n_out, k_in // eff_g],
+                    "quant_meta_idx": 0xFFFFFFFF,
+                    "data_offset": s_off,
+                    "byte_size": len(s_bytes),
+                })
+                q_count += e_cnt
+                total_w_elems += e_cnt * n_out * k_in
+                total_w_bytes += w_total + len(s_bytes)
+                if (g_idx + 1) % 9 == 0 or (g_idx + 1) == len(stacked_groups):
+                    print(f"[loom_pack_i4] stacked experts {g_idx + 1}/{len(stacked_groups)} ({stacked_name} [{e_cnt},{n_out},{k_in}]) elapsed={time.time() - t0:.1f}s", flush=True)
+            else:
+                raw_dt, _ = _ST_DTYPE_MAP[st_dt]
+                r_off = _align_up(data_cursor, args.align)
+                if r_off > data_cursor:
+                    df.write(b"\x00" * (r_off - data_cursor))
+                    data_cursor = r_off
+                r_total = 0
+                for _, spath, _m_dt, _m_shape, foff, nbytes in members:
+                    raw = _get_raw(spath, foff, nbytes)
+                    df.write(raw.tobytes())
+                    r_total += nbytes
+                data_cursor += r_total
+                tndx.append({
+                    "name": stacked_name,
+                    "raw_dtype": raw_dt,
+                    "layout_kind": LAYOUT_DENSE,
+                    "dims": [e_cnt] + shape,
+                    "quant_meta_idx": 0xFFFFFFFF,
+                    "data_offset": r_off,
+                    "byte_size": r_total,
+                })
 
     meta_bytes = encode_meta(meta_items)
     tndx_bytes = encode_tndx(tndx)
