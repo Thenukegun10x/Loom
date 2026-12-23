@@ -1704,11 +1704,23 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
     has_wmma = "flydsl_linear_i8_w8a8_wmma_bf16" in entry_ids
     has_wmma_s = "flydsl_linear_i8_w8a8_wmma_s_bf16" in entry_ids
     has_qkv_wmma = "flydsl_linear_i8_w8a8_qkv_wmma_bf16" in entry_ids
+    has_m8r4 = "flydsl_linear_i8_w8a8_m8r4_bf16" in entry_ids
+    has_qkv_m1 = "flydsl_linear_i8_w8a8_qkv_m1_bf16" in entry_ids
+    has_qkv_m8 = "flydsl_linear_i8_w8a8_qkv_m8_bf16" in entry_ids
+    has_gu_m1 = "flydsl_linear_i8_w8a8_gu_silu_m1_bf16" in entry_ids
+    has_gu_m8 = "flydsl_linear_i8_w8a8_gu_silu_m8_bf16" in entry_ids
     u2_sym = f"loom_aot_flydsl_linear_i8_w8a8_mt8_u2_bf16_{arch}" if has_u2 else gv_sym
     m1_sym = f"loom_aot_flydsl_linear_i8_w8a8_m1_bf16_{arch}" if has_m1 else gv_sym
     sk8_sym = f"loom_aot_flydsl_linear_i8_w8a8_sk8_bf16_{arch}" if has_sk8 else m1_sym
     wmma_sym = f"loom_aot_flydsl_linear_i8_w8a8_wmma_bf16_{arch}" if has_wmma else gv_sym
     wmma_s_sym = f"loom_aot_flydsl_linear_i8_w8a8_wmma_s_bf16_{arch}" if has_wmma_s else wmma_sym
+    m8r4_sym = f"loom_aot_flydsl_linear_i8_w8a8_m8r4_bf16_{arch}" if has_m8r4 else gv_sym
+    qkv_base_sym = f"loom_aot_flydsl_linear_i8_w8a8_qkv_bf16_{arch}"
+    qkv_m1_sym = f"loom_aot_flydsl_linear_i8_w8a8_qkv_m1_bf16_{arch}" if has_qkv_m1 else qkv_base_sym
+    qkv_m8_sym = f"loom_aot_flydsl_linear_i8_w8a8_qkv_m8_bf16_{arch}" if has_qkv_m8 else qkv_base_sym
+    gu_base_sym = f"loom_aot_flydsl_linear_i8_w8a8_gu_silu_bf16_{arch}"
+    gu_m1_sym = f"loom_aot_flydsl_linear_i8_w8a8_gu_silu_m1_bf16_{arch}" if has_gu_m1 else gu_base_sym
+    gu_m8_sym = f"loom_aot_flydsl_linear_i8_w8a8_gu_silu_m8_bf16_{arch}" if has_gu_m8 else gu_base_sym
     qkv_wmma_sym = f"loom_aot_flydsl_linear_i8_w8a8_qkv_wmma_bf16_{arch}" if has_qkv_wmma else ""
     init_extras = "\n".join(
         f"    init_{kid}();"
@@ -1718,12 +1730,14 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
             ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
             ("flydsl_linear_i8_w8a8_wmma_bf16", has_wmma),
             ("flydsl_linear_i8_w8a8_wmma_s_bf16", has_wmma_s),
+            ("flydsl_linear_i8_w8a8_m8r4_bf16", has_m8r4),
         ]
         if ok
     )
     unload_extras = "\n".join(
         f"    unload_{kid}();"
         for kid, ok in [
+            ("flydsl_linear_i8_w8a8_m8r4_bf16", has_m8r4),
             ("flydsl_linear_i8_w8a8_wmma_s_bf16", has_wmma_s),
             ("flydsl_linear_i8_w8a8_wmma_bf16", has_wmma),
             ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
@@ -1814,6 +1828,8 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
 static void init_linear_i8_w8a8_qkv_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
     init_flydsl_linear_i8_w8a8_qkv_bf16();
+{"    init_flydsl_linear_i8_w8a8_qkv_m1_bf16();" if has_qkv_m1 else ""}
+{"    init_flydsl_linear_i8_w8a8_qkv_m8_bf16();" if has_qkv_m8 else ""}
 {"    init_flydsl_linear_i8_w8a8_wmma_bf16();" if has_wmma else ""}
 {"    init_flydsl_linear_i8_w8a8_wmma_s_bf16();" if has_wmma_s else ""}
 {"    init_flydsl_linear_i8_w8a8_qkv_wmma_bf16();" if has_qkv_wmma else ""}
@@ -1823,6 +1839,8 @@ static void unload_linear_i8_w8a8_qkv_pair_bf16() {{
 {"    unload_flydsl_linear_i8_w8a8_qkv_wmma_bf16();" if has_qkv_wmma else ""}
 {"    unload_flydsl_linear_i8_w8a8_wmma_s_bf16();" if has_wmma_s else ""}
 {"    unload_flydsl_linear_i8_w8a8_wmma_bf16();" if has_wmma else ""}
+{"    unload_flydsl_linear_i8_w8a8_qkv_m8_bf16();" if has_qkv_m8 else ""}
+{"    unload_flydsl_linear_i8_w8a8_qkv_m1_bf16();" if has_qkv_m1 else ""}
     unload_flydsl_linear_i8_w8a8_qkv_bf16();
     unload_flydsl_act_rwht_quant_a8_pt_bf16();
 }}
@@ -1875,8 +1893,16 @@ static Status launch_linear_i8_w8a8_qkv_bf16(void* const* bufs, const LaunchCont
             rc = {wmma_s_sym}_call(x_q, x_s, bufs[5], bufs[6], bufs[9], M, NV, K, ctx.stream);
         }}
         {"}" if has_qkv_wmma else ""}
+    }} else if (M == 1) {{
+        rc = {qkv_m1_sym}_call(
+            x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+            bufs[7], bufs[8], bufs[9], M, NQ, NK, NV, K, ctx.stream);
+    }} else if (M == 7) {{
+        rc = {qkv_base_sym}_call(
+            x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+            bufs[7], bufs[8], bufs[9], M, NQ, NK, NV, K, ctx.stream);
     }} else {{
-        rc = loom_aot_flydsl_linear_i8_w8a8_qkv_bf16_{arch}_call(
+        rc = {qkv_m8_sym}_call(
             x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
             bufs[7], bufs[8], bufs[9], M, NQ, NK, NV, K, ctx.stream);
     }}
@@ -1889,9 +1915,13 @@ static Status launch_linear_i8_w8a8_qkv_bf16(void* const* bufs, const LaunchCont
 static void init_linear_i8_w8a8_gu_silu_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
     init_flydsl_linear_i8_w8a8_gu_silu_bf16();
+{"    init_flydsl_linear_i8_w8a8_gu_silu_m1_bf16();" if has_gu_m1 else ""}
+{"    init_flydsl_linear_i8_w8a8_gu_silu_m8_bf16();" if has_gu_m8 else ""}
 }}
 
 static void unload_linear_i8_w8a8_gu_silu_pair_bf16() {{
+{"    unload_flydsl_linear_i8_w8a8_gu_silu_m8_bf16();" if has_gu_m8 else ""}
+{"    unload_flydsl_linear_i8_w8a8_gu_silu_m1_bf16();" if has_gu_m1 else ""}
     unload_flydsl_linear_i8_w8a8_gu_silu_bf16();
     unload_flydsl_act_rwht_quant_a8_pt_bf16();
 }}
@@ -1927,8 +1957,16 @@ static Status launch_linear_i8_w8a8_gu_silu_bf16(void* const* bufs, const Launch
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
     }}
-    rc = loom_aot_flydsl_linear_i8_w8a8_gu_silu_bf16_{arch}_call(
-        x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, ctx.stream);
+    if (M == 1) {{
+        rc = {gu_m1_sym}_call(
+            x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, ctx.stream);
+    }} else if (M == 7) {{
+        rc = {gu_base_sym}_call(
+            x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, ctx.stream);
+    }} else {{
+        rc = {gu_m8_sym}_call(
+            x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, ctx.stream);
+    }}
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "linear_i8_w8a8_gu_silu failed (rc=" + std::to_string(rc) + ")");
     }}
