@@ -2197,8 +2197,13 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             bn = 16 * int(p.get("reg_n", 2)) * int(p.get("waves_n", 2))
             bk2 = 32 * int(p.get("reg_k", 2))
             min_n = int(e.get("min_n", bn))
-            max_m_cond = f" && M <= {int(e['max_m'])}" if "max_m" in e else ""
             max_n_cond = f" && N <= {int(e['max_n'])}" if "max_n" in e else ""
+            if "m_small_or_not_multiple_of" in e:
+                cut = int(e["m_small_or_not_multiple_of"])
+                m_cond = f"M >= {bm} && ((M <= {cut}) || ((M % {cut}) != 0))"
+            else:
+                max_m_cond = f" && M <= {int(e['max_m'])}" if "max_m" in e else ""
+                m_cond = f"M >= {bm}{max_m_cond}"
             pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
             if (!q.inputs || q.inputs->size() < 2) return false;
             if (q.attrs && !q.attrs->get_bool("trans_b", true)) return false;
@@ -2209,7 +2214,7 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             if (!x.numel(x_numel) || K == 0) return false;
             const int64_t M = static_cast<int64_t>(x_numel / static_cast<size_t>(K));
             const int64_t N = w.dims[0];
-            return M >= {bm}{max_m_cond} && (M % {bm}) == 0 && N >= {min_n}{max_n_cond} && (N % {bn}) == 0 && K >= {bk2} && (K % {bk2}) == 0;
+            return {m_cond} && (M % {bm}) == 0 && N >= {min_n}{max_n_cond} && (N % {bn}) == 0 && K >= {bk2} && (K % {bk2}) == 0;
         }};
 """
         elif e.get("factory") == "sdpa_tiled":
@@ -2663,6 +2668,20 @@ def main() -> int:
             for kid, ov in disp.get("manifest_overrides", {}).items():
                 if isinstance(ov, dict) and isinstance(ov.get("params"), dict):
                     tuned_params_by_id[kid] = ov["params"]
+            # v2 only stores overrides for kernels whose v2 tuning run changed them.
+            # Fall back to the legacy v1 winners (sibling file) for the remaining
+            # factory/dtype kernels so their tuned defaults are not silently ignored.
+            v1_path = args.dispatch.parent / "dispatch_v1.json"
+            if v1_path.is_file():
+                v1disp = json.loads(v1_path.read_text(encoding="utf-8"))
+                if int(v1disp.get("schema_version", 1)) != 2:
+                    for de in v1disp.get("entries", []):
+                        fkey = de.get("factory") or de.get("op_name")
+                        if fkey == "linear_wmma":
+                            continue  # Explicit per-tile params in manifest.json keep 64x64 + 128x128 distinct.
+                        key = (fkey, de.get("dtype"))
+                        if key not in tuned_params_by_factory_dtype and isinstance(de.get("params"), dict):
+                            tuned_params_by_factory_dtype[key] = de["params"]
         else:
             disp_sha = disp.get("kernel_source_sha256")
             if disp_sha and disp_sha != src_sha:

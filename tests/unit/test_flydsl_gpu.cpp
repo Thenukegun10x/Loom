@@ -180,6 +180,42 @@ int main(int argc, char** argv) {
     }
     kernels.init_modules();
 
+    // Dispatch selection regression: the small-M wmma tile must not hijack
+    // 128-row tiles, while still covering genuine small-M prefill shapes.
+    {
+        const OpSchema* lin = opset.resolve("core", "linear", 1);
+        CHECK(lin != nullptr);
+        auto select_variant = [&](int64_t M, int64_t N, int64_t K) -> std::string {
+            const std::vector<TensorDesc> ins = {
+                TensorDesc::make_dense(DType::BF16, {M, K}),
+                TensorDesc::make_dense(DType::BF16, {N, K}),
+            };
+            const std::vector<TensorDesc> outs = {
+                TensorDesc::make_dense(DType::BF16, {M, N}),
+            };
+            AttrMap attrs;
+            attrs.set("trans_b", true);
+            KernelMatchQuery q;
+            q.op_id = lin->id;
+            q.arch = "gfx1201";
+            q.device = DeviceType::Hip;
+            q.preferred_backend = Backend::Auto;
+            q.inputs = &ins;
+            q.outputs = &outs;
+            q.attrs = &attrs;
+            const KernelEntry* picked = kernels.select(q, lin->qualified_name());
+            return picked ? picked->variant_id : std::string();
+        };
+        CHECK(select_variant(128, 8192, 2048) == "flydsl_linear_bf16_wmma_128");
+        CHECK(select_variant(128, 2048, 2048) == "flydsl_linear_bf16_wmma");
+        CHECK(select_variant(64, 8192, 2048) == "flydsl_linear_bf16_wmma_m16");
+        CHECK(select_variant(16, 8192, 2048) == "flydsl_linear_bf16_wmma_m16");
+        CHECK(select_variant(144, 8192, 2048) == "flydsl_linear_bf16_wmma_m16");
+        CHECK(select_variant(192, 8192, 2048) == "flydsl_linear_bf16_wmma");
+        CHECK(select_variant(128, 512, 2048) == "flydsl_linear_bf16_wmma_small");
+        CHECK(select_variant(1, 6144, 2048) == "flydsl_linear_bf16");
+    }
+
     if (argc == 3 && std::string(argv[1]) == "--parity-dir") {
         return run_parity_mode(argv[2], opset, kernels);
     }
