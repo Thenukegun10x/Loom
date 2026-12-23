@@ -133,6 +133,11 @@ struct InputBind {
     void* ptr = nullptr;
 };
 
+std::string choose_lm_head_weight_name(const ModelConfig& cfg, const WeightStore& weights) {
+    if (weights.find("lm_head.weight")) return "lm_head.weight";
+    return cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
+}
+
 Status build_decoder_graph(const OpsetRegistry& opset,
                             const ModelConfig& cfg,
                             const WeightStore& weights,
@@ -727,10 +732,10 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         return gb.finalize(out_graph);
     }
 
-    const std::string lm_name = cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
+    const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
     uint32_t w_fn = 0, w_lm = 0;
     if (Status st = bind_w("model.norm.weight", w_fn); !st) return st;
-    if (cfg.tie_word_embeddings) {
+    if (lm_name == "model.embed_tokens.weight") {
         w_lm = w_emb;
     } else {
         if (Status st = bind_w(lm_name, w_lm); !st) return st;
@@ -1024,7 +1029,7 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
         if (Status st = gb.add_node("core", "rmsnorm", {residual, w_fn}, 1, nattr, {}, tmp); !st) return st;
         norm_tid = tmp[0];
     }
-    const std::string lm_name = cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
+    const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
     uint32_t logits_tid = 0;
     if (Status st = emit_linear_generic(norm_tid, lm_name, logits_tid); !st) return st;
     if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
@@ -1047,7 +1052,7 @@ Status build_lm_head_graph(const OpsetRegistry& opset,
         out_binds.push_back(InputBind{next_in++, ptr});
         return Status::ok();
     };
-    const std::string lm_name = cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
+    const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
     const WeightTensor* w_fn = weights.find("model.norm.weight");
     const WeightTensor* w_lm = weights.find(lm_name);
     if (!w_fn || !w_lm) return Status::error(StatusCode::NotFound, "missing norm/lm_head weight");
@@ -1570,7 +1575,7 @@ Status build_lmhead_pad_graph(const OpsetRegistry& opset, const ModelConfig& tar
     if (apply_norm) {
         if (Status st = io.rmsnorm(norm_w, h_tid, "model.norm.weight", target_cfg.rms_norm_eps, x_tid); !st) return st;
     }
-    const std::string lm_name = target_cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
+    const std::string lm_name = choose_lm_head_weight_name(target_cfg, head_w);
     uint32_t logits = 0;
     if (Status st = io.linear(head_w, head_loom, x_tid, lm_name, logits); !st) return st;
     if (Status st = gb.mark_output(logits, "logits"); !st) return st;

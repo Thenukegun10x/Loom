@@ -590,10 +590,13 @@ def _write_scales(df, scales: List[np.ndarray]) -> int:
     return total
 
 
-def _tensor_quant_dtype(name: str, shape: List[int], quant_lm_head: bool, attn_dtype: str, dense_dtype: str) -> str:
+def _tensor_quant_dtype(name: str, shape: List[int], quant_lm_head: bool, attn_dtype: str, dense_dtype: str,
+                        lm_head_dtype: str = "int4") -> str:
     """Returns target dtype ('int4', 'int8', 'bf16') for a linear weight tensor."""
     if len(shape) == 3 and name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
         return "bf16" if dense_dtype == "bf16" else "int8"
+    if name == "lm_head.weight":
+        return lm_head_dtype if quant_lm_head else "bf16"
     if not should_quantize(name, shape, quant_lm_head):
         return "bf16"
     if ".self_attn." in name and any(p in name for p in ("q_proj", "k_proj", "v_proj", "o_proj")):
@@ -716,6 +719,8 @@ def main() -> int:
     parser.add_argument("--dense-dtype", choices=["auto", "int4", "int8", "bf16"], default="auto",
                         help="Precision for non-routed MLP & shared_experts linears (auto: int8 for MoE models, int4 otherwise)")
     parser.add_argument("--quant-lm-head", action="store_true", help="Also quantize lm_head.weight")
+    parser.add_argument("--lm-head-dtype", choices=["auto", "bf16", "int4", "int8"], default="auto",
+                        help="lm_head precision (auto: int8 for Zaya, int4 when --quant-lm-head, else bf16)")
     parser.add_argument("--no-stack-experts", action="store_true", help="Disable generic MoE expert stacking")
     parser.add_argument("--uuid", type=str, default="", help="Optional fixed model UUID for DSpark compatibility")
     parser.add_argument("--align", type=int, default=256)
@@ -791,6 +796,11 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
     is_moe_model = (cfg.get("n_routed_experts", cfg.get("num_experts")) or 0) > 0
     eff_attn_dtype = ("int8" if is_moe_model else "int4") if args.attn_dtype == "auto" else args.attn_dtype
     eff_dense_dtype = ("int8" if is_moe_model else "int4") if args.dense_dtype == "auto" else args.dense_dtype
+    if args.lm_head_dtype == "auto":
+        eff_lm_head_dtype = "int8" if cfg.get("model_type") == "zaya" else ("int4" if args.quant_lm_head else "bf16")
+    else:
+        eff_lm_head_dtype = args.lm_head_dtype
+    quant_lm_head = eff_lm_head_dtype != "bf16"
     model_uuid = uuid.UUID(args.uuid).bytes if args.uuid else uuid.uuid4().bytes
     meta_items: List[Tuple[str, int, object]] = [
         ("model.name", 5, args.model_dir.name),
@@ -880,6 +890,17 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
             continue
         stacked_groups.append((f"{prefix}.{suffix}", [e for _, e in items]))
 
+    if quant_lm_head and cfg.get("tie_word_embeddings", False):
+        has_lm_head = any(e[0] == "lm_head.weight" for e in regular_entries)
+        if not has_lm_head:
+            embed_entry = next((e for e in regular_entries if e[0] == "model.embed_tokens.weight"), None)
+            if embed_entry is None:
+                raise PackError("tie_word_embeddings=true but model.embed_tokens.weight not found")
+            # Keep the BF16 embedding table for fast lookup and emit a separate quantized
+            # output projection (lm_head.weight) from the same source tensor.
+            regular_entries.append(("lm_head.weight", embed_entry[1], embed_entry[2], embed_entry[3],
+                                    embed_entry[4], embed_entry[5]))
+
     tndx: List[dict] = []
     qmet_entries: List[dict] = []
     data_cursor = 0
@@ -895,7 +916,7 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
         df = open(tmp_data, "wb")
         for name, spath, st_dt, shape, foff, nbytes in regular_entries:
             fh = pool.get(spath)
-            target_dt = _tensor_quant_dtype(name, shape, args.quant_lm_head, eff_attn_dtype, eff_dense_dtype)
+            target_dt = _tensor_quant_dtype(name, shape, quant_lm_head, eff_attn_dtype, eff_dense_dtype, eff_lm_head_dtype)
             if target_dt == "int4":
                 n_out, k_in = shape
                 w_off = _align_stream(df, data_cursor, args.align)
@@ -1049,7 +1070,7 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
             e_cnt = len(members)
             st_dt = members[0][2]
             shape = members[0][3]
-            if should_quantize(members[0][0], shape, args.quant_lm_head):
+            if should_quantize(members[0][0], shape, quant_lm_head):
                 n_out, k_in = shape
                 w_off = _align_stream(df, data_cursor, args.align)
                 scale_chunks: List[np.ndarray] = []

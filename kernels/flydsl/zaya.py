@@ -10,8 +10,11 @@ Everything here is exposed through generic core ops:
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith, rocdl, scf
 
 _LOG2E = 1.4426950408889634
 _BF16_EPS = 0.0078125
@@ -19,6 +22,56 @@ _BF16_EPS = 0.0078125
 
 def _silu(x):
     return x / (fx.Float32(1.0) + fmath.exp2((-x) * fx.Float32(_LOG2E)))
+
+def _sdot4_i32(a: fx.Int32, b: fx.Int32, acc: fx.Int32) -> fx.Int32:
+    i32_ty = ir.IntegerType.get_signless(32)
+    return fx.Int32(rocdl.sdot4(i32_ty, a.ir_value(), b.ir_value(), acc.ir_value(), clamp=False).result)
+
+
+def _dot_k32_i8(x0, x1, w0, w1, acc: fx.Int32) -> fx.Int32:
+    a = acc
+    for j in range_constexpr(4):
+        a = _sdot4_i32(x0[j], w0[j], a)
+    for j in range_constexpr(4):
+        a = _sdot4_i32(x1[j], w1[j], a)
+    return a
+
+
+def _i32_to_f32(x: fx.Int32) -> fx.Float32:
+    return fx.Float32(arith.sitofp(ir.F32Type.get(), x.ir_value()))
+
+
+def _group_sum_i32(val: fx.Int32, width: int) -> fx.Int32:
+    v = val
+    d = width // 2
+    while d >= 1:
+        v = v + fx.shuffle_xor(v, d, width=32)
+        d //= 2
+    return v
+
+
+def _scf_for(start: fx.Int32, stop: fx.Int32, step: fx.Int32, inits: list, body_fn):
+    idx_ty = ir.IndexType.get()
+    lb = arith.index_cast(idx_ty, start.ir_value())
+    ub = arith.index_cast(idx_ty, stop.ir_value())
+    st = arith.index_cast(idx_ty, step.ir_value())
+    i32_ty = ir.IntegerType.get_signless(32)
+    init_irs = [v.ir_value() for v in inits]
+    for_op = scf.ForOp(lb, ub, st, init_irs)
+    with ir.InsertionPoint(for_op.body):
+        iv = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
+        iter_args = [fx.Int32(arg) for arg in for_op.inner_iter_args]
+        nxt = body_fn(iv, iter_args)
+        scf.yield_([v.ir_value() for v in nxt])
+    return [fx.Int32(res) for res in for_op.results]
+
+
+def _load_i32_vec(copy_atom, div_tensor, idx):
+    r = fx.make_rmem_tensor(4, fx.Int32)
+    fx.copy(copy_atom, fx.slice(div_tensor, (None, idx)), r)
+    return fx.memref_load_vec(r)
+
+
 
 
 def _gelu(x):
@@ -823,14 +876,94 @@ def make_router_launcher(dtype_str: str = "bf16"):
 # Top-1 expert MLP: BF16 and INT8 (per-output-row FP16 scales)
 # ---------------------------------------------------------------------------
 
-def make_moe_gu_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16"):
+def make_moe_gu_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16",
+                         warps_per_block: int = 8, rows_per_warp: int = 4,
+                         cache_mod: int = 3):
     assert dtype_str == "bf16"
     assert weight_dtype in ("bf16", "int8")
-    warps_per_block = 8
     block_size = warps_per_block * 32
+    rows_per_cta = warps_per_block * rows_per_warp
+    if weight_dtype == "int8":
+        @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+        def _moe_gu_i8_a8_kernel(
+            XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer,
+            IDX: fx.Pointer, ACT: fx.Pointer,
+            M: fx.Int32, E: fx.Int32, I: fx.Int32, H: fx.Int32,
+        ):
+            tid = fx.thread_idx.x
+            warp = tid // fx.Int32(32)
+            lane = tid % fx.Int32(32)
+            m = fx.block_idx.x
+            row_base = fx.block_idx.y * fx.Int32(rows_per_cta) + warp * fx.Int32(rows_per_warp)
+            if m < M and row_base < I:
+                z = fx.Int32(0)
+                e = fx.min(fx.max(IDX[m], fx.Int32(0)), E - fx.Int32(1))
+                k_w4 = H // fx.Int32(4)
+                chunks = H // fx.Int32(32)
+                w_groups = H // fx.Int32(16)
+                xq_t = fx.rocdl.make_buffer_tensor(fx.make_view(XQ + m * k_w4, fx.make_layout(k_w4, 1)))
+                xq_d = fx.logical_divide(xq_t, fx.make_layout(4, 1))
+                w_t = fx.rocdl.make_buffer_tensor(fx.make_view(
+                    W, fx.make_layout(E * (fx.Int32(2) * I) * k_w4, 1)))
+                w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
+                x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+                w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+                rows = [fx.min(row_base + fx.Int32(r), I - fx.Int32(1)) for r in range_constexpr(rows_per_warp)]
+
+                def _body(g, state):
+                    x0 = _load_i32_vec(x_atom, xq_d, g * fx.Int32(2))
+                    x1 = _load_i32_vec(x_atom, xq_d, g * fx.Int32(2) + fx.Int32(1))
+                    ns = list(state)
+                    for r in range_constexpr(rows_per_warp):
+                        rw = rows[r]
+                        bg = (e * (fx.Int32(2) * I) + rw) * w_groups + g * fx.Int32(2)
+                        bu = (e * (fx.Int32(2) * I) + I + rw) * w_groups + g * fx.Int32(2)
+                        wg0 = _load_i32_vec(w_atom, w_d, bg)
+                        wg1 = _load_i32_vec(w_atom, w_d, bg + fx.Int32(1))
+                        wu0 = _load_i32_vec(w_atom, w_d, bu)
+                        wu1 = _load_i32_vec(w_atom, w_d, bu + fx.Int32(1))
+                        ns[r] = _dot_k32_i8(x0, x1, wg0, wg1, ns[r])
+                        ns[rows_per_warp + r] = _dot_k32_i8(x0, x1, wu0, wu1, ns[rows_per_warp + r])
+                    return ns
+
+                accs = _scf_for(lane, chunks, fx.Int32(32),
+                                [z for _ in range_constexpr(2 * rows_per_warp)], _body)
+                xs_v = XS[m]
+                for r in range_constexpr(rows_per_warp):
+                    row = row_base + fx.Int32(r)
+                    if row < I:
+                        sg_i = _group_sum_i32(accs[r], 32)
+                        su_i = _group_sum_i32(accs[rows_per_warp + r], 32)
+                        if lane == 0:
+                            sg = _i32_to_f32(sg_i) * xs_v * WS[e * (fx.Int32(2) * I) + row].to(fx.Float32)
+                            su = _i32_to_f32(su_i) * xs_v * WS[e * (fx.Int32(2) * I) + I + row].to(fx.Float32)
+                            gb = sg.to(fx.BFloat16).to(fx.Float32)
+                            ub = su.to(fx.BFloat16).to(fx.Float32)
+                            ACT[m * I + row] = (_silu(gb) * ub).to(fx.BFloat16)
+
+        @flyc.jit
+        def launch_i8(XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer,
+                      IDX: fx.Pointer, ACT: fx.Pointer,
+                      M: fx.Int32, E: fx.Int32, I: fx.Int32, H: fx.Int32,
+                      stream: fx.Stream = fx.Stream(None)):
+            gx = (I + fx.Int32(rows_per_cta - 1)) // fx.Int32(rows_per_cta)
+            _moe_gu_i8_a8_kernel(XQ, XS, W, WS, IDX, ACT, M, E, I, H).launch(
+                grid=(fx.max(M, fx.Int32(1)), fx.max(gx, fx.Int32(1)), 1),
+                block=(block_size, 1, 1), stream=stream,
+            )
+
+        def sample_args_i8():
+            p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+            return (
+                p(fx.Int32), p(fx.Float32), p(fx.Int32), p(fx.Float16),
+                p(fx.Int32), p(fx.BFloat16),
+                fx.Int32(4), fx.Int32(16), fx.Int32(2048), fx.Int32(2048), fx.Stream(None),
+            )
+
+        return launch_i8, sample_args_i8
 
     @flyc.kernel(
-        **({"known_block_size": [block_size, 1, 1]})
+        **({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {})
     )
     def _moe_gu_kernel(
         HIDDEN: fx.Pointer, W: fx.Pointer, WS: fx.Pointer, IDX: fx.Pointer,
@@ -842,27 +975,17 @@ def make_moe_gu_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16"):
         m = fx.block_idx.x
         row = fx.block_idx.y * fx.Int32(warps_per_block) + warp
         if m < M and row < I:
-            e = fx.min(fx.max(IDX[m], fx.Int32(0)), E - fx.Int32(1))
-            base_g = (e * (fx.Int32(2) * I) + row) * H
-            base_u = (e * (fx.Int32(2) * I) + I + row) * H
+            base_g = (IDX[m] * (fx.Int32(2) * I) + row) * H
+            base_u = (IDX[m] * (fx.Int32(2) * I) + I + row) * H
             acc_g = fx.Float32(0.0)
             acc_u = fx.Float32(0.0)
-            if fx.const_expr(weight_dtype == "bf16"):
-                for k in fx.range(lane, H, fx.Int32(32)):
-                    xf = HIDDEN[m * H + k].to(fx.Float32)
-                    acc_g = acc_g + xf * W[base_g + k].to(fx.Float32)
-                    acc_u = acc_u + xf * W[base_u + k].to(fx.Float32)
-            else:
-                for k in fx.range(lane, H, fx.Int32(32)):
-                    xf = HIDDEN[m * H + k].to(fx.Float32)
-                    acc_g = acc_g + xf * W[base_g + k].to(fx.Float32)
-                    acc_u = acc_u + xf * W[base_u + k].to(fx.Float32)
+            for k in fx.range(lane, H, fx.Int32(32)):
+                xf = HIDDEN[m * H + k].to(fx.Float32)
+                acc_g = acc_g + xf * W[base_g + k].to(fx.Float32)
+                acc_u = acc_u + xf * W[base_u + k].to(fx.Float32)
             sg = fx.coop.warp_sum(acc_g, width=32)
             su = fx.coop.warp_sum(acc_u, width=32)
             if lane == 0:
-                if fx.const_expr(weight_dtype == "int8"):
-                    sg = sg * WS[e * (fx.Int32(2) * I) + row].to(fx.Float32)
-                    su = su * WS[e * (fx.Int32(2) * I) + I + row].to(fx.Float32)
                 gb = sg.to(fx.BFloat16).to(fx.Float32)
                 ub = su.to(fx.BFloat16).to(fx.Float32)
                 ACT[m * I + row] = (_silu(gb) * ub).to(fx.BFloat16)
@@ -881,23 +1004,95 @@ def make_moe_gu_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16"):
 
     def sample_args():
         p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
-        wty = fx.Int8 if weight_dtype == "int8" else fx.BFloat16
         return (
-            p(fx.BFloat16), p(wty), p(fx.Float16), p(fx.Int32), p(fx.BFloat16),
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.Float16), p(fx.Int32), p(fx.BFloat16),
             fx.Int32(4), fx.Int32(16), fx.Int32(2048), fx.Int32(2048), fx.Stream(None),
         )
 
     return launch, sample_args
 
 
-def make_moe_down_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16"):
+def make_moe_down_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16",
+                           warps_per_block: int = 8, rows_per_warp: int = 4,
+                           cache_mod: int = 3):
     assert dtype_str == "bf16"
     assert weight_dtype in ("bf16", "int8")
-    warps_per_block = 8
     block_size = warps_per_block * 32
+    rows_per_cta = warps_per_block * rows_per_warp
+    if weight_dtype == "int8":
+        @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+        def _moe_down_i8_a8_kernel(
+            XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer,
+            IDX: fx.Pointer, WEIGHT: fx.Pointer, Y: fx.Pointer,
+            M: fx.Int32, E: fx.Int32, H: fx.Int32, I: fx.Int32,
+        ):
+            tid = fx.thread_idx.x
+            warp = tid // fx.Int32(32)
+            lane = tid % fx.Int32(32)
+            m = fx.block_idx.x
+            row_base = fx.block_idx.y * fx.Int32(rows_per_cta) + warp * fx.Int32(rows_per_warp)
+            if m < M and row_base < H:
+                z = fx.Int32(0)
+                e = fx.min(fx.max(IDX[m], fx.Int32(0)), E - fx.Int32(1))
+                k_w4 = I // fx.Int32(4)
+                chunks = I // fx.Int32(32)
+                w_groups = I // fx.Int32(16)
+                xq_t = fx.rocdl.make_buffer_tensor(fx.make_view(XQ + m * k_w4, fx.make_layout(k_w4, 1)))
+                xq_d = fx.logical_divide(xq_t, fx.make_layout(4, 1))
+                w_t = fx.rocdl.make_buffer_tensor(fx.make_view(W, fx.make_layout(E * H * k_w4, 1)))
+                w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
+                x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+                w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+                rows = [fx.min(row_base + fx.Int32(r), H - fx.Int32(1)) for r in range_constexpr(rows_per_warp)]
+
+                def _body(g, state):
+                    x0 = _load_i32_vec(x_atom, xq_d, g * fx.Int32(2))
+                    x1 = _load_i32_vec(x_atom, xq_d, g * fx.Int32(2) + fx.Int32(1))
+                    ns = list(state)
+                    for r in range_constexpr(rows_per_warp):
+                        rw = rows[r]
+                        bw = (e * H + rw) * w_groups + g * fx.Int32(2)
+                        w0 = _load_i32_vec(w_atom, w_d, bw)
+                        w1 = _load_i32_vec(w_atom, w_d, bw + fx.Int32(1))
+                        ns[r] = _dot_k32_i8(x0, x1, w0, w1, ns[r])
+                    return ns
+
+                accs = _scf_for(lane, chunks, fx.Int32(32),
+                                [z for _ in range_constexpr(rows_per_warp)], _body)
+                xs_v = XS[m]
+                wm = WEIGHT[m]
+                for r in range_constexpr(rows_per_warp):
+                    row = row_base + fx.Int32(r)
+                    if row < H:
+                        tot = _group_sum_i32(accs[r], 32)
+                        if lane == 0:
+                            val = (_i32_to_f32(tot) * xs_v *
+                                   WS[e * H + row].to(fx.Float32) * wm)
+                            Y[m * H + row] = val.to(fx.BFloat16)
+
+        @flyc.jit
+        def launch_i8(XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer,
+                      IDX: fx.Pointer, WEIGHT: fx.Pointer, Y: fx.Pointer,
+                      M: fx.Int32, E: fx.Int32, H: fx.Int32, I: fx.Int32,
+                      stream: fx.Stream = fx.Stream(None)):
+            gx = (H + fx.Int32(rows_per_cta - 1)) // fx.Int32(rows_per_cta)
+            _moe_down_i8_a8_kernel(XQ, XS, W, WS, IDX, WEIGHT, Y, M, E, H, I).launch(
+                grid=(fx.max(M, fx.Int32(1)), fx.max(gx, fx.Int32(1)), 1),
+                block=(block_size, 1, 1), stream=stream,
+            )
+
+        def sample_args_i8():
+            p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+            return (
+                p(fx.Int32), p(fx.Float32), p(fx.Int32), p(fx.Float16),
+                p(fx.Int32), p(fx.Float32), p(fx.BFloat16),
+                fx.Int32(4), fx.Int32(16), fx.Int32(2048), fx.Int32(2048), fx.Stream(None),
+            )
+
+        return launch_i8, sample_args_i8
 
     @flyc.kernel(
-        **({"known_block_size": [block_size, 1, 1]})
+        **({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {})
     )
     def _moe_down_kernel(
         ACT: fx.Pointer, W: fx.Pointer, WS: fx.Pointer, IDX: fx.Pointer,
@@ -910,16 +1105,13 @@ def make_moe_down_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16"):
         m = fx.block_idx.x
         row = fx.block_idx.y * fx.Int32(warps_per_block) + warp
         if m < M and row < H:
-            e = fx.min(fx.max(IDX[m], fx.Int32(0)), E - fx.Int32(1))
-            base = (e * H + row) * I
+            base = (IDX[m] * H + row) * I
             acc = fx.Float32(0.0)
             for k in fx.range(lane, I, fx.Int32(32)):
                 xf = ACT[m * I + k].to(fx.Float32)
                 acc = acc + xf * W[base + k].to(fx.Float32)
             sval = fx.coop.warp_sum(acc, width=32)
             if lane == 0:
-                if fx.const_expr(weight_dtype == "int8"):
-                    sval = sval * WS[e * H + row].to(fx.Float32)
                 Y[m * H + row] = (sval * WEIGHT[m]).to(fx.BFloat16)
 
     @flyc.jit
@@ -937,9 +1129,8 @@ def make_moe_down_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16"):
 
     def sample_args():
         p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
-        wty = fx.Int8 if weight_dtype == "int8" else fx.BFloat16
         return (
-            p(fx.BFloat16), p(wty), p(fx.Float16), p(fx.Int32), p(fx.Float32), p(fx.BFloat16),
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.Float16), p(fx.Int32), p(fx.Float32), p(fx.BFloat16),
             fx.Int32(4), fx.Int32(16), fx.Int32(2048), fx.Int32(2048), fx.Stream(None),
         )
 
