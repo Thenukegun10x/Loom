@@ -1,0 +1,191 @@
+# Loom Inference Engine
+
+**Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
+
+> **Status: alpha.** Current focus is Zaya-1.5-8B autoregressive decoding on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+
+---
+
+## Highlights
+
+- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO. The 124 current kernel objects total only ~2.4 MB.
+- **Zero-runtime-Python execution:** `loom_run` and `loom_serve` are standalone binaries (~3.3 MB excluding system HIP/runtime DLLs).
+- **Single-file `.loom` models:** Metadata, tensor index, quant descriptors, tokenizer, chat template, and aligned tensor data in one file.
+- **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation) and grouped INT4 W4A8 kernels, plus vectorized INT8 MoE and quantized LM head paths.
+- **HIP Graph decode:** Static graph capture/replay for decode; chunked prefill with padded-tail graph reuse.
+- **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with chat templates, streaming, stop sequences, and reasoning/answer splitting.
+- **Zaya support (AR only):** CCA projection/state, fused router with cross-layer EDA state, top-1 MoE experts, partial RoPE, custom chat template, INT8 experts/attention/LM head.
+
+---
+
+## Repository layout
+
+```text
+include/loom/          Public headers: engine, containers, tokenizer, chat template
+src/                   C++ runtime, opset, graph executor, KV cache, IO, tokenizer
+kernels/flydsl/        FlyDSL kernel definitions + AOT manifest (zaya.py, moe_v2.py, ...)
+tools/                 CLI tools + packer + AOT compiler + autotuner
+tuning/                Arch-specific dispatch tables
+tests/unit/            C++ unit + GPU tests (CTest)
+tests/parity/          CPU-Torch parity scripts
+docs/                  Design/container/checklist documentation
+CMakeLists.txt         Build and AOT kernel codegen
+```
+
+---
+
+## Requirements
+
+### Prebuilt binaries
+
+- Windows x64
+- AMD GPU with ROCm 7.2 runtime DLLs installed (tested on RX 9070 XT / `gfx1201`)
+- No Python/FlyDSL required
+
+### Building from source
+
+- **Windows x64**, CMake >= 3.20, Ninja, Visual Studio/clang-cl
+- **ROCm 7.2** at `C:/Program Files/AMD/ROCm/7.2`
+- Python 3.12 venv with the local FlyDSL wheel (see below)
+- CPU-only PyTorch (build/test only; FlyDSL imports `torch` in its compiler package)
+
+```powershell
+python -m venv .venv
+# Place flydsl-*-cp312-cp312-win_amd64.whl in C:/flyb/wheels, or edit requirements.txt.
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+cmake --preset windows-release
+cmake --build --preset windows-release --parallel
+ctest --preset windows-release --output-on-failure
+```
+
+CPU-only configuration (no HIP/FlyDSL AOT):
+
+```powershell
+cmake --preset windows-cpu
+cmake --build --preset windows-cpu --parallel
+ctest --preset windows-cpu --output-on-failure
+```
+
+> `requirements.txt` currently points at a local Windows FlyDSL wheel (`C:/flyb/wheels`). FlyDSL publishes compiled Linux wheels on PyPI, but Windows wheels must be built locally or attached to a release.
+
+---
+
+## Quick start: Zaya-1.5-8B (INT8, fits 16 GB VRAM)
+
+### 1. Pack the Hugging Face checkpoint
+
+```powershell
+.\.venv\Scripts\python.exe tools\loom_pack_i4.py `
+  --model-dir "G:\Models Hip Inference\Zaya-1.5-8b" `
+  --out "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
+  --embed-tokenizer --no-checksums
+```
+
+Default Zaya pack:
+- Attention and top-1 experts: INT8 (experts unrotated, attention RWHT-128)
+- LM head: INT8 (separate from the BF16 tied embedding table)
+- Router, CCA convs, norms, embeddings: BF16
+- Output: ~9.31 GB, 1565 tensors, fits RX 9070 XT without spilling
+
+Useful packer flags: `--lm-head-dtype bf16|int8|int4|auto`, `--attn-dtype`, `--dense-dtype`, `--rot-block`, `--no-checksums`, `--embed-tokenizer`.
+
+### 2. Generate text
+
+```powershell
+.\build\windows-release\loom_run.exe `
+  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 64 `
+  --prompt "What is 2+2? Answer briefly." `
+  --no-thinking --max-new 16 --temperature 0
+```
+
+Output:
+
+```text
+GENERATED_TEXT:4
+```
+
+`loom_run --prompt` automatically applies the embedded chat template. Useful flags:
+- `--no-thinking` / `--enable-thinking` — Zaya prompt mode (default is hybrid)
+- `--raw-prompt` — bypass chat templating
+- `--prompt-ids 2,105,...` — supply token IDs directly
+- `--profile` — per-node GPU event profile
+- `--ignore-eos`, `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`
+
+### 3. Serve over HTTP
+
+```powershell
+.\build\windows-release\loom_serve.exe `
+  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 64 --port 8000
+```
+
+Endpoint: `POST http://127.0.0.1:8000/v1/responses`
+
+```powershell
+curl.exe http://127.0.0.1:8000/v1/responses `
+  -H "Content-Type: application/json" `
+  -d '{"model":"zaya","input":"The capital of France is","max_output_tokens":96,"temperature":0}'
+```
+
+Set `"reasoning":{"effort":"none"}` to skip reasoning, or start the server with `--enable-thinking` / `--no-thinking`.
+
+---
+
+## Zaya measured performance
+
+RX 9070 XT (`gfx1201`), packed INT8 model, `--chunk-size 64`, BF16 KV, sequential run with no competing GPU processes:
+
+| Workload | Result |
+|---|---:|
+| Prefill 60 tok | 25.4 ms (~2,362 tok/s) |
+| Prefill 228 tok | 78.4 ms (~2,908 tok/s) |
+| Decode, short context | ~6.8 ms/tok (~147 tok/s) |
+| Decode, ~228 context | 8.79 ms/tok (~114 tok/s) |
+| INT8 LM head node (1x2048→262272) | 0.894 ms |
+
+Prefill profile at `M=64`: 17.5 ms total, with vectorized INT8 MoE (`moe_gu_i8` 5.23 ms, `moe_down_i8` 2.84 ms) the largest components.
+
+---
+
+## Known limitations
+
+### Zaya alpha
+- **AR-only:** `draft-heads.safetensors` / DSpark diffusion self-speculative decoding is ignored and unsupported.
+- **BF16 KV only:** `kv_dtype=int8` is rejected for Zaya.
+- **Short prompts slow:** prompts under 32 tokens use per-token M=1 tail steps instead of the padded chunk prefill graph.
+- **Validation:** matches Hugging Face on a synthetic Zaya reference model; the real checkpoint has coherent-output checks, not a full logit-parity/eval suite yet.
+- **Tool calling:** Zaya-specific tool output parsing is not fully wired; generic chat/tool rendering exists.
+- **Platform:** tested on Windows x64 + ROCm 7.2 + `gfx1201` only.
+
+### General
+- `.loom` packing uses streaming CPU quantization; large INT8 packs take tens of seconds.
+- Some non-Zaya/legacy paths still rely on BF16 or INT4 W4A8 kernels and have separate tuning gaps (see `docs/SLOW_KERNELS_CHECKLIST.md`).
+
+---
+
+## Testing
+
+```powershell
+# Full CTest suite (requires built GPU targets)
+ctest --preset windows-release --output-on-failure
+
+# Targeted unit/GPU tests
+ctest --test-dir build\windows-release --output-on-failure `
+  -R "test_tokenizer|test_chat_template|test_loom_pack_cli|test_loom_container|test_flydsl_gpu|test_linear_i8_w8a8|test_moe_v2"
+```
+
+Parity scripts live in `tests/parity/`.
+
+---
+
+## Documentation
+
+- [docs/DESIGN.md](docs/DESIGN.md) — original architecture/design document (historical v0 draft; some sections predate current model/runtime work)
+- [docs/LOOM_CONTAINER_SPEC.md](docs/LOOM_CONTAINER_SPEC.md) — `.loom` binary container specification
+- [docs/SLOW_KERNELS_CHECKLIST.md](docs/SLOW_KERNELS_CHECKLIST.md) — performance notes and remaining kernel gaps
+
+## License
+
+MIT — see [LICENSE](LICENSE).

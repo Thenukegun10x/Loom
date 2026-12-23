@@ -1,6 +1,6 @@
 # Loom Inference Engine Design Document (v0)
 
-> Status: Draft v0 (pre-implementation)  
+> Status: Historical v0 design draft (pre-implementation; some details predate current model/runtime work). See [../README.md](../README.md) for current status, build/run instructions, and alpha limitations.  
 > Target: Windows x64 · ROCm 7.2 · AMD `gfx1201` (RDNA 4, wave32) primary  
 > Toolchain: C++20 · FlyDSL `3c3b692` (LLVM/MLIR `941a04e`, preserved in `C:\flyb`) · CPU-only PyTorch (correctness tests only)
 
