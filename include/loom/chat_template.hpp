@@ -1,0 +1,56 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace loom {
+
+struct ToolCallItem {
+    std::string call_id;
+    std::string name;
+    // Parameter key/value pairs formatted for MiniCPM5 XML template rendering.
+    std::vector<std::pair<std::string, std::string>> params;
+    // Raw JSON arguments string (used in /v1/responses output items).
+    std::string arguments_json;
+};
+
+struct ChatMessage {
+    std::string role;               // "system", "developer", "user", "assistant", "tool"
+    std::string content;
+    std::string reasoning_content;
+    std::vector<ToolCallItem> tool_calls;
+};
+
+enum class ChatTemplateKind : uint8_t {
+    Auto = 0,
+    ChatML = 1,   // <|im_start|>role\ncontent<|im_end|>\n (MiniCPM5, Qwen2/3, etc.)
+    Plain = 2,    // role: content\n
+};
+
+struct ChatRenderOptions {
+    ChatTemplateKind kind = ChatTemplateKind::Auto;
+    std::string_view template_hint;          // Raw chat_template.jinja from .loom/model
+    std::string_view bos_token;                // Optional literal BOS prefix (usually added by encoder)
+    std::vector<std::string> tools_json;       // Compact JSON object per tool definition
+    bool add_generation_prompt = true;
+    int enable_thinking = -1;                  // -1 = unset, 0 = false (<think>\n\n</think>\n\n), 1 = true (<think>\n)
+};
+
+ChatTemplateKind detect_chat_template_kind(std::string_view template_hint);
+
+// Renders messages (+ optional tools XML block) into prompt text matching
+// MiniCPM5's embedded ChatML Jinja template (and compatible Qwen/ChatML models).
+std::string render_chat_prompt(const std::vector<ChatMessage>& messages,
+                               const ChatRenderOptions& opts = {});
+
+// Parses MiniCPM5 XML tool calls:
+//   <function name="fn"><param name="k">v</param></function>
+// including <![CDATA[...]]> parameter values.
+// Returns the number of extracted tool calls; non-tool text goes to `cleaned_text`.
+size_t parse_xml_tool_calls(std::string_view text,
+                            std::string& cleaned_text,
+                            std::vector<ToolCallItem>& out_calls);
+
+} // namespace loom

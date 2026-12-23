@@ -280,6 +280,7 @@ add_library(loom_text STATIC
   src/text/tokenizer.cpp
   src/text/sampler.cpp
   src/text/stream_parser.cpp
+  src/text/chat_template.cpp
   src/text/unicode_tables.cpp
 )
 target_include_directories(loom_text
@@ -389,6 +390,11 @@ if(LOOM_BUILD_TESTS)
   target_include_directories(test_stream_parser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
   add_test(NAME test_stream_parser COMMAND test_stream_parser)
 
+  add_executable(test_chat_template tests/unit/test_chat_template.cpp)
+  target_link_libraries(test_chat_template PRIVATE loom_text loom_core)
+  target_include_directories(test_chat_template PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_chat_template COMMAND test_chat_template)
+
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
     target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
@@ -463,5 +469,17 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_engine_session PRIVATE loom_engine)
     target_include_directories(test_engine_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_engine_session COMMAND test_engine_session)
+
+    add_executable(loom_serve tools/loom_serve.cpp)
+    target_include_directories(loom_serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(loom_serve PRIVATE loom_engine)
+    if(WIN32)
+      target_link_libraries(loom_serve PRIVATE ws2_32)
+    endif()
+    if(MSVC)
+      target_compile_options(loom_serve PRIVATE /W4 /EHsc)
+    else()
+      target_compile_options(loom_serve PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
   endif()
 endif()
