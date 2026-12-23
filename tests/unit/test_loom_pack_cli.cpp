@@ -1,0 +1,428 @@
+#include "loom/loom_container.hpp"
+#include "test_framework.hpp"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#define LOOM_GETPID() static_cast<long>(_getpid())
+#else
+#include <unistd.h>
+#define LOOM_GETPID() static_cast<long>(getpid())
+#endif
+
+using namespace loom;
+
+namespace {
+
+struct TensorDef {
+    std::vector<int64_t> shape;
+    std::vector<uint16_t> bf16;
+};
+
+struct TempDirGuard {
+    std::filesystem::path path;
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+uint16_t f32_to_bf16(float v) {
+    uint32_t b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    return static_cast<uint16_t>(b >> 16);
+}
+
+size_t numel(const std::vector<int64_t>& shape) {
+    size_t n = 1;
+    for (int64_t d : shape) n *= static_cast<size_t>(d);
+    return n;
+}
+
+TensorDef make_tensor(std::vector<int64_t> shape, int seed) {
+    TensorDef td;
+    td.shape = std::move(shape);
+    const size_t n = numel(td.shape);
+    td.bf16.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const int v = static_cast<int>((i * 29u + static_cast<size_t>(seed) * 17u) % 113u);
+        td.bf16[i] = f32_to_bf16(static_cast<float>(v - 56) / 32.0f);
+    }
+    return td;
+}
+
+std::map<std::string, TensorDef> make_model_tensors() {
+    std::map<std::string, TensorDef> t;
+    t["model.embed_tokens.weight"] = make_tensor({32, 128}, 1);
+    t["lm_head.weight"] = make_tensor({32, 128}, 2);
+    t["model.norm.weight"] = make_tensor({128}, 3);
+    t["model.layers.0.input_layernorm.weight"] = make_tensor({128}, 4);
+    t["model.layers.0.post_attention_layernorm.weight"] = make_tensor({128}, 5);
+    t["model.layers.0.self_attn.q_proj.weight"] = make_tensor({128, 128}, 6);
+    t["model.layers.0.self_attn.k_proj.weight"] = make_tensor({64, 128}, 7);
+    t["model.layers.0.self_attn.v_proj.weight"] = make_tensor({64, 128}, 8);
+    t["model.layers.0.self_attn.o_proj.weight"] = make_tensor({128, 128}, 9);
+    for (int e = 0; e < 2; ++e) {
+        const std::string p = "model.layers.0.mlp.experts." + std::to_string(e) + ".";
+        t[p + "gate_proj.weight"] = make_tensor({128, 128}, 10 + e * 3);
+        t[p + "up_proj.weight"] = make_tensor({128, 128}, 11 + e * 3);
+        t[p + "down_proj.weight"] = make_tensor({128, 128}, 12 + e * 3);
+    }
+    return t;
+}
+
+void write_u64_le(std::ofstream& f, uint64_t v) {
+    for (int i = 0; i < 8; ++i) f.put(static_cast<char>((v >> (i * 8)) & 0xFFu));
+}
+
+bool write_safetensors(const std::filesystem::path& path,
+                       const std::map<std::string, TensorDef>& tensors) {
+    std::ostringstream hdr;
+    hdr << "{";
+    uint64_t off = 0;
+    bool first = true;
+    for (const auto& [name, td] : tensors) {
+        const uint64_t bytes = static_cast<uint64_t>(td.bf16.size()) * 2u;
+        if (!first) hdr << ",";
+        first = false;
+        hdr << "\"" << name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < td.shape.size(); ++d) {
+            if (d != 0) hdr << ",";
+            hdr << td.shape[d];
+        }
+        hdr << "],\"data_offsets\":[" << off << "," << (off + bytes) << "]}";
+        off += bytes;
+    }
+    hdr << "}";
+    const std::string hs = hdr.str();
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    write_u64_le(out, static_cast<uint64_t>(hs.size()));
+    out.write(hs.data(), static_cast<std::streamsize>(hs.size()));
+    for (const auto& [name, td] : tensors) {
+        (void)name;
+        for (uint16_t bits : td.bf16) {
+            out.put(static_cast<char>(bits & 0xFFu));
+            out.put(static_cast<char>((bits >> 8) & 0xFFu));
+        }
+    }
+    return static_cast<bool>(out);
+}
+
+bool write_text(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(out);
+}
+
+std::string quote_arg(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
+}
+
+int run_packer(const std::string& exe, const std::vector<std::string>& args) {
+    std::string cmd = quote_arg(exe);
+    for (const std::string& a : args) cmd += " " + quote_arg(a);
+#ifdef _WIN32
+    // cmd.exe /c strips the first and last quote when the command starts quoted;
+    // wrap the whole command in one extra pair so paths with spaces survive.
+    cmd = "\"" + cmd + "\"";
+#endif
+    return std::system(cmd.c_str());
+}
+
+const LoomTensorEntry* find_entry(const LoomContainer& c, std::string_view name) {
+    for (const LoomTensorEntry& e : c.tensor_entries()) {
+        if (e.name == name) return &e;
+    }
+    return nullptr;
+}
+
+bool has_section(const LoomContainer& c, uint32_t tag) {
+    for (const LoomSectionEntry& s : c.sections()) {
+        if (s.tag == tag) return true;
+    }
+    return false;
+}
+
+const std::string kConfigJson =
+    "{"
+    "\"model_type\":\"llama\","
+    "\"hidden_size\":128,"
+    "\"intermediate_size\":128,"
+    "\"num_hidden_layers\":1,"
+    "\"num_attention_heads\":4,"
+    "\"num_key_value_heads\":2,"
+    "\"head_dim\":32,"
+    "\"vocab_size\":32,"
+    "\"max_position_embeddings\":128,"
+    "\"rms_norm_eps\":1e-06,"
+    "\"rope_theta\":10000.0,"
+    "\"tie_word_embeddings\":false,"
+    "\"bos_token_id\":0,"
+    "\"eos_token_id\":[1,2],"
+    "\"torch_dtype\":\"bfloat16\","
+    "\"n_routed_experts\":2,"
+    "\"num_experts_per_tok\":1,"
+    "\"moe_intermediate_size\":128,"
+    "\"n_shared_experts\":1,"
+    "\"first_k_dense_replace\":0,"
+    "\"routed_scaling_factor\":1.5,"
+    "\"norm_topk_prob\":true,"
+    "\"scoring_func\":\"softmax\","
+    "\"use_gated_attention\":false"
+    "}";
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: test_loom_pack_cli <path-to-loom_pack>\n");
+        return 2;
+    }
+    const std::string packer_exe = argv[1];
+
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("loom_pack_cli_test_" + std::to_string(LOOM_GETPID()));
+    TempDirGuard cleanup{root};
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path model_dir = root / "model";
+    if (!std::filesystem::create_directories(model_dir)) {
+        std::fprintf(stderr, "failed creating temp dir\n");
+        return 1;
+    }
+
+    const auto tensors = make_model_tensors();
+    CHECK(write_safetensors(model_dir / "model.safetensors", tensors));
+    CHECK(write_text(model_dir / "config.json", kConfigJson));
+    CHECK(write_text(model_dir / "tokenizer.json", "{\"version\":\"1.0\",\"dummy\":true}"));
+    CHECK(write_text(model_dir / "chat_template.jinja", "{{ bos_token }}{{ content }}"));
+
+    // --- 1. Quantized INT4 pack with expert stacking, tokenizer, graph, checksums.
+    {
+        const std::filesystem::path out_path = root / "packed_q4.loom";
+        const std::vector<std::string> args = {
+            "--model-dir", model_dir.string(), "--out", out_path.string(),
+            "--quant", "int4", "--group-size", "32", "--rot-block", "128",
+            "--rot-seed", "1337", "--qmin", "-8", "--embed-tokenizer", "--embed-graph",
+        };
+        const int rc = run_packer(packer_exe, args);
+        CHECK(rc == 0);
+
+        LoomContainer c;
+        Status st = LoomContainer::open_file(out_path.string(), c);
+        CHECK(st.is_ok());
+        if (!st.is_ok()) {
+            std::fprintf(stderr, "open_file failed: %s\n", st.message.c_str());
+        } else {
+            CHECK(c.has_checksums());
+            Status vst = c.verify_checksums();
+            CHECK(vst.is_ok());
+            if (!vst.is_ok()) std::fprintf(stderr, "verify failed: %s\n", vst.message.c_str());
+
+            CHECK(has_section(c, kLoomTagMeta));
+            CHECK(has_section(c, kLoomTagTndx));
+            CHECK(has_section(c, kLoomTagQmet));
+            CHECK(has_section(c, kLoomTagTtok));
+            CHECK(has_section(c, kLoomTagGrph));
+            CHECK(has_section(c, kLoomTagData));
+
+            CHECK(c.meta_string("build.created_by") == "loom_pack 0.2");
+            CHECK(c.meta_string("model.quant_codec") == "int4_sym_g32_fp16");
+            CHECK(c.meta_u64("model.quant_rot_block") == 128u);
+            CHECK(c.meta_u64("model.quant_rot_seed") == 1337u);
+            CHECK(c.meta_u64("model.num_experts") == 2u);
+            CHECK(c.meta_u64("model.num_experts_per_tok") == 1u);
+            CHECK(c.meta_u64("model.moe_intermediate_size") == 128u);
+            CHECK(c.meta_u64("model.n_shared_experts") == 1u);
+            CHECK(c.meta_u64("model.first_k_dense_replace") == 0u);
+            CHECK_NEAR(c.meta_f64("model.routed_scaling_factor"), 1.5, 1e-12);
+            CHECK(c.meta_bool("model.norm_topk_prob", false));
+            CHECK(c.meta_string("model.router_score_fn") == "softmax");
+            CHECK(c.meta_bool("model.use_gated_attention", true) == false);
+
+            CHECK(c.tokenizer().present);
+            CHECK(!c.tokenizer().tokenizer_payload.empty());
+            CHECK(!c.tokenizer().chat_template.empty());
+            CHECK(c.graph_json().find("\"decode\"") != std::string::npos);
+
+            CHECK(c.tensor_count() == 19u);
+            CHECK(c.quant_entries().size() == 7u);
+
+            // Stacked expert weight + scales.
+            const LoomTensorEntry* ew = find_entry(c, "model.layers.0.mlp.experts.gate_proj.weight");
+            CHECK(ew != nullptr);
+            if (ew) {
+                CHECK(ew->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+                CHECK(ew->dtype == DType::INT4_SYM_G);
+                CHECK(ew->layout_kind == static_cast<uint32_t>(LayoutKind::PackedI4NibbleK));
+                CHECK(ew->rank == 3u);
+                CHECK(ew->dims[0] == 2 && ew->dims[1] == 128 && ew->dims[2] == 128);
+                CHECK(ew->byte_size == 2u * 128u * 128u / 2u);
+            }
+            const LoomTensorEntry* es = find_entry(c, "model.layers.0.mlp.experts.gate_proj.weight.scales");
+            CHECK(es != nullptr);
+            if (es) {
+                CHECK(es->raw_dtype == static_cast<uint32_t>(DType::FP16));
+                CHECK(es->layout_kind == static_cast<uint32_t>(LayoutKind::DenseContiguous));
+                CHECK(es->rank == 3u);
+                CHECK(es->dims[0] == 2 && es->dims[1] == 128 && es->dims[2] == 4);
+                CHECK(es->byte_size == 2u * 128u * 4u * 2u);
+                CHECK(es->quant_meta_idx == 0xFFFFFFFFu);
+            }
+            CHECK(find_entry(c, "model.layers.0.mlp.experts.0.gate_proj.weight") == nullptr);
+
+            // Regular quantized tensor.
+            const LoomTensorEntry* qw = find_entry(c, "model.layers.0.self_attn.q_proj.weight");
+            CHECK(qw != nullptr);
+            if (qw) {
+                CHECK(qw->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+                CHECK(qw->layout_kind == static_cast<uint32_t>(LayoutKind::PackedI4NibbleK));
+                CHECK(qw->rank == 2u);
+                CHECK(qw->dims[0] == 128 && qw->dims[1] == 128);
+                CHECK(qw->byte_size == 128u * 128u / 2u);
+            }
+
+            // Dense passthrough tensor.
+            const LoomTensorEntry* emb = find_entry(c, "model.embed_tokens.weight");
+            CHECK(emb != nullptr);
+            if (emb) {
+                CHECK(emb->raw_dtype == static_cast<uint32_t>(DType::BF16));
+                CHECK(emb->layout_kind == 0u);
+                CHECK(emb->rank == 2u);
+                CHECK(emb->dims[0] == 32 && emb->dims[1] == 128);
+                CHECK(emb->byte_size == 32u * 128u * 2u);
+                CHECK(emb->quant_meta_idx == 0xFFFFFFFFu);
+            }
+
+            // QMET lookup for stacked and regular tensors.
+            const LoomQuantEntry* eq = c.find_quant_for_tensor("model.layers.0.mlp.experts.gate_proj.weight");
+            CHECK(eq != nullptr);
+            if (eq) {
+                CHECK(eq->codec == "int4_sym_g32_fp16");
+                CHECK(eq->group_size == 32u);
+                CHECK(eq->qmin == -8 && eq->qmax == 7 && eq->offset == 8);
+                CHECK(eq->pack == "i4_interleave8_u32");
+                CHECK(eq->rot_kind == "rwht");
+                CHECK(eq->rot_block == 128u);
+                CHECK(eq->rot_seed == 1337u);
+                CHECK(eq->rot_folded_offline);
+                CHECK(eq->scale_tensor == "model.layers.0.mlp.experts.gate_proj.weight.scales");
+            }
+            const LoomQuantEntry* rq = c.find_quant_for_tensor("model.layers.0.self_attn.q_proj.weight");
+            CHECK(rq != nullptr);
+            if (rq) {
+                CHECK(rq->codec == "int4_sym_g32_fp16");
+                CHECK(rq->scale_tensor == "model.layers.0.self_attn.q_proj.weight.scales");
+            }
+            CHECK(c.find_quant_for_tensor("model.embed_tokens.weight") == nullptr);
+        }
+    }
+
+    // --- 2. Per-channel unrotated pack, no stacking, checksums disabled.
+    {
+        const std::filesystem::path out_path = root / "packed_pc.loom";
+        const std::vector<std::string> args = {
+            "--model-dir", model_dir.string(), "--out", out_path.string(),
+            "--quant", "int4", "--group-size", "0", "--rot-block", "0",
+            "--no-stack-experts", "--no-checksums",
+        };
+        const int rc = run_packer(packer_exe, args);
+        CHECK(rc == 0);
+
+        LoomContainer c;
+        Status st = LoomContainer::open_file(out_path.string(), c);
+        CHECK(st.is_ok());
+        if (!st.is_ok()) {
+            std::fprintf(stderr, "open_file(pc) failed: %s\n", st.message.c_str());
+        } else {
+            CHECK(!c.has_checksums());
+            CHECK(c.verify_checksums().is_ok());
+            CHECK(c.meta_string("model.quant_codec") == "int4_sym_pc_fp16");
+            CHECK(c.meta_u64("model.quant_rot_block") == 0u);
+
+            const LoomTensorEntry* e0 = find_entry(c, "model.layers.0.mlp.experts.0.gate_proj.weight");
+            CHECK(e0 != nullptr);
+            if (e0) {
+                CHECK(e0->rank == 2u);
+                CHECK(e0->dims[0] == 128 && e0->dims[1] == 128);
+            }
+            CHECK(find_entry(c, "model.layers.0.mlp.experts.gate_proj.weight") == nullptr);
+            const LoomTensorEntry* e0s = find_entry(c, "model.layers.0.mlp.experts.0.gate_proj.weight.scales");
+            CHECK(e0s != nullptr);
+            if (e0s) {
+                CHECK(e0s->rank == 2u);
+                CHECK(e0s->dims[0] == 128 && e0s->dims[1] == 1);
+                CHECK(e0s->byte_size == 128u * 2u);
+            }
+
+            const LoomQuantEntry* qe = c.find_quant_for_tensor("model.layers.0.mlp.experts.0.gate_proj.weight");
+            CHECK(qe != nullptr);
+            if (qe) {
+                CHECK(qe->codec == "int4_sym_pc_fp16");
+                CHECK(qe->group_size == 128u);
+                CHECK(qe->rot_kind == "none");
+                CHECK(qe->rot_block == 0u);
+                CHECK(!qe->rot_folded_offline);
+            }
+        }
+    }
+
+    // --- 3. CLI validation and temp-file cleanup.
+    {
+        const std::filesystem::path out_bad_opt = root / "bad_opt.loom";
+        std::vector<std::string> args = {
+            "--model-dir", model_dir.string(), "--out", out_bad_opt.string(),
+            "--quant", "int4", "--rot-block", "99",
+        };
+        CHECK(run_packer(packer_exe, args) != 0);
+        CHECK(!std::filesystem::exists(out_bad_opt));
+        CHECK(!std::filesystem::exists(std::filesystem::path(out_bad_opt.string() + ".tmp")));
+
+        const std::filesystem::path out_bad_group = root / "bad_group.loom";
+        args = {
+            "--model-dir", model_dir.string(), "--out", out_bad_group.string(),
+            "--quant", "int4", "--group-size", "48", "--rot-block", "0",
+        };
+        CHECK(run_packer(packer_exe, args) != 0);
+        CHECK(!std::filesystem::exists(out_bad_group));
+        CHECK(!std::filesystem::exists(std::filesystem::path(out_bad_group.string() + ".tmp")));
+
+        // Malformed safetensors header must fail cleanly with no leftover temp/output file.
+        const std::filesystem::path bad_model = root / "bad_model";
+        CHECK(std::filesystem::create_directories(bad_model));
+        CHECK(write_text(bad_model / "config.json", kConfigJson));
+        {
+            std::ofstream bf(bad_model / "model.safetensors", std::ios::binary | std::ios::trunc);
+            write_u64_le(bf, 1000000000ull); // absurd header length
+        }
+        const std::filesystem::path out_bad_model = root / "bad_model.loom";
+        args = {
+            "--model-dir", bad_model.string(), "--out", out_bad_model.string(), "--quant", "int4",
+        };
+        CHECK(run_packer(packer_exe, args) != 0);
+        CHECK(!std::filesystem::exists(out_bad_model));
+        CHECK(!std::filesystem::exists(std::filesystem::path(out_bad_model.string() + ".tmp")));
+    }
+
+    TEST_MAIN_END();
+}

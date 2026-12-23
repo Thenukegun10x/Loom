@@ -325,6 +325,12 @@ if(LOOM_BUILD_TESTS)
   target_include_directories(test_loom_quant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
   add_test(NAME test_loom_quant COMMAND test_loom_quant)
 
+  add_executable(test_loom_pack_cli tests/unit/test_loom_pack_cli.cpp)
+  target_link_libraries(test_loom_pack_cli PRIVATE loom_io loom_core)
+  target_include_directories(test_loom_pack_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_dependencies(test_loom_pack_cli loom_pack)
+  add_test(NAME test_loom_pack_cli COMMAND test_loom_pack_cli $<TARGET_FILE:loom_pack>)
+
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
     target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)

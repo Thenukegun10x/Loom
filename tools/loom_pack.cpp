@@ -857,6 +857,24 @@ void print_usage() {
         "  --no-stack-experts           (disable *.experts.<id>.* stacking)\n");
 }
 
+class TempFileGuard {
+public:
+    explicit TempFileGuard(std::string path) : path_(std::move(path)) {}
+    ~TempFileGuard() {
+        if (!committed_ && !path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path_, ec);
+        }
+    }
+    TempFileGuard(const TempFileGuard&) = delete;
+    TempFileGuard& operator=(const TempFileGuard&) = delete;
+    void commit() { committed_ = true; }
+
+private:
+    std::string path_;
+    bool committed_ = false;
+};
+
 bool rename_output(const std::string& tmp_path, const std::string& out_path) {
     std::error_code ec;
     std::filesystem::rename(tmp_path, out_path, ec);
@@ -1207,6 +1225,7 @@ int main(int argc, char** argv) {
         if (!grph_bytes.empty()) sections.emplace_back(kLoomTagGrph, std::move(grph_bytes));
 
         const std::string tmp_path = out_path + ".tmp";
+        TempFileGuard tmp_guard(tmp_path);
         const fs::path out_parent = fs::path(out_path).parent_path();
         if (!out_parent.empty()) fs::create_directories(out_parent);
         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
@@ -1289,6 +1308,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!rename_output(tmp_path, out_path)) return 1;
+        tmp_guard.commit();
 
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::printf("[loom_pack] wrote %s (%s, %zu tensors, %.2f GB, align=%u, crc32c=%d, uuid=%s) in %.1f ms\n",
@@ -1374,6 +1394,7 @@ int main(int argc, char** argv) {
 
     // 5. Write file atomically via .tmp suffix, then rename.
     const std::string tmp_path = out_path + ".tmp";
+    TempFileGuard tmp_guard(tmp_path);
     const fs::path out_parent = fs::path(out_path).parent_path();
     if (!out_parent.empty()) fs::create_directories(out_parent);
 
@@ -1487,6 +1508,7 @@ int main(int argc, char** argv) {
     }
 
     if (!rename_output(tmp_path, out_path)) return 1;
+    tmp_guard.commit();
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[loom_pack] wrote %s (%s, %zu tensors, %.2f GB, align=%u, crc32c=%d, uuid=%s) in %.1f ms\n",
