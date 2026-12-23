@@ -261,12 +261,38 @@ else()
   target_compile_options(loom_io PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_library(loom_text STATIC
+  src/text/tokenizer.cpp
+  src/text/sampler.cpp
+  src/text/unicode_tables.cpp
+)
+target_include_directories(loom_text
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(loom_text PUBLIC loom_core)
+if(MSVC)
+  target_compile_options(loom_text PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(loom_text PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_executable(loom_pack tools/loom_pack.cpp)
 target_link_libraries(loom_pack PRIVATE loom_io loom_core)
 if(MSVC)
   target_compile_options(loom_pack PRIVATE /W4 /EHsc)
 else()
   target_compile_options(loom_pack PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(loom_tokenize tools/loom_tokenize.cpp)
+target_link_libraries(loom_tokenize PRIVATE loom_text loom_core)
+if(MSVC)
+  target_compile_options(loom_tokenize PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(loom_tokenize PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(loom_inspect tools/loom_inspect.cpp)
@@ -332,6 +358,16 @@ if(LOOM_BUILD_TESTS)
   add_dependencies(test_loom_pack_cli loom_pack)
   add_test(NAME test_loom_pack_cli COMMAND test_loom_pack_cli $<TARGET_FILE:loom_pack>)
 
+  add_executable(test_tokenizer tests/unit/test_tokenizer.cpp)
+  target_link_libraries(test_tokenizer PRIVATE loom_text loom_core)
+  target_include_directories(test_tokenizer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_tokenizer COMMAND test_tokenizer)
+
+  add_executable(test_sampler tests/unit/test_sampler.cpp)
+  target_link_libraries(test_sampler PRIVATE loom_text loom_core)
+  target_include_directories(test_sampler PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_sampler COMMAND test_sampler)
+
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
     target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
@@ -379,7 +415,7 @@ if(LOOM_BUILD_TESTS)
     add_test(NAME test_loom_container COMMAND test_loom_container)
 
     add_executable(loom_run tools/loom_run.cpp)
-    target_link_libraries(loom_run PRIVATE loom_io loom_kv loom_flydsl_kernels loom_core hip::host)
+    target_link_libraries(loom_run PRIVATE loom_text loom_io loom_kv loom_flydsl_kernels loom_core hip::host)
     if(MSVC)
       target_compile_options(loom_run PRIVATE /W4 /EHsc)
     else()

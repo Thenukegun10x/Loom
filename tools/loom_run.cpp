@@ -3,6 +3,8 @@
 #include "loom/loom_container.hpp"
 #include "loom/opset.hpp"
 #include "loom/registry.hpp"
+#include "loom/sampler.hpp"
+#include "loom/tokenizer.hpp"
 #include "loom/weight_store.hpp"
 #include "register_kernels_gfx1201.hpp"
 
@@ -1311,6 +1313,8 @@ int main(int argc, char** argv) {
     std::string vision_path;
     std::string kv_dtype_str = "bf16";
     std::string prompt_csv = "0";
+    std::string prompt_text;
+    bool prompt_text_set = false;
     std::string dump_logits_path;
     int max_new = 32;
     int32_t act_group = -1; // -1 = auto from QMET (rot+g32->128, rot+pc->0, unrot->32)
@@ -1322,6 +1326,16 @@ int main(int argc, char** argv) {
     uint32_t chunk_size = 128;
     bool ignore_eos = false;
     bool do_profile = false;
+    double temperature_cli = 0.0; // default greedy (previous behavior)
+    bool temperature_set = false;
+    int32_t top_k_cli = 0;
+    bool top_k_set = false;
+    double top_p_cli = 1.0;
+    bool top_p_set = false;
+    double min_p_cli = 0.0;
+    bool min_p_set = false;
+    double repeat_penalty_cli = 1.0;
+    uint64_t seed_cli = 0x4C4F4F4DULL;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1335,23 +1349,38 @@ int main(int argc, char** argv) {
         else if (a == "--kv-dtype" && i + 1 < argc) kv_dtype_str = argv[++i];
         else if (a == "--act-group" && i + 1 < argc) act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
+        else if (a == "--prompt" && i + 1 < argc) { prompt_text = argv[++i]; prompt_text_set = true; }
         else if (a == "--max-new" && i + 1 < argc) max_new = std::max(1, static_cast<int>(std::strtol(argv[++i], nullptr, 10)));
         else if (a == "--max-seq" && i + 1 < argc) max_seq = std::max<uint32_t>(64, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
         else if (a == "--chunk-size" && i + 1 < argc) chunk_size = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
+        else if (a == "--temperature" && i + 1 < argc) { temperature_cli = std::strtod(argv[++i], nullptr); temperature_set = true; }
+        else if (a == "--top-k" && i + 1 < argc) { top_k_cli = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10)); top_k_set = true; }
+        else if (a == "--top-p" && i + 1 < argc) { top_p_cli = std::strtod(argv[++i], nullptr); top_p_set = true; }
+        else if (a == "--min-p" && i + 1 < argc) { min_p_cli = std::strtod(argv[++i], nullptr); min_p_set = true; }
+        else if (a == "--repeat-penalty" && i + 1 < argc) repeat_penalty_cli = std::strtod(argv[++i], nullptr);
+        else if (a == "--seed" && i + 1 < argc) seed_cli = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--profile") do_profile = true;
     }
 
-    const std::vector<int32_t> prompt_ids = parse_csv_ids(prompt_csv);
-    if (prompt_ids.empty()) {
-        std::fprintf(stderr, "[loom_run] empty --prompt-ids\n");
-        return 1;
+    // Sampling options imply temperature 1.0 unless --temperature was given.
+    if ((top_k_set || top_p_set || min_p_set) && !temperature_set) temperature_cli = 1.0;
+    SamplerConfig sampler_cfg;
+    sampler_cfg.temperature = temperature_cli;
+    sampler_cfg.top_k = top_k_cli;
+    sampler_cfg.top_p = top_p_cli;
+    sampler_cfg.min_p = min_p_cli;
+    sampler_cfg.repetition_penalty = repeat_penalty_cli;
+    sampler_cfg.seed = seed_cli;
+    Sampler sampler(sampler_cfg);
+    if (Status st = sampler.validate_config(); !st) {
+        std::fprintf(stderr, "[loom_run] %s\n", st.message.c_str());
+        return 2;
     }
-    if (prompt_ids.size() + static_cast<size_t>(max_new) > max_seq) {
-        std::fprintf(stderr, "[loom_run] prompt + max_new exceeds --max-seq (%u)\n", max_seq);
-        return 1;
-    }
+    const bool sampling_requested =
+        temperature_cli > 0.0 || top_k_cli > 0 || top_p_cli < 1.0 || min_p_cli > 0.0 ||
+        repeat_penalty_cli != 1.0;
 
     const int dev = select_gfx1201_device();
     if (dev < 0 || !hip_ok(hipSetDevice(dev), "hipSetDevice")) return 1;
@@ -1409,6 +1438,55 @@ int main(int argc, char** argv) {
                  weights.tensor_count(), static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
                  load_ms, loom_weights ? " [loom]" : " [safetensors]");
 
+    // Tokenizer: embedded TTOK payload in .loom, else <model_dir>/tokenizer.json.
+    Tokenizer tokenizer;
+    bool have_tokenizer = false;
+    if (loom_weights && loom_weights->tokenizer().present &&
+        !loom_weights->tokenizer().tokenizer_payload.empty()) {
+        const auto& payload = loom_weights->tokenizer().tokenizer_payload;
+        const std::string_view js(reinterpret_cast<const char*>(payload.data()), payload.size());
+        if (Status st = Tokenizer::from_json(js, tokenizer); st) {
+            have_tokenizer = true;
+        } else {
+            std::fprintf(stderr, "[loom_run] embedded tokenizer load failed: %s\n", st.message.c_str());
+        }
+    } else if (!std::filesystem::is_regular_file(model_dir)) {
+        const std::string tok_path = model_dir + "/tokenizer.json";
+        if (std::filesystem::is_regular_file(tok_path)) {
+            if (Status st = Tokenizer::load_file(tok_path, tokenizer); st) {
+                have_tokenizer = true;
+            } else {
+                std::fprintf(stderr, "[loom_run] tokenizer load failed: %s\n", st.message.c_str());
+            }
+        }
+    }
+
+    std::vector<int32_t> prompt_ids;
+    if (prompt_text_set) {
+        if (!have_tokenizer) {
+            std::fprintf(stderr, "[loom_run] --prompt requires tokenizer.json in --model dir or embedded TTOK\n");
+            return 1;
+        }
+        if (Status st = tokenizer.encode(prompt_text, prompt_ids, true); !st) {
+            std::fprintf(stderr, "[loom_run] tokenize failed: %s\n", st.message.c_str());
+            return 1;
+        }
+        if (cfg.bos_token_id >= 0 && (prompt_ids.empty() || prompt_ids[0] != cfg.bos_token_id)) {
+            prompt_ids.insert(prompt_ids.begin(), cfg.bos_token_id);
+        }
+        std::fprintf(stderr, "[loom_run] tokenized --prompt: %zu ids\n", prompt_ids.size());
+    } else {
+        prompt_ids = parse_csv_ids(prompt_csv);
+    }
+    if (prompt_ids.empty()) {
+        std::fprintf(stderr, "[loom_run] empty prompt\n");
+        return 1;
+    }
+    if (prompt_ids.size() + static_cast<size_t>(max_new) > max_seq) {
+        std::fprintf(stderr, "[loom_run] prompt + max_new exceeds --max-seq (%u)\n", max_seq);
+        return 1;
+    }
+
     // Optional DSpark draft companion (.loom packed with draft.* META + split fc).
     std::unique_ptr<LoomContainer> draft_loom;
     DSparkConfig dcfg;
@@ -1452,6 +1530,10 @@ int main(int argc, char** argv) {
             }
         }
         use_draft = true;
+        if (sampling_requested) {
+            std::fprintf(stderr, "[loom_run] --draft currently supports greedy decode only (remove --temperature/--top-k/--top-p/--min-p/--repeat-penalty)\n");
+            return 2;
+        }
         std::fprintf(stderr, "[loom_run] DSpark draft: arch=%s L=%lld hidden=%lld block=%lld taps=%zu markov_rank=%lld own_embed=%d own_lm_head=%d (%.2f MB)\n",
                      dcfg.arch.c_str(), static_cast<long long>(dcfg.num_layers),
                      static_cast<long long>(dcfg.hidden_size), static_cast<long long>(dcfg.block_size),
@@ -2172,10 +2254,29 @@ int main(int argc, char** argv) {
         out.write(reinterpret_cast<const char*>(h_logits.data()), static_cast<std::streamsize>(logits_bytes));
     }
 
-    // Greedy decode loop.
+    // Decode loop: sampler-driven (temperature/top-k/top-p/min-p/repetition
+    // penalty; greedy when temperature <= 0) for the non-draft path, greedy
+    // argmax for the DSpark speculative path.
     std::vector<int32_t> generated;
-    int32_t next_tok = argmax_logits();
+    std::vector<int32_t> penalty_history = prompt_ids;
+    auto sample_from_logits = [&](SampleResult& sr) -> bool {
+        if (Status st = sampler.sample_bf16(h_logits.data(), cfg.vocab_size,
+                                            penalty_history.data(), penalty_history.size(), sr); !st) {
+            std::fprintf(stderr, "[loom_run] sample failed: %s\n", st.message.c_str());
+            return false;
+        }
+        return true;
+    };
+    int32_t next_tok = 0;
+    if (!use_draft) {
+        SampleResult first_sample;
+        if (!sample_from_logits(first_sample)) return 1;
+        next_tok = first_sample.token;
+    } else {
+        next_tok = argmax_logits();
+    }
     generated.push_back(next_tok);
+    penalty_history.push_back(next_tok);
     int32_t pos = static_cast<int32_t>(prompt_ids.size());
     int spec_rounds = 0;
     int spec_accepted = 0;
@@ -2187,8 +2288,11 @@ int main(int argc, char** argv) {
         for (int step = 1; step < max_new; ++step) {
             if (!ignore_eos && is_eos(next_tok, cfg.eos_token_ids)) break;
             if (!step_token(next_tok, pos++, true)) return 1;
-            next_tok = argmax_logits();
+            SampleResult sr;
+            if (!sample_from_logits(sr)) return 1;
+            next_tok = sr.token;
             generated.push_back(next_tok);
+            penalty_history.push_back(next_tok);
         }
     } else {
         const int64_t B = draft_B;
@@ -2387,6 +2491,16 @@ int main(int argc, char** argv) {
         std::printf("%s%d", (i == 0 ? " " : ","), generated[i]);
     }
     std::printf("\n");
+    if (have_tokenizer) {
+        std::string gen_text;
+        if (Status st = tokenizer.decode(generated, gen_text, true); st) {
+            std::printf("GENERATED_TEXT:");
+            std::fwrite(gen_text.data(), 1, gen_text.size(), stdout);
+            std::printf("\n");
+        } else {
+            std::fprintf(stderr, "[loom_run] decode failed: %s\n", st.message.c_str());
+        }
+    }
     std::fprintf(stderr,
                  "[loom_run] prefill=%zu tok (%.1f ms, %.1f tok/s) | decode=%d tok (%.1f ms, %.2f ms/tok, %.2f tok/s) | replays=%llu/%llu\n",
                  prompt_ids.size(), pf_ms, pf_ms > 0.0 ? (prompt_ids.size() * 1000.0 / pf_ms) : 0.0,

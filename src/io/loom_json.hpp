@@ -102,12 +102,36 @@ private:
                             else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
                             else return Status::error(StatusCode::VerifyFailed, "JSON invalid \\u hex");
                         }
+                        if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= s_.size() &&
+                            s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                            uint32_t low = 0;
+                            for (int j = 0; j < 4; ++j) {
+                                const char h = s_[pos_ + 2 + static_cast<size_t>(j)];
+                                low <<= 4;
+                                if (h >= '0' && h <= '9') low |= static_cast<uint32_t>(h - '0');
+                                else if (h >= 'a' && h <= 'f') low |= static_cast<uint32_t>(10 + h - 'a');
+                                else if (h >= 'A' && h <= 'F') low |= static_cast<uint32_t>(10 + h - 'A');
+                                else return Status::error(StatusCode::VerifyFailed, "JSON invalid \\u hex");
+                            }
+                            if (low >= 0xDC00 && low <= 0xDFFF) {
+                                cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
+                                pos_ += 6;
+                            }
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDFFF) {
+                            return Status::error(StatusCode::VerifyFailed, "JSON unpaired surrogate");
+                        }
                         if (cp < 0x80) out.push_back(static_cast<char>(cp));
                         else if (cp < 0x800) {
                             out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
+                        } else if (cp < 0x10000) {
                             out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                         }
