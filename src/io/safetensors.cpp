@@ -1,7 +1,13 @@
 #include "loom/weight_store.hpp"
 #include "loom_json.hpp"
 
+#ifndef LOOM_HAS_HIP
+#define LOOM_HAS_HIP 0
+#endif
+
+#if LOOM_HAS_HIP
 #include <hip/hip_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -26,8 +32,10 @@ using io_internal::get_u32;
 using io_internal::read_file_text;
 
 constexpr size_t kMaxTensors = 65536u;
-constexpr size_t kChunkBytes = 16u * 1024u * 1024u;
 constexpr size_t kWeightAlign = 256u;
+#if LOOM_HAS_HIP
+constexpr size_t kChunkBytes = 16u * 1024u * 1024u;
+#endif
 
 bool st_dtype_to_loom(std::string_view dt, DType& out) {
     if (dt == "F32") { out = DType::FP32; return true; }
@@ -38,11 +46,13 @@ bool st_dtype_to_loom(std::string_view dt, DType& out) {
     return false;
 }
 
+#if LOOM_HAS_HIP
 bool safe_add(size_t a, size_t b, size_t& out) {
     if (a > std::numeric_limits<size_t>::max() - b) return false;
     out = a + b;
     return true;
 }
+#endif
 
 struct ParsedTensorEntry {
     std::string name;
@@ -204,6 +214,13 @@ Status resolve_shard_paths(const std::string& model_dir, std::vector<std::string
 Status load_shards(const std::vector<std::string>& paths,
                    void*& slab_out, size_t& slab_bytes_out,
                    std::unordered_map<std::string, WeightTensor>& map_out) {
+#if !LOOM_HAS_HIP
+    (void)paths;
+    (void)slab_out;
+    (void)slab_bytes_out;
+    (void)map_out;
+    return Status::error(StatusCode::Unsupported, "HIP disabled; cannot load safetensors weights to VRAM");
+#else
     std::vector<ParsedShard> shards;
     shards.reserve(paths.size());
     std::set<std::string> seen_names;
@@ -275,6 +292,7 @@ Status load_shards(const std::vector<std::string>& paths,
     slab_bytes_out = total_bytes;
     map_out = std::move(map);
     return Status::ok();
+#endif
 }
 
 } // namespace
@@ -392,10 +410,14 @@ SafetensorsLoader& SafetensorsLoader::operator=(SafetensorsLoader&& other) noexc
 }
 
 void SafetensorsLoader::release() {
+#if LOOM_HAS_HIP
     if (slab_ptr_) {
         (void)hipFree(slab_ptr_);
         slab_ptr_ = nullptr;
     }
+#else
+    slab_ptr_ = nullptr;
+#endif
     slab_bytes_ = 0;
     tensors_.clear();
 }

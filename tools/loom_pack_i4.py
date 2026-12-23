@@ -18,6 +18,13 @@ Rotation (when --rot-block 128):
   Per-linear blockwise RWHT-128 folded offline along K using exact 32-bit Murmur3
   fmix32 sign flips: sign[k] = -1 if (fmix32(seed ^ (k * 0x9E3779B1)) & 1) else +1.
   Matches kernels/flydsl/linear_i4_w4a8.py bit-for-bit.
+
+Memory model:
+  Source shards are read with explicit seek+read windows (never mmapped), and each
+  quantized tensor is processed in bounded row chunks (~kMaxChunkElements floats).
+  Unquantized tensors are streamed through a fixed-size copy buffer. Peak memory is
+  therefore independent of model/shard size: it is bounded by the chunk size plus
+  the (small) scales staged for the current tensor/expert group.
 """
 
 from __future__ import annotations
@@ -25,12 +32,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import struct
+import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import BinaryIO, Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -61,6 +70,19 @@ _ST_DTYPE_MAP = {
     "I8": (DTYPE_INT8, np.int8),
     "I32": (DTYPE_INT32, np.int32),
 }
+_ST_ITEMSIZE = {"F32": 4, "F16": 2, "BF16": 2, "I8": 1, "I32": 4}
+
+# Bounds used to reject malformed/hostile safetensors headers before allocating.
+_ST_MAX_HEADER_BYTES = 256 * 1024 * 1024
+_ST_MAX_TENSORS = 65536
+_ST_MAX_RANK = 8
+_ST_MAX_ELEMS = 1 << 62
+_MAX_TOKENIZER_BYTES = 128 * 1024 * 1024
+_MAX_TEMPLATE_BYTES = 4 * 1024 * 1024
+
+# Memory-bounded streaming limits.
+kMaxChunkElements = 4 * 1024 * 1024   # 16 MiB of fp32 working set per chunk
+kCopyChunkBytes = 8 * 1024 * 1024     # reused bounce buffer for raw tensors
 
 # Precomputed Castagnoli CRC32C table (poly 0x82F63B78).
 _CRC32C_TBL = np.zeros(256, dtype=np.uint32)
@@ -70,20 +92,33 @@ for _i in range(256):
         _c = (0x82F63B78 ^ (_c >> 1)) if (_c & 1) else (_c >> 1)
     _CRC32C_TBL[_i] = _c
 
-# Use Python stdlib / fast slice-by-8 fallback? NumPy vectorized chunking or pure loop is slow on 1.5GB;
-# try crc32c / google_crc32c if present, otherwise emit flags=0? No, keep checksums enabled cleanly!
-def _crc32c_bytes(data: bytes) -> int:
+
+class PackError(RuntimeError):
+    """Input/format/runtime error reported cleanly by the packer CLI."""
+
+
+def _detect_native_crc32c():
     try:
         import crc32c  # type: ignore
-        return int(crc32c.crc32c(data))
+
+        return lambda state, data: int(crc32c.crc32c(data, state))
     except Exception:
         pass
     try:
         import google_crc32c  # type: ignore
-        return int(google_crc32c.value(data))
+
+        return lambda state, data: int(google_crc32c.extend(state, data))
     except Exception:
         pass
-    # Pure NumPy table lookup works well for small metadata sections; skip giant DATA if no native crc32c.
+    return None
+
+
+_CRC32C_NATIVE = _detect_native_crc32c()
+
+
+def _crc32c_bytes(data: bytes) -> int:
+    if _CRC32C_NATIVE is not None:
+        return _CRC32C_NATIVE(0, data)
     c = 0xFFFFFFFF
     tbl = _CRC32C_TBL
     for b in data:
@@ -92,13 +127,7 @@ def _crc32c_bytes(data: bytes) -> int:
 
 
 def _has_fast_crc32c() -> bool:
-    for mod in ("crc32c", "google_crc32c"):
-        try:
-            __import__(mod)
-            return True
-        except Exception:
-            pass
-    return False
+    return _CRC32C_NATIVE is not None
 
 
 def _align_up(val: int, align: int) -> int:
@@ -117,6 +146,18 @@ def _fmix32_signs_torch(k: int, seed: int) -> torch.Tensor:
     return torch.from_numpy(signs)
 
 
+_SIGNS_CACHE: Dict[Tuple[int, int], torch.Tensor] = {}
+
+
+def _fmix32_signs_cached(k: int, seed: int) -> torch.Tensor:
+    key = (k, seed)
+    signs = _SIGNS_CACHE.get(key)
+    if signs is None:
+        signs = _fmix32_signs_torch(k, seed)
+        _SIGNS_CACHE[key] = signs
+    return signs
+
+
 def _make_hadamard(n: int) -> torch.Tensor:
     h = torch.tensor([[1.0]], dtype=torch.float32)
     while h.shape[0] < n:
@@ -127,41 +168,68 @@ def _make_hadamard(n: int) -> torch.Tensor:
 def apply_rwht_blocks(w: torch.Tensor, H: torch.Tensor, seed: int) -> torch.Tensor:
     n, k = w.shape
     block = H.shape[0]
-    assert k % block == 0
-    signs = _fmix32_signs_torch(k, seed).view(1, k)
+    if k % block != 0:
+        raise PackError(f"K={k} not divisible by rotation block {block}")
+    signs = _fmix32_signs_cached(k, seed).view(1, k)
     ws = (w * signs).reshape(n, k // block, block)
     return (ws @ H).reshape(n, k)
+
+
+def _apply_rwht_inplace(w: torch.Tensor, H: torch.Tensor, seed: int) -> torch.Tensor:
+    n, k = w.shape
+    block = H.shape[0]
+    signs = _fmix32_signs_cached(k, seed).view(1, k)
+    w.mul_(signs)
+    return torch.matmul(w.reshape(n, k // block, block), H).reshape(n, k)
+
+
+def _pack_words_u32(u_words: np.ndarray) -> np.ndarray:
+    """Interleaves u4 values shaped [R, K/8, 8] into little-endian uint32 [R, K/8]."""
+    r, kw, _ = u_words.shape
+    order = ((0, 0), (4, 4), (1, 8), (5, 12), (2, 16), (6, 20), (3, 24), (7, 28))
+    out = np.empty((r, kw), dtype=np.uint32)
+    tmp = np.empty_like(out)
+    for idx, (j, shift) in enumerate(order):
+        if idx == 0:
+            np.left_shift(u_words[..., j], np.uint32(shift), out=out)
+        else:
+            np.left_shift(u_words[..., j], np.uint32(shift), out=tmp)
+            np.bitwise_or(out, tmp, out=out)
+    return out
 
 
 def pack_interleave8_u32(u_i32: torch.Tensor) -> np.ndarray:
     """Packs uint4 values u in [0, 15] shaped [N, K] into uint32 [N, K/8] bytes."""
     n, k = u_i32.shape
-    assert k % 8 == 0
-    u = u_i32.numpy().astype(np.uint32).reshape(n, k // 8, 8)
-    w = (
-        u[..., 0]
-        | (u[..., 4] << np.uint32(4))
-        | (u[..., 1] << np.uint32(8))
-        | (u[..., 5] << np.uint32(12))
-        | (u[..., 2] << np.uint32(16))
-        | (u[..., 6] << np.uint32(20))
-        | (u[..., 3] << np.uint32(24))
-        | (u[..., 7] << np.uint32(28))
-    )
-    return np.ascontiguousarray(w, dtype="<u4").tobytes()
+    if k % 8 != 0:
+        raise PackError(f"K={k} not divisible by 8")
+    u = u_i32.contiguous().numpy().view(np.uint32).reshape(n, k // 8, 8)
+    out = _pack_words_u32(u)
+    return out.astype("<u4", copy=False).tobytes()
 
 
-def quantize_sym_int4(
+def _pack_u4_torch(q_i32: torch.Tensor) -> np.ndarray:
+    """Packs signed int4 q in [-8,7] (offset-binary +8) into uint32 words [N, K/8]."""
+    n, k = q_i32.shape
+    if k % 8 != 0:
+        raise PackError(f"K={k} not divisible by 8")
+    q_i32.add_(8)
+    u = q_i32.contiguous().numpy().view(np.uint32).reshape(n, k // 8, 8)
+    return _pack_words_u32(u)
+
+
+def _quantize_chunk(
     w_f32: torch.Tensor,
     group_size: int,
     qmin: int,
     qmax: int,
     mse_clip: bool,
-) -> Tuple[bytes, bytes, int]:
-    """Returns (packed_nibbles_bytes, fp16_scales_bytes, eff_group_size)."""
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """Quantizes fp32 chunk [R, K]; returns (packed words [R, K/8], fp16 scales [R, K/G], eff_g)."""
     n, k = w_f32.shape
     eff_g = k if group_size <= 0 else group_size
-    assert k % eff_g == 0
+    if eff_g <= 0 or k % eff_g != 0:
+        raise PackError(f"K={k} not divisible by group size {eff_g}")
     wg = w_f32.reshape(n, k // eff_g, eff_g)
     amax = wg.abs().amax(dim=-1, keepdim=True)
     denom = float(qmax)  # 7.0 so symmetric positive range is fully utilized even for [-8, 7].
@@ -181,35 +249,129 @@ def quantize_sym_int4(
             best_sc = torch.where(better, sc_cand, best_sc)
         sc = best_sc
 
-    q = torch.round(wg / sc).clamp(qmin, qmax).to(torch.int32).reshape(n, k)
-    u = q + 8  # offset-binary [0, 15]
-    packed_bytes = pack_interleave8_u32(u)
-    scale_f16 = sc.squeeze(-1).to(torch.float16).numpy().astype("<f2")
-    return packed_bytes, np.ascontiguousarray(scale_f16).tobytes(), eff_g
+    # wg is a disposable view of the chunk; mutate in place to avoid another fp32 copy.
+    q = wg.div_(sc).round_().clamp_(qmin, qmax).to(torch.int32).reshape(n, k)
+    words = _pack_u4_torch(q)
+    sc_np = np.array(sc.squeeze(-1).to(torch.float16).numpy(), dtype="<f2", copy=True)
+    return words, sc_np, eff_g
+
+
+def quantize_sym_int4(
+    w_f32: torch.Tensor,
+    group_size: int,
+    qmin: int,
+    qmax: int,
+    mse_clip: bool,
+) -> Tuple[bytes, bytes, int]:
+    """Returns (packed_nibbles_bytes, fp16_scales_bytes, eff_group_size)."""
+    words, sc_np, eff_g = _quantize_chunk(w_f32, group_size, qmin, qmax, mse_clip)
+    packed = words.astype("<u4", copy=False).reshape(-1).view(np.uint8).tobytes()
+    return packed, np.ascontiguousarray(sc_np, dtype="<f2").tobytes(), eff_g
+
+
+def _is_safe_shard_name(name: str) -> bool:
+    if not name or len(name) > 255:
+        return False
+    if name in (".", "..") or name.endswith(".") or name.endswith(" "):
+        return False
+    if ".." in name:
+        return False
+    for ch in name:
+        if ord(ch) < 0x20 or ch in '/\\:*?"<>|':
+            return False
+    return True
 
 
 def scan_safetensors_dir(model_dir: Path) -> List[Tuple[str, Path, str, List[int], int, int]]:
     index_path = model_dir / "model.safetensors.index.json"
     if index_path.is_file():
-        idx = json.loads(index_path.read_text(encoding="utf-8"))
-        shards = sorted(set(idx["weight_map"].values()))
+        try:
+            idx = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
+            raise PackError(f"failed reading safetensors index: {e}") from e
+        wmap = idx.get("weight_map") if isinstance(idx, dict) else None
+        if not isinstance(wmap, dict):
+            raise PackError("safetensors index missing weight_map object")
+        shard_names = set()
+        for fn in wmap.values():
+            if not isinstance(fn, str) or not _is_safe_shard_name(fn):
+                raise PackError(f"unsafe shard filename in safetensors index: {fn!r}")
+            shard_names.add(fn)
+        shards = sorted(shard_names)
+        if not shards:
+            raise PackError("safetensors index lists no shards")
     elif (model_dir / "model-00000-of-00001.safetensors").is_file():
         shards = ["model-00000-of-00001.safetensors"]
     else:
         shards = ["model.safetensors"]
 
     entries = []
+    seen_names = set()
     for sh in shards:
         p = model_dir / sh
-        with open(p, "rb") as f:
-            hdr_len = struct.unpack("<Q", f.read(8))[0]
-            hdr = json.loads(f.read(hdr_len).decode("utf-8"))
-            data_off = 8 + hdr_len
+        try:
+            with open(p, "rb") as f:
+                fsz = os.fstat(f.fileno()).st_size
+                if fsz < 8:
+                    raise PackError(f"safetensors file too small: {sh}")
+                head = f.read(8)
+                if len(head) != 8:
+                    raise PackError(f"failed reading safetensors header length: {sh}")
+                hdr_len = struct.unpack("<Q", head)[0]
+                if hdr_len == 0 or hdr_len > _ST_MAX_HEADER_BYTES or hdr_len > fsz - 8:
+                    raise PackError(f"safetensors header length out of bounds: {sh}")
+                hdr_bytes = f.read(hdr_len)
+                if len(hdr_bytes) != hdr_len:
+                    raise PackError(f"short read on safetensors header: {sh}")
+        except OSError as e:
+            raise PackError(f"failed reading safetensors shard {p}: {e}") from e
+        try:
+            hdr = json.loads(hdr_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as e:
+            raise PackError(f"invalid safetensors header JSON in {sh}: {e}") from e
+        if not isinstance(hdr, dict):
+            raise PackError(f"safetensors header must be object: {sh}")
+        data_off = 8 + hdr_len
+        data_len = fsz - data_off
         for name, info in hdr.items():
             if name == "__metadata__":
                 continue
-            s, e = info["data_offsets"]
-            entries.append((name, p, info["dtype"], list(info["shape"]), data_off + s, e - s))
+            if not isinstance(name, str) or not name or len(name.encode("utf-8")) > 65535:
+                raise PackError(f"invalid tensor name in {sh}")
+            if not isinstance(info, dict):
+                raise PackError(f"malformed tensor metadata: {name}")
+            st_dt = info.get("dtype")
+            shape_raw = info.get("shape")
+            offs = info.get("data_offsets")
+            if not isinstance(st_dt, str) or st_dt not in _ST_ITEMSIZE:
+                raise PackError(f"unsupported safetensors dtype {st_dt!r} for {name}")
+            if not isinstance(shape_raw, list) or not (1 <= len(shape_raw) <= _ST_MAX_RANK):
+                raise PackError(f"invalid shape rank for {name}")
+            shape: List[int] = []
+            numel = 1
+            for d in shape_raw:
+                if isinstance(d, bool) or not isinstance(d, int) or d < 0:
+                    raise PackError(f"invalid dim in shape for {name}")
+                numel *= d
+                if numel > _ST_MAX_ELEMS:
+                    raise PackError(f"tensor shape too large for {name}")
+                shape.append(d)
+            if not isinstance(offs, list) or len(offs) != 2:
+                raise PackError(f"invalid data_offsets for {name}")
+            s, e = offs
+            if isinstance(s, bool) or isinstance(e, bool) or not isinstance(s, int) or not isinstance(e, int):
+                raise PackError(f"non-integer data_offsets for {name}")
+            if s < 0 or e < s or e > data_len:
+                raise PackError(f"safetensors data_offsets out of bounds for {name}")
+            expected = numel * _ST_ITEMSIZE[st_dt]
+            if e - s != expected:
+                raise PackError(f"safetensors byte size mismatch for {name}: offsets={e - s} expected={expected}")
+            if name in seen_names:
+                raise PackError(f"duplicate tensor in safetensors: {name}")
+            seen_names.add(name)
+            if len(seen_names) > _ST_MAX_TENSORS:
+                raise PackError("safetensors tensor count exceeds cap")
+            entries.append((name, p, st_dt, shape, data_off + s, expected))
     entries.sort(key=lambda t: t[0])
     return entries
 
@@ -239,9 +401,9 @@ def encode_meta_entry(key: str, kind: int, val) -> bytes:
                 sb = x.encode("utf-8")
                 out += struct.pack("<I", len(sb)) + sb
             else:
-                raise ValueError(f"Unsupported array elem kind: {elem_kind}")
+                raise PackError(f"Unsupported array elem kind: {elem_kind}")
     else:
-        raise ValueError(f"Unsupported meta kind: {kind}")
+        raise PackError(f"Unsupported meta kind: {kind}")
     return bytes(out)
 
 
@@ -264,13 +426,29 @@ def encode_tndx(entries: List[dict]) -> bytes:
     return bytes(out)
 
 
+def _read_bounded_file(path: Path, cap: int, label: str) -> bytes:
+    try:
+        with open(path, "rb") as f:
+            fsz = os.fstat(f.fileno()).st_size
+            if fsz > cap:
+                raise PackError(f"{label} exceeds size cap ({fsz} > {cap} bytes): {path}")
+            data = f.read(cap + 1)
+    except OSError as e:
+        raise PackError(f"failed reading {label} {path}: {e}") from e
+    if len(data) > cap:
+        raise PackError(f"{label} exceeds size cap: {path}")
+    return data
+
+
 def encode_ttok(model_dir: Path, cfg: dict) -> bytes:
-    tok_bytes = (model_dir / "tokenizer.json").read_bytes()
+    tok_bytes = _read_bounded_file(model_dir / "tokenizer.json", _MAX_TOKENIZER_BYTES, "tokenizer.json")
     tpl_path = model_dir / "chat_template.jinja"
-    tpl_bytes = tpl_path.read_bytes() if tpl_path.is_file() else b""
+    tpl_bytes = _read_bounded_file(tpl_path, _MAX_TEMPLATE_BYTES, "chat_template.jinja") if tpl_path.is_file() else b""
     bos = int(cfg.get("bos_token_id", 0))
     eos_raw = cfg.get("eos_token_id", [1])
-    eos_list = list(eos_raw) if isinstance(eos_raw, list) else [int(eos_raw)]
+    eos_list = [int(x) for x in (eos_raw if isinstance(eos_raw, list) else [eos_raw])]
+    if not eos_list:
+        raise PackError("config.json eos_token_id list is empty")
     eos = eos_list[0]
     extra_eos = eos_list[1:]
     pad = int(cfg.get("pad_token_id", eos))
@@ -297,23 +475,170 @@ def should_quantize(name: str, shape: List[int], quant_lm_head: bool) -> bool:
 _EXPERT_RE = re.compile(r"^(.+\.experts)\.(\d+)\.(.+)$")
 
 
-def _load_weight_f32(raw: np.ndarray, st_dt: str, shape: List[int]) -> torch.Tensor:
+class _ShardPool:
+    """Lazily opens source shards for explicit seek/read access (no mmap)."""
+
+    def __init__(self) -> None:
+        self._files: Dict[Path, BinaryIO] = {}
+
+    def get(self, path: Path) -> BinaryIO:
+        fh = self._files.get(path)
+        if fh is None:
+            try:
+                fh = open(path, "rb")
+            except OSError as e:
+                raise PackError(f"failed opening shard {path}: {e}") from e
+            self._files[path] = fh
+        return fh
+
+    def close(self) -> None:
+        for fh in self._files.values():
+            try:
+                fh.close()
+            except OSError:
+                pass
+        self._files.clear()
+
+
+def _read_exact_at(fh: BinaryIO, offset: int, size: int) -> bytes:
+    if size == 0:
+        return b""
+    fh.seek(offset)
+    buf = fh.read(size)
+    if len(buf) != size:
+        raise PackError(f"short read at offset {offset}: wanted {size} bytes, got {len(buf)}")
+    return buf
+
+
+def _rows_to_f32(
+    fh: BinaryIO,
+    file_offset: int,
+    row_start: int,
+    row_end: int,
+    k: int,
+    st_dt: str,
+) -> torch.Tensor:
+    rows = row_end - row_start
+    if rows <= 0:
+        raise PackError("empty row chunk")
+    itemsize = _ST_ITEMSIZE[st_dt]
+    row_bytes = k * itemsize
+    buf = _read_exact_at(fh, file_offset + row_start * row_bytes, rows * row_bytes)
     if st_dt == "BF16":
-        return torch.from_numpy(np.array(raw.view(np.uint16), copy=True)).view(torch.bfloat16).reshape(shape).float()
-    if st_dt == "F16":
-        return torch.from_numpy(np.array(raw.view(np.float16), copy=True)).reshape(shape).float()
-    if st_dt == "F32":
-        return torch.from_numpy(np.array(raw.view(np.float32), copy=True)).reshape(shape)
-    raise ValueError(f"Unsupported source dtype {st_dt}")
+        u16 = np.frombuffer(buf, dtype="<u2")
+        f = np.left_shift(u16.astype(np.uint32), np.uint32(16)).view(np.float32).reshape(rows, k)
+    elif st_dt == "F16":
+        f = np.frombuffer(buf, dtype="<f2").astype(np.float32).reshape(rows, k)
+    elif st_dt == "F32":
+        f = np.frombuffer(buf, dtype="<f4").reshape(rows, k).copy()
+    else:
+        raise PackError(f"cannot quantize source dtype {st_dt}")
+    return torch.from_numpy(f)
 
 
-def _write_aligned(df, cursor: int, payload: bytes, align: int) -> Tuple[int, int]:
+def _write_mv(df, mv: memoryview) -> int:
+    total = mv.nbytes
+    written = 0
+    while written < total:
+        n = df.write(mv[written:])
+        if not n:
+            raise PackError("short write to staging file")
+        written += n
+    return total
+
+
+def _write_obj(df, obj) -> int:
+    mv = memoryview(obj).cast("B")
+    return _write_mv(df, mv)
+
+
+_ZERO_BLOCK = b"\x00" * 65536
+
+
+def _align_stream(df, cursor: int, align: int) -> int:
     aligned = _align_up(cursor, align)
-    if aligned > cursor:
-        df.write(b"\x00" * (aligned - cursor))
-        cursor = aligned
-    df.write(payload)
-    return aligned, cursor + len(payload)
+    rem = aligned - cursor
+    while rem > 0:
+        n = min(rem, len(_ZERO_BLOCK))
+        _write_mv(df, memoryview(_ZERO_BLOCK)[:n])
+        rem -= n
+    return aligned
+
+
+def _copy_tensor_streamed(df, fh: BinaryIO, file_offset: int, byte_size: int, bounce: bytearray) -> int:
+    fh.seek(file_offset)
+    rem = byte_size
+    while rem > 0:
+        n = min(rem, len(bounce))
+        view = memoryview(bounce)[:n]
+        got = fh.readinto(view)
+        if not got:
+            raise PackError(f"short read while copying tensor data at offset {file_offset}")
+        _write_mv(df, memoryview(bounce)[:got])
+        rem -= got
+    return byte_size
+
+
+def _write_scales(df, scales: List[np.ndarray]) -> int:
+    total = 0
+    for arr in scales:
+        a = np.ascontiguousarray(arr, dtype="<f2")
+        total += _write_obj(df, a)
+    return total
+
+
+def _quantize_tensor_streamed(
+    df,
+    fh: BinaryIO,
+    file_offset: int,
+    shape: List[int],
+    st_dt: str,
+    args,
+    H128: torch.Tensor | None,
+) -> Tuple[int, List[np.ndarray], int]:
+    """Streams one 2D tensor through bounded row chunks into df; returns (weight bytes, scale chunks, eff_g)."""
+    n, k = shape
+    k_req = 128 if args.rot_block == 128 else 32
+    if k % k_req != 0:
+        raise PackError(f"tensor with shape {shape}: K={k} unsupported (must be divisible by {k_req})")
+    if args.group_size > 0 and k % args.group_size != 0:
+        raise PackError(f"tensor with shape {shape}: K={k} not divisible by group size {args.group_size}")
+    rows_per_chunk = max(1, kMaxChunkElements // max(k, 1))
+    total_w = 0
+    scales: List[np.ndarray] = []
+    eff_g = None
+    r = 0
+    while r < n:
+        r1 = min(n, r + rows_per_chunk)
+        w = _rows_to_f32(fh, file_offset, r, r1, k, st_dt)
+        if args.rot_block == 128:
+            if H128 is None:
+                raise PackError("missing Hadamard matrix for rotation")
+            w = _apply_rwht_inplace(w, H128, args.rot_seed)
+        words, sc_np, g_chunk = _quantize_chunk(w, args.group_size, args.qmin, 7, args.mse_clip)
+        if eff_g is None:
+            eff_g = g_chunk
+        elif eff_g != g_chunk:
+            raise PackError("inconsistent effective group size across chunks")
+        words_le = words.astype("<u4", copy=False)
+        total_w += _write_obj(df, words_le)
+        scales.append(sc_np)
+        r = r1
+    if eff_g is None or n == 0:
+        raise PackError(f"cannot quantize empty tensor with shape {shape}")
+    return total_w, scales, eff_g
+
+
+def _validate_config(cfg: dict) -> None:
+    for key in ("hidden_size", "num_hidden_layers", "num_attention_heads", "vocab_size"):
+        v = cfg.get(key)
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise PackError(f"config.json missing/invalid {key}")
+    for key in ("num_key_value_heads", "head_dim", "intermediate_size"):
+        if key in cfg:
+            v = cfg[key]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise PackError(f"config.json invalid {key}")
 
 
 def main() -> int:
@@ -333,12 +658,51 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.rot_block not in (0, 128):
-        raise ValueError("--rot-block must be 0 or 128")
+        print("[loom_pack_i4] error: --rot-block must be 0 or 128", file=sys.stderr)
+        return 2
     if args.align < 256 or (args.align & (args.align - 1)) != 0:
-        raise ValueError("--align must be power of two >= 256")
+        print("[loom_pack_i4] error: --align must be power of two >= 256", file=sys.stderr)
+        return 2
+    if args.group_size < 0:
+        print("[loom_pack_i4] error: --group-size must be 0 or positive", file=sys.stderr)
+        return 2
 
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_data = args.out.with_name(f".{args.out.name}.{os.getpid()}.data.tmp")
+    tmp_out = args.out.with_name(f".{args.out.name}.{os.getpid()}.loom.tmp")
+    ok = False
+    try:
+        _pack(args, tmp_data, tmp_out)
+        ok = True
+    except PackError as e:
+        print(f"[loom_pack_i4] error: {e}", file=sys.stderr)
+        return 1
+    except (OSError, MemoryError, ValueError, RuntimeError) as e:
+        print(f"[loom_pack_i4] error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        try:
+            tmp_data.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if not ok:
+            try:
+                tmp_out.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return 0
+
+
+def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
     t0 = time.time()
-    cfg = json.loads((args.model_dir / "config.json").read_text(encoding="utf-8"))
+    cfg_path = args.model_dir / "config.json"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise PackError(f"failed reading config.json: {e}") from e
+    if not isinstance(cfg, dict):
+        raise PackError("config.json root must be an object")
+    _validate_config(cfg)
     st_entries = scan_safetensors_dir(args.model_dir)
     H128 = _make_hadamard(128) if args.rot_block == 128 else None
     do_crc = (not args.no_checksums) and _has_fast_crc32c()
@@ -348,6 +712,8 @@ def main() -> int:
     # Build META (only emit optional architecture fields when present in config.json).
     eos_raw = cfg.get("eos_token_id", [1])
     eos_list = [int(x) for x in (eos_raw if isinstance(eos_raw, list) else [eos_raw])]
+    if not eos_list:
+        raise PackError("config.json eos_token_id list is empty")
     rope_theta = cfg.get("rope_theta")
     if rope_theta is None and isinstance(cfg.get("rope_parameters"), dict):
         rope_theta = cfg["rope_parameters"].get("rope_theta", 10000.0)
@@ -419,7 +785,6 @@ def main() -> int:
         items.sort(key=lambda x: x[0])
         ids = [x[0] for x in items]
         if ids != list(range(len(items))):
-            # Non-contiguous numbering: fall back to keeping them unstacked.
             for _, e in items:
                 regular_entries.append(e)
             continue
@@ -430,33 +795,25 @@ def main() -> int:
             continue
         stacked_groups.append((f"{prefix}.{suffix}", [e for _, e in items]))
 
-    # Quantize linear weights and stage aligned payloads to a temporary DATA file to keep RAM low.
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_data = args.out.with_suffix(".data.tmp")
     tndx: List[dict] = []
     qmet_entries: List[dict] = []
     data_cursor = 0
-    mmap_cache: Dict[Path, np.memmap] = {}
     q_count = 0
     total_w_elems = 0
     total_w_bytes = 0
 
-    def _get_raw(spath: Path, foff: int, nbytes: int) -> np.ndarray:
-        if spath not in mmap_cache:
-            mmap_cache[spath] = np.memmap(spath, dtype=np.uint8, mode="r")
-        return mmap_cache[spath][foff : foff + nbytes]
-
-    with open(tmp_data, "wb") as df:
+    pool = _ShardPool()
+    bounce = bytearray(kCopyChunkBytes)
+    df = None
+    try:
+        df = open(tmp_data, "wb")
         for name, spath, st_dt, shape, foff, nbytes in regular_entries:
-            raw = _get_raw(spath, foff, nbytes)
+            fh = pool.get(spath)
             if should_quantize(name, shape, args.quant_lm_head):
                 n_out, k_in = shape
-                assert k_in % (128 if args.rot_block == 128 else 32) == 0, f"{name}: K={k_in} unsupported"
-                w_f32 = _load_weight_f32(raw, st_dt, shape)
-                if args.rot_block == 128:
-                    w_f32 = apply_rwht_blocks(w_f32, H128, args.rot_seed)
-
-                w_bytes, s_bytes, eff_g = quantize_sym_int4(w_f32, args.group_size, args.qmin, 7, args.mse_clip)
+                w_off = _align_stream(df, data_cursor, args.align)
+                w_bytes, scales, eff_g = _quantize_tensor_streamed(df, fh, foff, shape, st_dt, args, H128)
+                data_cursor = w_off + w_bytes
                 s_name = f"{name}.scales"
                 q_idx = len(qmet_entries)
                 qmet_entries.append({
@@ -472,8 +829,6 @@ def main() -> int:
                         if args.rot_block == 128 else {"kind": "none"}
                     ),
                 })
-
-                w_off, data_cursor = _write_aligned(df, data_cursor, w_bytes, args.align)
                 tndx.append({
                     "name": name,
                     "raw_dtype": DTYPE_INT4_SYM_G,
@@ -481,9 +836,11 @@ def main() -> int:
                     "dims": [n_out, k_in],
                     "quant_meta_idx": q_idx,
                     "data_offset": w_off,
-                    "byte_size": len(w_bytes),
+                    "byte_size": w_bytes,
                 })
-                s_off, data_cursor = _write_aligned(df, data_cursor, s_bytes, args.align)
+                s_off = _align_stream(df, data_cursor, args.align)
+                s_bytes = _write_scales(df, scales)
+                data_cursor = s_off + s_bytes
                 tndx.append({
                     "name": s_name,
                     "raw_dtype": DTYPE_FP16,
@@ -491,14 +848,16 @@ def main() -> int:
                     "dims": [n_out, k_in // eff_g],
                     "quant_meta_idx": 0xFFFFFFFF,
                     "data_offset": s_off,
-                    "byte_size": len(s_bytes),
+                    "byte_size": s_bytes,
                 })
                 q_count += 1
                 total_w_elems += n_out * k_in
-                total_w_bytes += len(w_bytes) + len(s_bytes)
+                total_w_bytes += w_bytes + s_bytes
             else:
                 raw_dt, _ = _ST_DTYPE_MAP[st_dt]
-                r_off, data_cursor = _write_aligned(df, data_cursor, raw.tobytes(), args.align)
+                r_off = _align_stream(df, data_cursor, args.align)
+                _copy_tensor_streamed(df, fh, foff, nbytes, bounce)
+                data_cursor = r_off + nbytes
                 tndx.append({
                     "name": name,
                     "raw_dtype": raw_dt,
@@ -516,25 +875,17 @@ def main() -> int:
             shape = members[0][3]
             if should_quantize(members[0][0], shape, args.quant_lm_head):
                 n_out, k_in = shape
-                assert k_in % (128 if args.rot_block == 128 else 32) == 0, f"{stacked_name}: K={k_in} unsupported"
-                w_off = _align_up(data_cursor, args.align)
-                if w_off > data_cursor:
-                    df.write(b"\x00" * (w_off - data_cursor))
-                    data_cursor = w_off
-                scale_chunks: List[bytes] = []
+                w_off = _align_stream(df, data_cursor, args.align)
+                scale_chunks: List[np.ndarray] = []
                 w_total = 0
                 eff_g = k_in
-                for _, spath, m_dt, m_shape, foff, nbytes in members:
-                    raw = _get_raw(spath, foff, nbytes)
-                    w_f32 = _load_weight_f32(raw, m_dt, m_shape)
-                    if args.rot_block == 128:
-                        w_f32 = apply_rwht_blocks(w_f32, H128, args.rot_seed)
-                    wb, sb, eff_g = quantize_sym_int4(w_f32, args.group_size, args.qmin, 7, args.mse_clip)
-                    df.write(wb)
-                    w_total += len(wb)
-                    scale_chunks.append(sb)
-                data_cursor += w_total
-                s_bytes = b"".join(scale_chunks)
+                for _, spath, m_dt, m_shape, foff, _nbytes in members:
+                    fh = pool.get(spath)
+                    wb, scales, member_eff_g = _quantize_tensor_streamed(df, fh, foff, m_shape, m_dt, args, H128)
+                    w_total += wb
+                    eff_g = member_eff_g
+                    scale_chunks.extend(scales)
+                data_cursor = w_off + w_total
                 s_name = f"{stacked_name}.scales"
                 q_idx = len(qmet_entries)
                 qmet_entries.append({
@@ -559,7 +910,9 @@ def main() -> int:
                     "data_offset": w_off,
                     "byte_size": w_total,
                 })
-                s_off, data_cursor = _write_aligned(df, data_cursor, s_bytes, args.align)
+                s_off = _align_stream(df, data_cursor, args.align)
+                s_bytes = _write_scales(df, scale_chunks)
+                data_cursor = s_off + s_bytes
                 tndx.append({
                     "name": s_name,
                     "raw_dtype": DTYPE_FP16,
@@ -567,25 +920,22 @@ def main() -> int:
                     "dims": [e_cnt, n_out, k_in // eff_g],
                     "quant_meta_idx": 0xFFFFFFFF,
                     "data_offset": s_off,
-                    "byte_size": len(s_bytes),
+                    "byte_size": s_bytes,
                 })
                 q_count += e_cnt
                 total_w_elems += e_cnt * n_out * k_in
-                total_w_bytes += w_total + len(s_bytes)
+                total_w_bytes += w_total + s_bytes
                 if (g_idx + 1) % 9 == 0 or (g_idx + 1) == len(stacked_groups):
                     print(f"[loom_pack_i4] stacked experts {g_idx + 1}/{len(stacked_groups)} ({stacked_name} [{e_cnt},{n_out},{k_in}]) elapsed={time.time() - t0:.1f}s", flush=True)
             else:
                 raw_dt, _ = _ST_DTYPE_MAP[st_dt]
-                r_off = _align_up(data_cursor, args.align)
-                if r_off > data_cursor:
-                    df.write(b"\x00" * (r_off - data_cursor))
-                    data_cursor = r_off
+                r_off = _align_stream(df, data_cursor, args.align)
                 r_total = 0
                 for _, spath, _m_dt, _m_shape, foff, nbytes in members:
-                    raw = _get_raw(spath, foff, nbytes)
-                    df.write(raw.tobytes())
+                    fh = pool.get(spath)
+                    _copy_tensor_streamed(df, fh, foff, nbytes, bounce)
                     r_total += nbytes
-                data_cursor += r_total
+                data_cursor = r_off + r_total
                 tndx.append({
                     "name": stacked_name,
                     "raw_dtype": raw_dt,
@@ -595,6 +945,15 @@ def main() -> int:
                     "data_offset": r_off,
                     "byte_size": r_total,
                 })
+        df.close()
+        df = None
+    finally:
+        if df is not None:
+            try:
+                df.close()
+            except OSError:
+                pass
+        pool.close()
 
     meta_bytes = encode_meta(meta_items)
     tndx_bytes = encode_tndx(tndx)
@@ -606,7 +965,6 @@ def main() -> int:
         sections.append((TAG_TTOK, ttok_bytes))
     sec_count = len(sections) + 1  # + DATA
 
-    tmp_out = args.out.with_suffix(".loom.tmp")
     with open(tmp_out, "wb") as out:
         out.write(b"\x00" * (64 + sec_count * 32))
         dir_entries = []
@@ -620,19 +978,17 @@ def main() -> int:
 
         data_start = _align_up(out.tell(), args.align)
         if data_start > out.tell():
-            out.write(b"\x00" * (data_start - out.tell()))
+            _align_stream(out, out.tell(), args.align)
 
         crc_state = 0
-        if do_crc:
-            import crc32c as _c32c  # type: ignore
         with open(tmp_data, "rb") as df:
             while True:
-                chunk = df.read(8 * 1024 * 1024)
+                chunk = df.read(kCopyChunkBytes)
                 if not chunk:
                     break
                 out.write(chunk)
                 if do_crc:
-                    crc_state = int(_c32c.crc32c(chunk, crc_state))
+                    crc_state = _CRC32C_NATIVE(crc_state, chunk)
         dir_entries.append((TAG_DATA, 0, data_start, data_cursor, crc_state if do_crc else 0))
 
         total_size = out.tell()
@@ -664,7 +1020,6 @@ def main() -> int:
         f"rot={args.rot_block}, g={args.group_size}, q=[{args.qmin},7], clip={args.mse_clip}, "
         f"crc32c={int(do_crc)}) in {time.time() - t0:.1f}s"
     )
-    return 0
 
 
 if __name__ == "__main__":

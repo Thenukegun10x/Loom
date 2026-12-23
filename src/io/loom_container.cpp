@@ -1,7 +1,13 @@
 #include "loom/loom_container.hpp"
 #include "loom_json.hpp"
 
+#ifndef LOOM_HAS_HIP
+#define LOOM_HAS_HIP 0
+#endif
+
+#if LOOM_HAS_HIP
 #include <hip/hip_runtime.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX

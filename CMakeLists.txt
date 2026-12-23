@@ -244,6 +244,38 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
   endif()
 endif()
 
+add_library(loom_io STATIC
+  src/io/safetensors.cpp
+  src/io/loom_container.cpp
+  src/io/loom_quant.cpp
+)
+target_include_directories(loom_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(loom_io PUBLIC loom_core)
+if(LOOM_HAS_HIP)
+  target_link_libraries(loom_io PUBLIC hip::host)
+endif()
+if(MSVC)
+  target_compile_options(loom_io PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(loom_io PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(loom_pack tools/loom_pack.cpp)
+target_link_libraries(loom_pack PRIVATE loom_io loom_core)
+if(MSVC)
+  target_compile_options(loom_pack PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(loom_pack PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(loom_inspect tools/loom_inspect.cpp)
+target_link_libraries(loom_inspect PRIVATE loom_io loom_core)
+if(MSVC)
+  target_compile_options(loom_inspect PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(loom_inspect PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(LOOM_HAS_HIP)
   add_library(loom_kv STATIC
     src/kv/kv_cache.cpp
@@ -254,34 +286,6 @@ if(LOOM_HAS_HIP)
     target_compile_options(loom_kv PRIVATE /W4 /EHsc)
   else()
     target_compile_options(loom_kv PRIVATE -Wall -Wextra -Wpedantic)
-  endif()
-
-  add_library(loom_io STATIC
-    src/io/safetensors.cpp
-    src/io/loom_container.cpp
-  )
-  target_include_directories(loom_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(loom_io PUBLIC loom_core hip::host)
-  if(MSVC)
-    target_compile_options(loom_io PRIVATE /W4 /EHsc)
-  else()
-    target_compile_options(loom_io PRIVATE -Wall -Wextra -Wpedantic)
-  endif()
-
-  add_executable(loom_pack tools/loom_pack.cpp)
-  target_link_libraries(loom_pack PRIVATE loom_io loom_core hip::host)
-  if(MSVC)
-    target_compile_options(loom_pack PRIVATE /W4 /EHsc)
-  else()
-    target_compile_options(loom_pack PRIVATE -Wall -Wextra -Wpedantic)
-  endif()
-
-  add_executable(loom_inspect tools/loom_inspect.cpp)
-  target_link_libraries(loom_inspect PRIVATE loom_io loom_core hip::host)
-  if(MSVC)
-    target_compile_options(loom_inspect PRIVATE /W4 /EHsc)
-  else()
-    target_compile_options(loom_inspect PRIVATE -Wall -Wextra -Wpedantic)
   endif()
 
   add_executable(loom_bench tools/loom_bench.cpp)
@@ -315,6 +319,11 @@ if(LOOM_BUILD_TESTS)
     target_compile_options(test_capi_c PRIVATE -Wall -Wextra -Wpedantic)
   endif()
   add_test(NAME test_capi_c COMMAND test_capi_c)
+
+  add_executable(test_loom_quant tests/unit/test_loom_quant.cpp)
+  target_link_libraries(test_loom_quant PRIVATE loom_io loom_core)
+  target_include_directories(test_loom_quant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_loom_quant COMMAND test_loom_quant)
 
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
