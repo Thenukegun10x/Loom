@@ -3,8 +3,9 @@
 Precision mixture chosen from live gfx1201 accuracy/speed ablation (D=128):
   - Q/K: symmetric signed INT8 with SmoothQuant per-(kv_head, channel) sqrt-amax folding
          into Q and per-16-token K block scales.
-  - P:   asymmetric unsigned INT8 [0..255] (zero_point = 0, integral ceil running max so
-         online-softmax i32 accumulator rescaling is a single arithmetic right-shift).
+  - P:   asymmetric unsigned INT8 [0..255] (zero_point = 0; each 64-token KV block accumulates
+         P @ V in int32 with >1000x headroom, then rescales/accumulates into FP32 O so
+         sequence length has no 64K int32 overflow limit).
   - V:   symmetric signed INT8 [-127..127] with per-(kv_head, channel) scales folded once
          into the epilogue (5-10x lower rel_L2 than int4 V and faster than int4 V on gfx1201).
 
@@ -16,8 +17,8 @@ Three AOT FlyDSL kernels (zero PyTorch, zero atomics, zero hipMemset, HIP-Graph-
      wmma_i32_16x16x16_iu8 prefill kernel with workgroup-only LDS barriers, double-buffered K,
      staggered V prefetch, L3 head swizzle, and reverse-Q LPT scheduling for causal mode.
 
-Constraints: D == 128, HQ % HKV == 0, G = HQ // HKV == 8, S_k <= 65536 (i32 accum safety:
-255 * 127 * 65536 < 2^31). Input/output layout matches Loom core.sdpa: [tokens, heads, 128] BF16.
+Constraints: D == 128, HQ % HKV == 0, G = HQ // HKV == 8 (arbitrary S_k bounded only by VRAM
+and int32 element indexing). Input/output layout matches Loom core.sdpa: [tokens, heads, 128] BF16.
 """
 
 import math
@@ -616,7 +617,8 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
         k_r0 = tid // K_V4_PER_ROW
 
         zero_i32x8 = fx.Vector.from_elements([fx.Int32(0)] * 8, fx.Int32)
-        oacc = [zero_i32x8 for _ in range_constexpr(8)]
+        zero_f32x8 = fx.Vector.from_elements([zero_f] * 8, fx.Float32)
+        oacc = [zero_f32x8 for _ in range_constexpr(8)]
         neg = fx.Float32(_NEG_BIG)
         m_old = neg
         l_old = zero_f
@@ -718,24 +720,21 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
 
             if const_expr(masked_mode):
                 blk_valid = m_blk > fx.Float32(-1e20)
-                m_cand = fx.max(m_old_in, m_blk)
-                m_eff = fx.Float32(mmath.ceil(m_cand.ir_value()))
-                need_rescale = (m_old_in > fx.Float32(-1e20)) & (m_eff > m_old_in)
+                m_eff = blk_valid.select(fx.max(m_old_in, m_blk), m_old_in)
+                need_rescale = blk_valid & (m_old_in > fx.Float32(-1e20)) & (m_eff > m_old_in)
             else:
-                m_cand = fx.max(m_old_in, m_blk)
-                m_eff = fx.Float32(mmath.ceil(m_cand.ir_value()))
-                need_rescale = m_eff > m_old_in
+                m_eff = fx.max(m_old_in, m_blk)
+                need_rescale = (m_old_in > fx.Float32(-1e20)) & (m_eff > m_old_in)
 
             alpha = need_rescale.select(_fast_exp2(m_old_in - m_eff), fx.Float32(1.0))
-            n_shift_i = fx.min(fx.max((m_eff - m_old_in).to(fx.Int32), zero_i), fx.Int32(31))
 
             any_res = fx.Int32(fx.rocdl.ballot(fx.Int32.ir_type, need_rescale))
             if any_res != zero_i:
-                nsh = [fx.shuffle_idx(n_shift_i, lg * 8 + e, width=32) for e in range_constexpr(8)]
+                alpha_v = [fx.shuffle_idx(alpha, lg * 8 + e, width=32) for e in range_constexpr(8)]
                 for d16 in range_constexpr(8):
                     o_cur[d16] = fx.Vector.from_elements(
-                        [o_cur[d16][e] >> nsh[e] for e in range_constexpr(8)],
-                        fx.Int32,
+                        [o_cur[d16][e] * alpha_v[e] for e in range_constexpr(8)],
+                        fx.Float32,
                     )
 
             def shifted_logit(t_idx: int, e_idx: int, bias_val: fx.Float32) -> fx.Float32:
@@ -748,6 +747,7 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
             else:
                 bias = i8_shift_f - m_eff
 
+            p_t_arr = []
             p_sum_t = []
             for t in range_constexpr(4):
                 p_vals = []
@@ -759,15 +759,20 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
                 s01 = (p_vals[0] + p_vals[1]) + (p_vals[2] + p_vals[3])
                 s23 = (p_vals[4] + p_vals[5]) + (p_vals[6] + p_vals[7])
                 p_sum_t.append(s01 + s23)
-                p_t = _pack_8_p8(p_vals)
+                p_t_arr.append(_pack_8_p8(p_vals))
 
-                v_t_base = (fx.Int32(t * 2) + lg) * fx.Int32(256)
-                vv = [
-                    (v_lds.ptr + v_t_base + (d16 * 16 + lw) * 2).load(fx.Int32x2)
-                    for d16 in range_constexpr(8)
-                ]
-                for d16 in range_constexpr(8):
-                    o_cur[d16] = _wmma_iu8(p_t, vv[d16], o_cur[d16], sign_a=False, sign_b=True)
+            # Per-block int32 P @ V (max |tile| <= 255 * 127 * 64 = 2.07M << INT32_MAX),
+            # flushed straight into FP32 O to avoid any cross-block int32 overflow.
+            for d16 in range_constexpr(8):
+                pv_i32 = zero_i32x8
+                for t in range_constexpr(4):
+                    v_t_base = (fx.Int32(t * 2) + lg) * fx.Int32(256)
+                    vv = (v_lds.ptr + v_t_base + (d16 * 16 + lw) * 2).load(fx.Int32x2)
+                    pv_i32 = _wmma_iu8(p_t_arr[t], vv, pv_i32, sign_a=False, sign_b=True)
+                o_cur[d16] = fx.Vector.from_elements(
+                    [o_cur[d16][e] + pv_i32[e].to(fx.Float32) for e in range_constexpr(8)],
+                    fx.Float32,
+                )
                 if const_expr(not masked_mode):
                     _sched_barrier()
 
@@ -825,7 +830,7 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
             if pos_out < S_q:
                 out_row = (pos_out * HQ + qh_out) * fx.Int32(D) + lw
                 for d16 in range_constexpr(8):
-                    val = (oacc[d16][e].to(fx.Float32) * inv_e) * v_ch_s[d16]
+                    val = (oacc[d16][e] * inv_e) * v_ch_s[d16]
                     OUT[out_row + d16 * 16] = val.to(fx.BFloat16)
 
     @flyc.jit

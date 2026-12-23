@@ -474,7 +474,7 @@ def _emit_kv_i8_reg(entry_ids: set, arch: str) -> str:
             const TensorDesc& kd = (*q.inputs)[1];
             if (qd.dtype != DType::BF16 || kd.dtype != DType::INT8) return false;
             if (qd.rank != 3 || kd.rank != 3 || qd.dims[2] != 128 || qd.dims[0] < 1) return false;
-            if (kd.dims[0] < 1 || kd.dims[0] > 65536 || qd.dims[0] > kd.dims[0]) return false;
+            if (kd.dims[0] < 1 || qd.dims[0] > kd.dims[0]) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             return hkv > 0 && (hq % hkv) == 0;
@@ -2484,7 +2484,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
             if ((*q.outputs)[0].dtype != DType::BF16) return false;
             if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
             if (qd.dims[2] != 128 || qd.dims[0] < 1) return false;
-            if (kd.dims[0] < 1 || kd.dims[0] > 65536 || qd.dims[0] > kd.dims[0]) return false;
+            if (kd.dims[0] < 1 || qd.dims[0] > kd.dims[0]) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             return hkv > 0 && (hq % hkv) == 0;
