@@ -315,6 +315,7 @@ Status Executable::compile(const Graph& graph,
         cn.orig_node_index = node.node_index;
         cn.qualified_name = node.qualified_name;
         cn.kernel = selected[ni];
+        cn.host_only = has_flag(node.flags, OpFlags::ViewAlias);
         cn.attrs = node.attrs;
         cn.workspace_bytes = node_ws[ni];
 
@@ -416,8 +417,10 @@ Status Executable::run_linear(const Bindings& bindings, void* stream) {
 }
 
 Status Executable::profile_nodes(const Bindings& bindings, void* stream, int iters,
-                                 std::vector<NodeProfile>& out_summary) {
+                                 std::vector<NodeProfile>& out_summary,
+                                 double* out_wall_ms) {
     out_summary.clear();
+    if (out_wall_ms) *out_wall_ms = 0.0;
     if (!bindings.is_complete()) {
         return Status::error(StatusCode::InvalidArg, "bindings are incomplete");
     }
@@ -429,7 +432,29 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
     if (hipStreamSynchronize(hs) != hipSuccess) {
         return Status::error(StatusCode::BackendError, "profile warmup sync failed");
     }
-    std::vector<hipEvent_t> evs(nodes_.size() + 1, nullptr);
+    // Event-free graph wall time: this is the trustworthy total. Per-node HIP
+    // events add stream/record overhead that can dominate tiny M=1 kernels.
+    {
+        const auto w0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < iters; ++it) {
+            if (Status st = run_linear(bindings, stream); !st) return st;
+        }
+        if (hipStreamSynchronize(hs) != hipSuccess) {
+            return Status::error(StatusCode::BackendError, "profile wall sync failed");
+        }
+        const auto w1 = std::chrono::steady_clock::now();
+        const double wall_ms = std::chrono::duration<double, std::milli>(w1 - w0).count() / iters;
+        if (out_wall_ms) *out_wall_ms = wall_ms;
+    }
+    std::vector<int> ev_start(nodes_.size(), -1), ev_end(nodes_.size(), -1);
+    size_t timed_nodes = 0;
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+        if (nodes_[i].host_only) continue;
+        ev_start[i] = static_cast<int>(timed_nodes);
+        ++timed_nodes;
+        ev_end[i] = static_cast<int>(timed_nodes);
+    }
+    std::vector<hipEvent_t> evs(timed_nodes + 1, nullptr);
     for (auto& ev : evs) {
         if (hipEventCreate(&ev) != hipSuccess) {
             for (auto x : evs) if (x) (void)hipEventDestroy(x);
@@ -457,7 +482,9 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
             ctx.num_outputs = static_cast<uint32_t>(cn.output_descs.size());
             ctx.attrs = &cn.attrs;
             if (Status st = cn.kernel->launch(flat_buffers_.data(), ctx); !st) return st;
-            (void)hipEventRecordWithFlags(evs[i + 1], hs, hipEventRecordExternal);
+            if (ev_end[i] >= 0) {
+                (void)hipEventRecordWithFlags(evs[ev_end[i]], hs, hipEventRecordExternal);
+            }
         }
         return Status::ok();
     };
@@ -499,8 +526,9 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
             return Status::error(StatusCode::BackendError, "profile sync failed");
         }
         for (size_t i = 0; i < nodes_.size(); ++i) {
+            if (ev_end[i] < 0) continue;
             float ms = 0.0f;
-            (void)hipEventElapsedTime(&ms, evs[i], evs[i + 1]);
+            (void)hipEventElapsedTime(&ms, evs[ev_start[i]], evs[ev_end[i]]);
             node_ms[i] += static_cast<double>(ms);
         }
     }
@@ -516,13 +544,21 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
             const auto& yd = cn.output_descs[0];
             lbl += " [" + std::to_string(xd.dims[0]) + "x" + std::to_string(xd.dims[xd.rank - 1]) + "->" + std::to_string(yd.dims[yd.rank - 1]) + "]";
         }
+        const double ms = cn.host_only ? 0.0 : node_ms[i] / iters;
         auto it = bucket.find(lbl);
         if (it == bucket.end()) {
             bucket[lbl] = out_summary.size();
-            out_summary.push_back(NodeProfile{lbl, 1u, node_ms[i] / iters});
+            NodeProfile np;
+            np.label = std::move(lbl);
+            np.count = 1u;
+            np.total_ms = ms;
+            np.host_only = cn.host_only;
+            out_summary.push_back(std::move(np));
         } else {
-            out_summary[it->second].count += 1u;
-            out_summary[it->second].total_ms += node_ms[i] / iters;
+            NodeProfile& np = out_summary[it->second];
+            np.count += 1u;
+            np.total_ms += ms;
+            if (!cn.host_only) np.host_only = false;
         }
     }
     std::sort(out_summary.begin(), out_summary.end(),
@@ -682,6 +718,10 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
                 rows.emplace_back(-1e9, std::string(pb) + np.label + " (pinned)");
                 continue;
             }
+            if (np.host_only) {
+                rows.emplace_back(-1e9, np.label + " (host view)");
+                continue;
+            }
             if (const char* ex = std::getenv("LOOM_PROFILE_ABLATE_EXCLUDE"); ex && ex[0]) {
                 // Comma-separated substrings of labels that must not be skipped.
                 std::string exs(ex);
@@ -715,7 +755,7 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
         }
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         for (const auto& r : rows) {
-            if (r.first < -1e8) std::fprintf(stderr, "   (pinned)          %s\n", r.second.c_str());
+            if (r.first < -1e8) std::fprintf(stderr, "   (skip)            %s\n", r.second.c_str());
             else std::fprintf(stderr, "  delta=%7.3f ms (%5.1f%%)%s\n", r.first, 100.0 * r.first / full_ms, r.second.c_str());
         }
         std::fprintf(stderr, "[ablate] sum of deltas = %.3f ms, sum of iso = %.3f ms (+ routing-only %.3f) vs full %.3f ms\n",

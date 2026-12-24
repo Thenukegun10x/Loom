@@ -3,6 +3,10 @@
 Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollute MALL > 64 MB) with `batch=1`; single-buffer or write-flush runs are skewed by Infinity Cache / dirty writeback. Short kernels also need `batch` large enough to amortize HIP event timing (`batch=1` can produce bogus ~0.5 us samples).
 
 ## Done
+- [x] Profiler accuracy fixes:
+  - Prefill profiling now writes `d_chunk_tok` from the last request prompt (padded like the real tail layout) or a seeded fallback, and profiles captured tail tiers M=64/256/512 too; decode M=1 token and single-forward verify rows are seeded/current rather than stale buffer contents.
+  - Zero-GPU view nodes (`OpFlags::ViewAlias`, e.g. `core.reshape@v2` / `hip_reshape_view`) are excluded from HIP event timing and reported as `(host view, not timed)` with counts.
+  - `profile_nodes` now measures event-free graph wall time alongside event-sum and prints `wall=... | event-sum=... (overhead=...) | host-views=...`. Verified: decode M=1 wall ~4.05 ms vs real AR ~4.16 ms/tok; short tail M=64 wall ~15.4 ms vs actual prefill26 ~19.0 ms (LM head/host/cold); long M=1024 wall ~77.3 ms vs actual prefill1005 ~80.1 ms; repeat profiles stable within ~0.1 ms.
 - [x] Zaya MTP verify micro-optimizations (o_proj activation quant + router down token tiling):
   - Added a no-XSUM `act_rwht_quant_a8_pt_nosum` variant for `linear_i8_w8a8` (the op never consumes XSUM), removing dead sum reduction for M>1 linear projections such as M=24 o_proj; kept M=1 register-quant paths unchanged.
   - Added a token-tiled (`tile_m=4`) router down-projection kernel selected for M divisible by 4 (MTP M=24, prefill buckets), reusing each weight load across 4 tokens.
@@ -11,7 +15,7 @@ Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollu
   - Parameterized `moe_gu_i8_wmma` / `moe_down_i8_wmma` configs in manifest (`bm/bn/bk/reg_m/reg_n/waves_m/waves_n`) and switched the large path from `BM=64,BN=128` (2x4 waves) to `BM=96,BN=64` (2x4 waves, 8 warps, 3x1 reg tiles). Zaya MoE activation quant now uses the existing no-XSUM variant where available.
   - Why: M=1024 top-1 over 16 experts averages ~64 tokens/expert, so `BM=64` triggers a second weight pass for roughly half the experts (~1.47x weight reads/compute). `BM=96` covers almost every group in one pass while reducing per-warp accumulators (3 vs 4) and keeping LDS at ~44 KB; `BN=64` doubles CTAs (512) and reduces register pressure.
   - Representative 1005-token prefill profile (real diverse prompt, sum events): MoE **23.95 -> 22.91 ms** (~4.3% faster: GU 15.22 -> 14.69 ms, down 8.73 -> 8.23 ms); total prefill event sum ~80.98 -> ~80.81 ms (other ops dominate; 5-run wall mean ~80.3 -> ~79.8 ms, ~0.6% within noise). Short `prefill=26` unchanged (~19.1 ms); AR/MTP generated IDs and text unchanged.
-  - Note: `--profile` at M=chunk reuses the last real `d_chunk_tok` contents; short-prompt profiling leaves skewed tokens and gave a misleading 87.3 -> 79.0 ms. Always validate prefill tuning with a real long prompt.
+  - Note: `--profile` at M=chunk previously reused stale `d_chunk_tok` contents (short-prompt leftovers gave a misleading 87.3 -> 79.0 ms); profiler now fills prefill/tail inputs from the last prompt deterministically and reports event-free wall time.
   - Tried and reverted: BM128/BN64 (81.8 ms total), prefetch reordering, predicated 16-row WMMA blocks, and a hybrid BM64/BM96 two-kernel split (83.5 ms; extra graph launches outweighed compute savings).
 - [x] Zaya residual_merge + RMSNorm/quant fusion:
   - Added `residual_rmsnorm_quant_a8` and `residual_rmsnorm_quant_a8_out` ops/kernels that fuse `residual_merge` into the adjacent RMSNorm(+A8 quant/BF16 out) pass; merged residual is written to the FP32 stream output and staged in LDS for the norm pass. Bit-exact with the unfused pair.

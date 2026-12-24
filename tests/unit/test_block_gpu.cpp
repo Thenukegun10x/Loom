@@ -6,6 +6,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -572,6 +573,38 @@ int run_smoke_test(const OpsetRegistry& opset, const KernelRegistry& kernels) {
     CHECK(b_grp.set_output(0, d_out_grp).is_ok());
     CHECK(exec_grp.capture(b_grp, stream).is_ok());
     CHECK(exec_grp.run(b_grp, stream).is_ok());
+
+    // Profiler sanity: zero-GPU-work reshape views must be flagged host-only and
+    // excluded from event sums, while event-free graph wall time is reported.
+    {
+        std::vector<Executable::NodeProfile> prof;
+        double wall_ms = 0.0;
+        CHECK(exec_grp.profile_nodes(b_grp, stream, 5, prof, &wall_ms).is_ok());
+        CHECK(wall_ms > 0.0);
+        size_t host_views = 0;
+        double timed_sum = 0.0;
+        for (const auto& np : prof) {
+            if (np.label.find("hip_reshape_view") != std::string::npos) {
+                CHECK(np.host_only);
+                CHECK(np.total_ms == 0.0);
+                host_views += np.count;
+            } else {
+                CHECK(!np.host_only);
+                timed_sum += np.total_ms;
+            }
+        }
+        CHECK(host_views == reshape_tids.size());
+        CHECK(timed_sum > 0.0);
+        const int reps = 20;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) CHECK(exec_grp.run(b_grp, stream).is_ok());
+        CHECK(hip_ok(hipStreamSynchronize(stream), "sync manual profile wall"));
+        const auto t1 = std::chrono::steady_clock::now();
+        const double manual_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / reps;
+        CHECK(manual_ms > 0.0);
+        CHECK(wall_ms <= manual_ms * 5.0 + 0.01);
+        CHECK(manual_ms <= wall_ms * 5.0 + 0.01);
+    }
 
     std::vector<float> out_lin(M * H), out_grp1(M * H), out_grp2(M * H);
     CHECK(hip_ok(hipMemcpy(out_lin.data(), d_out_lin, x_bytes, hipMemcpyDeviceToHost), "D2H lin"));

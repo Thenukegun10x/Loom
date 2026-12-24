@@ -127,6 +127,7 @@ struct CompiledNode {
     uint32_t orig_node_index = 0;
     std::string qualified_name;
     const KernelEntry* kernel = nullptr;
+    bool host_only = false; // zero-GPU-work view op (e.g. reshape)
     std::vector<uint32_t> input_ids;
     std::vector<uint32_t> output_ids;
     std::vector<BufferSlot> buffer_slots;
@@ -196,13 +197,18 @@ public:
     std::string dump() const;
 
     // Opt-in per-node GPU timing (does not affect run() hot path).
+    // Host-only ViewAlias nodes are reported with host_only=true and total_ms=0
+    // (they receive no HIP events). When out_wall_ms is non-null it receives the
+    // event-free per-iteration graph wall time.
     struct NodeProfile {
         std::string label;
         uint32_t count = 0;
         double total_ms = 0.0;
+        bool host_only = false;
     };
     Status profile_nodes(const Bindings& bindings, void* stream, int iters,
-                         std::vector<NodeProfile>& out_summary);
+                         std::vector<NodeProfile>& out_summary,
+                         double* out_wall_ms = nullptr);
     // When LOOM_PROFILE_ABLATE=1, profile_nodes() also reports event-free in-graph
     // cost per op bucket (T(full) - T(without bucket)) for executables with this flag set.
     void set_profile_ablate(bool on) { profile_ablate_ = on; }

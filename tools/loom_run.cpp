@@ -242,12 +242,19 @@ int main(int argc, char** argv) {
         ProfileReport rep;
         if (Status st = engine->profile(res.prompt_tokens, rep); st) {
             for (const auto& sec : rep.sections) {
-                double sum = 0.0;
-                for (const auto& e : sec.entries) sum += e.total_ms;
-                std::fprintf(stderr, "\n[profile %s] total=%.3f ms (sum of events)\n", sec.name.c_str(), sum);
+                const double event_sum = sec.event_sum_ms;
+                const double overhead = sec.wall_ms > 0.0 ? event_sum - sec.wall_ms : 0.0;
+                std::fprintf(stderr,
+                             "\n[profile %s] wall=%.3f ms | event-sum=%.3f ms (overhead=%+.3f ms) | host-views=%u\n",
+                             sec.name.c_str(), sec.wall_ms, event_sum, overhead, sec.host_view_count);
                 for (const auto& e : sec.entries) {
-                    std::fprintf(stderr, "  %6.3f ms (%5.1f%%) x%3u (avg %6.2f us)  %s\n",
-                                 e.total_ms, sum > 0.0 ? 100.0 * e.total_ms / sum : 0.0,
+                    if (e.host_only) {
+                        std::fprintf(stderr, "  (host view, not timed) x%3u  %s\n",
+                                     e.count, e.label.c_str());
+                        continue;
+                    }
+                    std::fprintf(stderr, "  %6.3f ms (%5.1f%% events) x%3u (avg %6.2f us)  %s\n",
+                                 e.total_ms, event_sum > 0.0 ? 100.0 * e.total_ms / event_sum : 0.0,
                                  e.count, e.count > 0 ? e.total_ms * 1000.0 / e.count : 0.0,
                                  e.label.c_str());
                 }

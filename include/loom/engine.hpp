@@ -114,11 +114,15 @@ struct ProfileEntry {
     std::string label;
     double total_ms = 0.0;
     uint32_t count = 0;
+    bool host_only = false; // zero-GPU-work view node (intentionally not timed)
 };
 
 struct ProfileSection {
     std::string name;
     std::vector<ProfileEntry> entries;
+    double wall_ms = 0.0;       // event-free graph wall time (per iteration)
+    double event_sum_ms = 0.0;  // sum of timed event buckets
+    uint32_t host_view_count = 0;
 };
 
 struct ProfileReport {
@@ -147,7 +151,8 @@ public:
     // Drops any cached in-VRAM KV prefix (forces full prefill on next request).
     void clear_prefix_cache();
 
-    // Runs per-node HIP event profiling on the compiled graphs.
+    // Runs per-node HIP event profiling on the compiled graphs plus event-free
+    // wall timing; prefill uses the last request prompt's token layout.
     Status profile(size_t prompt_len, ProfileReport& out);
 
     const ModelConfig& model_config() const;
