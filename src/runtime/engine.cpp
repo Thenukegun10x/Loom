@@ -3205,13 +3205,14 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     out.prompt_tokens = req.prompt_ids.size();
     out.used_draft = run_draft;
     const bool run_companion = run_draft && !s.use_sf;
+    const bool run_sf = run_draft && s.use_sf;
 
     const auto is_cancelled = [&]() -> bool {
         return req.cancel && req.cancel->load(std::memory_order_relaxed);
     };
 
     const uint64_t pf_rep0 = s.use_chunked ? s.pf_exec.hip_graph_replay_count() : 0u;
-    const uint64_t dc_rep0 = s.use_sf ? s.sf_exec.hip_graph_replay_count() : s.exec.hip_graph_replay_count();
+    const uint64_t dc_rep0 = run_sf ? s.sf_exec.hip_graph_replay_count() : s.exec.hip_graph_replay_count();
     const auto t_pf0 = std::chrono::steady_clock::now();
 
     size_t pf_pos = 0;
@@ -4163,8 +4164,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     out.completion_tokens = out.generated_ids.size();
     out.finish_reason = cancelled ? FinishReason::Cancelled : (stop_hit ? FinishReason::Stop : FinishReason::Length);
     out.prefill_replays = s.use_chunked ? (s.pf_exec.hip_graph_replay_count() - pf_rep0) : 0u;
-    out.decode_replays = s.use_sf ? (s.sf_exec.hip_graph_replay_count() - dc_rep0)
-                                  : (s.exec.hip_graph_replay_count() - dc_rep0);
+    out.decode_replays = run_sf ? (s.sf_exec.hip_graph_replay_count() - dc_rep0)
+                                : (s.exec.hip_graph_replay_count() - dc_rep0);
     return Status::ok();
 }
 
