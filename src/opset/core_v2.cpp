@@ -1975,6 +1975,58 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
     {
+        // Additive v2 op: core.rmsnorm_mixed_quant_a8_out@v2 also writes the normalized
+        // BF16 stream (used by downstream consumers such as Zaya's router) alongside
+        // the pre-quantized A8 input for fused projections.
+        OpSchema s;
+        s.domain = "core";
+        s.name = "rmsnorm_mixed_quant_a8_out";
+        s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 3; s.max_outputs = 3;
+        s.inputs = {{"x", dtype_bit(DType::FP32), false, false},
+                    {"weight", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false},
+                     {"x_q", dtype_bit(DType::INT32), false, false},
+                     {"x_scale", dtype_bit(DType::FP32), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6},
+                   {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+                   {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            if (x.rank != 2 || w.rank != 1 || x.dims[1] != w.dims[0] || x.dims[0] <= 0 || x.dims[1] <= 0 ||
+                (x.dims[1] % 128) != 0 || x.dims[1] > 6144) {
+                return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_mixed_quant_a8_out@v2: x FP32[M,H<=6144, H%128==0], weight BF16[H] required");
+            }
+            const int64_t rb = c.attrs.get_i64("rot_block", 0);
+            if (rb != 0 && rb != 128) {
+                return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_mixed_quant_a8_out@v2: rot_block must be 0 or 128");
+            }
+            if (c.attrs.get_f64("eps", 1e-6) <= 0.0) {
+                return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_mixed_quant_a8_out@v2: eps must be > 0");
+            }
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 3 ||
+                    !TensorDesc::make_dense(DType::BF16, {x.dims[0], x.dims[1]}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::INT32, {x.dims[0], x.dims[1] / 4}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::FP32, {x.dims[0], 1}).same_shape_and_dtype(c.explicit_outputs[2])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_mixed_quant_a8_out@v2: output mismatch");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& x = c.inputs[0];
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {x.dims[0], x.dims[1]}));
+            out.push_back(TensorDesc::make_dense(DType::INT32, {x.dims[0], x.dims[1] / 4}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {x.dims[0], 1}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
         OpSchema s;
         s.domain = "core"; s.name = "affine_scale"; s.since_version = 2;
         s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
@@ -2301,6 +2353,52 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     if (Status st = reg_moe_op("moe_gu_i8", true, true); !st) return st;
     if (Status st = reg_moe_op("moe_down", false, false); !st) return st;
     if (Status st = reg_moe_op("moe_down_i8", false, true); !st) return st;
+    {
+        // Additive v2 op: core.moe_gu_i8_preq@v2 consumes pre-quantized per-token
+        // activation (x_q/x_scale) and performs the top-1 INT8 gate/up projection.
+        OpSchema s;
+        s.domain = "core"; s.name = "moe_gu_i8_preq"; s.since_version = 2;
+        s.min_inputs = 5; s.max_inputs = 5; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"x_q", dtype_bit(DType::INT32), false, false},
+                    {"x_scale", dtype_bit(DType::FP32), false, false},
+                    {"w", dtype_bit(DType::INT8), false, false},
+                    {"w_scale", dtype_bit(DType::FP16), false, false},
+                    {"idx", dtype_bit(DType::INT32), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& xq = c.inputs[0];
+            const TensorDesc& xs = c.inputs[1];
+            const TensorDesc& w = c.inputs[2];
+            const TensorDesc& ws = c.inputs[3];
+            const TensorDesc& idx = c.inputs[4];
+            if (xq.rank != 2 || xq.dims[0] <= 0 || xq.dims[1] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.moe_gu_i8_preq@v2: x_q [M,K/4] INT32 required");
+            if (xs.rank != 2 || xs.dims[0] != xq.dims[0] || xs.dims[1] != 1)
+                return Status::error(StatusCode::VerifyFailed, "core.moe_gu_i8_preq@v2: x_scale [M,1] FP32 required");
+            if (w.rank != 3 || (w.dims[1] % 2) != 0)
+                return Status::error(StatusCode::VerifyFailed, "core.moe_gu_i8_preq@v2: w must be 3D [E,2I,K]");
+            const int64_t H = w.dims[2];
+            if (xq.dims[1] * 4 != H)
+                return Status::error(StatusCode::VerifyFailed, "core.moe_gu_i8_preq@v2: x_q K mismatch");
+            if (ws.rank != 2 || ws.dims[0] != w.dims[0] || ws.dims[1] != w.dims[1])
+                return Status::error(StatusCode::VerifyFailed, "core.moe_gu_i8_preq@v2: w_scale mismatch");
+            if (idx.rank != 1 || idx.dims[0] != xq.dims[0])
+                return Status::error(StatusCode::VerifyFailed, "core.moe_gu_i8_preq@v2: idx mismatch");
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {xq.dims[0], w.dims[1] / 2}).same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.moe_gu_i8_preq@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& xq = c.inputs[0];
+            const TensorDesc& w = c.inputs[2];
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {xq.dims[0], w.dims[1] / 2}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
 
     // Additive v2 op: core.argmax@v2 returns the lowest-index argmax of BF16 logits [M, N].
     // Used to pick greedy decode tokens on-device so the host only copies 4 bytes back.

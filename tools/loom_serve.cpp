@@ -1497,7 +1497,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-thinking") state.default_enable_thinking = 0;
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: loom_serve --model <path> [--draft <path>] [--host 127.0.0.1] [--port 8000] "
-                        "[--model-id name] [--kv-dtype bf16|int8] [--max-seq 4096] [--chunk-size 128] "
+                        "[--model-id name] [--kv-dtype bf16|int8] [--max-seq 4096] [--chunk-size 1024] "
                         "[--api-key key] [--default-sampling [auto|preset]] [--default-temperature 0.0] "
                         "[--default-top-p 1.0] [--default-top-k 0] [--default-min-p 0.0] "
                         "[--default-repetition-penalty 1.0] [--enable-thinking|--no-thinking]\n"

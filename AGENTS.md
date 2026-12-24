@@ -62,7 +62,7 @@ Run a clean chat completion:
 ```powershell
 .\build\windows-release\loom_run.exe `
   --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
-  --kv-dtype bf16 --max-seq 4096 --chunk-size 64 `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
   --prompt "The capital of France is" --no-thinking --max-new 24 --temperature 0
 ```
 
@@ -71,7 +71,7 @@ Serve:
 ```powershell
 .\build\windows-release\loom_serve.exe `
   --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
-  --kv-dtype bf16 --max-seq 4096 --chunk-size 64 --port 8000
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 --port 8000
 ```
 
 `loom_run --prompt` applies the embedded/model chat template automatically; `--raw-prompt` bypasses it, and `--no-thinking`/`--enable-thinking` control Zaya's `enable_thinking` template mode.
@@ -132,7 +132,7 @@ AOT cache notes:
 
 - AR-only; no DSpark/diffusion self-speculative draft heads for Zaya.
 - BF16 KV only.
-- Prompts shorter than 32 tokens use per-token M=1 tail prefill (slow ~150–190 tok/s); >=32 tokens uses padded chunk prefill (~2.4–2.9k tok/s at chunk 64).
+- Prefill uses `--chunk-size 1024` with grouped INT8 WMMA MoE kernels (`moe_gu_i8_preq`, `moe_down_i8`) for prefill; Zaya prompt tails use padded tail buckets (64/256/512 tokens) so short prompts do not fall back to per-token M=1 steps. Measured ~11.4k tok/s at 1k tokens (was ~2.7k at chunk 64 scalar MoE).
 - Tool calling: generic parser exists; full Zaya tool behavior is not complete.
 - Full logit parity against HF on the real 8B checkpoint is not automated; synthetic Zaya parity + coherent real generations are current validation.
 
@@ -140,7 +140,7 @@ AOT cache notes:
 
 ```powershell
 # Per-node GPU profile (prefill M=chunk + decode M=1)
-.\build\windows-release\loom_run.exe --model <model.loom> --kv-dtype bf16 --max-seq 4096 --chunk-size 64 `
+.\build\windows-release\loom_run.exe --model <model.loom> --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
   --prompt "What is 2+2? Answer briefly." --no-thinking --max-new 3 --temperature 0 --profile
 
 # Inspect a .loom container

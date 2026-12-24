@@ -27,6 +27,8 @@ _DTYPE_CPP = {
     "int4_sym_g": "DType::INT4_SYM_G",
 }
 
+ZAYA_MOE_WMMA_MIN_M = 64
+
 
 def _sha256_files(paths: List[Path], extra: str) -> str:
     h = hashlib.sha256()
@@ -2450,6 +2452,32 @@ def _emit_zaya_cpp(entry_ids: set, arch: str) -> str:
         return f"loom_aot_{kid}_{arch}"
 
     parts: List[str] = []
+    has_align_sort = "flydsl_moe_align_sort_int32" in entry_ids
+    has_gu_wmma = has_align_sort and "flydsl_moe_gu_i8_wmma_bf16" in entry_ids
+    has_dn_wmma = has_align_sort and "flydsl_moe_down_i8_wmma_bf16" in entry_ids
+    if has_gu_wmma or has_dn_wmma:
+        parts.append(f"""
+static constexpr int32_t kZayaMoeWmmaMinM = {ZAYA_MOE_WMMA_MIN_M};
+
+static size_t zaya_moe_wmma_align256(size_t n) {{
+    return (n + 255u) & ~size_t{{255u}};
+}}
+
+static size_t zaya_moe_gu_i8_wmma_ws_bytes(int32_t M, int32_t E) {{
+    const size_t slot_b = zaya_moe_wmma_align256(static_cast<size_t>(M) * sizeof(int32_t));
+    const size_t off_b = zaya_moe_wmma_align256(static_cast<size_t>(E + 1) * sizeof(int32_t));
+    return slot_b + off_b;
+}}
+
+static size_t zaya_moe_down_i8_wmma_ws_bytes(int32_t M, int32_t E, int32_t H, int32_t I) {{
+    (void)H;
+    const size_t xq_b = zaya_moe_wmma_align256(static_cast<size_t>(M) * static_cast<size_t>(I / 4) * sizeof(int32_t));
+    const size_t xs_b = zaya_moe_wmma_align256(static_cast<size_t>(M) * sizeof(float));
+    const size_t slot_b = zaya_moe_wmma_align256(static_cast<size_t>(M) * sizeof(int32_t));
+    const size_t off_b = zaya_moe_wmma_align256(static_cast<size_t>(E + 1) * sizeof(int32_t));
+    return xq_b + xs_b + slot_b + off_b;
+}}
+""")
     if "flydsl_rmsnorm_mixed_bf16" in entry_ids:
         parts.append(f"""
 static Status launch_flydsl_rmsnorm_mixed_bf16(void* const* bufs, const LaunchContext& ctx) {{
@@ -2474,8 +2502,24 @@ static Status launch_flydsl_rmsnorm_mixed_quant_a8_bf16(void* const* bufs, const
     const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
     const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
     const int32_t rc = {sym("flydsl_rmsnorm_mixed_quant_a8_bf16")}_call(
-        bufs[0], bufs[1], bufs[2], bufs[3], M, H, eps, rot_block, rot_seed, ctx.stream);
+        bufs[0], bufs[1], bufs[0], bufs[2], bufs[3], M, H, eps, rot_block, rot_seed, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "rmsnorm_mixed_quant_a8 failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_rmsnorm_mixed_quant_a8_out_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_rmsnorm_mixed_quant_a8_out_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t H = static_cast<int32_t>(x.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
+    const int32_t rc = {sym("flydsl_rmsnorm_mixed_quant_a8_out_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], M, H, eps, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "rmsnorm_mixed_quant_a8_out failed");
     return Status::ok();
 }}
 """)
@@ -2584,6 +2628,30 @@ static Status launch_flydsl_zaya_router_bf16(void* const* bufs, const LaunchCont
 }}
 """)
     if {"flydsl_act_rwht_quant_a8_pt_bf16", "flydsl_moe_gu_i8_bf16", "flydsl_moe_down_i8_bf16"}.issubset(entry_ids):
+        pair_init = [
+            "    init_flydsl_act_rwht_quant_a8_pt_bf16();",
+            "    init_flydsl_moe_gu_i8_bf16();",
+            "    init_flydsl_moe_down_i8_bf16();",
+        ]
+        pair_unload = [
+            "    unload_flydsl_moe_down_i8_bf16();",
+            "    unload_flydsl_moe_gu_i8_bf16();",
+            "    unload_flydsl_act_rwht_quant_a8_pt_bf16();",
+        ]
+        if "flydsl_moe_down_i8_fused_bf16" in entry_ids:
+            pair_init.append("    init_flydsl_moe_down_i8_fused_bf16();")
+            pair_unload.insert(0, "    unload_flydsl_moe_down_i8_fused_bf16();")
+        if has_align_sort:
+            pair_init.append("    init_flydsl_moe_align_sort_int32();")
+            pair_unload.append("    unload_flydsl_moe_align_sort_int32();")
+        if "flydsl_moe_gu_i8_wmma_bf16" in entry_ids:
+            pair_init.append("    init_flydsl_moe_gu_i8_wmma_bf16();")
+            pair_unload.insert(0, "    unload_flydsl_moe_gu_i8_wmma_bf16();")
+        if "flydsl_moe_down_i8_wmma_bf16" in entry_ids:
+            pair_init.append("    init_flydsl_moe_down_i8_wmma_bf16();")
+            pair_unload.insert(0, "    unload_flydsl_moe_down_i8_wmma_bf16();")
+        pair_init_s = "\n".join(pair_init)
+        pair_unload_s = "\n".join(pair_unload)
         parts.append(f"""
 static size_t zaya_moe_i8_align256(size_t n) {{
     return (n + 255u) & ~size_t{{255u}};
@@ -2597,15 +2665,11 @@ static size_t zaya_moe_i8_ws_bytes(int32_t M, int32_t K) {{
 }}
 
 static void init_zaya_moe_i8_pair_bf16() {{
-    init_flydsl_act_rwht_quant_a8_pt_bf16();
-    init_flydsl_moe_gu_i8_bf16();
-    init_flydsl_moe_down_i8_bf16();
+{pair_init_s}
 }}
 
 static void unload_zaya_moe_i8_pair_bf16() {{
-    unload_flydsl_moe_down_i8_bf16();
-    unload_flydsl_moe_gu_i8_bf16();
-    unload_flydsl_act_rwht_quant_a8_pt_bf16();
+{pair_unload_s}
 }}
 """)
     if "flydsl_moe_gu_bf16" in entry_ids:
@@ -2626,6 +2690,33 @@ static Status launch_flydsl_moe_gu_bf16(void* const* bufs, const LaunchContext& 
 }}
 """)
     if "flydsl_moe_gu_i8_bf16" in entry_ids:
+        gu_preq_wmma = ""
+        if has_gu_wmma:
+            gu_preq_wmma = f"""    const bool wmma_ok = M >= kZayaMoeWmmaMinM &&
+                         H > 0 && (H % 128) == 0 &&
+                         I > 0 && (I % 128) == 0 && E > 0 && E <= 1024;
+    if (wmma_ok) {{
+        const size_t need = zaya_moe_gu_i8_wmma_ws_bytes(M, E);
+        if (!ctx.workspace || ctx.workspace_bytes < need) {{
+            return Status::error(StatusCode::OutOfMemory, "moe_gu_i8_preq wmma workspace too small");
+        }}
+        uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
+        const size_t slot_b = zaya_moe_wmma_align256(static_cast<size_t>(M) * sizeof(int32_t));
+        void* sorted_slot = ws;
+        void* offsets = ws + slot_b;
+        int32_t wrc = {sym("flydsl_moe_align_sort_int32")}_call(
+            bufs[4], sorted_slot, offsets, M, E, ctx.stream);
+        if (wrc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "moe_gu_i8_preq align_sort failed (rc=" + std::to_string(wrc) + ")");
+        }}
+        wrc = {sym("flydsl_moe_gu_i8_wmma_bf16")}_call(
+            bufs[0], bufs[1], sorted_slot, offsets, bufs[2], bufs[3], bufs[ob], M, E, I, H, ctx.stream);
+        if (wrc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "moe_gu_i8_preq wmma failed (rc=" + std::to_string(wrc) + ")");
+        }}
+        return Status::ok();
+    }}
+"""
         parts.append(f"""
 static Status launch_flydsl_moe_gu_i8_bf16(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& h = ctx.inputs[0];
@@ -2659,6 +2750,24 @@ static Status launch_flydsl_moe_gu_i8_bf16(void* const* bufs, const LaunchContex
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_gu_i8 failed");
     return Status::ok();
 }}
+
+static Status launch_flydsl_moe_gu_i8_preq_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(xqd.dims[0]);
+    const int32_t H = static_cast<int32_t>(xqd.dims[1]) * 4;
+    const TensorDesc& w = ctx.inputs[2];
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t I = static_cast<int32_t>(w.dims[1] / 2);
+    if (M == 0 || I == 0) return Status::ok();
+    if (H <= 0 || (H % 128) != 0) {{
+        return Status::error(StatusCode::InvalidArg, "moe_gu_i8_preq: H must be a positive multiple of 128");
+    }}
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+{gu_preq_wmma}    const int32_t rc = {sym("flydsl_moe_gu_i8_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[ob], M, E, I, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_gu_i8_preq failed");
+    return Status::ok();
+}}
 """)
     if "flydsl_moe_down_bf16" in entry_ids:
         parts.append(f"""
@@ -2678,6 +2787,53 @@ static Status launch_flydsl_moe_down_bf16(void* const* bufs, const LaunchContext
 }}
 """)
     if "flydsl_moe_down_i8_bf16" in entry_ids:
+        fused_down_probe = ""
+        if "flydsl_moe_down_i8_fused_bf16" in entry_ids:
+            fused_down_probe = f"""    if (I <= 4096) {{
+        int32_t rcf = {sym("flydsl_moe_down_i8_fused_bf16")}_call(
+            bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[ob], M, E, H, I, ctx.stream);
+        if (rcf != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "moe_down_i8 fused failed (rc=" + std::to_string(rcf) + ")");
+        }}
+        return Status::ok();
+    }}
+"""
+        down_wmma_probe = ""
+        if has_dn_wmma:
+            down_wmma_probe = f"""    const bool wmma_ok = M >= kZayaMoeWmmaMinM &&
+                         I > 0 && (I % 128) == 0 &&
+                         H > 0 && (H % 128) == 0 && E > 0 && E <= 1024;
+    if (wmma_ok) {{
+        const size_t need = zaya_moe_down_i8_wmma_ws_bytes(M, E, H, I);
+        if (!ctx.workspace || ctx.workspace_bytes < need) {{
+            return Status::error(StatusCode::OutOfMemory, "moe_down_i8 wmma workspace too small");
+        }}
+        uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
+        const size_t xq_b = zaya_moe_wmma_align256(static_cast<size_t>(M) * static_cast<size_t>(I / 4) * sizeof(int32_t));
+        const size_t xs_b = zaya_moe_wmma_align256(static_cast<size_t>(M) * sizeof(float));
+        const size_t slot_b = zaya_moe_wmma_align256(static_cast<size_t>(M) * sizeof(int32_t));
+        void* x_q = ws;
+        void* x_s = ws + xq_b;
+        void* sorted_slot = ws + xq_b + xs_b;
+        void* offsets = ws + xq_b + xs_b + slot_b;
+        int32_t wrc = {sym("flydsl_act_rwht_quant_a8_pt_bf16")}_call(
+            bufs[0], x_q, x_s, sorted_slot, M, I, I, 0, 0, ctx.stream);
+        if (wrc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "moe_down_i8 wmma quant failed (rc=" + std::to_string(wrc) + ")");
+        }}
+        wrc = {sym("flydsl_moe_align_sort_int32")}_call(
+            bufs[3], sorted_slot, offsets, M, E, ctx.stream);
+        if (wrc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "moe_down_i8 align_sort failed (rc=" + std::to_string(wrc) + ")");
+        }}
+        wrc = {sym("flydsl_moe_down_i8_wmma_bf16")}_call(
+            x_q, x_s, sorted_slot, offsets, bufs[1], bufs[2], bufs[4], bufs[ob], M, E, H, I, ctx.stream);
+        if (wrc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "moe_down_i8 wmma failed (rc=" + std::to_string(wrc) + ")");
+        }}
+        return Status::ok();
+    }}
+"""
         parts.append(f"""
 static Status launch_flydsl_moe_down_i8_bf16(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& a = ctx.inputs[0];
@@ -2690,7 +2846,8 @@ static Status launch_flydsl_moe_down_i8_bf16(void* const* bufs, const LaunchCont
     if (I <= 0 || (I % 128) != 0) {{
         return Status::error(StatusCode::InvalidArg, "moe_down_i8: I must be a positive multiple of 128");
     }}
-    const size_t need = zaya_moe_i8_ws_bytes(M, I);
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+{down_wmma_probe}{fused_down_probe}    const size_t need = zaya_moe_i8_ws_bytes(M, I);
     if (!ctx.workspace || ctx.workspace_bytes < need) {{
         return Status::error(StatusCode::OutOfMemory, "moe_down_i8 workspace too small");
     }}
@@ -2705,7 +2862,6 @@ static Status launch_flydsl_moe_down_i8_bf16(void* const* bufs, const LaunchCont
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "moe_down_i8 activation quant failed (rc=" + std::to_string(rc) + ")");
     }}
-    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
     rc = {sym("flydsl_moe_down_i8_bf16")}_call(
         x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[ob], M, E, H, I, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_down_i8 failed");
@@ -2717,6 +2873,9 @@ static Status launch_flydsl_moe_down_i8_bf16(void* const* bufs, const LaunchCont
 
 def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
     parts: List[str] = []
+    has_align_sort = "flydsl_moe_align_sort_int32" in entry_ids
+    has_gu_wmma = has_align_sort and "flydsl_moe_gu_i8_wmma_bf16" in entry_ids
+    has_dn_wmma = has_align_sort and "flydsl_moe_down_i8_wmma_bf16" in entry_ids
 
     def reg(op_name: str, variant: str, launch: str, init_kid: str,
             in_pat: str = "{}", out_pat: str = "{}", workspace: str = "",
@@ -2749,6 +2908,10 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
         reg("rmsnorm_mixed_quant_a8", "flydsl_rmsnorm_mixed_quant_a8_bf16",
             "launch_flydsl_rmsnorm_mixed_quant_a8_bf16", "flydsl_rmsnorm_mixed_quant_a8_bf16",
             in_pat="{DType::FP32, DType::BF16}", out_pat="{DType::INT32, DType::FP32}")
+    if "flydsl_rmsnorm_mixed_quant_a8_out_bf16" in entry_ids:
+        reg("rmsnorm_mixed_quant_a8_out", "flydsl_rmsnorm_mixed_quant_a8_out_bf16",
+            "launch_flydsl_rmsnorm_mixed_quant_a8_out_bf16", "flydsl_rmsnorm_mixed_quant_a8_out_bf16",
+            in_pat="{DType::FP32, DType::BF16}", out_pat="{DType::BF16, DType::INT32, DType::FP32}")
     if "flydsl_affine_scale_bf16" in entry_ids:
         reg("affine_scale", "flydsl_affine_scale_bf16", "launch_flydsl_affine_scale_bf16", "flydsl_affine_scale_bf16")
     if "flydsl_residual_merge_bf16" in entry_ids:
@@ -2768,14 +2931,24 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
     if "flydsl_moe_gu_bf16" in entry_ids:
         reg("moe_gu", "flydsl_moe_gu_bf16", "launch_flydsl_moe_gu_bf16", "flydsl_moe_gu_bf16")
     moe_i8_ws = "[](const KernelMatchQuery& q) -> size_t { if (!q.inputs || q.inputs->size() < 1) return 0; const TensorDesc& x = (*q.inputs)[0]; if (x.rank < 2) return 0; return zaya_moe_i8_ws_bytes(static_cast<int32_t>(x.dims[0]), static_cast<int32_t>(x.dims[1])); }"
+    gu_preq_ws = "[](const KernelMatchQuery& q) -> size_t { if (!q.inputs || q.inputs->size() < 3) return 0; const TensorDesc& xq = (*q.inputs)[0]; const TensorDesc& w = (*q.inputs)[2]; if (xq.rank < 2 || w.rank < 3) return 0; const int32_t M = static_cast<int32_t>(xq.dims[0]); if (M < kZayaMoeWmmaMinM) return 0; return zaya_moe_gu_i8_wmma_ws_bytes(M, static_cast<int32_t>(w.dims[0])); }"
+    down_i8_ws = moe_i8_ws
+    if has_dn_wmma:
+        down_i8_ws = "[](const KernelMatchQuery& q) -> size_t { if (!q.inputs || q.inputs->size() < 2) return 0; const TensorDesc& a = (*q.inputs)[0]; const TensorDesc& w = (*q.inputs)[1]; if (a.rank < 2 || w.rank < 3) return 0; const int32_t M = static_cast<int32_t>(a.dims[0]); const int32_t I = static_cast<int32_t>(a.dims[1]); const int32_t E = static_cast<int32_t>(w.dims[0]); const int32_t H = static_cast<int32_t>(w.dims[1]); size_t need = zaya_moe_i8_ws_bytes(M, I); if (M >= kZayaMoeWmmaMinM) { const size_t wn = zaya_moe_down_i8_wmma_ws_bytes(M, E, H, I); if (wn > need) need = wn; } return need; }"
     if "flydsl_moe_gu_i8_bf16" in entry_ids:
         reg("moe_gu_i8", "flydsl_moe_gu_i8_bf16", "launch_flydsl_moe_gu_i8_bf16", "flydsl_moe_gu_i8_bf16",
             workspace=moe_i8_ws, init_fn="init_zaya_moe_i8_pair_bf16", unload_fn="unload_zaya_moe_i8_pair_bf16")
+        reg("moe_gu_i8_preq", "flydsl_moe_gu_i8_preq_bf16", "launch_flydsl_moe_gu_i8_preq_bf16",
+            "flydsl_moe_gu_i8_bf16",
+            in_pat="{DType::INT32, DType::FP32, DType::INT8, DType::FP16, DType::INT32}",
+            out_pat="{DType::BF16}",
+            workspace=(gu_preq_ws if has_gu_wmma else ""),
+            init_fn="init_zaya_moe_i8_pair_bf16", unload_fn="unload_zaya_moe_i8_pair_bf16")
     if "flydsl_moe_down_bf16" in entry_ids:
         reg("moe_down", "flydsl_moe_down_bf16", "launch_flydsl_moe_down_bf16", "flydsl_moe_down_bf16")
     if "flydsl_moe_down_i8_bf16" in entry_ids:
         reg("moe_down_i8", "flydsl_moe_down_i8_bf16", "launch_flydsl_moe_down_i8_bf16", "flydsl_moe_down_i8_bf16",
-            workspace=moe_i8_ws, init_fn="init_zaya_moe_i8_pair_bf16", unload_fn="unload_zaya_moe_i8_pair_bf16")
+            workspace=down_i8_ws, init_fn="init_zaya_moe_i8_pair_bf16", unload_fn="unload_zaya_moe_i8_pair_bf16")
     return "\n".join(parts)
 
 

@@ -95,7 +95,7 @@ Useful packer flags: `--lm-head-dtype bf16|int8|int4|auto`, `--attn-dtype`, `--d
 ```powershell
 .\build\windows-release\loom_run.exe `
   --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
-  --kv-dtype bf16 --max-seq 4096 --chunk-size 64 `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
   --prompt "What is 2+2? Answer briefly." `
   --no-thinking --max-new 16 --temperature 0
 ```
@@ -118,7 +118,7 @@ GENERATED_TEXT:4
 ```powershell
 .\build\windows-release\loom_serve.exe `
   --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
-  --kv-dtype bf16 --max-seq 4096 --chunk-size 64 --port 8000
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 --port 8000
 ```
 
 Endpoint: `POST http://127.0.0.1:8000/v1/responses`
@@ -135,17 +135,18 @@ Set `"reasoning":{"effort":"none"}` to skip reasoning, or start the server with 
 
 ## Zaya measured performance
 
-RX 9070 XT (`gfx1201`), packed INT8 model, `--chunk-size 64`, BF16 KV, sequential run with no competing GPU processes:
+RX 9070 XT (`gfx1201`), packed INT8 model, `--chunk-size 1024`, BF16 KV, sequential run with no competing GPU processes:
 
 | Workload | Result |
 |---|---:|
-| Prefill 60 tok | 25.4 ms (~2,362 tok/s) |
-| Prefill 228 tok | 78.4 ms (~2,908 tok/s) |
-| Decode, short context | ~5.2 ms/tok (~192 tok/s) |
-| Decode, ~207–270 context | ~5.3 ms/tok (~189 tok/s) |
+| Prefill 62 tok (64-token tail bucket) | 19.8 ms (~3,137 tok/s) |
+| Prefill 202 tok (256-token tail bucket) | 30.1 ms (~6,709 tok/s) |
+| Prefill 1,002 tok (1024-token chunk) | 88.2 ms (~11,362 tok/s) |
+| Decode, short context | ~5.1 ms/tok (~196 tok/s) |
+| Decode, ~207–270 context | ~5.2 ms/tok (~193 tok/s) |
 | INT8 LM head node (1x2048→262272) | 0.894 ms |
 
-Prefill profile at `M=64`: 17.5 ms total, with vectorized INT8 MoE (`moe_gu_i8` 5.23 ms, `moe_down_i8` 2.84 ms) the largest components.
+Prefill profile at `M=1024`: 91.3 ms total (sum of events), led by `sdpa_kv` (29.2 ms), `cca_mix` (18.8 ms), grouped WMMA `moe_gu_i8_preq` (15.5 ms), and `moe_down_i8` (8.6 ms).
 
 ---
 
@@ -154,7 +155,7 @@ Prefill profile at `M=64`: 17.5 ms total, with vectorized INT8 MoE (`moe_gu_i8` 
 ### Zaya alpha
 - **AR-only:** `draft-heads.safetensors` / DSpark diffusion self-speculative decoding is ignored and unsupported.
 - **BF16 KV only:** `kv_dtype=int8` is rejected for Zaya.
-- **Short prompts slow:** prompts under 32 tokens use per-token M=1 tail steps instead of the padded chunk prefill graph.
+- **Short prompts:** prompt tails use padded Zaya tail buckets (64/256/512 tokens) rather than variable-M prefill, so very short prompts still pay some padding.
 - **Validation:** matches Hugging Face on a synthetic Zaya reference model; the real checkpoint has coherent-output checks, not a full logit-parity/eval suite yet.
 - **Tool calling:** Zaya-specific tool output parsing is not fully wired; generic chat/tool rendering exists.
 - **Platform:** tested on Windows x64 + ROCm 7.2 + `gfx1201` only.

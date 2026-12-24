@@ -1007,9 +1007,48 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
             {attn_out, w_rhs, w_rhb, residual, w_rrs, w_rrb}, 1, AttrMap{}, {}, tmp); !st) return st;
         residual2 = tmp[0];
 
+        // Experts (BF16 or INT8 quantized stacked weights)
+        const std::string gu_name = mp + "experts.gate_up_proj";
+        const std::string dn_name = mp + "experts.down_proj";
+        const WeightTensor* w_gu = weights.find(gu_name);
+        const WeightTensor* w_dn = weights.find(dn_name);
+        if (!w_gu || !w_dn) return Status::error(StatusCode::NotFound, "missing Zaya expert weights");
+
+        bool fused_post_norm = false;
+        const bool experts_i8 = (w_gu->desc.dtype == DType::INT8 && w_dn->desc.dtype == DType::INT8 && loom_c != nullptr);
+        const LoomQuantEntry* qg = nullptr;
+        const LoomQuantEntry* qd = nullptr;
+        const WeightTensor* wgs = nullptr;
+        const WeightTensor* wds = nullptr;
+        if (experts_i8) {
+            qg = loom_c->find_quant_for_tensor(gu_name);
+            qd = loom_c->find_quant_for_tensor(dn_name);
+            if (!qg || !qd || qg->scale_tensor.empty() || qd->scale_tensor.empty())
+                return Status::error(StatusCode::VerifyFailed, "missing QMET for Zaya INT8 experts");
+            wgs = weights.find(qg->scale_tensor);
+            wds = weights.find(qd->scale_tensor);
+            if (!wgs || !wds) return Status::error(StatusCode::NotFound, "missing Zaya INT8 expert scales");
+            const int64_t Hdim = (w_gu->desc.rank == 3) ? w_gu->desc.dims[2] : 0;
+            fused_post_norm = (Hdim == static_cast<int64_t>(cfg.hidden_size) &&
+                               Hdim > 0 && (Hdim % 128) == 0 && Hdim <= 6144);
+        }
+
         uint32_t xn2 = 0;
-        if (Status st = gb.add_node("core", "rmsnorm_mixed", {residual2, w_n2}, 1, nattr, {}, tmp); !st) return st;
-        xn2 = tmp[0];
+        uint32_t gu_xq = 0, gu_xs = 0;
+        if (fused_post_norm) {
+            AttrMap fq;
+            fq.set("eps", cfg.rms_norm_eps);
+            fq.set("rot_block", static_cast<int64_t>(0));
+            fq.set("rot_seed", static_cast<int64_t>(0));
+            std::vector<uint32_t> nq_out;
+            if (Status st = gb.add_node("core", "rmsnorm_mixed_quant_a8_out", {residual2, w_n2}, 3, fq, {}, nq_out); !st) return st;
+            xn2 = nq_out[0];
+            gu_xq = nq_out[1];
+            gu_xs = nq_out[2];
+        } else {
+            if (Status st = gb.add_node("core", "rmsnorm_mixed", {residual2, w_n2}, 1, nattr, {}, tmp); !st) return st;
+            xn2 = tmp[0];
+        }
 
         // Router
         uint32_t w_dw2 = 0, w_db2 = 0, w_nrw = 0, w_f1w = 0, w_f1b = 0, w_f2w = 0, w_f2b = 0, w_ow = 0, w_bal = 0;
@@ -1045,11 +1084,6 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
         prev_router = rh; has_prev_router = true;
 
         // Experts (BF16 or INT8 quantized stacked weights)
-        const std::string gu_name = mp + "experts.gate_up_proj";
-        const std::string dn_name = mp + "experts.down_proj";
-        const WeightTensor* w_gu = weights.find(gu_name);
-        const WeightTensor* w_dn = weights.find(dn_name);
-        if (!w_gu || !w_dn) return Status::error(StatusCode::NotFound, "missing Zaya expert weights");
         uint32_t w_gu_tid = 0, w_dn_tid = 0;
         if (Status st = bind_weight(gu_name, w_gu_tid); !st) return st;
         if (Status st = bind_weight(dn_name, w_dn_tid); !st) return st;
@@ -1058,19 +1092,18 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
             if (Status st = gb.add_node("core", "moe_gu", {xn2, w_gu_tid, ridx}, 1, AttrMap{}, {}, tmp); !st) return st;
             act_tid = tmp[0];
             if (Status st = gb.add_node("core", "moe_down", {act_tid, w_dn_tid, ridx, rw}, 1, AttrMap{}, {}, tmp); !st) return st;
-        } else if (w_gu->desc.dtype == DType::INT8 && w_dn->desc.dtype == DType::INT8 && loom_c) {
-            const LoomQuantEntry* qg = loom_c->find_quant_for_tensor(gu_name);
-            const LoomQuantEntry* qd = loom_c->find_quant_for_tensor(dn_name);
-            if (!qg || !qd || qg->scale_tensor.empty() || qd->scale_tensor.empty())
-                return Status::error(StatusCode::VerifyFailed, "missing QMET for Zaya INT8 experts");
-            const WeightTensor* wgs = weights.find(qg->scale_tensor);
-            const WeightTensor* wds = weights.find(qd->scale_tensor);
-            if (!wgs || !wds) return Status::error(StatusCode::NotFound, "missing Zaya INT8 expert scales");
+        } else if (experts_i8) {
             uint32_t wgs_tid = 0, wds_tid = 0;
             if (Status st = bind_in(qg->scale_tensor, wgs->desc, wgs->device_ptr, wgs_tid); !st) return st;
             if (Status st = bind_in(qd->scale_tensor, wds->desc, wds->device_ptr, wds_tid); !st) return st;
-            if (Status st = gb.add_node("core", "moe_gu_i8", {xn2, w_gu_tid, wgs_tid, ridx}, 1, AttrMap{}, {}, tmp); !st) return st;
-            act_tid = tmp[0];
+            if (fused_post_norm) {
+                if (Status st = gb.add_node("core", "moe_gu_i8_preq",
+                    {gu_xq, gu_xs, w_gu_tid, wgs_tid, ridx}, 1, AttrMap{}, {}, tmp); !st) return st;
+                act_tid = tmp[0];
+            } else {
+                if (Status st = gb.add_node("core", "moe_gu_i8", {xn2, w_gu_tid, wgs_tid, ridx}, 1, AttrMap{}, {}, tmp); !st) return st;
+                act_tid = tmp[0];
+            }
             if (Status st = gb.add_node("core", "moe_down_i8", {act_tid, w_dn_tid, wds_tid, ridx, rw}, 1, AttrMap{}, {}, tmp); !st) return st;
         } else {
             return Status::error(StatusCode::Unsupported, "unsupported Zaya expert weight dtypes");
@@ -2040,6 +2073,13 @@ struct LoomEngine::Impl {
     std::unique_ptr<Bindings> pf_b;
     std::unique_ptr<Bindings> lm_b;
 
+    struct TailPrefill {
+        uint32_t m = 0;
+        Executable exec;
+        std::unique_ptr<Bindings> bind;
+    };
+    std::vector<TailPrefill> pf_tails;
+
     Executable vf_lm_exec, ctx1_exec, ctx_verify_exec, ctx_chunk_exec, block_exec, draft_lm_exec;
     std::unique_ptr<Bindings> vf_lm_b, ctx1_b, ctx_verify_b, ctx_chunk_b, block_b, draft_lm_b;
     std::vector<Executable> vf_execs;
@@ -2573,6 +2613,24 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                             s.d_h_last, lg, lbinds); !st) return st;
         if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
+        // Zaya: keep smaller padded-tail prefill graphs so a large default
+        // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
+        if (s.use_zaya && !s.use_draft) {
+            const uint32_t tier_ms[] = {64u, 256u, 512u};
+            for (uint32_t tm : tier_ms) {
+                if (tm >= s.chunk_size) continue;
+                Graph tg;
+                std::vector<InputBind> tbinds;
+                if (Status st = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                         s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
+                                                         s.d_cos, s.d_sin, s.d_zaya_state_conv, s.d_zaya_state_v,
+                                                         tg, tbinds); !st) return st;
+                decltype(s.pf_tails)::value_type tp;
+                tp.m = tm;
+                if (Status st = compile_capture(tg, tbinds, {s.d_h_chunk}, tp.exec, tp.bind); !st) return st;
+                s.pf_tails.push_back(std::move(tp));
+            }
+        }
     }
 
     if (s.use_draft) {
@@ -2925,13 +2983,27 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         // seq_len set to the true prompt length. Small tails stay on M=1 steps.
         constexpr size_t kPaddedTailMinTokens = 32;
         const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
-        if (tail_tokens > 0 && tail_tokens < s.chunk_size && tail_tokens >= kPaddedTailMinTokens) {
+        size_t tail_tier = s.pf_tails.size();
+        if (s.use_zaya && !s.use_draft && tail_tokens > 0) {
+            for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
+                if (static_cast<size_t>(s.pf_tails[ti].m) >= tail_tokens) {
+                    tail_tier = ti;
+                    break;
+                }
+            }
+        }
+        const bool use_tail_tier = tail_tier < s.pf_tails.size();
+        if (tail_tokens > 0 && tail_tokens < s.chunk_size &&
+            (use_tail_tier || tail_tokens >= kPaddedTailMinTokens)) {
             if (is_cancelled()) {
                 s.clear_prefix_cache_unlocked();
                 out.finish_reason = FinishReason::Cancelled;
                 return Status::ok();
             }
-            const size_t cs = static_cast<size_t>(s.chunk_size);
+            const size_t cs = use_tail_tier ? static_cast<size_t>(s.pf_tails[tail_tier].m)
+                                            : static_cast<size_t>(s.chunk_size);
+            Executable& tail_exec = use_tail_tier ? s.pf_tails[tail_tier].exec : s.pf_exec;
+            Bindings& tail_bind = use_tail_tier ? *s.pf_tails[tail_tier].bind : *s.pf_b;
             const size_t cbytes = cs * sizeof(int32_t);
             // Prefill attention aligns query row 0 to absolute position
             // max(seq_len - chunk_size, 0).
@@ -2955,7 +3027,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 s.clear_prefix_cache_unlocked();
                 return st;
             }
-            if (Status st = s.pf_exec.run(*s.pf_b, s.stream); !st) {
+            if (Status st = tail_exec.run(tail_bind, s.stream); !st) {
                 s.clear_prefix_cache_unlocked();
                 return st;
             }
