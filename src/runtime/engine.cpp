@@ -997,7 +997,7 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                 3, ca, {}, o); !st) return st;
             q_rot = o[0]; k_rot = o[1]; v_tid = o[2];
         }
-        {
+        if (M != 1u) {
             std::vector<uint32_t> no;
             AttrMap sa;
             if (sf_mode) sa.set("write_rows", static_cast<int64_t>(verify_rows));

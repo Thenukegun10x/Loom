@@ -3,6 +3,10 @@
 Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollute MALL > 64 MB) with `batch=1`; single-buffer or write-flush runs are skewed by Infinity Cache / dirty writeback. Short kernels also need `batch` large enough to amortize HIP event timing (`batch=1` can produce bogus ~0.5 us samples).
 
 ## Done
+- [x] Zaya CCA conv mix optimization + AR state-write fusion:
+  - Precompute depthwise conv intermediates `z0/z1` once per input tap instead of once per output channel (exact same fp32 operation order), compute them directly in registers, and run the 128-channel RMS reduction on thread 0 instead of redundantly in all 128 threads.
+  - For AR `M=1`, fold the conv/V ring-state writes into `cca_mix` and omit the per-layer `cca_state` graph node (decode graph 644 -> 604 nodes); prefill/MTP keep the separate state kernel.
+  - AR decode short context: combined CCA budget **0.778 -> 0.396 ms/token**, full M=1 graph **4.263 -> 4.132 ms**, wall **~4.61 -> 4.46 ms/tok (~224 tok/s)**; generated IDs/text unchanged. Single-forward M=24 `cca_mix` iso **0.835 -> 0.482 ms/token**; prefill M=1024 `cca_mix` event time **18.5 -> 10.3 ms** (~44% faster).
 - [x] Zaya fused router split into multi-CTA down projection + 32-warp MLP/top-1 kernel:
   - `flydsl_zaya_router_down_bf16` launches per-row-block CTAs (`256/(4*warps)` blocks per token) and preserves the original per-row fdot2 accumulation order; `flydsl_zaya_router_bf16` now performs RMSNorm + fc1 + fc2 + out_proj + softmax/top-1 from `router_hidden` using a 1024-thread block (2 row passes, same math).
   - Real Zaya AR greedy decode (short context): router iso **0.683 -> 0.367 ms/token** (17.1 -> 9.2 us/layer, ~1.86x), full M=1 graph **4.649 -> 4.263 ms** (event-free ablate), wall **~5.2 -> 4.61 ms/tok (~192 -> 217 tok/s)**; generated IDs/output unchanged. Single-forward path also improved (M=24 router iso 0.698 -> 0.457 ms/token; MTP still ~3.1 ms/tok, 4.20 accepted/round).

@@ -637,13 +637,10 @@ def make_cca_launcher(dtype_str: str = "bf16"):
 
     @fx.struct
     class CcaShared:
-        r0: fx.Array[fx.Float32, 128, 16]
-        r1: fx.Array[fx.Float32, 128, 16]
-        r2: fx.Array[fx.Float32, 128, 16]
-        wd0: fx.Array[fx.Float32, 128, 16]
-        wd1: fx.Array[fx.Float32, 128, 16]
-        bd: fx.Array[fx.Float32, 128, 16]
+        z0: fx.Array[fx.Float32, 128, 16]
+        z1: fx.Array[fx.Float32, 128, 16]
         vals: fx.Array[fx.Float32, 128, 16]
+        aux: fx.Array[fx.Float32, 2, 16]
 
     @flyc.kernel
     def _cca_kernel(
@@ -706,19 +703,22 @@ def make_cca_launcher(dtype_str: str = "bf16"):
             r0v = raw0
             r1v = use_row1.select(raw1, st1)
             r2v = use_row2.select(raw2, st2)
-            smem.r0[tid] = r0v
-            smem.r1[tid] = r1v
-            smem.r2[tid] = r2v
-            smem.wd0[tid] = DEPTH_W[ch * fx.Int32(2)].to(fx.Float32)
-            smem.wd1[tid] = DEPTH_W[ch * fx.Int32(2) + fx.Int32(1)].to(fx.Float32)
-            smem.bd[tid] = DEPTH_B[ch].to(fx.Float32)
+            wd0v = DEPTH_W[ch * fx.Int32(2)].to(fx.Float32)
+            wd1v = DEPTH_W[ch * fx.Int32(2) + fx.Int32(1)].to(fx.Float32)
+            bdv = DEPTH_B[ch].to(fx.Float32)
+            # Depthwise conv intermediates z0/z1 are shared across all output channels:
+            # compute each tap once per thread before the group-conv matrix-vector pass.
+            z0v = wd0v * r2v + wd1v * r1v + bdv
+            z1v = wd0v * r1v + wd1v * r0v + bdv
+            smem.z0[tid] = z0v
+            smem.z1[tid] = z1v
             fx.gpu.barrier()
 
             c_out = g * D + tid
             acc = GROUP_B[c_out].to(fx.Float32)
             for i in fx.range(0, fx.Int32(128), 1):
-                z0 = smem.wd0[i] * smem.r2[i] + smem.wd1[i] * smem.r1[i] + smem.bd[i]
-                z1 = smem.wd0[i] * smem.r1[i] + smem.wd1[i] * smem.r0[i] + smem.bd[i]
+                z0 = smem.z0[i]
+                z1 = smem.z1[i]
                 wbase = (c_out * fx.Int32(128) + i) * fx.Int32(2)
                 gw0 = GROUP_W[wbase].to(fx.Float32)
                 gw1 = GROUP_W[wbase + fx.Int32(1)].to(fx.Float32)
@@ -734,17 +734,19 @@ def make_cca_launcher(dtype_str: str = "bf16"):
             pre = acc + is_q.select(q_res, k_res)
             smem.vals[tid] = pre
             fx.gpu.barrier()
-            sumsq = fx.Float32(0.0)
-            for i in fx.range(0, fx.Int32(128), 1):
-                v = smem.vals[i]
-                sumsq = sumsq + v * v
-            norm = fmath.sqrt(sumsq)
-            denom = fx.max(norm, fx.Float32(_BF16_EPS))
-            inv_norm = fx.Float32(11.313708498984761) / denom
+            if tid == 0:
+                sumsq = fx.Float32(0.0)
+                for i in fx.range(0, fx.Int32(128), 1):
+                    v = smem.vals[i]
+                    sumsq = sumsq + v * v
+                norm = fmath.sqrt(sumsq)
+                denom = fx.max(norm, fx.Float32(_BF16_EPS))
+                smem.aux[0] = fx.Float32(11.313708498984761) / denom
+            fx.gpu.barrier()
+            inv_norm = smem.aux[0]
             val = pre * inv_norm
             temp_f = is_k.select(TEMP[kvh_k].to(fx.Float32), fx.Float32(1.0))
             val = val * temp_f
-            fx.gpu.barrier()
             smem.vals[tid] = val
             fx.gpu.barrier()
 
@@ -765,6 +767,11 @@ def make_cca_launcher(dtype_str: str = "bf16"):
                 QOUT[(m * HQ + g) * D + tid] = out_val
             else:
                 KOUT[(m * HKV + kvh_k) * D + tid] = out_val
+            if M == fx.Int32(1):
+                if pos >= fx.Int32(0):
+                    # AR decode: fold cca_state's ring write into this head CTA.
+                    state_slot = pos % STATE_W
+                    STATE_CONV[state_slot * C + g * D + tid] = raw0.to(fx.BFloat16)
         else:
             total_v = kv_dim
             for idx in fx.range(tid, total_v, fx.Int32(128)):
@@ -778,6 +785,10 @@ def make_cca_launcher(dtype_str: str = "bf16"):
                 del_val = use_row1.select(del_prev, del_state)
                 vout = use_cur.select(cur_val, del_val)
                 VOUT[m * total_v + idx] = fx.BFloat16(vout)
+                if M == fx.Int32(1):
+                    if (pos >= fx.Int32(0)) & (idx < kv_half):
+                        state_slot_v = pos % STATE_W_V
+                        STATE_V[state_slot_v * kv_half + idx] = VDEL[m * kv_half + idx]
 
     @flyc.jit
     def launch(
