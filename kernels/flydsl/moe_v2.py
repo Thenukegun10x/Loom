@@ -1924,3 +1924,65 @@ def make_moe_weighted_reduce_launcher(dtype_str: str = "bf16", block_size: int =
         )
 
     return launch, sample_args
+
+
+def make_argmax_launcher(dtype_str: str = "bf16", warps_per_block: int = 16):
+    """Single-CTA BF16 argmax over N logits -> INT32[1] (lowest index breaks ties).
+
+    Used for on-device greedy sampling so the host only copies 4 bytes back
+    instead of the full vocab-sized logits row.
+    """
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = warps_per_block * 32
+    neg_inf = fx.Float32(-3.402823466e38)
+    imax = fx.Int32(0x7FFFFFFF)
+
+    @fx.struct
+    class ArgmaxShared:
+        red_v: fx.Array[fx.Float32, warps_per_block]
+        red_i: fx.Array[fx.Int32, warps_per_block]
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _argmax_kernel(X: fx.Pointer, Y: fx.Pointer, N: fx.Int32):
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        smem = fx.SharedAllocator().allocate(ArgmaxShared).peek()
+        rv_lds = smem.red_v
+        ri_lds = smem.red_i
+
+        def _scan(iv, acc):
+            bv = acc[0]
+            bi = acc[1]
+            v = X[iv].to(fx.Float32)
+            take = (v > bv) | ((v == bv) & (iv < bi))
+            return [take.select(v, bv), take.select(iv, bi)]
+
+        bv, bi = _scf_for(tid, N, fx.Int32(block_size), [neg_inf, imax], _scan)
+        wv, wi = _wave32_argmax_tie_low(bv, bi)
+        if lane == fx.Int32(0):
+            rv_lds.ptr[warp] = wv
+            ri_lds.ptr[warp] = wi
+        _wg_barrier()
+        if warp == fx.Int32(0):
+            lv = (lane < fx.Int32(warps_per_block)).select(rv_lds.ptr[lane], neg_inf)
+            li = (lane < fx.Int32(warps_per_block)).select(ri_lds.ptr[lane], imax)
+            _, ci = _wave32_argmax_tie_low(lv, li)
+            if lane == fx.Int32(0):
+                Y[fx.Int32(0)] = ci
+
+    @flyc.jit
+    def launch(X: fx.Pointer, Y: fx.Pointer, N: fx.Int32, stream: fx.Stream = fx.Stream(None)):
+        _argmax_kernel(X, Y, N).launch(
+            grid=(1, 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            fx.Int32(130560), fx.Stream(None),
+        )
+
+    return launch, sample_args

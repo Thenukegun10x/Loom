@@ -3,7 +3,8 @@
 Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollute MALL > 64 MB) with `batch=1`; single-buffer or write-flush runs are skewed by Infinity Cache / dirty writeback. Short kernels also need `batch` large enough to amortize HIP event timing (`batch=1` can produce bogus ~0.5 us samples).
 
 ## Done
-- [x] `flydsl_moe_i4_down_grp_pc_a128_bf16` — fast grouped PC-A128 down path (`w2r4c3`, 16-lane subwarps, pair/row register reuse). Clean cold ring4: **288 us -> 110 us**, **193 -> 536 GB/s**. Routed for grouped PC-A128 `M <= 8`; WMMA kept for prefill.
+- [x] MiniCPM5 decode host overhead: pinned host staging for per-step token H2D and logits D2H, plus in-graph BF16 greedy argmax (`core.argmax@v2` / `flydsl_argmax_bf16`, lowest index breaks ties). Greedy decode now copies 4 bytes D2H instead of the 261 KB vocab row + CPU argmax; sampling still uses the full logits copy via pinned staging. Target `lmhead-i8.loom`, greedy decode: **4.81 -> 4.61-4.64 ms/tok** (~0.18-0.20 ms/tok saved, 208 -> 216 tok/s), generated IDs unchanged. Remaining per-step host cost is `prepare_step` bookkeeping + graph wait/sync.
+- [x] `flydsl_moe_i4_down_grp_pc_a128_bf16` - fast grouped PC-A128 down path (`w2r4c3`, 16-lane subwarps, pair/row register reuse). Clean cold ring4: **288 us -> 110 us**, **193 -> 536 GB/s**. Routed for grouped PC-A128 `M <= 8`; WMMA kept for prefill.
 - [x] BF16 `linear_wmma` selection regression:
   - `flydsl_linear_bf16_wmma_m16` now only claims small-M (`M <= 64`) or non-64-multiple M shapes, so `M=128` selects `wmma_128` (`rm4rn4`) and `M=192` selects base `rm2rn2`.
   - Cache-resident `128x2048->8192`: m16 **96.0 us** -> rm4rn4 **57.7 us** (**+40%**). Cold ring4 is bandwidth-bound (~112-116 us) with m16 roughly tied at M=128; `M=192` cold improves **156 -> 107 us (+31%)**.

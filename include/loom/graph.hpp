@@ -199,6 +199,12 @@ public:
     };
     Status profile_nodes(const Bindings& bindings, void* stream, int iters,
                          std::vector<NodeProfile>& out_summary);
+    // When LOOM_PROFILE_ABLATE=1, profile_nodes() also reports event-free in-graph
+    // cost per op bucket (T(full) - T(without bucket)) for executables with this flag set.
+    void set_profile_ablate(bool on) { profile_ablate_ = on; }
+
+private:
+    bool profile_ablate_ = false;
 
 private:
     Status allocate_storage();

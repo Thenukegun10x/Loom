@@ -90,6 +90,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_mul_bf16
     flydsl_silu_mul_fp32
     flydsl_silu_mul_bf16
+    flydsl_argmax_bf16
     flydsl_rmsnorm_fp32
     flydsl_rmsnorm_fp16
     flydsl_rmsnorm_bf16

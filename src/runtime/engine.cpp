@@ -152,7 +152,8 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                             void* d_sin,
                             Graph& out_graph,
                             std::vector<InputBind>& out_binds,
-                            const std::vector<int32_t>* tap_layers = nullptr) {
+                            const std::vector<int32_t>* tap_layers = nullptr,
+                            void* d_greedy_tok = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -745,6 +746,11 @@ Status build_decoder_graph(const OpsetRegistry& opset,
     uint32_t logits_tid = 0;
     if (Status st = emit_linear(tmp[0], lm_name, w_lm, logits_tid); !st) return st;
     if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
+    if (d_greedy_tok != nullptr) {
+        std::vector<uint32_t> amax_out;
+        if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, amax_out); !st) return st;
+        if (Status st = gb.mark_output(amax_out[0], "greedy_tok"); !st) return st;
+    }
     if (Status st = mark_taps(); !st) return st;
     return gb.finalize(out_graph);
 }
@@ -1907,6 +1913,11 @@ struct LoomEngine::Impl {
     void* d_chunk_tok = nullptr;
     void* d_h_chunk = nullptr;
     void* d_h_last = nullptr;
+    void* d_greedy_tok = nullptr;
+    int32_t* h_tok_pinned = nullptr;
+    int32_t* h_greedy_tok = nullptr;
+    uint16_t* h_logits_pinned = nullptr;
+    bool greedy_graph_ok = false;
 
     std::vector<void*> draft_allocs;
     std::vector<void*> tap_decode;
@@ -1978,6 +1989,10 @@ struct LoomEngine::Impl {
         if (d_cos) (void)hipFree(d_cos);
         if (d_sin) (void)hipFree(d_sin);
         if (d_logits) (void)hipFree(d_logits);
+        if (d_greedy_tok) (void)hipFree(d_greedy_tok);
+        if (h_tok_pinned) (void)hipHostFree(h_tok_pinned);
+        if (h_greedy_tok) (void)hipHostFree(h_greedy_tok);
+        if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
         if (d_zaya_state_conv) (void)hipFree(d_zaya_state_conv);
         if (d_zaya_state_v) (void)hipFree(d_zaya_state_v);
         for (void* p : draft_allocs) {
@@ -1987,16 +2002,41 @@ struct LoomEngine::Impl {
     }
 
     bool step_token(int32_t tok, int32_t pos, bool fetch_logits, std::string& err) {
-        hipError_t he = hipMemcpyAsync(d_tok, &tok, sizeof(int32_t), hipMemcpyHostToDevice, stream);
+        // Pinned H2D source only when this step syncs before the buffer can be reused.
+        int32_t* tok_src = &tok;
+        if (fetch_logits && h_tok_pinned) {
+            *h_tok_pinned = tok;
+            tok_src = h_tok_pinned;
+        }
+        hipError_t he = hipMemcpyAsync(d_tok, tok_src, sizeof(int32_t), hipMemcpyHostToDevice, stream);
         if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
         if (Status st = kv.prepare_step(pos, 1, 1, stream); !st) { err = st.message; return false; }
         if (Status st = exec.run(*b, stream); !st) { err = st.message; return false; }
         if (fetch_logits) {
-            he = hipMemcpyAsync(h_logits.data(), d_logits, logits_bytes, hipMemcpyDeviceToHost, stream);
+            void* host_dst = h_logits_pinned ? static_cast<void*>(h_logits_pinned)
+                                             : static_cast<void*>(h_logits.data());
+            he = hipMemcpyAsync(host_dst, d_logits, logits_bytes, hipMemcpyDeviceToHost, stream);
             if (he != hipSuccess) { err = std::string("D2H logits: ") + hipGetErrorString(he); return false; }
             he = hipStreamSynchronize(stream);
             if (he != hipSuccess) { err = std::string("sync logits: ") + hipGetErrorString(he); return false; }
+            if (h_logits_pinned) std::memcpy(h_logits.data(), h_logits_pinned, logits_bytes);
         }
+        return true;
+    }
+
+    // Greedy decode step: the in-graph argmax writes the next token on device, so only
+    // 4 bytes cross PCIe instead of the full vocab-sized logits row.
+    bool step_token_greedy(int32_t tok, int32_t pos, int32_t& next_tok, std::string& err) {
+        *h_tok_pinned = tok;
+        hipError_t he = hipMemcpyAsync(d_tok, h_tok_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream);
+        if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
+        if (Status st = kv.prepare_step(pos, 1, 1, stream); !st) { err = st.message; return false; }
+        if (Status st = exec.run(*b, stream); !st) { err = st.message; return false; }
+        he = hipMemcpyAsync(h_greedy_tok, d_greedy_tok, sizeof(int32_t), hipMemcpyDeviceToHost, stream);
+        if (he != hipSuccess) { err = std::string("D2H greedy tok: ") + hipGetErrorString(he); return false; }
+        he = hipStreamSynchronize(stream);
+        if (he != hipSuccess) { err = std::string("sync greedy tok: ") + hipGetErrorString(he); return false; }
+        next_tok = *h_greedy_tok;
         return true;
     }
 
@@ -2228,6 +2268,25 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     s.logits_bytes = static_cast<size_t>(s.cfg.vocab_size) * sizeof(uint16_t);
     s.h_row_bytes = static_cast<size_t>(s.cfg.hidden_size) * sizeof(uint16_t);
     s.h_logits.resize(s.cfg.vocab_size);
+    // Pinned host staging for the per-step token H2D / logits D2H transfers.
+    if (hipHostMalloc(&s.h_logits_pinned, s.logits_bytes, 0) != hipSuccess) {
+        s.h_logits_pinned = nullptr;
+    }
+    if (hipHostMalloc(&s.h_tok_pinned, sizeof(int32_t), 0) != hipSuccess) {
+        s.h_tok_pinned = nullptr;
+    }
+    if (hipHostMalloc(&s.h_greedy_tok, sizeof(int32_t), 0) != hipSuccess) {
+        s.h_greedy_tok = nullptr;
+    }
+    if (!s.d_greedy_tok && hipMalloc(&s.d_greedy_tok, sizeof(int32_t)) != hipSuccess) {
+        s.d_greedy_tok = nullptr;
+    }
+    if (!s.h_tok_pinned || !s.h_greedy_tok || !s.d_greedy_tok) {
+        // Greedy on-device argmax graph needs all three; unavailable => pageable fallback.
+        if (s.h_tok_pinned) { (void)hipHostFree(s.h_tok_pinned); s.h_tok_pinned = nullptr; }
+        if (s.h_greedy_tok) { (void)hipHostFree(s.h_greedy_tok); s.h_greedy_tok = nullptr; }
+        if (s.d_greedy_tok) { (void)hipFree(s.d_greedy_tok); s.d_greedy_tok = nullptr; }
+    }
     s.use_chunked = (s.chunk_size >= 16u && s.eng_cfg.max_seq >= s.chunk_size);
 
     if (hipMalloc(&s.d_tok, sizeof(int32_t)) != hipSuccess ||
@@ -2384,6 +2443,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         Graph g;
         std::vector<InputBind> binds;
         Status bst = Status::ok();
+        void* greedy_out = (!s.use_zaya && s.d_greedy_tok && s.h_tok_pinned && s.h_greedy_tok)
+                               ? s.d_greedy_tok : nullptr;
         if (s.use_zaya) {
             bst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                            s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
@@ -2391,12 +2452,14 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
-                                      g, binds, tap_layers_ptr);
+                                      g, binds, tap_layers_ptr, greedy_out);
         }
         if (!bst) return bst;
         std::vector<void*> outs = {s.d_logits};
+        if (greedy_out) outs.push_back(greedy_out);
         for (size_t t = 0; t < n_taps; ++t) outs.push_back(s.tap_decode[t]);
         if (Status st = compile_capture(g, binds, outs, s.exec, s.b); !st) return st;
+        s.greedy_graph_ok = (greedy_out != nullptr);
     }
 
     if (s.use_chunked) {
@@ -2850,11 +2913,14 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 s.clear_prefix_cache_unlocked();
                 return st;
             }
-            if (!hip_ok(hipMemcpyAsync(s.h_logits.data(), s.d_logits, s.logits_bytes, hipMemcpyDeviceToHost, s.stream), "D2H logits") ||
+            if (!hip_ok(hipMemcpyAsync(s.h_logits_pinned ? static_cast<void*>(s.h_logits_pinned)
+                                                         : static_cast<void*>(s.h_logits.data()),
+                                       s.d_logits, s.logits_bytes, hipMemcpyDeviceToHost, s.stream), "D2H logits") ||
                 !hip_ok(hipStreamSynchronize(s.stream), "sync logits")) {
                 s.clear_prefix_cache_unlocked();
                 return Status::error(StatusCode::BackendError, "D2H/sync logits failed");
             }
+            if (s.h_logits_pinned) std::memcpy(s.h_logits.data(), s.h_logits_pinned, s.logits_bytes);
         }
     }
 
@@ -2970,21 +3036,36 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
 
     if (!stop_hit && !cancelled) {
         if (!run_draft) {
+            const bool gpu_greedy = !sampling_req && s.greedy_graph_ok;
             for (int32_t step = 1; step < req.max_new_tokens; ++step) {
                 if (is_cancelled()) { cancelled = true; break; }
-                if (!s.step_token(next_tok, pos++, true, err)) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, err);
+                if (gpu_greedy) {
+                    int32_t tok_next = 0;
+                    if (!s.step_token_greedy(next_tok, pos++, tok_next, err)) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, err);
+                    }
+                    // Record committed KV row right after the step.
+                    s.cached_kv_tokens.push_back(next_tok);
+                    s.draft_kv_valid = false;
+                    next_tok = tok_next;
+                    penalty_history.push_back(next_tok);
+                    emit_tok(next_tok, 0.0, stop_hit, cancelled);
+                } else {
+                    if (!s.step_token(next_tok, pos++, true, err)) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, err);
+                    }
+                    // Record committed KV row right after step_token succeeds.
+                    s.cached_kv_tokens.push_back(next_tok);
+                    s.draft_kv_valid = false;
+                    SampleResult sr;
+                    if (Status st = sampler.sample_bf16(s.h_logits.data(), s.cfg.vocab_size,
+                                                        penalty_history.data(), penalty_history.size(), sr); !st) return st;
+                    next_tok = sr.token;
+                    penalty_history.push_back(next_tok);
+                    emit_tok(next_tok, sr.logprob, stop_hit, cancelled);
                 }
-                // Record committed KV row right after step_token succeeds.
-                s.cached_kv_tokens.push_back(next_tok);
-                s.draft_kv_valid = false;
-                SampleResult sr;
-                if (Status st = sampler.sample_bf16(s.h_logits.data(), s.cfg.vocab_size,
-                                                    penalty_history.data(), penalty_history.size(), sr); !st) return st;
-                next_tok = sr.token;
-                penalty_history.push_back(next_tok);
-                emit_tok(next_tok, sr.logprob, stop_hit, cancelled);
                 if (stop_hit || cancelled) break;
             }
         } else {
@@ -3262,6 +3343,7 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
     }
     std::vector<Executable::NodeProfile> dprof;
     (void)s.kv.prepare_step(static_cast<int32_t>(prompt_len), 1, 1, s.stream);
+    s.exec.set_profile_ablate(true);
     if (Status st = s.exec.profile_nodes(*s.b, s.stream, 10, dprof); st) {
         dump_profile_section("decode M=1", dprof, out);
     }
@@ -3270,7 +3352,14 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
         if (Status st = s.block_exec.profile_nodes(*s.block_b, s.stream, 5, bprof); st) {
             dump_profile_section("draft block", bprof, out);
         }
-        if (Status st = s.vf_execs.back().profile_nodes(*s.vf_bs.back(), s.stream, 5, vprof); st) {
+        size_t vidx = s.vf_execs.size() - 1;
+        if (const char* vm = std::getenv("LOOM_PROFILE_VERIFY_M"); vm && vm[0]) {
+            const long m = std::strtol(vm, nullptr, 10);
+            if (m >= 1 && static_cast<size_t>(m) <= s.vf_execs.size()) vidx = static_cast<size_t>(m - 1);
+        }
+        std::fprintf(stderr, "[profile] target verify graph M=%zu\n", vidx + 1);
+        s.vf_execs[vidx].set_profile_ablate(true);
+        if (Status st = s.vf_execs[vidx].profile_nodes(*s.vf_bs[vidx], s.stream, 5, vprof); st) {
             dump_profile_section("target verify", vprof, out);
         }
     }

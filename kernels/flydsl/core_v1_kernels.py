@@ -1654,6 +1654,7 @@ from zaya import (
     make_sdpa_kv_launcher,
 )
 from moe_v2 import (
+    make_argmax_launcher,
     make_moe_align_sort_launcher,
     make_moe_i4_w4a8_down_launcher,
     make_moe_i4_w4a8_down_wmma_launcher,
@@ -1728,4 +1729,5 @@ FACTORIES = {
     "moe_i4_w4a8_down": make_moe_i4_w4a8_down_launcher,
     "moe_i4_w4a8_down_wmma": make_moe_i4_w4a8_down_wmma_launcher,
     "moe_weighted_reduce": make_moe_weighted_reduce_launcher,
+    "argmax": make_argmax_launcher,
 }

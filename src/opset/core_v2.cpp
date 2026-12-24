@@ -2096,6 +2096,37 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     if (Status st = reg_moe_op("moe_down", false, false); !st) return st;
     if (Status st = reg_moe_op("moe_down_i8", false, true); !st) return st;
 
+    // Additive v2 op: core.argmax@v2 returns the lowest-index argmax of BF16 logits [1, N].
+    // Used to pick greedy decode tokens on-device so the host only copies 4 bytes back.
+    OpSchema amax;
+    amax.domain = "core";
+    amax.name = "argmax";
+    amax.since_version = 2;
+    amax.min_inputs = 1;
+    amax.max_inputs = 1;
+    amax.min_outputs = 1;
+    amax.max_outputs = 1;
+    amax.inputs = {{"x", dtype_bit(DType::BF16), false, false}};
+    amax.outputs = {{"index", dtype_bit(DType::INT32), false, false}};
+    amax.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    amax.verify = [](const OpCallView& c) {
+        const TensorDesc& x = c.inputs[0];
+        if (x.rank != 2 || x.dims[0] != 1 || x.dims[1] <= 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.argmax@v2: x must be BF16 [1, N] with N > 0");
+        }
+        if (!c.explicit_outputs.empty() &&
+            !TensorDesc::make_dense(DType::INT32, {1}).same_shape_and_dtype(c.explicit_outputs[0])) {
+            return Status::error(StatusCode::VerifyFailed, "core.argmax@v2: output must be INT32[1]");
+        }
+        return Status::ok();
+    };
+    amax.infer_outputs = [](const OpCallView&, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::INT32, {1}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(amax)); !st) return st;
+
     return registry.register_op(std::move(mred));
 }
 

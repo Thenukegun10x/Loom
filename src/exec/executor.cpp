@@ -2,6 +2,9 @@
 #include "exec/hip_runtime.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -524,6 +527,200 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
     }
     std::sort(out_summary.begin(), out_summary.end(),
               [](const NodeProfile& a, const NodeProfile& b) { return a.total_ms > b.total_ms; });
+
+    // Optional event-free ablation: true in-graph cost per bucket = T(full) - T(without bucket).
+    // Nodes producing INT32 outputs (routing ids / sort) are never skipped to keep indices valid.
+    if (const char* ab = std::getenv("LOOM_PROFILE_ABLATE"); profile_ablate_ && ab && ab[0] == '1') {
+        std::vector<std::string> node_lbl(nodes_.size());
+        for (size_t i = 0; i < nodes_.size(); ++i) {
+            const CompiledNode& cn = nodes_[i];
+            std::string lbl = cn.qualified_name + " (" + (cn.kernel ? cn.kernel->variant_id : "?") + ")";
+            if (cn.qualified_name.find("linear") != std::string::npos && !cn.input_descs.empty() && !cn.output_descs.empty()) {
+                const auto& xd = cn.input_descs[0];
+                const auto& yd = cn.output_descs[0];
+                lbl += " [" + std::to_string(xd.dims[0]) + "x" + std::to_string(xd.dims[xd.rank - 1]) + "->" + std::to_string(yd.dims[yd.rank - 1]) + "]";
+            }
+            node_lbl[i] = std::move(lbl);
+        }
+        double ms_out_wall = 0.0;
+        auto time_graph = [&](const std::vector<uint8_t>& skip, double& ms_out) -> Status {
+            auto enq = [&]() -> Status {
+                for (size_t i = 0; i < nodes_.size(); ++i) {
+                    if (skip[i]) continue;
+                    const CompiledNode& cn = nodes_[i];
+                    for (size_t b = 0; b < cn.buffer_slots.size(); ++b) {
+                        const BufferSlot& slot = cn.buffer_slots[b];
+                        if (slot.kind == SlotKind::ExternalInput) flat_buffers_[b] = bindings.inputs()[slot.index];
+                        else if (slot.kind == SlotKind::ExternalOutput) flat_buffers_[b] = bindings.outputs()[slot.index];
+                        else flat_buffers_[b] = static_cast<uint8_t*>(arena_ptr_) + slot.offset;
+                    }
+                    LaunchContext ctx;
+                    ctx.stream = stream;
+                    ctx.workspace = workspace_ptr_;
+                    ctx.workspace_bytes = cn.workspace_bytes;
+                    ctx.inputs = cn.input_descs.data();
+                    ctx.num_inputs = static_cast<uint32_t>(cn.input_descs.size());
+                    ctx.outputs = cn.output_descs.data();
+                    ctx.num_outputs = static_cast<uint32_t>(cn.output_descs.size());
+                    ctx.attrs = &cn.attrs;
+                    if (Status st = cn.kernel->launch(flat_buffers_.data(), ctx); !st) return st;
+                }
+                return Status::ok();
+            };
+            hipGraph_t g = nullptr;
+            hipGraphExec_t ge = nullptr;
+            if (hipStreamBeginCapture(hs, hipStreamCaptureModeGlobal) != hipSuccess)
+                return Status::error(StatusCode::BackendError, "ablate capture begin failed");
+            Status cst = enq();
+            if (hipStreamEndCapture(hs, &g) != hipSuccess || !cst || !g ||
+                hipGraphInstantiate(&ge, g, nullptr, nullptr, 0) != hipSuccess || !ge) {
+                if (g) (void)hipGraphDestroy(g);
+                return cst ? Status::error(StatusCode::BackendError, "ablate capture failed") : cst;
+            }
+            hipEvent_t e0 = nullptr, e1 = nullptr;
+            (void)hipEventCreate(&e0);
+            (void)hipEventCreate(&e1);
+            size_t n_graph_nodes = 0;
+            (void)hipGraphGetNodes(g, nullptr, &n_graph_nodes);
+            hipError_t le = hipSuccess;
+            for (int w = 0; w < 5; ++w) { hipError_t e = hipGraphLaunch(ge, hs); if (e != hipSuccess) le = e; }
+            (void)hipStreamSynchronize(hs);
+            const int reps = 50;
+            const auto c0 = std::chrono::steady_clock::now();
+            (void)hipEventRecord(e0, hs);
+            for (int r = 0; r < reps; ++r) { hipError_t e = hipGraphLaunch(ge, hs); if (e != hipSuccess) le = e; }
+            (void)hipEventRecord(e1, hs);
+            (void)hipEventSynchronize(e1);
+            (void)hipStreamSynchronize(hs);
+            const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count() / reps;
+            if (le != hipSuccess || std::getenv("LOOM_PROFILE_ABLATE_VERBOSE"))
+                std::fprintf(stderr, "[ablate]    graph nodes=%zu launch_err=%s wall=%.3f ms\n", n_graph_nodes, hipGetErrorString(le), wall);
+            ms_out_wall = wall;
+            float ms = 0.0f;
+            (void)hipEventElapsedTime(&ms, e0, e1);
+            (void)ms;
+            ms_out = wall;  // hipEvent timing around hipGraphLaunch is unreliable on Windows; use wall clock.
+            (void)hipEventDestroy(e0);
+            (void)hipEventDestroy(e1);
+            (void)hipGraphExecDestroy(ge);
+            (void)hipGraphDestroy(g);
+            return Status::ok();
+        };
+        std::vector<uint8_t> none(nodes_.size(), 0);
+        double full_ms = 0.0;
+        if (Status st = time_graph(none, full_ms); !st) return st;
+        std::fprintf(stderr, "\n[ablate] full graph (no events) = %.3f ms, nodes=%zu\n", full_ms, nodes_.size());
+        // Routing nodes produce expert indices consumed by MoE kernels; never skip them.
+        auto is_pinned = [&](size_t i) {
+            return node_lbl[i].find("topk_route") != std::string::npos || node_lbl[i].find("align_sort") != std::string::npos;
+        };
+        // Isolation baseline: graph with only the pinned routing nodes.
+        std::vector<uint8_t> only_pinned(nodes_.size(), 1);
+        for (size_t i = 0; i < nodes_.size(); ++i) if (is_pinned(i)) only_pinned[i] = 0;
+        double pinned_ms = 0.0;
+        if (Status st = time_graph(only_pinned, pinned_ms); !st) return st;
+        std::fprintf(stderr, "[ablate] routing-only graph = %.3f ms (delta = remove bucket from full graph; iso = bucket alone + routing - routing-only)\n", pinned_ms);
+        // Optional groups: LOOM_PROFILE_ABLATE_GROUPS="name:sub1|sub2;name2:sub3"
+        std::vector<std::pair<std::string, std::vector<std::string>>> groups;
+        if (const char* gs = std::getenv("LOOM_PROFILE_ABLATE_GROUPS"); gs && gs[0]) {
+            std::string all(gs);
+            size_t a0 = 0;
+            while (a0 < all.size()) {
+                size_t a1 = all.find(';', a0);
+                if (a1 == std::string::npos) a1 = all.size();
+                std::string item = all.substr(a0, a1 - a0);
+                const size_t c = item.find(':');
+                if (c != std::string::npos) {
+                    std::vector<std::string> subs;
+                    std::string rest = item.substr(c + 1);
+                    size_t b0 = 0;
+                    while (b0 <= rest.size()) {
+                        size_t b1 = rest.find('|', b0);
+                        if (b1 == std::string::npos) b1 = rest.size();
+                        if (b1 > b0) subs.push_back(rest.substr(b0, b1 - b0));
+                        b0 = b1 + 1;
+                    }
+                    groups.emplace_back(item.substr(0, c), std::move(subs));
+                }
+                a0 = a1 + 1;
+            }
+        }
+        for (const auto& grp : groups) {
+            std::vector<uint8_t> skip(nodes_.size(), 0), keep(nodes_.size(), 1);
+            size_t cnt = 0;
+            for (size_t i = 0; i < nodes_.size(); ++i) {
+                bool m = false;
+                for (const auto& sub : grp.second) if (node_lbl[i].find(sub) != std::string::npos) m = true;
+                if (is_pinned(i)) { keep[i] = 0; continue; }
+                if (m) { skip[i] = 1; keep[i] = 0; ++cnt; }
+            }
+            double ms_wo = 0.0, ms_iso = 0.0;
+            if (Status st = time_graph(skip, ms_wo); !st) return st;
+            if (Status st = time_graph(keep, ms_iso); !st) return st;
+            std::fprintf(stderr, "[ablate] group %-12s nodes=%3zu delta=%.3f ms iso=%.3f ms\n", grp.first.c_str(), cnt,
+                         full_ms - ms_wo, ms_iso - pinned_ms);
+        }
+        double sum_delta = 0.0;
+        double sum_iso = 0.0;
+        std::vector<std::pair<double, std::string>> rows;
+        for (const NodeProfile& np : out_summary) {
+            std::vector<uint8_t> skip(nodes_.size(), 0);
+            std::vector<uint8_t> keep(nodes_.size(), 1);
+            bool pinned = false;
+            size_t cnt = 0;
+            for (size_t i = 0; i < nodes_.size(); ++i) {
+                if (is_pinned(i)) keep[i] = 0;
+                if (node_lbl[i] != np.label) continue;
+                if (is_pinned(i)) pinned = true;
+                skip[i] = 1;
+                keep[i] = 0;
+                ++cnt;
+            }
+            if (pinned) {
+                char pb[96];
+                std::snprintf(pb, sizeof(pb), " x%3zu iso(routing-only)=%.3f ms  ", cnt, pinned_ms);
+                rows.emplace_back(-1e9, std::string(pb) + np.label + " (pinned)");
+                continue;
+            }
+            if (const char* ex = std::getenv("LOOM_PROFILE_ABLATE_EXCLUDE"); ex && ex[0]) {
+                // Comma-separated substrings of labels that must not be skipped.
+                std::string exs(ex);
+                bool excluded = false;
+                size_t s0 = 0;
+                while (s0 <= exs.size()) {
+                    size_t s1 = exs.find(',', s0);
+                    if (s1 == std::string::npos) s1 = exs.size();
+                    const std::string tok = exs.substr(s0, s1 - s0);
+                    if (!tok.empty() && np.label.find(tok) != std::string::npos) excluded = true;
+                    s0 = s1 + 1;
+                }
+                if (excluded) {
+                    rows.emplace_back(-1e9, np.label + " (excluded)");
+                    continue;
+                }
+            }
+            std::fprintf(stderr, "[ablate] .. %s\n", np.label.c_str());
+            std::fflush(stderr);
+            double ms = 0.0, ms_iso = 0.0;
+            if (Status st = time_graph(skip, ms); !st) return st;
+            if (Status st = time_graph(keep, ms_iso); !st) return st;
+            const double d = full_ms - ms;
+            const double iso = ms_iso - pinned_ms;
+            sum_delta += d;
+            sum_iso += iso;
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), " iso=%7.3f ms x%3zu (delta %.2f / iso %.2f us/node)  ", iso, cnt,
+                          cnt ? 1000.0 * d / cnt : 0.0, cnt ? 1000.0 * iso / cnt : 0.0);
+            rows.emplace_back(d, std::string(buf) + np.label);
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& r : rows) {
+            if (r.first < -1e8) std::fprintf(stderr, "   (pinned)          %s\n", r.second.c_str());
+            else std::fprintf(stderr, "  delta=%7.3f ms (%5.1f%%)%s\n", r.first, 100.0 * r.first / full_ms, r.second.c_str());
+        }
+        std::fprintf(stderr, "[ablate] sum of deltas = %.3f ms, sum of iso = %.3f ms (+ routing-only %.3f) vs full %.3f ms\n",
+                     sum_delta, sum_iso, pinned_ms, full_ms);
+    }
     return Status::ok();
 #else
     (void)stream; (void)iters;
