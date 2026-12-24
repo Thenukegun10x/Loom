@@ -916,11 +916,119 @@ def make_cca_state_launcher(dtype_str: str = "bf16"):
 # Fused router MLP
 # ---------------------------------------------------------------------------
 
-def make_router_launcher(dtype_str: str = "bf16"):
+def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4):
+    """Down projection [M,K] x [256,K]^T + bias (+ EDA carry) -> RH_OUT [M,256].
+
+    Splits the 256 output rows across CTAs so M=1 decode uses many SMs instead of
+    one 16-warp CTA. Per-row fdot2 accumulation order matches the old fused router.
+    """
     assert dtype_str == "bf16"
     R = 256
-    NUM_WARPS = 16
+    rows_per_warp = 4
+    block_size = warps_per_block * 32
+    rows_per_cta = warps_per_block * rows_per_warp
+    assert R % rows_per_cta == 0
+    vec_w = 8
+
+    from flydsl._mlir import ir as _ir
+
+    def _load_vec(copy_atom, div_tensor, idx):
+        r = fx.make_rmem_tensor(vec_w, fx.BFloat16)
+        fx.copy(copy_atom, fx.slice(div_tensor, (None, idx)), r)
+        return fx.memref_load_vec(r)
+
+    def _dot8(av, bv, acc):
+        bf16_ir = _ir.BF16Type.get()
+        v2_ty = _ir.VectorType.get([2], bf16_ir)
+        f32_ir = _ir.F32Type.get()
+        cur = acc.ir_value() if hasattr(acc, "ir_value") else acc
+        for pair in fx.range_constexpr(4):
+            a2 = fx.Vector.from_elements([av[pair * 2], av[pair * 2 + 1]], fx.BFloat16)
+            b2 = fx.Vector.from_elements([bv[pair * 2], bv[pair * 2 + 1]], fx.BFloat16)
+            cur = fx.rocdl.fdot2_f32_bf16(f32_ir, a2.ir_value(), b2.ir_value(), cur, clamp=False).result
+        return fx.Float32(cur)
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _router_down_kernel(
+        HIDDEN: fx.Pointer, DW: fx.Pointer, DB: fx.Pointer,
+        PREV: fx.Pointer, RSCALE: fx.Pointer, RH_OUT: fx.Pointer,
+        M: fx.Int32, K: fx.Int32, use_eda: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        row0 = fx.block_idx.y * fx.Int32(rows_per_cta)
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        if m < M:
+            k_vec = K // fx.Int32(vec_w)
+            hidden_t = fx.rocdl.make_buffer_tensor(fx.make_view(HIDDEN, fx.make_layout(M * K, 1)))
+            dw_t = fx.rocdl.make_buffer_tensor(fx.make_view(DW, fx.make_layout(R * K, 1)))
+            hidden_div = fx.logical_divide(hidden_t, fx.make_layout(vec_w, 1))
+            dw_div = fx.logical_divide(dw_t, fx.make_layout(vec_w, 1))
+            x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+
+            r0 = row0 + warp * fx.Int32(rows_per_warp)
+            a0 = fx.Float32(0.0)
+            a1 = fx.Float32(0.0)
+            a2 = fx.Float32(0.0)
+            a3 = fx.Float32(0.0)
+            for kv in fx.range(lane, k_vec, fx.Int32(32)):
+                xv = _load_vec(x_atom, hidden_div, m * k_vec + kv)
+                w0 = _load_vec(w_atom, dw_div, (r0 + fx.Int32(0)) * k_vec + kv)
+                w1 = _load_vec(w_atom, dw_div, (r0 + fx.Int32(1)) * k_vec + kv)
+                w2 = _load_vec(w_atom, dw_div, (r0 + fx.Int32(2)) * k_vec + kv)
+                w3 = _load_vec(w_atom, dw_div, (r0 + fx.Int32(3)) * k_vec + kv)
+                a0 = _dot8(xv, w0, a0)
+                a1 = _dot8(xv, w1, a1)
+                a2 = _dot8(xv, w2, a2)
+                a3 = _dot8(xv, w3, a3)
+            s0 = fx.coop.warp_sum(a0, width=32)
+            s1 = fx.coop.warp_sum(a1, width=32)
+            s2 = fx.coop.warp_sum(a2, width=32)
+            s3 = fx.coop.warp_sum(a3, width=32)
+            if lane == 0:
+                for r in fx.range_constexpr(4):
+                    row = r0 + fx.Int32(r)
+                    sval = (s0 if r == 0 else (s1 if r == 1 else (s2 if r == 2 else s3)))
+                    val = sval + DB[row].to(fx.Float32)
+                    if use_eda != 0:
+                        val = val + PREV[m * fx.Int32(256) + row].to(fx.Float32) * RSCALE[row].to(fx.Float32)
+                    RH_OUT[m * fx.Int32(256) + row] = val.to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        HIDDEN: fx.Pointer, DW: fx.Pointer, DB: fx.Pointer,
+        PREV: fx.Pointer, RSCALE: fx.Pointer, RH_OUT: fx.Pointer,
+        M: fx.Int32, K: fx.Int32, use_eda: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gy = fx.Int32(R // rows_per_cta)
+        _router_down_kernel(
+            HIDDEN, DW, DB, PREV, RSCALE, RH_OUT, M, K, use_eda,
+        ).launch(grid=(fx.max(M, fx.Int32(1)), gy, 1), block=(block_size, 1, 1), stream=stream)
+
+    def sample_args():
+        p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+        return (
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
+            fx.Int32(1), fx.Int32(2048), fx.Int32(0),
+            fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_router_launcher(dtype_str: str = "bf16", num_warps: int = 16):
+    assert dtype_str == "bf16"
+    R = 256
+    NUM_WARPS = num_warps
     block_size = NUM_WARPS * 32
+    rows_per_warp = 4
+    rows_per_pass = NUM_WARPS * rows_per_warp
+    assert R % rows_per_pass == 0
+    g_passes = R // rows_per_pass
     ebits = 16
     vec_w = 8
 
@@ -961,12 +1069,11 @@ def make_router_launcher(dtype_str: str = "bf16"):
         **({"known_block_size": [block_size, 1, 1]})
     )
     def _router_kernel(
-        HIDDEN: fx.Pointer, DW: fx.Pointer, DB: fx.Pointer, NW: fx.Pointer,
+        RH_IN: fx.Pointer, NW: fx.Pointer,
         FC1W: fx.Pointer, FC1B: fx.Pointer, FC2W: fx.Pointer, FC2B: fx.Pointer,
         OUTW: fx.Pointer, BAL: fx.Pointer,
-        PREV: fx.Pointer, RSCALE: fx.Pointer,
-        IDX_OUT: fx.Pointer, WEIGHT_OUT: fx.Pointer, RH_OUT: fx.Pointer,
-        M: fx.Int32, K: fx.Int32, use_eda: fx.Int32, skip_id: fx.Int32, eps: fx.Float32,
+        IDX_OUT: fx.Pointer, WEIGHT_OUT: fx.Pointer,
+        M: fx.Int32, skip_id: fx.Int32, eps: fx.Float32,
     ):
         m = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -974,52 +1081,16 @@ def make_router_launcher(dtype_str: str = "bf16"):
         lane = tid % fx.Int32(32)
         if m < M:
             smem = fx.SharedAllocator().allocate(RouterShared).peek()
-            k_vec = K // fx.Int32(vec_w)
+            if tid < fx.Int32(256):
+                smem.rh[tid] = RH_IN[m * fx.Int32(256) + tid]
 
-            hidden_t = fx.rocdl.make_buffer_tensor(fx.make_view(HIDDEN, fx.make_layout(M * K, 1)))
-            dw_t = fx.rocdl.make_buffer_tensor(fx.make_view(DW, fx.make_layout(R * K, 1)))
             fc1_t = fx.rocdl.make_buffer_tensor(fx.make_view(FC1W, fx.make_layout(R * R, 1)))
             fc2_t = fx.rocdl.make_buffer_tensor(fx.make_view(FC2W, fx.make_layout(R * R, 1)))
             out_t = fx.rocdl.make_buffer_tensor(fx.make_view(OUTW, fx.make_layout(17 * R, 1)))
-            hidden_div = fx.logical_divide(hidden_t, fx.make_layout(vec_w, 1))
-            dw_div = fx.logical_divide(dw_t, fx.make_layout(vec_w, 1))
             fc1_div = fx.logical_divide(fc1_t, fx.make_layout(vec_w, 1))
             fc2_div = fx.logical_divide(fc2_t, fx.make_layout(vec_w, 1))
             out_div = fx.logical_divide(out_t, fx.make_layout(vec_w, 1))
-            x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
             w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
-
-            # ---- down_proj: [256, K] + bias (+ EDA), 4 rows per warp pass ----
-            for g in fx.range(0, 4, 1):
-                row0 = g * fx.Int32(64) + warp * fx.Int32(4)
-                a0 = fx.Float32(0.0)
-                a1 = fx.Float32(0.0)
-                a2 = fx.Float32(0.0)
-                a3 = fx.Float32(0.0)
-                for kv in fx.range(lane, k_vec, fx.Int32(32)):
-                    xv = _load_vec(x_atom, hidden_div, m * k_vec + kv)
-                    w0 = _load_vec(w_atom, dw_div, (row0 + fx.Int32(0)) * k_vec + kv)
-                    w1 = _load_vec(w_atom, dw_div, (row0 + fx.Int32(1)) * k_vec + kv)
-                    w2 = _load_vec(w_atom, dw_div, (row0 + fx.Int32(2)) * k_vec + kv)
-                    w3 = _load_vec(w_atom, dw_div, (row0 + fx.Int32(3)) * k_vec + kv)
-                    a0 = _dot8(xv, w0, a0)
-                    a1 = _dot8(xv, w1, a1)
-                    a2 = _dot8(xv, w2, a2)
-                    a3 = _dot8(xv, w3, a3)
-                s0 = fx.coop.warp_sum(a0, width=32)
-                s1 = fx.coop.warp_sum(a1, width=32)
-                s2 = fx.coop.warp_sum(a2, width=32)
-                s3 = fx.coop.warp_sum(a3, width=32)
-                if lane == 0:
-                    for r in fx.range_constexpr(4):
-                        row = row0 + fx.Int32(r)
-                        sval = (s0 if r == 0 else (s1 if r == 1 else (s2 if r == 2 else s3)))
-                        val = sval + DB[row].to(fx.Float32)
-                        if use_eda != 0:
-                            val = val + PREV[m * fx.Int32(256) + row].to(fx.Float32) * RSCALE[row].to(fx.Float32)
-                        vb = val.to(fx.BFloat16)
-                        RH_OUT[m * fx.Int32(256) + row] = vb
-                        smem.rh[row] = vb
             fx.gpu.barrier()
 
             # ---- RMSNorm(256) ----
@@ -1048,8 +1119,8 @@ def make_router_launcher(dtype_str: str = "bf16"):
 
             # ---- fc1 + GELU (K=256, one 8-wide chunk per lane) ----
             xv1 = _load_shared8(smem.x, lane * fx.Int32(8))
-            for g in fx.range(0, 4, 1):
-                row0 = g * fx.Int32(64) + warp * fx.Int32(4)
+            for g in fx.range(0, g_passes, 1):
+                row0 = g * fx.Int32(rows_per_pass) + warp * fx.Int32(4)
                 a0 = fx.Float32(0.0)
                 a1 = fx.Float32(0.0)
                 a2 = fx.Float32(0.0)
@@ -1078,8 +1149,8 @@ def make_router_launcher(dtype_str: str = "bf16"):
 
             # ---- fc2 + GELU ----
             xv2 = _load_shared8(smem.tmp, lane * fx.Int32(8))
-            for g in fx.range(0, 4, 1):
-                row0 = g * fx.Int32(64) + warp * fx.Int32(4)
+            for g in fx.range(0, g_passes, 1):
+                row0 = g * fx.Int32(rows_per_pass) + warp * fx.Int32(4)
                 a0 = fx.Float32(0.0)
                 a1 = fx.Float32(0.0)
                 a2 = fx.Float32(0.0)
@@ -1142,29 +1213,26 @@ def make_router_launcher(dtype_str: str = "bf16"):
 
     @flyc.jit
     def launch(
-        HIDDEN: fx.Pointer, DW: fx.Pointer, DB: fx.Pointer, NW: fx.Pointer,
+        RH_IN: fx.Pointer, NW: fx.Pointer,
         FC1W: fx.Pointer, FC1B: fx.Pointer, FC2W: fx.Pointer, FC2B: fx.Pointer,
         OUTW: fx.Pointer, BAL: fx.Pointer,
-        PREV: fx.Pointer, RSCALE: fx.Pointer,
-        IDX_OUT: fx.Pointer, WEIGHT_OUT: fx.Pointer, RH_OUT: fx.Pointer,
-        M: fx.Int32, K: fx.Int32, use_eda: fx.Int32, skip_id: fx.Int32, eps: fx.Float32,
+        IDX_OUT: fx.Pointer, WEIGHT_OUT: fx.Pointer,
+        M: fx.Int32, skip_id: fx.Int32, eps: fx.Float32,
         stream: fx.Stream = fx.Stream(None),
     ):
         _router_kernel(
-            HIDDEN, DW, DB, NW, FC1W, FC1B, FC2W, FC2B, OUTW, BAL,
-            PREV, RSCALE, IDX_OUT, WEIGHT_OUT, RH_OUT,
-            M, K, use_eda, skip_id, eps,
+            RH_IN, NW, FC1W, FC1B, FC2W, FC2B, OUTW, BAL,
+            IDX_OUT, WEIGHT_OUT, M, skip_id, eps,
         ).launch(grid=(fx.max(M, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream)
 
     def sample_args():
         p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
         return (
-            p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
+            p(fx.BFloat16), p(fx.BFloat16),
             p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
             p(fx.BFloat16), p(fx.Float32),
-            p(fx.BFloat16), p(fx.BFloat16),
-            p(fx.Int32), p(fx.Float32), p(fx.BFloat16),
-            fx.Int32(4), fx.Int32(2048), fx.Int32(0), fx.Int32(16), fx.Float32(1e-5),
+            p(fx.Int32), p(fx.Float32),
+            fx.Int32(4), fx.Int32(16), fx.Float32(1e-5),
             fx.Stream(None),
         )
 

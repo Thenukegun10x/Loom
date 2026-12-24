@@ -215,6 +215,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_sdpa_kv_sf_bf16
     flydsl_cca_bf16
     flydsl_cca_state_bf16
+    flydsl_zaya_router_down_bf16
     flydsl_zaya_router_bf16
     flydsl_moe_gu_bf16
     flydsl_moe_down_bf16

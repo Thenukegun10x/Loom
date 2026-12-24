@@ -2654,8 +2654,25 @@ static Status launch_flydsl_cca_state_bf16(void* const* bufs, const LaunchContex
 }}
 """)
     if "flydsl_zaya_router_bf16" in entry_ids:
+        router_has_down = "flydsl_zaya_router_down_bf16" in entry_ids
+        router_init = (
+            "static void init_zaya_router_pair_bf16() {\n"
+            "    init_flydsl_zaya_router_down_bf16();\n"
+            "    init_flydsl_zaya_router_bf16();\n"
+            "}\n"
+            "static void unload_zaya_router_pair_bf16() {\n"
+            "    unload_flydsl_zaya_router_bf16();\n"
+            "    unload_flydsl_zaya_router_down_bf16();\n"
+            "}\n"
+        ) if router_has_down else ""
+        router_down_call = f"""
+    const int32_t rc_down = {sym("flydsl_zaya_router_down_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], prev, rscale, bufs[ob + 2], M, K, use_eda, ctx.stream);
+    if (rc_down != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "zaya_router down failed");
+    }}""" if router_has_down else ""
         parts.append(f"""
-static Status launch_flydsl_zaya_router_bf16(void* const* bufs, const LaunchContext& ctx) {{
+{router_init}static Status launch_flydsl_zaya_router_bf16(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& h = ctx.inputs[0];
     const int32_t M = static_cast<int32_t>(h.dims[0]);
     const int32_t K = static_cast<int32_t>(h.dims[1]);
@@ -2665,11 +2682,10 @@ static Status launch_flydsl_zaya_router_bf16(void* const* bufs, const LaunchCont
     void* prev = (ctx.num_inputs > 10) ? bufs[10] : bufs[0];
     void* rscale = (ctx.num_inputs > 11) ? bufs[11] : bufs[3];
     const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
-    if (M == 0) return Status::ok();
+    if (M == 0) return Status::ok();{router_down_call}
     const int32_t rc = {sym("flydsl_zaya_router_bf16")}_call(
-        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
-        bufs[8], bufs[9], prev, rscale, bufs[ob], bufs[ob + 1], bufs[ob + 2],
-        M, K, use_eda, skip_id, eps, ctx.stream);
+        bufs[ob + 2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9],
+        bufs[ob], bufs[ob + 1], M, skip_id, eps, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "zaya_router failed");
     return Status::ok();
 }}
@@ -2997,7 +3013,9 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
     if "flydsl_cca_state_bf16" in entry_ids:
         reg("cca_state", "flydsl_cca_state_bf16", "launch_flydsl_cca_state_bf16", "flydsl_cca_state_bf16")
     if "flydsl_zaya_router_bf16" in entry_ids:
-        reg("zaya_router", "flydsl_zaya_router_bf16", "launch_flydsl_zaya_router_bf16", "flydsl_zaya_router_bf16")
+        reg("zaya_router", "flydsl_zaya_router_bf16", "launch_flydsl_zaya_router_bf16", "flydsl_zaya_router_bf16",
+            init_fn=("init_zaya_router_pair_bf16" if "flydsl_zaya_router_down_bf16" in entry_ids else ""),
+            unload_fn=("unload_zaya_router_pair_bf16" if "flydsl_zaya_router_down_bf16" in entry_ids else ""))
     if "flydsl_moe_gu_bf16" in entry_ids:
         reg("moe_gu", "flydsl_moe_gu_bf16", "launch_flydsl_moe_gu_bf16", "flydsl_moe_gu_bf16")
     moe_i8_ws = "[](const KernelMatchQuery& q) -> size_t { if (!q.inputs || q.inputs->size() < 1) return 0; const TensorDesc& x = (*q.inputs)[0]; if (x.rank < 2) return 0; return zaya_moe_i8_ws_bytes(static_cast<int32_t>(x.dims[0]), static_cast<int32_t>(x.dims[1])); }"
