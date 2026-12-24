@@ -2469,6 +2469,9 @@ def _emit_zaya_cpp(entry_ids: set, arch: str) -> str:
         return f"loom_aot_{kid}_{arch}"
 
     parts: List[str] = []
+    zaya_has_nosum = "flydsl_act_rwht_quant_a8_pt_nosum_bf16" in entry_ids
+    zaya_quant_sym = (f"loom_aot_flydsl_act_rwht_quant_a8_pt_nosum_bf16_{arch}"
+                      if zaya_has_nosum else sym("flydsl_act_rwht_quant_a8_pt_bf16"))
     has_align_sort = "flydsl_moe_align_sort_int32" in entry_ids
     has_gu_wmma = has_align_sort and "flydsl_moe_gu_i8_wmma_bf16" in entry_ids
     has_dn_wmma = has_align_sort and "flydsl_moe_down_i8_wmma_bf16" in entry_ids
@@ -2756,6 +2759,9 @@ static Status launch_flydsl_cca_state_bf16(void* const* bufs, const LaunchContex
         if "flydsl_moe_down_i8_fused_bf16" in entry_ids:
             pair_init.append("    init_flydsl_moe_down_i8_fused_bf16();")
             pair_unload.insert(0, "    unload_flydsl_moe_down_i8_fused_bf16();")
+        if zaya_has_nosum:
+            pair_init.append("    init_flydsl_act_rwht_quant_a8_pt_nosum_bf16();")
+            pair_unload.append("    unload_flydsl_act_rwht_quant_a8_pt_nosum_bf16();")
         if has_align_sort:
             pair_init.append("    init_flydsl_moe_align_sort_int32();")
             pair_unload.append("    unload_flydsl_moe_align_sort_int32();")
@@ -2866,7 +2872,7 @@ static Status launch_flydsl_moe_gu_i8_bf16(void* const* bufs, const LaunchContex
     void* x_q = base;
     void* x_s = base + xq_b;
     void* x_sum = base + xq_b + xs_b;
-    int32_t rc = {sym("flydsl_act_rwht_quant_a8_pt_bf16")}_call(
+    int32_t rc = {zaya_quant_sym}_call(
         bufs[0], x_q, x_s, x_sum, M, H, H, 0, 0, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "moe_gu_i8 activation quant failed (rc=" + std::to_string(rc) + ")");
@@ -2943,7 +2949,7 @@ static Status launch_flydsl_moe_down_bf16(void* const* bufs, const LaunchContext
         void* x_s = ws + xq_b;
         void* sorted_slot = ws + xq_b + xs_b;
         void* offsets = ws + xq_b + xs_b + slot_b;
-        int32_t wrc = {sym("flydsl_act_rwht_quant_a8_pt_bf16")}_call(
+        int32_t wrc = {zaya_quant_sym}_call(
             bufs[0], x_q, x_s, sorted_slot, M, I, I, 0, 0, ctx.stream);
         if (wrc != FLYDSL_AOT_SUCCESS) {{
             return Status::error(StatusCode::BackendError, "moe_down_i8 wmma quant failed (rc=" + std::to_string(wrc) + ")");
@@ -2989,7 +2995,7 @@ static Status launch_flydsl_moe_down_i8_bf16(void* const* bufs, const LaunchCont
     void* x_q = base;
     void* x_s = base + xq_b;
     void* x_sum = base + xq_b + xs_b;
-    int32_t rc = {sym("flydsl_act_rwht_quant_a8_pt_bf16")}_call(
+    int32_t rc = {zaya_quant_sym}_call(
         bufs[0], x_q, x_s, x_sum, M, I, I, 0, 0, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "moe_down_i8 activation quant failed (rc=" + std::to_string(rc) + ")");

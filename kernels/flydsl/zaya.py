@@ -1797,10 +1797,36 @@ def _scf_if_do(cond, fn):
         scf.yield_([])
 
 
-def _grouped_wmma_cfg(small: bool):
+def _grouped_wmma_cfg(small: bool = False, **overrides):
     if small:
-        return dict(BM=16, BN=128, BK=128, REG_M=1, REG_N=2, WAVES_M=1, WAVES_N=4)
-    return dict(BM=64, BN=128, BK=128, REG_M=2, REG_N=2, WAVES_M=2, WAVES_N=4)
+        cfg = dict(BM=16, BN=128, BK=128, REG_M=1, REG_N=2, WAVES_M=1, WAVES_N=4)
+    else:
+        # M=1024 top-1 routing gives ~64 tokens/expert; 96 rows covers
+        # almost every expert group in one weight pass, and BN=64/8 warps
+        # keeps occupancy/register pressure low (vs BN=128).
+        cfg = dict(BM=96, BN=64, BK=128, REG_M=3, REG_N=1, WAVES_M=2, WAVES_N=4)
+    aliases = {
+        "bm": "BM", "bn": "BN", "bk": "BK",
+        "reg_m": "REG_M", "reg_n": "REG_N",
+        "waves_m": "WAVES_M", "waves_n": "WAVES_N",
+    }
+    for key, val in overrides.items():
+        if key == "small" or val is None:
+            continue
+        ck = aliases.get(key.lower())
+        if ck is None:
+            raise ValueError(f"unknown grouped WMMA cfg override: {key}")
+        cfg[ck] = int(val)
+    BM, BN, BK = cfg["BM"], cfg["BN"], cfg["BK"]
+    REG_M, REG_N = cfg["REG_M"], cfg["REG_N"]
+    WAVES_M, WAVES_N = cfg["WAVES_M"], cfg["WAVES_N"]
+    NTHR = WAVES_M * WAVES_N * 32
+    V4_PER_ROW = (BK // 4) // 4
+    if (BM != 16 * REG_M * WAVES_M or BN != 16 * REG_N * WAVES_N or
+            BK % 16 != 0 or V4_PER_ROW <= 0 or
+            (BM * V4_PER_ROW) % NTHR != 0 or (BN * V4_PER_ROW) % NTHR != 0):
+        raise ValueError(f"invalid grouped WMMA cfg: {cfg}")
+    return cfg
 
 
 def _grouped_i8_wmma_pass(
@@ -1913,10 +1939,11 @@ def _make_grouped_wmma_shared(BM, A_BUF, B_BUF):
     return GroupedWmmaShared
 
 
-def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False):
+def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False,
+                                 **cfg_overrides):
     """Grouped top-1 INT8 gate+up WMMA kernel."""
     assert dtype_str == "bf16"
-    cfg = _grouped_wmma_cfg(small)
+    cfg = _grouped_wmma_cfg(small, **cfg_overrides)
     BM, BN, BK = cfg["BM"], cfg["BN"], cfg["BK"]
     REG_M, REG_N = cfg["REG_M"], cfg["REG_N"]
     WAVES_M, WAVES_N = cfg["WAVES_M"], cfg["WAVES_N"]
@@ -2049,10 +2076,11 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False):
     return launch, sample_args
 
 
-def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False):
+def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False,
+                                   **cfg_overrides):
     """Grouped top-1 INT8 down-projection WMMA kernel."""
     assert dtype_str == "bf16"
-    cfg = _grouped_wmma_cfg(small)
+    cfg = _grouped_wmma_cfg(small, **cfg_overrides)
     BM, BN, BK = cfg["BM"], cfg["BN"], cfg["BK"]
     REG_M, REG_N = cfg["REG_M"], cfg["REG_N"]
     WAVES_M, WAVES_N = cfg["WAVES_M"], cfg["WAVES_N"]
