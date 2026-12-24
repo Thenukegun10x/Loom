@@ -4,12 +4,23 @@
 
 #include "../src/io/loom_json.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <malloc.h>
+#endif
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,9 +29,11 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1333,28 +1346,403 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
     return Status::ok();
 }
 
-Status get_shard_reader(std::map<std::string, std::ifstream>& readers,
-                        const std::string& path, std::ifstream*& out) {
-    auto it = readers.find(path);
-    if (it == readers.end()) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return Status::error(StatusCode::NotFound, "failed opening shard: " + path);
-        it = readers.emplace(path, std::move(f)).first;
+struct PrefetchTask {
+    std::string shard_path;
+    uint64_t file_offset = 0;
+    uint64_t byte_size = 0;
+};
+
+// Page-aligned scratch buffer required by Windows unbuffered I/O.
+struct AlignedBuffer {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+
+    AlignedBuffer() = default;
+    ~AlignedBuffer() { release(); }
+    AlignedBuffer(const AlignedBuffer&) = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+
+    void ensure(size_t n) {
+        if (n <= cap) return;
+        release();
+#if defined(_WIN32)
+        ptr = static_cast<uint8_t*>(_aligned_malloc(std::max<size_t>(n, 1u), 4096u));
+#else
+        ptr = static_cast<uint8_t*>(std::malloc(std::max<size_t>(n, 1u)));
+#endif
+        if (!ptr) std::abort();
+        cap = n;
     }
-    out = &it->second;
+
+    void release() {
+        if (!ptr) return;
+#if defined(_WIN32)
+        _aligned_free(ptr);
+#else
+        std::free(ptr);
+#endif
+        ptr = nullptr;
+        cap = 0;
+    }
+};
+
+#if defined(_WIN32)
+// Unbuffered source reader: bypasses the Windows file cache (which otherwise
+// thrashes against 10+ GB output writes) and issues sector-aligned reads.
+struct WinDirectFile {
+    HANDLE nb = INVALID_HANDLE_VALUE;
+    HANDLE buffered = INVALID_HANDLE_VALUE;
+    uint64_t size = 0;
+    std::wstring wpath;
+
+    WinDirectFile() = default;
+    ~WinDirectFile() {
+        if (nb != INVALID_HANDLE_VALUE) CloseHandle(nb);
+        if (buffered != INVALID_HANDLE_VALUE) CloseHandle(buffered);
+    }
+    WinDirectFile(const WinDirectFile&) = delete;
+    WinDirectFile& operator=(const WinDirectFile&) = delete;
+
+    static std::wstring to_wide(const std::string& path) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        if (n <= 0) return std::wstring();
+        std::wstring w(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), n);
+        return w;
+    }
+
+    bool open(const std::string& path) {
+        wpath = to_wide(path);
+        if (wpath.empty()) return false;
+        nb = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING,
+                         nullptr);
+        if (nb == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sz{};
+        if (!GetFileSizeEx(nb, &sz)) return false;
+        size = static_cast<uint64_t>(sz.QuadPart);
+        return true;
+    }
+
+    static bool read_exact(HANDLE h, uint64_t off, uint64_t len, void* dst) {
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(off);
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        uint64_t rem = len;
+        while (rem > 0) {
+            const DWORD chunk = static_cast<DWORD>(
+                std::min<uint64_t>(rem, static_cast<uint64_t>(0x40000000u)));
+            DWORD got = 0;
+            if (!ReadFile(h, p, chunk, &got, nullptr) || got == 0) return false;
+            p += got;
+            rem -= got;
+        }
+        return true;
+    }
+
+    bool read_range(uint64_t off, uint64_t len, AlignedBuffer& buf, size_t& pad_out,
+                    std::string& err) {
+        const uint64_t aligned_off = off & ~uint64_t(4095u);
+        const uint64_t pad = off - aligned_off;
+        const uint64_t aligned_len = (pad + len + 4095u) & ~uint64_t(4095u);
+        if (aligned_off + aligned_len <= size) {
+            buf.ensure(static_cast<size_t>(aligned_len));
+            if (!read_exact(nb, aligned_off, aligned_len, buf.ptr)) {
+                err = "unbuffered read failed";
+                return false;
+            }
+            pad_out = static_cast<size_t>(pad);
+            return true;
+        }
+        // Range crosses EOF alignment tail: buffered handle allows arbitrary exact reads.
+        buf.ensure(static_cast<size_t>(std::max<uint64_t>(len, 1u)));
+        if (buffered == INVALID_HANDLE_VALUE) {
+            buffered = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (buffered == INVALID_HANDLE_VALUE) {
+                err = "failed opening buffered shard fallback";
+                return false;
+            }
+        }
+        if (!read_exact(buffered, off, len, buf.ptr)) {
+            err = "buffered tail read failed";
+            return false;
+        }
+        pad_out = 0;
+        return true;
+    }
+};
+#endif
+
+class SourceReader {
+public:
+    Status open(const std::string& path) {
+#if defined(_WIN32)
+        if (!file_.open(path)) return Status::error(StatusCode::NotFound, "failed opening shard: " + path);
+#else
+        f_.open(path, std::ios::binary);
+        if (!f_) return Status::error(StatusCode::NotFound, "failed opening shard: " + path);
+#endif
+        return Status::ok();
+    }
+
+    bool read_at(uint64_t offset, uint64_t len, AlignedBuffer& buf, size_t& pad,
+                 std::string& err) {
+#if defined(_WIN32)
+        return file_.read_range(offset, len, buf, pad, err);
+#else
+        buf.ensure(static_cast<size_t>(std::max<uint64_t>(len, 1u)));
+        f_.clear();
+        f_.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!f_ || !f_.read(reinterpret_cast<char*>(buf.ptr), static_cast<std::streamsize>(len))) {
+            err = "short read";
+            return false;
+        }
+        pad = 0;
+        return true;
+#endif
+    }
+
+private:
+#if defined(_WIN32)
+    WinDirectFile file_;
+#else
+    std::ifstream f_;
+#endif
+};
+
+Status get_source_reader(std::map<std::string, SourceReader>& readers, const std::string& path,
+                         SourceReader*& out) {
+    auto res = readers.try_emplace(path);
+    if (res.second) {
+        if (Status st = res.first->second.open(path); !st) {
+            readers.erase(res.first);
+            return st;
+        }
+    }
+    out = &res.first->second;
     return Status::ok();
 }
 
+bool is_streamable_quant_job(const PlanJob& job) {
+    if (!job.quantized) return false;
+    if (job.int8_job && job.int8_transpose) return false;
+    if (job.src_row_stride != 0) return false;
+    if (job.shape.size() != 2u) return false;
+    return dtype_size_bytes(job.src_dtype) != 0;
+}
+
+// Ordered bounded producer/consumer queue that streams source chunks into a ring
+// of buffers ahead of quantization. Multiple reader threads keep the source NVMe
+// queue busy while the main thread quantizes and writes completed chunks.
+class ChunkPrefetcher {
+public:
+    ChunkPrefetcher(const std::vector<PrefetchTask>& tasks, size_t depth = 8u,
+                    unsigned nreaders = 4u)
+        : tasks_(tasks),
+          depth_(std::max<size_t>(1u, depth)),
+          slots_(depth_),
+          states_(depth_, kFree) {
+        if (tasks_.empty()) return;
+        const unsigned nr = static_cast<unsigned>(std::min<size_t>(nreaders, tasks_.size()));
+        threads_.reserve(nr);
+        for (unsigned i = 0; i < nr; ++i) {
+            threads_.emplace_back([this] { reader_loop(); });
+        }
+    }
+
+    ~ChunkPrefetcher() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_read_.notify_all();
+        cv_ready_.notify_all();
+        for (std::thread& th : threads_) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    ChunkPrefetcher(const ChunkPrefetcher&) = delete;
+    ChunkPrefetcher& operator=(const ChunkPrefetcher&) = delete;
+
+    Status acquire(const uint8_t*& ptr, size_t& slot_out) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_ready_.wait(lk, [&] {
+            return failed_ || stop_ || next_consume_ >= tasks_.size() ||
+                   states_[next_consume_ % depth_] == kReady;
+        });
+        if (failed_) return Status::error(err_code_, err_msg_);
+        if (stop_ || next_consume_ >= tasks_.size()) {
+            return Status::error(StatusCode::Internal, "prefetch task underflow");
+        }
+        slot_out = next_consume_ % depth_;
+        states_[slot_out] = kConsuming;
+        ptr = slots_[slot_out].data.ptr + slots_[slot_out].data_offset;
+        ++next_consume_;
+        return Status::ok();
+    }
+
+    void release(size_t slot) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            states_[slot] = kFree;
+        }
+        cv_read_.notify_all();
+    }
+
+private:
+    static constexpr int kFree = 0;
+    static constexpr int kReading = 1;
+    static constexpr int kReady = 2;
+    static constexpr int kConsuming = 3;
+
+    struct Slot {
+        AlignedBuffer data;
+        size_t data_offset = 0;
+    };
+
+    void reader_loop() {
+#if defined(_WIN32)
+        std::map<std::string, WinDirectFile> readers;
+#else
+        std::map<std::string, std::ifstream> readers;
+#endif
+        for (;;) {
+            size_t task_idx = 0;
+            size_t slot = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_read_.wait(lk, [&] {
+                    return stop_ || failed_ || next_read_ >= tasks_.size() ||
+                           states_[next_read_ % depth_] == kFree;
+                });
+                if (stop_ || failed_ || next_read_ >= tasks_.size()) return;
+                task_idx = next_read_++;
+                slot = task_idx % depth_;
+                states_[slot] = kReading;
+            }
+
+            const PrefetchTask& task = tasks_[task_idx];
+            Slot& slot_ref = slots_[slot];
+            bool ok = true;
+            std::string err;
+#if defined(_WIN32)
+            auto it = readers.try_emplace(task.shard_path).first;
+            if (it->second.nb == INVALID_HANDLE_VALUE && !it->second.open(task.shard_path)) {
+                ok = false;
+                err = "failed opening shard: " + task.shard_path;
+            }
+            if (ok && !it->second.read_range(task.file_offset, task.byte_size, slot_ref.data,
+                                             slot_ref.data_offset, err)) {
+                ok = false;
+            }
+#else
+            AlignedBuffer& buf = slot_ref.data;
+            buf.ensure(static_cast<size_t>(task.byte_size));
+            auto it = readers.find(task.shard_path);
+            if (it == readers.end()) {
+                std::ifstream f(task.shard_path, std::ios::binary);
+                if (!f) {
+                    ok = false;
+                    err = "failed opening shard: " + task.shard_path;
+                } else {
+                    it = readers.emplace(task.shard_path, std::move(f)).first;
+                }
+            }
+            if (ok) {
+                std::ifstream& in = it->second;
+                in.clear();
+                in.seekg(static_cast<std::streamoff>(task.file_offset), std::ios::beg);
+                if (!in) {
+                    ok = false;
+                    err = "failed seeking shard: " + task.shard_path;
+                } else if (!in.read(reinterpret_cast<char*>(buf.ptr),
+                                     static_cast<std::streamsize>(task.byte_size))) {
+                    ok = false;
+                    err = "short read from shard: " + task.shard_path;
+                }
+            }
+            slot_ref.data_offset = 0;
+#endif
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (ok) {
+                    if (!failed_) states_[slot] = kReady;
+                } else if (!failed_) {
+                    failed_ = true;
+                    err_code_ = StatusCode::VerifyFailed;
+                    err_msg_ = std::move(err);
+                }
+            }
+            cv_ready_.notify_all();
+            cv_read_.notify_all();
+        }
+    }
+
+    const std::vector<PrefetchTask>& tasks_;
+    size_t depth_;
+    std::vector<Slot> slots_;
+    std::vector<int> states_;
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable cv_read_;
+    std::condition_variable cv_ready_;
+    size_t next_read_ = 0;
+    size_t next_consume_ = 0;
+    bool stop_ = false;
+    bool failed_ = false;
+    StatusCode err_code_ = StatusCode::Ok;
+    std::string err_msg_;
+};
+
 Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQuantArgs& qa,
                           bool do_crc, uint64_t& written_out, uint32_t& data_crc_out) {
-    std::map<std::string, std::ifstream> readers;
-    std::vector<uint8_t> bounce(static_cast<size_t>(std::min<uint64_t>(kStreamBufBytes, 16ull * 1024ull * 1024ull)));
+    std::map<std::string, SourceReader> readers;
+    const size_t bounce_cap = static_cast<size_t>(std::min<uint64_t>(kStreamBufBytes, 16ull * 1024ull * 1024ull));
+    AlignedBuffer bounce;
+    AlignedBuffer raw_direct;
+    AlignedBuffer stride_row_buf;
     std::vector<uint8_t> raw_chunk;
     std::vector<uint32_t> packed_words;
     std::vector<int8_t> q8;
     std::vector<uint16_t> scales_f16;
     uint64_t written = 0;
     uint32_t crc = 0;
+
+    std::vector<PrefetchTask> prefetch_tasks;
+    std::vector<size_t> job_task_begin(plan.jobs.size(), SIZE_MAX);
+    std::vector<size_t> job_task_count(plan.jobs.size(), 0u);
+    for (size_t ji = 0; ji < plan.jobs.size(); ++ji) {
+        const PlanJob& job = plan.jobs[ji];
+        if (!is_streamable_quant_job(job)) continue;
+        const int64_t n = job.shape[0];
+        const int64_t k = job.shape[1];
+        if (n <= 0 || k <= 0) continue;
+        const size_t elem_size = dtype_size_bytes(job.src_dtype);
+        const uint64_t rows_per_chunk =
+            std::max<uint64_t>(1u, kQuantChunkElements / static_cast<uint64_t>(k));
+        const uint64_t row_bytes = static_cast<uint64_t>(k) * elem_size;
+        job_task_begin[ji] = prefetch_tasks.size();
+        for (const SourceSlice& src : job.sources) {
+            int64_t r = 0;
+            while (r < n) {
+                const uint64_t rows =
+                    std::min<uint64_t>(rows_per_chunk, static_cast<uint64_t>(n - r));
+                PrefetchTask task;
+                task.shard_path = src.shard_path;
+                task.file_offset = src.file_offset + static_cast<uint64_t>(r) * row_bytes;
+                task.byte_size = rows * row_bytes;
+                prefetch_tasks.push_back(std::move(task));
+                r += static_cast<int64_t>(rows);
+            }
+        }
+        job_task_count[ji] = prefetch_tasks.size() - job_task_begin[ji];
+    }
+    ChunkPrefetcher prefetcher(prefetch_tasks);
 
     auto pad_to = [&](uint64_t target) -> Status {
         if (target < written) return Status::error(StatusCode::Internal, "DATA offset moved backwards");
@@ -1368,7 +1756,8 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
     };
 
     const Int4QuantOptions qopt{qa.group_size, qa.rot_block, qa.rot_seed, qa.qmin, 7, qa.mse_clip};
-    for (const PlanJob& job : plan.jobs) {
+    for (size_t job_index = 0; job_index < plan.jobs.size(); ++job_index) {
+        const PlanJob& job = plan.jobs[job_index];
         if (job.tndx_index >= plan.tndx.size()) {
             return Status::error(StatusCode::Internal, "plan tensor index out of bounds");
         }
@@ -1377,24 +1766,26 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
 
         if (!job.quantized) {
             for (const SourceSlice& src : job.sources) {
-                std::ifstream* in = nullptr;
-                if (Status st = get_shard_reader(readers, src.shard_path, in); !st) return st;
-                in->clear();
-                in->seekg(static_cast<std::streamoff>(src.file_offset), std::ios::beg);
-                if (!*in) {
-                    return Status::error(StatusCode::VerifyFailed, "failed seeking shard for: " + job.name);
-                }
+                SourceReader* in = nullptr;
+                if (Status st = get_source_reader(readers, src.shard_path, in); !st) return st;
                 uint64_t rem = src.byte_size;
+                uint64_t consumed = 0;
                 while (rem > 0) {
-                    const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, bounce.size()));
-                    if (!in->read(reinterpret_cast<char*>(bounce.data()), static_cast<std::streamsize>(n))) {
-                        return Status::error(StatusCode::VerifyFailed, "short read on tensor: " + job.name);
+                    const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, bounce_cap));
+                    size_t pad = 0;
+                    std::string err;
+                    if (!in->read_at(src.file_offset + consumed, n, bounce, pad, err)) {
+                        return Status::error(StatusCode::VerifyFailed,
+                                             "short read on tensor: " + job.name +
+                                                 (err.empty() ? "" : " (" + err + ")"));
                     }
-                    if (!out.write(reinterpret_cast<const char*>(bounce.data()), static_cast<std::streamsize>(n))) {
+                    const uint8_t* data = bounce.ptr + pad;
+                    if (!out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n))) {
                         return Status::error(StatusCode::BackendError, "failed writing tensor data: " + job.name);
                     }
-                    if (do_crc) crc = loom_crc32c_update(crc, bounce.data(), n);
+                    if (do_crc) crc = loom_crc32c_update(crc, data, n);
                     written += n;
+                    consumed += n;
                     rem -= n;
                 }
             }
@@ -1421,8 +1812,8 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
             }
             const int64_t R = n, V = k;
             const uint64_t vchunk = std::max<uint64_t>(1u, kQuantChunkElements / static_cast<uint64_t>(std::max<int64_t>(R, 1)));
-            std::ifstream* in = nullptr;
-            if (Status st = get_shard_reader(readers, job.sources[0].shard_path, in); !st) return st;
+            SourceReader* in = nullptr;
+            if (Status st = get_source_reader(readers, job.sources[0].shard_path, in); !st) return st;
             std::vector<float> mat;
             std::vector<uint16_t> all_scales;
             all_scales.reserve(static_cast<size_t>(V));
@@ -1444,23 +1835,22 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
                 std::memcpy(&f, &bits, sizeof(f));
                 return f;
             };
-            std::vector<uint8_t> row_buf;
+            AlignedBuffer row_buf;
             for (int64_t v0 = 0; v0 < V; v0 += static_cast<int64_t>(vchunk)) {
                 const int64_t width = std::min<int64_t>(static_cast<int64_t>(vchunk), V - v0);
                 mat.assign(static_cast<size_t>(width * R), 0.0f);
-                row_buf.resize(static_cast<size_t>(width) * src_bytes);
+                const uint64_t row_len = static_cast<uint64_t>(width) * src_bytes;
                 for (int64_t r = 0; r < R; ++r) {
-                    in->clear();
-                    in->seekg(static_cast<std::streamoff>(
-                                  job.sources[0].file_offset +
-                                  static_cast<uint64_t>(r * V + v0) * static_cast<uint64_t>(src_bytes)),
-                              std::ios::beg);
-                    if (!*in || !in->read(reinterpret_cast<char*>(row_buf.data()),
-                                          static_cast<std::streamsize>(row_buf.size()))) {
+                    size_t row_pad = 0;
+                    std::string err;
+                    if (!in->read_at(job.sources[0].file_offset +
+                                         static_cast<uint64_t>(r * V + v0) * static_cast<uint64_t>(src_bytes),
+                                     row_len, row_buf, row_pad, err)) {
                         return Status::error(StatusCode::VerifyFailed, "short read while transposing: " + job.name);
                     }
+                    const uint8_t* row_ptr = row_buf.ptr + row_pad;
                     for (int64_t c = 0; c < width; ++c) {
-                        mat[static_cast<size_t>(c * R + r)] = load_elem(row_buf.data() + static_cast<size_t>(c) * src_bytes);
+                        mat[static_cast<size_t>(c * R + r)] = load_elem(row_ptr + static_cast<size_t>(c) * src_bytes);
                     }
                 }
                 if (Status st = int8_quantize_chunk(mat.data(), DType::FP32, width, R, q8, scales_f16,
@@ -1502,54 +1892,65 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
         const uint64_t src_stride = job.src_row_stride != 0 ? job.src_row_stride : row_out_bytes;
         std::vector<uint16_t> pending_scales;
         pending_scales.reserve(static_cast<size_t>(ste.byte_size / 2u));
+        const bool streamed = job_task_begin[job_index] != SIZE_MAX;
+        size_t next_stream_task = streamed ? job_task_begin[job_index] : 0u;
 
         for (const SourceSlice& src : job.sources) {
-            std::ifstream* in = nullptr;
-            if (Status st = get_shard_reader(readers, src.shard_path, in); !st) return st;
+            SourceReader* in = nullptr;
+            if (!streamed) {
+                if (Status st = get_source_reader(readers, src.shard_path, in); !st) return st;
+            }
             int64_t r = 0;
             while (r < n) {
                 const int64_t rows = static_cast<int64_t>(std::min<uint64_t>(
                     rows_per_chunk, static_cast<uint64_t>(n - r)));
-                uint64_t chunk_bytes = 0;
-                if (!safe_mul_u64(static_cast<uint64_t>(rows), static_cast<uint64_t>(k), chunk_bytes) ||
-                    !safe_mul_u64(chunk_bytes, elem_size, chunk_bytes)) {
-                    return Status::error(StatusCode::InvalidArg, "quantize chunk size overflow: " + job.name);
-                }
-                raw_chunk.resize(static_cast<size_t>(chunk_bytes));
-                if (src_stride == row_out_bytes) {
-                    in->clear();
-                    in->seekg(static_cast<std::streamoff>(src.file_offset +
-                                                          static_cast<uint64_t>(r) * row_out_bytes),
-                              std::ios::beg);
-                    if (!*in) {
-                        return Status::error(StatusCode::VerifyFailed, "failed seeking shard for: " + job.name);
-                    }
-                    if (!in->read(reinterpret_cast<char*>(raw_chunk.data()),
-                                  static_cast<std::streamsize>(chunk_bytes))) {
-                        return Status::error(StatusCode::VerifyFailed, "short read while quantizing: " + job.name);
-                    }
+                const uint8_t* raw_ptr = nullptr;
+                size_t slot_idx = 0;
+                bool acquired = false;
+                if (streamed) {
+                    if (Status st = prefetcher.acquire(raw_ptr, slot_idx); !st) return st;
+                    acquired = true;
+                    ++next_stream_task;
                 } else {
-                    for (int64_t rr = 0; rr < rows; ++rr) {
-                        in->clear();
-                        in->seekg(static_cast<std::streamoff>(
-                                      src.file_offset + static_cast<uint64_t>(r + rr) * src_stride),
-                                  std::ios::beg);
-                        if (!*in ||
-                            !in->read(reinterpret_cast<char*>(raw_chunk.data() +
-                                                              static_cast<size_t>(rr) * row_out_bytes),
-                                      static_cast<std::streamsize>(row_out_bytes))) {
+                    uint64_t chunk_bytes = 0;
+                    if (!safe_mul_u64(static_cast<uint64_t>(rows), static_cast<uint64_t>(k), chunk_bytes) ||
+                        !safe_mul_u64(chunk_bytes, elem_size, chunk_bytes)) {
+                        return Status::error(StatusCode::InvalidArg, "quantize chunk size overflow: " + job.name);
+                    }
+                    if (src_stride == row_out_bytes) {
+                        size_t pad = 0;
+                        std::string err;
+                        if (!in->read_at(src.file_offset + static_cast<uint64_t>(r) * row_out_bytes,
+                                         chunk_bytes, raw_direct, pad, err)) {
                             return Status::error(StatusCode::VerifyFailed,
                                                  "short read while quantizing: " + job.name);
                         }
+                        raw_ptr = raw_direct.ptr + pad;
+                    } else {
+                        raw_chunk.resize(static_cast<size_t>(chunk_bytes));
+                        for (int64_t rr = 0; rr < rows; ++rr) {
+                            size_t pad = 0;
+                            std::string err;
+                            if (!in->read_at(src.file_offset + static_cast<uint64_t>(r + rr) * src_stride,
+                                             row_out_bytes, stride_row_buf, pad, err)) {
+                                return Status::error(StatusCode::VerifyFailed,
+                                                     "short read while quantizing: " + job.name);
+                            }
+                            std::memcpy(raw_chunk.data() + static_cast<size_t>(rr) * row_out_bytes,
+                                        stride_row_buf.ptr + pad, row_out_bytes);
+                        }
+                        raw_ptr = raw_chunk.data();
                     }
                 }
                 if (job.int8_job) {
-                    if (Status st = int8_quantize_chunk(raw_chunk.data(), job.src_dtype, rows, k,
+                    if (Status st = int8_quantize_chunk(raw_ptr, job.src_dtype, rows, k,
                                                         q8, scales_f16,
                                                         job.job_rot_block, job.job_rot_seed);
                         !st) {
+                        if (acquired) prefetcher.release(slot_idx);
                         return Status::error(st.code, job.name + ": " + st.message);
                     }
+                    if (acquired) prefetcher.release(slot_idx);
                     const size_t wbytes = q8.size() * sizeof(int8_t);
                     if (wbytes > 0) {
                         if (!out.write(reinterpret_cast<const char*>(q8.data()),
@@ -1564,11 +1965,13 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
                     r += rows;
                     continue;
                 }
-                if (Status st = int4_quantize_chunk(raw_chunk.data(), job.src_dtype, rows, k, qopt,
+                if (Status st = int4_quantize_chunk(raw_ptr, job.src_dtype, rows, k, qopt,
                                                     packed_words, scales_f16);
                     !st) {
+                    if (acquired) prefetcher.release(slot_idx);
                     return Status::error(st.code, job.name + ": " + st.message);
                 }
+                if (acquired) prefetcher.release(slot_idx);
                 const size_t wbytes = packed_words.size() * sizeof(uint32_t);
                 if (wbytes > 0) {
                     if (!out.write(reinterpret_cast<const char*>(packed_words.data()),
@@ -1581,6 +1984,10 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
                 pending_scales.insert(pending_scales.end(), scales_f16.begin(), scales_f16.end());
                 r += rows;
             }
+        }
+        if (streamed &&
+            next_stream_task != job_task_begin[job_index] + job_task_count[job_index]) {
+            return Status::error(StatusCode::Internal, "prefetch task count mismatch: " + job.name);
         }
         if (written != te.data_offset + te.byte_size) {
             return Status::error(StatusCode::Internal, "quantized weight byte size mismatch: " + job.name);
@@ -2534,7 +2941,10 @@ int main(int argc, char** argv) {
         TempFileGuard tmp_guard(tmp_path);
         const fs::path out_parent = fs::path(out_path).parent_path();
         if (!out_parent.empty()) fs::create_directories(out_parent);
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        std::vector<char> out_buf(16u * 1024u * 1024u);
+        std::ofstream out;
+        out.rdbuf()->pubsetbuf(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+        out.open(tmp_path, std::ios::binary | std::ios::trunc);
         if (!out) {
             std::fprintf(stderr, "[loom_pack] failed creating %s\n", tmp_path.c_str());
             return 1;
@@ -2722,7 +3132,10 @@ int main(int argc, char** argv) {
     const fs::path out_parent = fs::path(out_path).parent_path();
     if (!out_parent.empty()) fs::create_directories(out_parent);
 
-    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    std::vector<char> out_buf(16u * 1024u * 1024u);
+    std::ofstream out;
+    out.rdbuf()->pubsetbuf(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+    out.open(tmp_path, std::ios::binary | std::ios::trunc);
     if (!out) {
         std::fprintf(stderr, "[loom_pack] failed creating %s\n", tmp_path.c_str());
         return 1;

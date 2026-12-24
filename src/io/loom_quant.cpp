@@ -1,11 +1,21 @@
 #include "loom/loom_quant.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#define LOOM_HAVE_SSE2 1
+#endif
 
 namespace loom {
 
@@ -13,6 +23,109 @@ namespace {
 
 constexpr int64_t kRotBlock = 128;
 constexpr size_t kMinParallelElems = 1u << 18; // 256K elements
+constexpr unsigned kMaxQuantThreads = 16u;
+
+// Persistent worker pool: quantization splits every 4M-element chunk across rows, so
+// spawning/joining fresh threads per chunk adds noticeable overhead on large models.
+class RowTaskPool {
+public:
+    static RowTaskPool& instance() {
+        static RowTaskPool pool;
+        return pool;
+    }
+
+    void run(int64_t nt, const std::function<void(int64_t)>& fn) {
+        if (nt <= 1) {
+            fn(0);
+            return;
+        }
+        std::lock_guard<std::mutex> run_lock(run_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &fn;
+            nt_ = nt;
+            next_.store(0, std::memory_order_relaxed);
+            busy_ = static_cast<int>(workers_.size());
+            ++generation_;
+        }
+        cv_work_.notify_all();
+
+        for (;;) {
+            const int64_t t = next_.fetch_add(1, std::memory_order_relaxed);
+            if (t >= nt) break;
+            fn(t);
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] { return busy_ == 0; });
+        fn_ = nullptr;
+    }
+
+private:
+    RowTaskPool() {
+        unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0u) hw = 1u;
+        const unsigned total = std::min<unsigned>(hw, kMaxQuantThreads);
+        const unsigned nworkers = total > 1u ? total - 1u : 0u;
+        workers_.reserve(nworkers);
+        for (unsigned i = 0; i < nworkers; ++i) {
+            workers_.emplace_back([this] { worker_loop(); });
+        }
+    }
+
+    ~RowTaskPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (std::thread& th : workers_) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    void worker_loop() {
+        std::unique_lock<std::mutex> lk(mu_);
+        uint64_t seen = 0;
+        for (;;) {
+            cv_work_.wait(lk, [&] { return stop_ || generation_ != seen; });
+            if (stop_) return;
+            seen = generation_;
+            const std::function<void(int64_t)>* fn = fn_;
+            const int64_t nt = nt_;
+            lk.unlock();
+            for (;;) {
+                const int64_t t = next_.fetch_add(1, std::memory_order_relaxed);
+                if (t >= nt) break;
+                (*fn)(t);
+            }
+            lk.lock();
+            if (--busy_ == 0) cv_done_.notify_one();
+        }
+    }
+
+    std::mutex run_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    const std::function<void(int64_t)>* fn_ = nullptr;
+    int64_t nt_ = 0;
+    std::atomic<int64_t> next_{0};
+    int busy_ = 0;
+    uint64_t generation_ = 0;
+    bool stop_ = false;
+    std::vector<std::thread> workers_;
+};
+
+unsigned quant_thread_count() {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 1u;
+    return std::min<unsigned>(hw, kMaxQuantThreads);
+}
+
+// Per-thread reusable scratch buffers for row workers.
+thread_local std::vector<float> tls_frow;
+thread_local std::vector<double> tls_blk;
+thread_local std::vector<uint8_t> tls_urow;
 
 inline uint32_t f32_bits(float v) {
     uint32_t b = 0;
@@ -29,6 +142,141 @@ inline float bits_f32(uint32_t b) {
 inline uint16_t load_u16_le(const uint8_t* p) {
     return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
                                  (static_cast<uint16_t>(p[1]) << 8));
+}
+
+inline uint32_t load_u32_le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline void decode_row_scalar(const uint8_t* src, DType src_dtype, int64_t k, float* frow) {
+    if (src_dtype == DType::BF16) {
+        for (int64_t j = 0; j < k; ++j) {
+            const uint32_t bits = static_cast<uint32_t>(load_u16_le(src + static_cast<size_t>(j) * 2u)) << 16;
+            frow[static_cast<size_t>(j)] = bits_f32(bits);
+        }
+    } else if (src_dtype == DType::FP16) {
+        for (int64_t j = 0; j < k; ++j) {
+            frow[static_cast<size_t>(j)] = f16_bits_to_float(load_u16_le(src + static_cast<size_t>(j) * 2u));
+        }
+    } else {
+        for (int64_t j = 0; j < k; ++j) {
+            frow[static_cast<size_t>(j)] = bits_f32(load_u32_le(src + static_cast<size_t>(j) * 4u));
+        }
+    }
+}
+
+#if defined(LOOM_HAVE_SSE2)
+// Converts a BF16 row to FP32 and returns true if any element is Inf/NaN (in which
+// case callers use the scalar path to preserve exact edge-case semantics).
+inline bool bf16_row_to_f32(const uint8_t* src, int64_t k, float* dst) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i expmask = _mm_set1_epi16(static_cast<short>(0x7F80));
+    __m128i any_special = zero;
+    int64_t j = 0;
+    for (; j + 8 <= k; j += 8) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + static_cast<size_t>(j) * 2u));
+        any_special = _mm_or_si128(any_special, _mm_cmpeq_epi16(_mm_and_si128(v, expmask), expmask));
+        const __m128i lo = _mm_slli_epi32(_mm_unpacklo_epi16(v, zero), 16);
+        const __m128i hi = _mm_slli_epi32(_mm_unpackhi_epi16(v, zero), 16);
+        _mm_storeu_ps(dst + j, _mm_castsi128_ps(lo));
+        _mm_storeu_ps(dst + j + 4, _mm_castsi128_ps(hi));
+    }
+    for (; j < k; ++j) {
+        const uint16_t u = load_u16_le(src + static_cast<size_t>(j) * 2u);
+        if ((u & 0x7F80u) == 0x7F80u) any_special = _mm_cmpeq_epi32(zero, zero);
+        dst[j] = bits_f32(static_cast<uint32_t>(u) << 16);
+    }
+    return _mm_movemask_epi8(any_special) != 0;
+}
+
+inline float f32_row_absmax_sse2(const float* src, int64_t k) {
+    const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+    __m128 m0 = _mm_setzero_ps();
+    __m128 m1 = m0, m2 = m0, m3 = m0;
+    int64_t j = 0;
+    for (; j + 16 <= k; j += 16) {
+        m0 = _mm_max_ps(m0, _mm_and_ps(_mm_loadu_ps(src + j), absmask));
+        m1 = _mm_max_ps(m1, _mm_and_ps(_mm_loadu_ps(src + j + 4), absmask));
+        m2 = _mm_max_ps(m2, _mm_and_ps(_mm_loadu_ps(src + j + 8), absmask));
+        m3 = _mm_max_ps(m3, _mm_and_ps(_mm_loadu_ps(src + j + 12), absmask));
+    }
+    for (; j + 4 <= k; j += 4) {
+        m0 = _mm_max_ps(m0, _mm_and_ps(_mm_loadu_ps(src + j), absmask));
+    }
+    m0 = _mm_max_ps(_mm_max_ps(m0, m1), _mm_max_ps(m2, m3));
+    alignas(16) float tmp[4];
+    _mm_store_ps(tmp, m0);
+    float amax = 0.0f;
+    for (float v : tmp) {
+        if (v > amax) amax = v;
+    }
+    for (; j < k; ++j) {
+        const float a = std::fabs(src[j]);
+        if (a > amax) amax = a;
+    }
+    return amax;
+}
+
+// Vectorized clamp + round-nearest-even (via cvtps2dq/MXCSR) for finite rows.
+inline void f32_row_quant_i8_sse2(const float* src, int64_t k, float sc, int8_t* dst) {
+    const __m128 vsc = _mm_set1_ps(sc);
+    const __m128 vmin = _mm_set1_ps(-127.0f);
+    const __m128 vmax = _mm_set1_ps(127.0f);
+    int64_t j = 0;
+    for (; j + 16 <= k; j += 16) {
+        __m128 q0 = _mm_div_ps(_mm_loadu_ps(src + j), vsc);
+        __m128 q1 = _mm_div_ps(_mm_loadu_ps(src + j + 4), vsc);
+        __m128 q2 = _mm_div_ps(_mm_loadu_ps(src + j + 8), vsc);
+        __m128 q3 = _mm_div_ps(_mm_loadu_ps(src + j + 12), vsc);
+        q0 = _mm_max_ps(vmin, _mm_min_ps(vmax, q0));
+        q1 = _mm_max_ps(vmin, _mm_min_ps(vmax, q1));
+        q2 = _mm_max_ps(vmin, _mm_min_ps(vmax, q2));
+        q3 = _mm_max_ps(vmin, _mm_min_ps(vmax, q3));
+        const __m128i i0 = _mm_cvtps_epi32(q0);
+        const __m128i i1 = _mm_cvtps_epi32(q1);
+        const __m128i i2 = _mm_cvtps_epi32(q2);
+        const __m128i i3 = _mm_cvtps_epi32(q3);
+        const __m128i p01 = _mm_packs_epi32(i0, i1);
+        const __m128i p23 = _mm_packs_epi32(i2, i3);
+        const __m128i bytes = _mm_packs_epi16(p01, p23);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + j), bytes);
+    }
+    for (; j < k; ++j) {
+        const float qf = std::nearbyint(src[j] / sc);
+        const float clamped = std::max(-127.0f, std::min(127.0f, qf));
+        dst[j] = static_cast<int8_t>(static_cast<int>(clamped));
+    }
+}
+#endif
+
+inline void quantize_i8_row_scalar_from_amax(const float* frow, int64_t k, float amax,
+                                             int8_t* qrow, uint16_t& out_sc_bits) {
+    float raw_scale = amax / 127.0f;
+    if (raw_scale < 1e-12f) raw_scale = 1e-12f;
+    const uint16_t sc_bits = float_to_f16_bits(raw_scale);
+    const float sc = f16_bits_to_float(sc_bits);
+    out_sc_bits = sc_bits;
+    for (int64_t j = 0; j < k; ++j) {
+        const float v = frow[static_cast<size_t>(j)];
+        if (sc == 0.0f) {
+            if (amax == 0.0f || v == 0.0f || std::isnan(v)) {
+                qrow[static_cast<size_t>(j)] = 0;
+            } else if (v > 0.0f) {
+                qrow[static_cast<size_t>(j)] = 127;
+            } else if (v < 0.0f) {
+                qrow[static_cast<size_t>(j)] = -127;
+            } else {
+                qrow[static_cast<size_t>(j)] = 0;
+            }
+        } else {
+            const float qf = std::nearbyint(v / sc);
+            const float clamped = std::max(-127.0f, std::min(127.0f, qf));
+            qrow[static_cast<size_t>(j)] = static_cast<int8_t>(static_cast<int>(clamped));
+        }
+    }
 }
 
 inline void quantize_row(const float* wrow, int64_t k,
@@ -130,6 +378,46 @@ void apply_rwht_row(float* row, int64_t k, const float* signs, std::vector<doubl
     for (int64_t b = 0; b < nblocks; ++b) {
         float* base = row + b * kRotBlock;
         const float* sgn = signs + b * kRotBlock;
+#if defined(LOOM_HAVE_SSE2)
+        int64_t i = 0;
+        for (; i + 4 <= kRotBlock; i += 4) {
+            // Sign multiply in fp32 first (mirrors w * signs), then exact-sum FWHT in fp64.
+            const __m128 signed_f = _mm_mul_ps(_mm_loadu_ps(base + i), _mm_loadu_ps(sgn + i));
+            _mm_storeu_pd(&blk[static_cast<size_t>(i)], _mm_cvtps_pd(signed_f));
+            _mm_storeu_pd(&blk[static_cast<size_t>(i + 2)], _mm_cvtps_pd(_mm_movehl_ps(signed_f, signed_f)));
+        }
+        for (; i < kRotBlock; ++i) {
+            const float signed_val = base[i] * sgn[i];
+            blk[static_cast<size_t>(i)] = static_cast<double>(signed_val);
+        }
+        for (int64_t len = 1; len < kRotBlock; len <<= 1) {
+            for (int64_t bi = 0; bi < kRotBlock; bi += (len << 1)) {
+                int64_t j = 0;
+                for (; j + 2 <= len; j += 2) {
+                    const __m128d a = _mm_loadu_pd(&blk[static_cast<size_t>(bi + j)]);
+                    const __m128d c = _mm_loadu_pd(&blk[static_cast<size_t>(bi + j + len)]);
+                    _mm_storeu_pd(&blk[static_cast<size_t>(bi + j)], _mm_add_pd(a, c));
+                    _mm_storeu_pd(&blk[static_cast<size_t>(bi + j + len)], _mm_sub_pd(a, c));
+                }
+                for (; j < len; ++j) {
+                    const double a = blk[static_cast<size_t>(bi + j)];
+                    const double c = blk[static_cast<size_t>(bi + j + len)];
+                    blk[static_cast<size_t>(bi + j)] = a + c;
+                    blk[static_cast<size_t>(bi + j + len)] = a - c;
+                }
+            }
+        }
+        const __m128d vinv = _mm_set1_pd(inv_sqrt_128);
+        i = 0;
+        for (; i + 4 <= kRotBlock; i += 4) {
+            const __m128d lo = _mm_mul_pd(_mm_loadu_pd(&blk[static_cast<size_t>(i)]), vinv);
+            const __m128d hi = _mm_mul_pd(_mm_loadu_pd(&blk[static_cast<size_t>(i + 2)]), vinv);
+            _mm_storeu_ps(base + i, _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi)));
+        }
+        for (; i < kRotBlock; ++i) {
+            base[i] = static_cast<float>(blk[static_cast<size_t>(i)] * inv_sqrt_128);
+        }
+#else
         for (int64_t i = 0; i < kRotBlock; ++i) {
             // Sign multiply in fp32 first (mirrors w * signs), then exact-sum FWHT in fp64.
             const float signed_val = base[i] * sgn[i];
@@ -148,6 +436,7 @@ void apply_rwht_row(float* row, int64_t k, const float* signs, std::vector<doubl
         for (int64_t i = 0; i < kRotBlock; ++i) {
             base[i] = static_cast<float>(blk[size_t(i)] * inv_sqrt_128);
         }
+#endif
     }
 }
 
@@ -285,52 +574,30 @@ Status int4_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64
     const std::vector<float> signs = use_rot ? int4_rwht_signs(k, opt.rot_seed) : std::vector<float>{};
 
     auto worker = [&](int64_t r0, int64_t r1) {
-        std::vector<float> frow(static_cast<size_t>(k));
-        std::vector<uint8_t> urow(static_cast<size_t>(k));
-        std::vector<double> blk(static_cast<size_t>(kRotBlock));
+        tls_frow.resize(static_cast<size_t>(k));
+        tls_urow.resize(static_cast<size_t>(k));
+        if (use_rot) tls_blk.resize(static_cast<size_t>(kRotBlock));
+        float* frow = tls_frow.data();
         for (int64_t r = r0; r < r1; ++r) {
             const uint8_t* src = raw_bytes + static_cast<size_t>(r) * row_bytes;
-            if (src_dtype == DType::BF16) {
-                for (int64_t j = 0; j < k; ++j) {
-                    const uint32_t bits = static_cast<uint32_t>(load_u16_le(src + static_cast<size_t>(j) * 2u)) << 16;
-                    frow[static_cast<size_t>(j)] = bits_f32(bits);
-                }
-            } else if (src_dtype == DType::FP16) {
-                for (int64_t j = 0; j < k; ++j) {
-                    frow[static_cast<size_t>(j)] = f16_bits_to_float(load_u16_le(src + static_cast<size_t>(j) * 2u));
-                }
-            } else {
-                for (int64_t j = 0; j < k; ++j) {
-                    const uint8_t* p = src + static_cast<size_t>(j) * 4u;
-                    const uint32_t bits = static_cast<uint32_t>(p[0]) |
-                                          (static_cast<uint32_t>(p[1]) << 8) |
-                                          (static_cast<uint32_t>(p[2]) << 16) |
-                                          (static_cast<uint32_t>(p[3]) << 24);
-                    frow[static_cast<size_t>(j)] = bits_f32(bits);
-                }
-            }
-            if (use_rot) apply_rwht_row(frow.data(), k, signs.data(), blk);
-            quantize_row(frow.data(), k, opt, eff_g,
+            decode_row_scalar(src, src_dtype, k, frow);
+            if (use_rot) apply_rwht_row(frow, k, signs.data(), tls_blk);
+            quantize_row(frow, k, opt, eff_g,
                          packed_words.data() + static_cast<size_t>(r) * static_cast<size_t>(words_per_row),
                          scales_f16.data() + static_cast<size_t>(r) * static_cast<size_t>(groups_per_row),
-                         urow);
+                         tls_urow);
         }
     };
 
-    unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0u) hw = 1u;
-    const int64_t nt = std::min<int64_t>(rows, static_cast<int64_t>(std::min<unsigned>(hw, 16u)));
+    const int64_t nt = std::min<int64_t>(rows, static_cast<int64_t>(quant_thread_count()));
     if (nt <= 1 || total_elems < kMinParallelElems) {
         worker(0, rows);
     } else {
-        std::vector<std::thread> threads;
-        threads.reserve(static_cast<size_t>(nt));
-        for (int64_t t = 0; t < nt; ++t) {
+        RowTaskPool::instance().run(nt, [&](int64_t t) {
             const int64_t r0 = (rows * t) / nt;
             const int64_t r1 = (rows * (t + 1)) / nt;
-            threads.emplace_back(worker, r0, r1);
-        }
-        for (auto& th : threads) th.join();
+            worker(r0, r1);
+        });
     }
     return Status::ok();
 }
@@ -371,76 +638,57 @@ Status int8_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64
     const std::vector<float> signs = use_rot ? int4_rwht_signs(k, rot_seed) : std::vector<float>{};
 
     auto worker = [&](int64_t r0, int64_t r1) {
-        std::vector<float> frow(static_cast<size_t>(k));
-        std::vector<double> blk(static_cast<size_t>(kRotBlock));
+        tls_frow.resize(static_cast<size_t>(k));
+        if (use_rot) tls_blk.resize(static_cast<size_t>(kRotBlock));
+        float* frow = tls_frow.data();
         for (int64_t r = r0; r < r1; ++r) {
             const uint8_t* src = raw_bytes + static_cast<size_t>(r) * row_bytes;
-            if (src_dtype == DType::BF16) {
-                for (int64_t j = 0; j < k; ++j) {
-                    const uint32_t bits = static_cast<uint32_t>(load_u16_le(src + static_cast<size_t>(j) * 2u)) << 16;
-                    frow[static_cast<size_t>(j)] = bits_f32(bits);
-                }
-            } else if (src_dtype == DType::FP16) {
-                for (int64_t j = 0; j < k; ++j) {
-                    frow[static_cast<size_t>(j)] = f16_bits_to_float(load_u16_le(src + static_cast<size_t>(j) * 2u));
-                }
-            } else {
-                for (int64_t j = 0; j < k; ++j) {
-                    const uint8_t* p = src + static_cast<size_t>(j) * 4u;
-                    const uint32_t bits = static_cast<uint32_t>(p[0]) |
-                                          (static_cast<uint32_t>(p[1]) << 8) |
-                                          (static_cast<uint32_t>(p[2]) << 16) |
-                                          (static_cast<uint32_t>(p[3]) << 24);
-                    frow[static_cast<size_t>(j)] = bits_f32(bits);
-                }
-            }
-            if (use_rot) apply_rwht_row(frow.data(), k, signs.data(), blk);
-            float amax = 0.0f;
-            for (int64_t j = 0; j < k; ++j) {
-                const float a = std::fabs(frow[static_cast<size_t>(j)]);
-                if (a > amax) amax = a;
-            }
             int8_t* qrow = q_out.data() + static_cast<size_t>(r) * static_cast<size_t>(k);
-            float raw_scale = amax / 127.0f;
-            if (raw_scale < 1e-12f) raw_scale = 1e-12f;
-            const uint16_t sc_bits = float_to_f16_bits(raw_scale);
-            const float sc = f16_bits_to_float(sc_bits);
-            scales_f16[static_cast<size_t>(r)] = sc_bits;
-            for (int64_t j = 0; j < k; ++j) {
-                const float v = frow[static_cast<size_t>(j)];
-                if (sc == 0.0f) {
-                    if (amax == 0.0f || v == 0.0f || std::isnan(v)) {
-                        qrow[static_cast<size_t>(j)] = 0;
-                    } else if (v > 0.0f) {
-                        qrow[static_cast<size_t>(j)] = 127;
-                    } else if (v < 0.0f) {
-                        qrow[static_cast<size_t>(j)] = -127;
+            bool done = false;
+#if defined(LOOM_HAVE_SSE2)
+            if (src_dtype == DType::BF16) {
+                const bool special = bf16_row_to_f32(src, k, frow);
+                if (!special) {
+                    if (use_rot) apply_rwht_row(frow, k, signs.data(), tls_blk);
+                    const float amax = f32_row_absmax_sse2(frow, k);
+                    float raw_scale = amax / 127.0f;
+                    if (raw_scale < 1e-12f) raw_scale = 1e-12f;
+                    const uint16_t sc_bits = float_to_f16_bits(raw_scale);
+                    const float sc = f16_bits_to_float(sc_bits);
+                    if (std::isfinite(amax) && sc > 0.0f && std::isfinite(sc)) {
+                        scales_f16[static_cast<size_t>(r)] = sc_bits;
+                        f32_row_quant_i8_sse2(frow, k, sc, qrow);
                     } else {
-                        qrow[static_cast<size_t>(j)] = 0;
+                        quantize_i8_row_scalar_from_amax(frow, k, amax, qrow,
+                                                         scales_f16[static_cast<size_t>(r)]);
                     }
-                } else {
-                    const float qf = std::nearbyint(v / sc);
-                    const float clamped = std::max(-127.0f, std::min(127.0f, qf));
-                    qrow[static_cast<size_t>(j)] = static_cast<int8_t>(static_cast<int>(clamped));
+                    done = true;
                 }
+            }
+#endif
+            if (!done) {
+                decode_row_scalar(src, src_dtype, k, frow);
+                if (use_rot) apply_rwht_row(frow, k, signs.data(), tls_blk);
+                float amax = 0.0f;
+                for (int64_t j = 0; j < k; ++j) {
+                    const float a = std::fabs(frow[static_cast<size_t>(j)]);
+                    if (a > amax) amax = a;
+                }
+                quantize_i8_row_scalar_from_amax(frow, k, amax, qrow,
+                                                 scales_f16[static_cast<size_t>(r)]);
             }
         }
     };
 
-    unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0u) hw = 1u;
-    const int64_t nt = std::min<int64_t>(rows, static_cast<int64_t>(std::min<unsigned>(hw, 16u)));
+    const int64_t nt = std::min<int64_t>(rows, static_cast<int64_t>(quant_thread_count()));
     if (nt <= 1 || total_elems < kMinParallelElems) {
         worker(0, rows);
     } else {
-        std::vector<std::thread> threads;
-        threads.reserve(static_cast<size_t>(nt));
-        for (int64_t t = 0; t < nt; ++t) {
+        RowTaskPool::instance().run(nt, [&](int64_t t) {
             const int64_t r0 = (rows * t) / nt;
             const int64_t r1 = (rows * (t + 1)) / nt;
-            threads.emplace_back(worker, r0, r1);
-        }
-        for (auto& th : threads) th.join();
+            worker(r0, r1);
+        });
     }
     return Status::ok();
 }
