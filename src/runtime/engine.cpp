@@ -794,7 +794,8 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                                 uint32_t verify_rows = 0u,
                                 uint32_t canvas_rows = 0u,
                                 void* d_pos_ids = nullptr,
-                                void* d_kv_pos_ids = nullptr) {
+                                void* d_kv_pos_ids = nullptr,
+                                void* d_greedy_tok = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -1177,6 +1178,11 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
     uint32_t logits_tid = 0;
     if (Status st = emit_linear_generic(norm_tid, lm_name, logits_tid); !st) return st;
     if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
+    if (d_greedy_tok != nullptr) {
+        std::vector<uint32_t> amax_out;
+        if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, amax_out); !st) return st;
+        if (Status st = gb.mark_output(amax_out[0], "greedy_tok"); !st) return st;
+    }
     return gb.finalize(out_graph);
 }
 
@@ -2826,12 +2832,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         Graph g;
         std::vector<InputBind> binds;
         Status bst = Status::ok();
-        void* greedy_out = (!s.use_zaya && s.d_greedy_tok && s.h_tok_pinned && s.h_greedy_tok)
+        void* greedy_out = (s.d_greedy_tok && s.h_tok_pinned && s.h_greedy_tok)
                                ? s.d_greedy_tok : nullptr;
         if (s.use_zaya) {
             bst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                            s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
-                                           s.d_zaya_state_conv, s.d_zaya_state_v, g, binds);
+                                           s.d_zaya_state_conv, s.d_zaya_state_v, g, binds,
+                                           0u, 0u, nullptr, nullptr, greedy_out);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,

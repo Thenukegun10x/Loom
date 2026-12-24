@@ -3,6 +3,9 @@
 Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollute MALL > 64 MB) with `batch=1`; single-buffer or write-flush runs are skewed by Infinity Cache / dirty writeback. Short kernels also need `batch` large enough to amortize HIP event timing (`batch=1` can produce bogus ~0.5 us samples).
 
 ## Done
+- [x] Zaya AR in-graph greedy argmax:
+  - `build_zaya_decoder_graph` now appends `core.argmax@v2` after the LM-head logits when a greedy buffer is supplied; Zaya AR decode enables `greedy_out`, so `step_token_greedy` copies 4 bytes D2H instead of the full 262272-vocab BF16 logits row plus host argmax/memcpy.
+  - Same 31-token real Zaya prompt: generated IDs/text unchanged, decode **4.61 -> 4.26 ms/tok** (~217 -> 235 tok/s; ~0.20 ms/tok saved, graph 4.13 ms + ~0.13 ms host). Sampling path unchanged (full logits still copied when temperature > 0); MTP path unaffected.
 - [x] Zaya CCA conv mix optimization + AR state-write fusion:
   - Precompute depthwise conv intermediates `z0/z1` once per input tap instead of once per output channel (exact same fp32 operation order), compute them directly in registers, and run the 128-channel RMS reduction on thread 0 instead of redundantly in all 128 threads.
   - For AR `M=1`, fold the conv/V ring-state writes into `cca_mix` and omit the per-layer `cca_state` graph node (decode graph 644 -> 604 nodes); prefill/MTP keep the separate state kernel.
