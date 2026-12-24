@@ -94,6 +94,7 @@ FACTORY_SOURCE_FILE: Dict[str, str] = {
     "linear_i8_w8a8_gemv": "linear_i8_w8a8.py",
     "linear_i8_w8a8_smallk": "linear_i8_w8a8.py",
     "linear_i8_w8a8_qkv": "linear_i8_w8a8.py",
+    "linear_i8_w8a8_qkv4": "linear_i8_w8a8.py",
     "linear_i8_w8a8_gu_silu": "linear_i8_w8a8.py",
     "markov_i8_w8a8_argmax_part": "linear_i8_w8a8.py",
     "markov_i8_w8a8_argmax_final": "linear_i8_w8a8.py",
@@ -740,6 +741,12 @@ def search_space_for_entry(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
             for w in (2, 4, 8)
             for cm in (0, 1, 2, 3)
         ]
+    elif fac == "linear_i8_w8a8_qkv4":
+        cands = [
+            {"m_tile": 1, "warps_per_block": w, "cache_mod": cm}
+            for w in (2, 4, 8)
+            for cm in (0, 1, 2, 3)
+        ]
     elif fac == "markov_i8_w8a8_argmax_part":
         cands = [
             {"warps_per_block": w, "rpwg": r, "cache_mod": cm, "persistent_ctas": p}
@@ -872,6 +879,20 @@ def workloads_for_entry(entry: Dict[str, Any], prof: Dict[str, Any]) -> List[Dic
              "m": s["m"], "nq": s["nq"], "nk": s["nk"], "nv": s["nv"], "k": s["k"],
              "weight": float(s.get("weight", 1.0)), "batch": 6, "hip_graph": False, "use_ring": True}
             for s in prof["i8_qkv_shapes"]
+        ]
+    if fac == "linear_i8_w8a8_qkv4":
+        hq = int(prof.get("num_heads") or 8)
+        hkv = int(prof.get("num_kv_heads") or 2)
+        hd = int(prof.get("head_dim") or 128)
+        k = int(prof.get("hidden_size") or 2048)
+        n0 = hq * hd
+        n1 = hkv * hd
+        n2 = max(1, n1 // 2)
+        n3 = n2
+        return [
+            {"label": f"1x{k}->{n0}+{n1}+{n2}+{n3}",
+             "m": 1, "n0": n0, "n1": n1, "n2": n2, "n3": n3, "k": k,
+             "weight": 1.0, "batch": 6, "hip_graph": False, "use_ring": True, "l2_flush_mb": 128}
         ]
     if fac == "linear_i8_w8a8_gu_silu":
         return [
@@ -1376,6 +1397,50 @@ def build_spec_and_checker(
                 {"kind": "i32", "val": nv}, {"kind": "i32", "val": k}, {"kind": "stream"},
             ]}],
             "outputs": [{"buffer": "yq", "file": str(out_p)}],
+        }
+        return spec, _make_check_float(items[0][4], "bf16", 0.99999, 0.01), []
+
+    if fac == "linear_i8_w8a8_qkv4":
+        m, n0, n1, n2, n3, k = wl["m"], wl["n0"], wl["n1"], wl["n2"], wl["n3"], wl["k"]
+        x = rng.standard_normal((m, k)).astype(np.float32)
+        xq, xs, _ = _quant_a8_cpu(x, k, k)
+        xd = xq.astype(np.float32) * xs
+        bufs = [
+            {"name": "xq", "bytes": xq.nbytes, "file": _write_arr(golden_dir / "xq.bin", _pack_i8x4(xq))},
+            {"name": "xs", "bytes": xs.nbytes, "file": _write_arr(golden_dir / "xs.bin", xs)},
+        ]
+        tot_wb = 0
+        items = []
+        for p, nn in enumerate((n0, n1, n2, n3)):
+            wq = rng.integers(-125, 126, size=(nn, k), dtype=np.int8)
+            ws = (0.01 + 0.002 * rng.random((nn,))).astype(np.float16)
+            tot_wb += wq.nbytes + ws.nbytes
+            ref = (xd @ (wq.astype(np.float32) * ws.astype(np.float32)[:, None]).T).astype(np.float32)
+            items.append((p, nn, wq, ws, ref))
+        ring = _ring_for_bytes(tot_wb, target_ring_mb)
+        for p, nn, wq, ws, _ in items:
+            bufs.append({"name": f"w{p}", "bytes": wq.nbytes, "file": _write_arr(golden_dir / f"w{p}.bin", wq), "ring": ring})
+            bufs.append({"name": f"ws{p}", "bytes": ws.nbytes, "file": _write_arr(golden_dir / f"ws{p}.bin", ws), "ring": ring})
+        for p, nn, _, _, _ in items:
+            bufs.append({"name": f"y{p}", "bytes": m * nn * 2, "zero": True})
+        out_ps = [out_dir / f"y{p}.bin" for p in range(4)]
+        launch_args = [
+            {"kind": "ptr", "buffer": "xq"}, {"kind": "ptr", "buffer": "xs"},
+            {"kind": "ptr", "buffer": "w0"}, {"kind": "ptr", "buffer": "ws0"},
+            {"kind": "ptr", "buffer": "w1"}, {"kind": "ptr", "buffer": "ws1"},
+            {"kind": "ptr", "buffer": "w2"}, {"kind": "ptr", "buffer": "ws2"},
+            {"kind": "ptr", "buffer": "w3"}, {"kind": "ptr", "buffer": "ws3"},
+            {"kind": "ptr", "buffer": "y0"}, {"kind": "ptr", "buffer": "y1"},
+            {"kind": "ptr", "buffer": "y2"}, {"kind": "ptr", "buffer": "y3"},
+            {"kind": "i32", "val": m}, {"kind": "i32", "val": n0}, {"kind": "i32", "val": n1},
+            {"kind": "i32", "val": n2}, {"kind": "i32", "val": n3}, {"kind": "i32", "val": k},
+            {"kind": "stream"},
+        ]
+        spec = {
+            "bytes_per_call": float(tot_wb), "flops_per_call": 2.0 * m * (n0 + n1 + n2 + n3) * k,
+            "buffers": bufs,
+            "launches": [{"dll_slot": 0, "args": launch_args}],
+            "outputs": [{"buffer": f"y{p}", "file": str(out_ps[p])} for p in range(4)],
         }
         return spec, _make_check_float(items[0][4], "bf16", 0.99999, 0.01), []
 

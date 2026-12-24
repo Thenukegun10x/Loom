@@ -655,6 +655,90 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(li8_qkv)); !st) return st;
 
+    // Additive v2 op: core.linear_i8_w8a8_qkv4@v2 fused 4-way INT8 W8A8 projections
+    // sharing one input quantization (Zaya q/k/v_cur/v_delayed style).
+    OpSchema li8_qkv4;
+    li8_qkv4.domain = "core";
+    li8_qkv4.name = "linear_i8_w8a8_qkv4";
+    li8_qkv4.since_version = 2;
+    li8_qkv4.min_inputs = 9;
+    li8_qkv4.max_inputs = 9;
+    li8_qkv4.min_outputs = 4;
+    li8_qkv4.max_outputs = 4;
+    li8_qkv4.inputs = {
+        {"x", dtype_bit(DType::BF16), false, false},
+        {"w0", dtype_bit(DType::INT8), false, false},
+        {"ws0", dtype_bit(DType::FP16), false, false},
+        {"w1", dtype_bit(DType::INT8), false, false},
+        {"ws1", dtype_bit(DType::FP16), false, false},
+        {"w2", dtype_bit(DType::INT8), false, false},
+        {"ws2", dtype_bit(DType::FP16), false, false},
+        {"w3", dtype_bit(DType::INT8), false, false},
+        {"ws3", dtype_bit(DType::FP16), false, false},
+    };
+    li8_qkv4.outputs = {
+        {"y0", dtype_bit(DType::BF16), false, false},
+        {"y1", dtype_bit(DType::BF16), false, false},
+        {"y2", dtype_bit(DType::BF16), false, false},
+        {"y3", dtype_bit(DType::BF16), false, false},
+    };
+    li8_qkv4.attrs = {
+        {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+        {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+    };
+    li8_qkv4.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    li8_qkv4.verify = [](const OpCallView& c) {
+        const int64_t rb = c.attrs.get_i64("rot_block", 0);
+        if (rb != 0 && rb != 128) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv4@v2: rot_block must be 0 or 128");
+        }
+        const TensorDesc& x = c.inputs[0];
+        if (x.rank != 2 && x.rank != 3) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv4@v2: x rank 2/3 required");
+        }
+        const int64_t k_x = x.dims[x.rank - 1];
+        if (k_x <= 0 || (k_x % 128) != 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv4@v2: K must be positive multiple of 128");
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            const TensorDesc& w = c.inputs[1 + i * 2];
+            const TensorDesc& ws = c.inputs[2 + i * 2];
+            if (w.rank != 2 || ws.rank != 1 || w.layout != LayoutKind::DenseContiguous || ws.layout != LayoutKind::DenseContiguous) {
+                return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv4@v2: dense 2D w and 1D ws required");
+            }
+            if (w.dims[1] != k_x || w.dims[0] <= 0 || ws.dims[0] != w.dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv4@v2: weight/scale shape mismatch");
+            }
+        }
+        if (!c.explicit_outputs.empty()) {
+            if (c.explicit_outputs.size() != 4) {
+                return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv4@v2: 4 outputs required");
+            }
+            for (size_t i = 0; i < 4; ++i) {
+                std::vector<int64_t> shape;
+                for (uint32_t d = 0; d + 1 < x.rank; ++d) shape.push_back(x.dims[d]);
+                shape.push_back(c.inputs[1 + i * 2].dims[0]);
+                if (!TensorDesc::make_dense_vec(DType::BF16, shape).same_shape_and_dtype(c.explicit_outputs[i])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv4@v2: output mismatch");
+                }
+            }
+        }
+        return Status::ok();
+    };
+    li8_qkv4.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        const TensorDesc& x = c.inputs[0];
+        out.clear();
+        for (size_t i = 0; i < 4; ++i) {
+            std::vector<int64_t> shape;
+            shape.reserve(x.rank);
+            for (uint32_t d = 0; d + 1 < x.rank; ++d) shape.push_back(x.dims[d]);
+            shape.push_back(c.inputs[1 + i * 2].dims[0]);
+            out.push_back(TensorDesc::make_dense_vec(DType::BF16, shape));
+        }
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(li8_qkv4)); !st) return st;
+
     // Additive v2 op: core.linear_i8_w8a8_gu_silu@v2 fused Gate+Up+SiLU*Mul INT8 W8A8 projection (quantizes x once).
     OpSchema li8_gu;
     li8_gu.domain = "core";

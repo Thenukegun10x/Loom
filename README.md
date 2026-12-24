@@ -141,8 +141,8 @@ RX 9070 XT (`gfx1201`), packed INT8 model, `--chunk-size 64`, BF16 KV, sequentia
 |---|---:|
 | Prefill 60 tok | 25.4 ms (~2,362 tok/s) |
 | Prefill 228 tok | 78.4 ms (~2,908 tok/s) |
-| Decode, short context | ~5.6 ms/tok (~179 tok/s) |
-| Decode, ~207–270 context | 5.70 ms/tok (~175 tok/s) |
+| Decode, short context | ~5.4 ms/tok (~185 tok/s) |
+| Decode, ~207–270 context | ~5.5 ms/tok (~182 tok/s) |
 | INT8 LM head node (1x2048→262272) | 0.894 ms |
 
 Prefill profile at `M=64`: 17.5 ms total, with vectorized INT8 MoE (`moe_gu_i8` 5.23 ms, `moe_down_i8` 2.84 ms) the largest components.

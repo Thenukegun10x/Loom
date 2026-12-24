@@ -874,10 +874,62 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
         xn = tmp[0];
 
         uint32_t q_flat = 0, k_flat = 0, vc_tid = 0, vd_tid = 0;
-        if (Status st = emit_linear_generic(xn, ap + "qkv_proj.q_proj.weight", q_flat); !st) return st;
-        if (Status st = emit_linear_generic(xn, ap + "qkv_proj.k_proj.weight", k_flat); !st) return st;
-        if (Status st = emit_linear_generic(xn, ap + "qkv_proj.v_proj_current.weight", vc_tid); !st) return st;
-        if (Status st = emit_linear_generic(xn, ap + "qkv_proj.v_proj_delayed.weight", vd_tid); !st) return st;
+        bool qkv4_done = false;
+        if (M == 1u && loom_c) {
+            const std::string qkv_names[4] = {
+                ap + "qkv_proj.q_proj.weight",
+                ap + "qkv_proj.k_proj.weight",
+                ap + "qkv_proj.v_proj_current.weight",
+                ap + "qkv_proj.v_proj_delayed.weight",
+            };
+            const WeightTensor* wts[4] = {nullptr, nullptr, nullptr, nullptr};
+            const WeightTensor* wss[4] = {nullptr, nullptr, nullptr, nullptr};
+            bool ok = true;
+            int64_t rb0 = 0, seed0 = 0;
+            for (int i = 0; i < 4 && ok; ++i) {
+                wts[i] = weights.find(qkv_names[i]);
+                if (!wts[i] || wts[i]->desc.dtype != DType::INT8 || wts[i]->desc.rank != 2) { ok = false; break; }
+                const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(qkv_names[i]);
+                if (!qe || qe->scale_tensor.empty()) { ok = false; break; }
+                wss[i] = weights.find(qe->scale_tensor);
+                if (!wss[i] || wss[i]->desc.dtype != DType::FP16) { ok = false; break; }
+                if (wts[i]->desc.dims[1] != wts[0]->desc.dims[1] || (wts[i]->desc.dims[1] % 128) != 0) { ok = false; break; }
+                const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+                const int64_t seed = static_cast<int64_t>(qe->rot_seed);
+                if (i == 0) {
+                    rb0 = rb;
+                    seed0 = seed;
+                } else if (rb != rb0 || seed != seed0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                std::vector<uint32_t> qkv4_in = {xn};
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t w_id = 0, ws_id = 0;
+                    if (Status st = bind_weight(qkv_names[i], w_id); !st) return st;
+                    if (Status st = bind_in(qkv_names[i] + ".scales", wss[i]->desc, wss[i]->device_ptr, ws_id); !st) return st;
+                    qkv4_in.push_back(w_id);
+                    qkv4_in.push_back(ws_id);
+                }
+                AttrMap qkv4a;
+                qkv4a.set("rot_block", rb0);
+                qkv4a.set("rot_seed", seed0);
+                std::vector<uint32_t> qkv4_out;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv4", qkv4_in, 4, qkv4a, {}, qkv4_out); !st) return st;
+                q_flat = qkv4_out[0];
+                k_flat = qkv4_out[1];
+                vc_tid = qkv4_out[2];
+                vd_tid = qkv4_out[3];
+                qkv4_done = true;
+            }
+        }
+        if (!qkv4_done) {
+            if (Status st = emit_linear_generic(xn, ap + "qkv_proj.q_proj.weight", q_flat); !st) return st;
+            if (Status st = emit_linear_generic(xn, ap + "qkv_proj.k_proj.weight", k_flat); !st) return st;
+            if (Status st = emit_linear_generic(xn, ap + "qkv_proj.v_proj_current.weight", vc_tid); !st) return st;
+            if (Status st = emit_linear_generic(xn, ap + "qkv_proj.v_proj_delayed.weight", vd_tid); !st) return st;
+        }
 
         uint32_t q3 = 0, k3 = 0;
         AttrMap qsh = AttrMap(); qsh.set("shape", std::vector<int64_t>{Mi, static_cast<int64_t>(HQ), static_cast<int64_t>(D)});

@@ -288,6 +288,97 @@ void run_qkv_case(const OpsetRegistry& opset, const KernelRegistry& kernels,
     for (void* p : {dx, dwq, dwsq, dwk, dwsk, dwv, dwsv, dyq, dyk, dyv}) (void)hipFree(p);
 }
 
+void run_qkv4_case(const OpsetRegistry& opset, const KernelRegistry& kernels) {
+    constexpr int M = 1, K = 256;
+    constexpr int Ns[4] = {128, 64, 32, 32};
+    std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
+    for (size_t i = 0; i < h_x.size(); ++i)
+        h_x[i] = f32_to_bf16_rn(std::sin(float(i * 11 + 3) * 0.041f) * 1.4f);
+    std::vector<int8_t> w[4];
+    std::vector<uint16_t> ws[4];
+    for (int p = 0; p < 4; ++p) {
+        w[p].resize(static_cast<size_t>(Ns[p]) * K);
+        ws[p].resize(static_cast<size_t>(Ns[p]));
+        for (int n = 0; n < Ns[p]; ++n) {
+            ws[p][static_cast<size_t>(n)] = f32_to_fp16_rn(0.011f + 0.002f * float((n * 5 + p + 1) % 11));
+            for (int k = 0; k < K; ++k)
+                w[p][static_cast<size_t>(n) * K + k] = static_cast<int8_t>(((n * 29 + k * 13 + p * 7 + 1) % 255) - 127);
+        }
+    }
+    std::vector<float> xq_deq(static_cast<size_t>(K));
+    float amax = 0.0f;
+    for (int k = 0; k < K; ++k) amax = std::max(amax, std::fabs(bf16_to_f32(h_x[static_cast<size_t>(k)])));
+    float sc = amax / 127.0f, inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    for (int k = 0; k < K; ++k)
+        xq_deq[static_cast<size_t>(k)] = float(roundeven_clamp_i8(bf16_to_f32(h_x[static_cast<size_t>(k)]) * inv)) * sc;
+
+    auto alloc_copy = [](const void* src, size_t bytes) {
+        void* p = nullptr;
+        CHECK(hipMalloc(&p, bytes) == hipSuccess);
+        CHECK(hipMemcpy(p, src, bytes, hipMemcpyHostToDevice) == hipSuccess);
+        return p;
+    };
+    void* dx = alloc_copy(h_x.data(), h_x.size() * 2);
+    void* dw[4]; void* dws[4]; void* dy[4];
+    for (int p = 0; p < 4; ++p) {
+        dw[p] = alloc_copy(w[p].data(), w[p].size());
+        dws[p] = alloc_copy(ws[p].data(), ws[p].size() * 2);
+        CHECK(hipMalloc(&dy[p], static_cast<size_t>(M) * Ns[p] * 2) == hipSuccess);
+    }
+    GraphBuilder gb(opset, "core", 2);
+    std::vector<uint32_t> ins;
+    auto add_in = [&](const char* name, const TensorDesc& desc, void* ptr) {
+        uint32_t t = 0;
+        CHECK(gb.add_input(name, desc, t).is_ok());
+        ins.push_back(t);
+        (void)ptr;
+    };
+    add_in("x", TensorDesc::make_dense(DType::BF16, {M, K}), dx);
+    for (int p = 0; p < 4; ++p) {
+        add_in("w", TensorDesc::make_dense(DType::INT8, {Ns[p], K}), dw[p]);
+        add_in("ws", TensorDesc::make_dense(DType::FP16, {Ns[p]}), dws[p]);
+    }
+    std::vector<uint32_t> outs;
+    CHECK(gb.add_node("core", "linear_i8_w8a8_qkv4", ins, 4, AttrMap{}, {}, outs).is_ok());
+    for (int p = 0; p < 4; ++p) CHECK(gb.mark_output(outs[p], "y").is_ok());
+    Graph g; CHECK(gb.finalize(g).is_ok());
+    CompileOptions opts; opts.device = DeviceType::Hip; opts.target_arch = "gfx1201"; opts.enable_hip_graph = true;
+    Executable exec; CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+    CHECK(exec.dump().find("flydsl_linear_i8_w8a8_qkv4_bf16") != std::string::npos);
+    Bindings b(exec);
+    CHECK(b.set_input(0, dx).is_ok());
+    for (int p = 0; p < 4; ++p) {
+        CHECK(b.set_input(1 + p * 2, dw[p]).is_ok());
+        CHECK(b.set_input(2 + p * 2, dws[p]).is_ok());
+        CHECK(b.set_output(p, dy[p]).is_ok());
+    }
+    hipStream_t s = nullptr; CHECK(hipStreamCreate(&s) == hipSuccess);
+    CHECK(exec.capture(b, s).is_ok());
+    CHECK(exec.run(b, s).is_ok());
+    CHECK(hipStreamSynchronize(s) == hipSuccess);
+    for (int p = 0; p < 4; ++p) {
+        std::vector<uint16_t> hy(static_cast<size_t>(Ns[p]));
+        CHECK(hipMemcpy(hy.data(), dy[p], hy.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+        double dot = 0, na = 0, nb = 0, err2 = 0;
+        for (int n = 0; n < Ns[p]; ++n) {
+            double acc = 0; float wsv = fp16_to_f32(ws[p][static_cast<size_t>(n)]);
+            for (int k = 0; k < K; ++k) acc += double(xq_deq[static_cast<size_t>(k)]) *
+                                               double(w[p][static_cast<size_t>(n) * K + k]) * double(wsv);
+            double got = bf16_to_f32(hy[static_cast<size_t>(n)]), d = got - acc;
+            err2 += d * d; dot += got * acc; na += got * got; nb += acc * acc;
+        }
+        double rel = std::sqrt(err2) / (std::sqrt(nb) + 1e-12);
+        double csim = dot / (std::sqrt(na * nb) + 1e-12);
+        std::fprintf(stderr, "  [qkv4 part%d N=%d K=%d] relL2=%.6f cos=%.7f\n", p, Ns[p], K, rel, csim);
+        CHECK(rel < 0.01); CHECK(csim > 0.9999);
+    }
+    (void)hipStreamDestroy(s);
+    for (int p = 0; p < 4; ++p) {
+        (void)hipFree(dw[p]); (void)hipFree(dws[p]); (void)hipFree(dy[p]);
+    }
+    (void)hipFree(dx);
+}
+
 void run_gu_silu_case(const OpsetRegistry& opset, const KernelRegistry& kernels, int M, int N, int K) {
     std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
     for (size_t i = 0; i < h_x.size(); ++i)
@@ -511,6 +602,7 @@ int main() {
     run_case(opset, kernels, 769, 4099, 256);  // large-tile wmma odd M/N tail (128x256x64 kp128_fnf)
     run_case(opset, kernels, 1024, 4096, 256); // large-tile wmma aligned (128x256x64 kp128_fnf)
 
+    run_qkv4_case(opset, kernels);
     run_qkv_case(opset, kernels, 7, 4096, 256, 256, 2048);
     run_qkv_case(opset, kernels, 128, 4096, 256, 256, 2048);
     run_qkv_case(opset, kernels, 17, 129, 65, 33, 128);
