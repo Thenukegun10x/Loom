@@ -1189,7 +1189,7 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
         return Status::error(StatusCode::Unsupported, "DSpark sample_from_anchor=false not supported yet");
     }
     const int64_t needed_pad = std::max<int64_t>(d.block_size, d.block_size + 1);
-    d.lm_head_pad_m = std::max<int64_t>(16, ((needed_pad + 15) / 16) * 16);
+    d.lm_head_pad_m = std::max<int64_t>(8, ((needed_pad + 7) / 8) * 8);
     return Status::ok();
 }
 
@@ -1570,7 +1570,8 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
 Status build_lmhead_pad_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg, const DSparkConfig& dcfg,
                               const WeightStore& norm_w, const WeightStore& head_w, const LoomContainer* head_loom,
                               bool apply_norm, void* hidden_ptr,
-                              Graph& out_graph, std::vector<InputBind>& out_binds) {
+                              Graph& out_graph, std::vector<InputBind>& out_binds,
+                              bool emit_argmax = false) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
@@ -1585,6 +1586,11 @@ Status build_lmhead_pad_graph(const OpsetRegistry& opset, const ModelConfig& tar
     uint32_t logits = 0;
     if (Status st = io.linear(head_w, head_loom, x_tid, lm_name, logits); !st) return st;
     if (Status st = gb.mark_output(logits, "logits"); !st) return st;
+    if (emit_argmax) {
+        std::vector<uint32_t> amax_out;
+        if (Status st = gb.add_node("core", "argmax", {logits}, 1, AttrMap{}, {}, amax_out); !st) return st;
+        if (Status st = gb.mark_output(amax_out[0], "argmax"); !st) return st;
+    }
     return gb.finalize(out_graph);
 }
 
@@ -1916,6 +1922,8 @@ struct LoomEngine::Impl {
     void* d_greedy_tok = nullptr;
     int32_t* h_tok_pinned = nullptr;
     int32_t* h_greedy_tok = nullptr;
+    int32_t* h_verify_argmax = nullptr;
+    int32_t* h_spec_pinned = nullptr;
     uint16_t* h_logits_pinned = nullptr;
     bool greedy_graph_ok = false;
 
@@ -1925,6 +1933,7 @@ struct LoomEngine::Impl {
     std::vector<void*> tap_verify;
     void* d_verify_tok = nullptr;
     void* d_verify_logits = nullptr;
+    void* d_verify_argmax = nullptr;
     void* d_verify_hidden = nullptr;
     void* d_verify_hidden_pad = nullptr;
     void* d_draft_hn = nullptr;
@@ -1969,8 +1978,10 @@ struct LoomEngine::Impl {
     std::vector<std::unique_ptr<Bindings>> vf_bs;
     std::vector<Executable> markov_execs;
     std::vector<std::unique_ptr<Bindings>> markov_bs;
-    Executable markov_chain_exec;
-    std::unique_ptr<Bindings> markov_chain_b;
+    std::vector<Executable> markov_chain_execs;
+    std::vector<std::unique_ptr<Bindings>> markov_chain_bs;
+    std::vector<int64_t> markov_chain_caps;
+    bool adaptive_draft_cap = false;
     bool use_fast_markov = false;
     int64_t fast_markov_steps = 0;
 
@@ -1992,6 +2003,8 @@ struct LoomEngine::Impl {
         if (d_greedy_tok) (void)hipFree(d_greedy_tok);
         if (h_tok_pinned) (void)hipHostFree(h_tok_pinned);
         if (h_greedy_tok) (void)hipHostFree(h_greedy_tok);
+        if (h_verify_argmax) (void)hipHostFree(h_verify_argmax);
+        if (h_spec_pinned) (void)hipHostFree(h_spec_pinned);
         if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
         if (d_zaya_state_conv) (void)hipFree(d_zaya_state_conv);
         if (d_zaya_state_v) (void)hipFree(d_zaya_state_v);
@@ -2278,6 +2291,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (hipHostMalloc(&s.h_greedy_tok, sizeof(int32_t), 0) != hipSuccess) {
         s.h_greedy_tok = nullptr;
     }
+    if (s.use_draft && hipHostMalloc(&s.h_verify_argmax, static_cast<size_t>(s.pad_lm_m) * sizeof(int32_t), 0) != hipSuccess) {
+        s.h_verify_argmax = nullptr;
+    }
     if (!s.d_greedy_tok && hipMalloc(&s.d_greedy_tok, sizeof(int32_t)) != hipSuccess) {
         s.d_greedy_tok = nullptr;
     }
@@ -2320,6 +2336,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.use_draft) {
         s.draft_B = s.dcfg.block_size;
         s.verify_M = s.draft_B + 1;
+        // Pinned staging for DSpark per-round H2D (block params, prev id, verify tokens,
+        // draft-context slots) and D2H (proposed tokens).
+        const size_t spec_ints = 4u * static_cast<size_t>(s.draft_B) + 2u + 3u * static_cast<size_t>(s.verify_M);
+        if (hipHostMalloc(&s.h_spec_pinned, spec_ints * sizeof(int32_t), 0) != hipSuccess) {
+            s.h_spec_pinned = nullptr;
+        }
         auto draft_alloc = [&](size_t bytes) -> void* {
             void* p = nullptr;
             if (hipMalloc(&p, std::max<size_t>(bytes, 256u)) != hipSuccess) return nullptr;
@@ -2343,6 +2365,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         }
         s.d_verify_tok = draft_alloc(static_cast<size_t>(s.verify_M) * sizeof(int32_t));
         s.d_verify_logits = draft_alloc(static_cast<size_t>(s.pad_lm_m) * s.cfg.vocab_size * sizeof(uint16_t));
+        s.d_verify_argmax = draft_alloc(static_cast<size_t>(s.pad_lm_m) * sizeof(int32_t));
         s.d_verify_hidden = draft_alloc(static_cast<size_t>(s.verify_M) * s.h_row_bytes);
         s.d_verify_hidden_pad = draft_alloc(static_cast<size_t>(s.pad_lm_m) * s.h_row_bytes);
         s.d_draft_hn = draft_alloc(static_cast<size_t>(s.draft_B) * static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t));
@@ -2377,7 +2400,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             const size_t shift_rows = static_cast<size_t>(std::min<int64_t>(s.draft_window_eff, s.draft_kv_cap));
             s.d_shift_tmp = draft_alloc(shift_rows * kv_row_bytes);
         }
-        if (!s.d_verify_tok || !s.d_verify_logits || !s.d_verify_hidden || !s.d_verify_hidden_pad ||
+        if (!s.d_verify_tok || !s.d_verify_logits || !s.d_verify_argmax || !s.d_verify_hidden || !s.d_verify_hidden_pad ||
             !s.d_draft_hn || !s.d_draft_hn_pad || !s.d_draft_cos || !s.d_draft_sin ||
             !s.d_block_tok || !s.d_block_store_pos || !s.d_block_pos || !s.d_block_seq ||
             !s.d_prev_id || !s.d_ctx_pos_1 || !s.d_ctx_append_1 ||
@@ -2502,8 +2525,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             Graph vlg;
             std::vector<InputBind> vlbinds;
             if (Status st = build_lmhead_pad_graph(s.opset, s.cfg, s.dcfg, *s.weights, *s.weights, s.loom_weights.get(),
-                                                   true, s.d_verify_hidden_pad, vlg, vlbinds); !st) return st;
-            if (Status st = compile_capture(vlg, vlbinds, {s.d_verify_logits}, s.vf_lm_exec, s.vf_lm_b); !st) return st;
+                                                   true, s.d_verify_hidden_pad, vlg, vlbinds, true); !st) return st;
+            if (Status st = compile_capture(vlg, vlbinds, {s.d_verify_logits, s.d_verify_argmax},
+                                            s.vf_lm_exec, s.vf_lm_b); !st) return st;
         }
         {
             Graph cg;
@@ -2564,28 +2588,43 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 w1_wt && w1_wt->desc.dtype == DType::BF16 && w1_wt->desc.dims[1] == 256 &&
                 w2_wt && w2_wt->desc.dtype == DType::INT8 && w2_wt->desc.dims[1] == 256 &&
                 ws2_wt && ws2_wt->desc.dtype == DType::FP16) {
-                s.fast_markov_steps = std::min<int64_t>(s.draft_B, s.draft_cap_limit);
-                Graph mcg;
-                GraphBuilder mgb(s.opset, "core", 2);
-                std::vector<InputBind> mcbinds;
-                DraftGraphIo mio{mgb, mcbinds};
-                uint32_t prev_tid = 0, base_tid = 0, w1_tid = 0, w2_tid = 0, ws2_tid = 0;
-                if (Status st = mio.bind_in("prev_id", TensorDesc::make_dense(DType::INT32, {1}), s.d_prev_id, prev_tid); !st) return st;
-                if (Status st = mio.bind_in("base_logits", TensorDesc::make_dense(DType::BF16, {s.fast_markov_steps, s.dcfg.draft_vocab_size}),
-                                            s.d_draft_base_logits, base_tid); !st) return st;
-                if (Status st = mio.bind_weight(*s.draft_weights, "markov_head.markov_w1.weight", w1_tid); !st) return st;
-                if (Status st = mio.bind_weight(*s.draft_weights, "markov_head.markov_w2.weight", w2_tid); !st) return st;
-                if (Status st = mio.bind_weight(*s.draft_weights, w2_qe->scale_tensor, ws2_tid); !st) return st;
-                std::vector<uint32_t> mouts_tid;
-                if (Status st = mgb.add_node("core", "markov_i8_w8a8_chain",
-                                             {prev_tid, base_tid, w1_tid, w2_tid, ws2_tid}, 1, AttrMap{}, {}, mouts_tid); !st) return st;
-                if (Status st = mgb.mark_output(mouts_tid[0], "draft_tokens"); !st) return st;
-                if (Status st = mgb.finalize(mcg); !st) return st;
-                if (Status st = compile_capture(mcg, mcbinds, {s.d_draft_tokens}, s.markov_chain_exec, s.markov_chain_b); !st) return st;
+                std::vector<int64_t> mk_caps;
+                if (s.eng_cfg.draft_cap < 0 && s.draft_B >= 5) {
+                    s.adaptive_draft_cap = true;
+                    mk_caps.push_back(std::max<int64_t>(1, s.draft_B - 2));
+                    mk_caps.push_back(std::max<int64_t>(2, s.draft_B - 1));
+                } else {
+                    mk_caps.push_back(std::min<int64_t>(s.draft_B, s.draft_cap_limit));
+                }
+                s.fast_markov_steps = mk_caps.back();
+                s.markov_chain_caps = mk_caps;
+                s.markov_chain_execs.resize(mk_caps.size());
+                s.markov_chain_bs.resize(mk_caps.size());
+                for (size_t mi = 0; mi < mk_caps.size(); ++mi) {
+                    const int64_t steps = mk_caps[mi];
+                    Graph mcg;
+                    GraphBuilder mgb(s.opset, "core", 2);
+                    std::vector<InputBind> mcbinds;
+                    DraftGraphIo mio{mgb, mcbinds};
+                    uint32_t prev_tid = 0, base_tid = 0, w1_tid = 0, w2_tid = 0, ws2_tid = 0;
+                    if (Status st = mio.bind_in("prev_id", TensorDesc::make_dense(DType::INT32, {1}), s.d_prev_id, prev_tid); !st) return st;
+                    if (Status st = mio.bind_in("base_logits", TensorDesc::make_dense(DType::BF16, {steps, s.dcfg.draft_vocab_size}),
+                                                s.d_draft_base_logits, base_tid); !st) return st;
+                    if (Status st = mio.bind_weight(*s.draft_weights, "markov_head.markov_w1.weight", w1_tid); !st) return st;
+                    if (Status st = mio.bind_weight(*s.draft_weights, "markov_head.markov_w2.weight", w2_tid); !st) return st;
+                    if (Status st = mio.bind_weight(*s.draft_weights, w2_qe->scale_tensor, ws2_tid); !st) return st;
+                    std::vector<uint32_t> mouts_tid;
+                    if (Status st = mgb.add_node("core", "markov_i8_w8a8_chain",
+                                                 {prev_tid, base_tid, w1_tid, w2_tid, ws2_tid}, 1, AttrMap{}, {}, mouts_tid); !st) return st;
+                    if (Status st = mgb.mark_output(mouts_tid[0], "draft_tokens"); !st) return st;
+                    if (Status st = mgb.finalize(mcg); !st) return st;
+                    if (Status st = compile_capture(mcg, mcbinds, {s.d_draft_tokens},
+                                                    s.markov_chain_execs[mi], s.markov_chain_bs[mi]); !st) return st;
+                }
                 s.use_fast_markov = true;
                 s.draft_info.fast_markov = true;
                 s.draft_info.fast_markov_steps = s.fast_markov_steps;
-                s.draft_info.fast_markov_ws_bytes = s.markov_chain_exec.workspace_bytes();
+                s.draft_info.fast_markov_ws_bytes = s.markov_chain_execs[0].workspace_bytes();
             } else {
                 const size_t B = static_cast<size_t>(s.draft_B);
                 s.markov_execs.resize(B);
@@ -3076,17 +3115,45 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             std::vector<uint16_t> h_conf_buf(1, 0);
             std::vector<uint16_t> h_base_logits;
             if (s.dcfg.markov_rank <= 0) h_base_logits.resize(static_cast<size_t>(B) * static_cast<size_t>(V));
-            std::vector<int32_t> draft_tokens(static_cast<size_t>(B), 0);
-            std::vector<int32_t> host_block_tok(static_cast<size_t>(B));
-            std::vector<int32_t> host_block_pos(static_cast<size_t>(B));
-            std::vector<int32_t> host_block_store(static_cast<size_t>(B));
-            std::vector<int32_t> host_verify_tokens(static_cast<size_t>(s.verify_M));
+            std::vector<int32_t> draft_tokens_buf(static_cast<size_t>(B), 0);
+            std::vector<int32_t> block_tok_buf(static_cast<size_t>(B));
+            std::vector<int32_t> block_pos_buf(static_cast<size_t>(B));
+            std::vector<int32_t> block_store_buf(static_cast<size_t>(B));
+            std::vector<int32_t> block_seq_buf(1);
+            std::vector<int32_t> prev_id_buf(1);
+            std::vector<int32_t> host_verify_argmax(static_cast<size_t>(std::max<int64_t>(s.pad_lm_m, s.verify_M)), 0);
+            std::vector<int32_t> verify_tokens_buf(static_cast<size_t>(s.verify_M));
             std::vector<int32_t> host_verify_pos(static_cast<size_t>(s.verify_M));
-            std::vector<int32_t> host_ctx_pos(static_cast<size_t>(s.verify_M));
-            std::vector<int32_t> host_ctx_append(static_cast<size_t>(s.verify_M));
+            std::vector<int32_t> ctx_pos_buf(static_cast<size_t>(s.verify_M));
+            std::vector<int32_t> ctx_append_buf(static_cast<size_t>(s.verify_M));
+            int32_t* draft_tokens = draft_tokens_buf.data();
+            int32_t* host_block_tok = block_tok_buf.data();
+            int32_t* host_block_pos = block_pos_buf.data();
+            int32_t* host_block_store = block_store_buf.data();
+            int32_t* host_block_seq = block_seq_buf.data();
+            int32_t* host_prev_id = prev_id_buf.data();
+            int32_t* host_verify_tokens = verify_tokens_buf.data();
+            int32_t* host_ctx_pos = ctx_pos_buf.data();
+            int32_t* host_ctx_append = ctx_append_buf.data();
+            if (s.h_spec_pinned) {
+                int32_t* sp = s.h_spec_pinned;
+                draft_tokens = sp; sp += B;
+                host_block_tok = sp; sp += B;
+                host_block_pos = sp; sp += B;
+                host_block_store = sp; sp += B;
+                host_block_seq = sp; sp += 1;
+                host_prev_id = sp; sp += 1;
+                host_verify_tokens = sp; sp += s.verify_M;
+                host_ctx_pos = sp; sp += s.verify_M;
+                host_ctx_append = sp;
+            }
 
             int32_t anchor_tok = next_tok;
             int32_t p = pos;
+            int64_t cur_cap = s.markov_chain_caps.empty()
+                                  ? std::min<int64_t>(s.fast_markov_steps, s.draft_cap_limit)
+                                  : s.markov_chain_caps.front();
+            int full_streak = 0;
             while (static_cast<int32_t>(out.generated_ids.size()) < req.max_new_tokens) {
                 if (is_cancelled()) { cancelled = true; break; }
                 if (static_cast<int64_t>(p) + s.verify_M + 1 > static_cast<int64_t>(s.kv_seq_cap)) break;
@@ -3096,10 +3163,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 for (int64_t i = 0; i < B; ++i) host_block_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
                 for (int64_t i = 0; i < B; ++i) host_block_store[static_cast<size_t>(i)] = static_cast<int32_t>(s.draft_ctx_len + i);
                 const int32_t block_seq = static_cast<int32_t>(s.draft_ctx_len) + static_cast<int32_t>(B);
-                if (!hip_ok(hipMemcpyAsync(s.d_block_tok, host_block_tok.data(), host_block_tok.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_tok") ||
-                    !hip_ok(hipMemcpyAsync(s.d_block_pos, host_block_pos.data(), host_block_pos.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_pos") ||
-                    !hip_ok(hipMemcpyAsync(s.d_block_store_pos, host_block_store.data(), host_block_store.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_store_pos") ||
-                    !hip_ok(hipMemcpyAsync(s.d_block_seq, &block_seq, sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_seq")) {
+                *host_block_seq = block_seq;
+                if (!hip_ok(hipMemcpyAsync(s.d_block_tok, host_block_tok, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_tok") ||
+                    !hip_ok(hipMemcpyAsync(s.d_block_pos, host_block_pos, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_pos") ||
+                    !hip_ok(hipMemcpyAsync(s.d_block_store_pos, host_block_store, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_store_pos") ||
+                    !hip_ok(hipMemcpyAsync(s.d_block_seq, host_block_seq, sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_seq")) {
                     s.clear_prefix_cache_unlocked();
                     return Status::error(StatusCode::BackendError, "draft block H2D failed");
                 }
@@ -3119,23 +3187,34 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 int64_t proposed_count = 0;
                 if (s.dcfg.markov_rank > 0) {
                     if (s.use_fast_markov) {
-                        if (!hip_ok(hipMemcpyAsync(s.d_prev_id, &anchor_tok, sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D prev_id")) {
+                        proposed_count = cur_cap;
+                        *host_prev_id = anchor_tok;
+                        if (!hip_ok(hipMemcpyAsync(s.d_prev_id, host_prev_id, sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D prev_id")) {
                             s.clear_prefix_cache_unlocked();
                             return Status::error(StatusCode::BackendError, "H2D prev_id failed");
                         }
-                        if (Status st = s.markov_chain_exec.run(*s.markov_chain_b, s.stream); !st) { s.clear_prefix_cache_unlocked(); return st; }
-                        if (!hip_ok(hipMemcpyAsync(draft_tokens.data(), s.d_draft_tokens,
-                                                   static_cast<size_t>(s.fast_markov_steps) * sizeof(int32_t),
+                        size_t mci = 0;
+                        while (mci + 1 < s.markov_chain_caps.size() &&
+                               s.markov_chain_caps[mci] != proposed_count) {
+                            ++mci;
+                        }
+                        if (s.markov_chain_caps.empty() || s.markov_chain_caps[mci] != proposed_count) mci = 0;
+                        if (Status st = s.markov_chain_execs[mci].run(*s.markov_chain_bs[mci], s.stream); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                        if (!hip_ok(hipMemcpyAsync(draft_tokens, s.d_draft_tokens,
+                                                   static_cast<size_t>(proposed_count) * sizeof(int32_t),
                                                    hipMemcpyDeviceToHost, s.stream), "D2H draft_tokens") ||
                             !hip_ok(hipStreamSynchronize(s.stream), "sync markov")) {
                             s.clear_prefix_cache_unlocked();
                             return Status::error(StatusCode::BackendError, "markov chain D2H/sync failed");
                         }
-                        proposed_count = s.fast_markov_steps;
                     } else {
                         for (int64_t i = 0; i < B && i < s.draft_cap_limit; ++i) {
                             const int32_t prev = (i == 0) ? anchor_tok : draft_tokens[static_cast<size_t>(i - 1)];
-                            if (!hip_ok(hipMemcpyAsync(s.d_prev_id, &prev, sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D prev_id")) {
+                            *host_prev_id = prev;
+                            if (!hip_ok(hipMemcpyAsync(s.d_prev_id, host_prev_id, sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D prev_id")) {
                                 s.clear_prefix_cache_unlocked();
                                 return Status::error(StatusCode::BackendError, "H2D prev_id failed");
                             }
@@ -3190,7 +3269,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 host_verify_tokens[0] = anchor_tok;
                 for (int64_t i = 0; i < proposed_count; ++i) host_verify_tokens[static_cast<size_t>(i + 1)] = draft_tokens[static_cast<size_t>(i)];
                 for (int64_t i = 0; i < verify_n; ++i) host_verify_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
-                if (!hip_ok(hipMemcpyAsync(s.d_verify_tok, host_verify_tokens.data(),
+                if (!hip_ok(hipMemcpyAsync(s.d_verify_tok, host_verify_tokens,
                                            static_cast<size_t>(verify_n) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D verify_tok")) {
                     s.clear_prefix_cache_unlocked();
                     return Status::error(StatusCode::BackendError, "H2D verify_tok failed");
@@ -3200,7 +3279,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return st;
                 }
-                if (Status st = s.vf_execs[static_cast<size_t>(proposed_count)].run(
+                if (Status st = s.vf_execs[static_cast<size_t>(proposed_count)].run_async(
                         *s.vf_bs[static_cast<size_t>(proposed_count)], s.stream); !st) {
                     s.clear_prefix_cache_unlocked();
                     return st;
@@ -3211,27 +3290,35 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return Status::error(StatusCode::BackendError, "D2D verify hidden pad failed");
                 }
-                if (Status st = s.vf_lm_exec.run(*s.vf_lm_b, s.stream); !st) { s.clear_prefix_cache_unlocked(); return st; }
-                if (!hip_ok(hipMemcpyAsync(h_verify_logits.data(), s.d_verify_logits,
-                                           static_cast<size_t>(verify_n) * static_cast<size_t>(V) * sizeof(uint16_t),
-                                           hipMemcpyDeviceToHost, s.stream), "D2H verify logits") ||
-                    !hip_ok(hipStreamSynchronize(s.stream), "sync verify logits")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "D2H/sync verify logits failed");
-                }
-
+                if (Status st = s.vf_lm_exec.run_async(*s.vf_lm_b, s.stream); !st) { s.clear_prefix_cache_unlocked(); return st; }
                 int64_t m = 0;
                 int32_t bonus = 0;
                 double bonus_lp = 0.0;
                 std::vector<double> accepted_lps;
                 if (!sampling_req) {
+                    // Greedy verification: the LM-head graph already ran per-row argmax
+                    // on device, so only verify_n int32 tokens cross PCIe.
+                    int32_t* dst = s.h_verify_argmax ? s.h_verify_argmax : host_verify_argmax.data();
+                    if (!hip_ok(hipMemcpyAsync(dst, s.d_verify_argmax,
+                                               static_cast<size_t>(verify_n) * sizeof(int32_t),
+                                               hipMemcpyDeviceToHost, s.stream), "D2H verify argmax") ||
+                        !hip_ok(hipStreamSynchronize(s.stream), "sync verify argmax")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2H/sync verify argmax failed");
+                    }
                     while (m < proposed_count) {
-                        const int32_t tgt = argmax_bf16_row(h_verify_logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V), V);
-                        if (tgt != draft_tokens[static_cast<size_t>(m)]) break;
+                        if (dst[static_cast<size_t>(m)] != draft_tokens[static_cast<size_t>(m)]) break;
                         ++m;
                     }
-                    bonus = argmax_bf16_row(h_verify_logits.data() + static_cast<size_t>(m) * static_cast<size_t>(V), V);
+                    bonus = dst[static_cast<size_t>(m)];
                 } else {
+                    if (!hip_ok(hipMemcpyAsync(h_verify_logits.data(), s.d_verify_logits,
+                                               static_cast<size_t>(verify_n) * static_cast<size_t>(V) * sizeof(uint16_t),
+                                               hipMemcpyDeviceToHost, s.stream), "D2H verify logits") ||
+                        !hip_ok(hipStreamSynchronize(s.stream), "sync verify logits")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2H/sync verify logits failed");
+                    }
                     // Exact speculative rejection sampling (one-hot proposal q = delta(draft_tokens[m])).
                     // Accepts draft_tokens[m] with probability p(draft_tokens[m]), else resamples from p \ {d}.
                     accepted_lps.reserve(static_cast<size_t>(proposed_count));
@@ -3272,7 +3359,17 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 out.spec_accepted += static_cast<int>(m);
                 const auto t_vf1 = std::chrono::steady_clock::now();
                 out.spec_verify_ms += std::chrono::duration<double, std::milli>(t_vf1 - t_mk1).count();
-
+                if (s.adaptive_draft_cap && s.markov_chain_caps.size() > 1 && proposed_count > 0) {
+                    if (m == proposed_count) {
+                        ++full_streak;
+                    } else {
+                        full_streak = 0;
+                        cur_cap = s.markov_chain_caps.front();
+                    }
+                    if (full_streak >= 2) {
+                        cur_cap = s.markov_chain_caps.back();
+                    }
+                }
                 const int64_t accepted_rows = m + 1;
                 const int64_t old_cur = s.draft_ctx_len;
                 int64_t ctx_drop = 0, ctx_new_len = 0;
@@ -3285,10 +3382,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     host_ctx_pos[static_cast<size_t>(i)] = (i < accepted_rows) ? planned_pos[static_cast<size_t>(i)] : 0;
                     host_ctx_append[static_cast<size_t>(i)] = (i < accepted_rows) ? planned_slots[static_cast<size_t>(i)] : -1;
                 }
-                if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_verify, host_ctx_pos.data(),
-                                           host_ctx_pos.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx_verify pos") ||
-                    !hip_ok(hipMemcpyAsync(s.d_ctx_append_verify, host_ctx_append.data(),
-                                           host_ctx_append.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx_verify append")) {
+                if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_verify, host_ctx_pos,
+                                           static_cast<size_t>(s.verify_M) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx_verify pos") ||
+                    !hip_ok(hipMemcpyAsync(s.d_ctx_append_verify, host_ctx_append,
+                                           static_cast<size_t>(s.verify_M) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx_verify append")) {
                     s.clear_prefix_cache_unlocked();
                     return Status::error(StatusCode::BackendError, "H2D ctx_verify failed");
                 }

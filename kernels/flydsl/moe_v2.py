@@ -1944,18 +1944,20 @@ def make_argmax_launcher(dtype_str: str = "bf16", warps_per_block: int = 16):
         red_i: fx.Array[fx.Int32, warps_per_block]
 
     @flyc.kernel(known_block_size=[block_size, 1, 1])
-    def _argmax_kernel(X: fx.Pointer, Y: fx.Pointer, N: fx.Int32):
+    def _argmax_kernel(X: fx.Pointer, Y: fx.Pointer, M: fx.Int32, N: fx.Int32):
+        row = fx.block_idx.x
         tid = fx.thread_idx.x
         warp = tid // fx.Int32(32)
         lane = tid % fx.Int32(32)
         smem = fx.SharedAllocator().allocate(ArgmaxShared).peek()
         rv_lds = smem.red_v
         ri_lds = smem.red_i
+        row_off = row * N
 
         def _scan(iv, acc):
             bv = acc[0]
             bi = acc[1]
-            v = X[iv].to(fx.Float32)
+            v = X[row_off + iv].to(fx.Float32)
             take = (v > bv) | ((v == bv) & (iv < bi))
             return [take.select(v, bv), take.select(iv, bi)]
 
@@ -1970,19 +1972,20 @@ def make_argmax_launcher(dtype_str: str = "bf16", warps_per_block: int = 16):
             li = (lane < fx.Int32(warps_per_block)).select(ri_lds.ptr[lane], imax)
             _, ci = _wave32_argmax_tie_low(lv, li)
             if lane == fx.Int32(0):
-                Y[fx.Int32(0)] = ci
+                Y[row] = ci
 
     @flyc.jit
-    def launch(X: fx.Pointer, Y: fx.Pointer, N: fx.Int32, stream: fx.Stream = fx.Stream(None)):
-        _argmax_kernel(X, Y, N).launch(
-            grid=(1, 1, 1), block=(block_size, 1, 1), stream=stream,
+    def launch(X: fx.Pointer, Y: fx.Pointer, M: fx.Int32, N: fx.Int32,
+               stream: fx.Stream = fx.Stream(None)):
+        _argmax_kernel(X, Y, M, N).launch(
+            grid=(M, 1, 1), block=(block_size, 1, 1), stream=stream,
         )
 
     def sample_args():
         return (
             flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
             flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
-            fx.Int32(130560), fx.Stream(None),
+            fx.Int32(8), fx.Int32(130560), fx.Stream(None),
         )
 
     return launch, sample_args

@@ -176,6 +176,10 @@ public:
     // Hot path: zero hipMalloc, zero schema lookup, zero hash lookup.
     // Uses cached HIP Graph replay when eligible and pointers match.
     Status run(const Bindings& bindings, void* stream);
+    // Enqueues the executable (HIP Graph replay or kernel stream) without waiting.
+    // Caller must synchronize `stream` (or the executable's completion event) before
+    // reading outputs or reusing host staging buffers written by async H2D copies.
+    Status run_async(const Bindings& bindings, void* stream);
 
     size_t input_count() const { return input_count_; }
     size_t output_count() const { return output_count_; }

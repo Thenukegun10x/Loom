@@ -822,6 +822,31 @@ Status Executable::run(const Bindings& bindings, void* stream) {
     return run_linear(bindings, stream);
 }
 
+Status Executable::run_async(const Bindings& bindings, void* stream) {
+    if (!bindings.is_complete()) {
+        return Status::error(StatusCode::InvalidArg, "bindings are incomplete");
+    }
+    ++launch_count_;
+#if LOOM_HAS_HIP
+    if (hip_graph_exec_ && pointers_match_capture(bindings)) {
+        hipStream_t hs = static_cast<hipStream_t>(stream);
+        hipError_t e = hipGraphLaunch(static_cast<hipGraphExec_t>(hip_graph_exec_), hs);
+        if (e != hipSuccess) {
+            return Status::error(StatusCode::BackendError,
+                                 std::string("hipGraphLaunch failed: ") + hipGetErrorString(e));
+        }
+        e = hipEventRecord(static_cast<hipEvent_t>(hip_done_event_), hs);
+        if (e != hipSuccess) {
+            return Status::error(StatusCode::BackendError,
+                                 std::string("hipEventRecord failed: ") + hipGetErrorString(e));
+        }
+        ++hip_graph_replay_count_;
+        return Status::ok();
+    }
+#endif
+    return run_linear(bindings, stream);
+}
+
 // ---------------- EagerRunner ----------------
 
 EagerRunner::EagerRunner(const OpsetRegistry& opset, const KernelRegistry& kernels, std::string target_arch)

@@ -55,6 +55,21 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "argmax_2d":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    if (xd.rank != 2) return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 input");
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t N = static_cast<int32_t>(xd.dims[1]);
+    if (M <= 0 || N <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], M, N, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "eltwise_binary_n":
         body = f"""
 static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
