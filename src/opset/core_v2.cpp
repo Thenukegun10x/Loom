@@ -2127,6 +2127,81 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(amax)); !st) return st;
 
+    // Additive v2 op: core.moe_i4_w4a8_down_reduce@v2 fuses M=1 g32_a128 MoE down
+    // projection with the top-k weighted reduction into [M, H] BF16.
+    OpSchema mdr;
+    mdr.domain = "core";
+    mdr.name = "moe_i4_w4a8_down_reduce";
+    mdr.since_version = 2;
+    mdr.min_inputs = 7;
+    mdr.max_inputs = 7;
+    mdr.min_outputs = 1;
+    mdr.max_outputs = 1;
+    mdr.inputs = {
+        {"x_q", dtype_bit(DType::INT32), false, false},
+        {"x_scale", dtype_bit(DType::FP32), false, false},
+        {"x_sum", dtype_bit(DType::INT32), false, false},
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"topk_w", dtype_bit(DType::FP32), false, false},
+        {"wd", dtype_bit(DType::INT4_SYM_G), false, false},
+        {"wsd", dtype_bit(DType::FP16), false, false},
+    };
+    mdr.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+    mdr.attrs = {
+        {"group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+        {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(128)},
+        {"trans_b", AttrKind::Bool, false, true, true},
+    };
+    mdr.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mdr.verify = [verify_moe_i4_w](const OpCallView& c) {
+        if (!c.attrs.get_bool("trans_b", true)) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down_reduce@v2: trans_b must be true");
+        }
+        const TensorDesc& xq = c.inputs[0];
+        const TensorDesc& xs = c.inputs[1];
+        const TensorDesc& xsum = c.inputs[2];
+        const TensorDesc& ids = c.inputs[3];
+        const TensorDesc& wts = c.inputs[4];
+        const TensorDesc& wd = c.inputs[5];
+        const TensorDesc& wsd = c.inputs[6];
+        if (xq.rank != 2 || xs.rank != 2 || xsum.rank != 2 || ids.rank != 2 || wts.rank != 2) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down_reduce@v2: rank mismatch");
+        }
+        const int64_t m = ids.dims[0];
+        const int64_t top_k = ids.dims[1];
+        if (m != 1 || top_k <= 0 || wts.dims[0] != m || wts.dims[1] != top_k ||
+            wts.dtype != DType::FP32) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down_reduce@v2: requires M=1 and FP32 topk_w [1, top_k]");
+        }
+        const int64_t pairs = m * top_k;
+        const int64_t h_dim = wd.dims[1];
+        const int64_t k_dim = wd.dims[2];
+        const int64_t g_w = c.attrs.get_i64("group_size", 32);
+        const int64_t raw_ag = c.attrs.get_i64("act_group_size", 128);
+        const int64_t eff_ag = (raw_ag <= 0) ? k_dim : raw_ag;
+        if (g_w != 32 || eff_ag != 128 || k_dim <= 0 || (k_dim % 128) != 0 || xq.dims[0] != pairs ||
+            xq.dims[1] != k_dim / 4) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down_reduce@v2: g32_a128 shape/attr mismatch");
+        }
+        if (Status st = verify_moe_i4_w(wd, wsd, k_dim, g_w, "core.moe_i4_w4a8_down_reduce@v2"); !st) return st;
+        const int64_t sum_g = 32;
+        if (xs.dims[0] != pairs || xs.dims[1] != k_dim / 128 || xsum.dims[0] != pairs ||
+            xsum.dims[1] != k_dim / sum_g) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down_reduce@v2: scale/sum shape mismatch");
+        }
+        if (!c.explicit_outputs.empty() &&
+            !TensorDesc::make_dense(DType::BF16, {m, h_dim}).same_shape_and_dtype(c.explicit_outputs[0])) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_i4_w4a8_down_reduce@v2: output mismatch");
+        }
+        return Status::ok();
+    };
+    mdr.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[3].dims[0], c.inputs[5].dims[1]}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mdr)); !st) return st;
+
     return registry.register_op(std::move(mred));
 }
 

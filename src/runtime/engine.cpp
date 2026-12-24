@@ -652,18 +652,28 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             std::vector<uint32_t> ox3;
             if (Status st = gb.add_node("core", "moe_i4_w4a8_gu_silu_q8", gu_ins, 3, guqa, {}, ox3); !st) return st;
 
-            std::vector<uint32_t> dn_ins = {ox3[0], ox3[1], ox3[2], topk_ids, w_ed, ws_ed};
-            if (M > 1u) {
-                dn_ins.push_back(eo_pair[0]);
-                dn_ins.push_back(eo_pair[1]);
+            if (M == 1u && med.wg == 32 && med.ag == 128) {
+                std::vector<uint32_t> dr_ins = {ox3[0], ox3[1], ox3[2], topk_ids, topk_w, w_ed, ws_ed};
+                AttrMap dra;
+                dra.set("group_size", med.wg);
+                dra.set("act_group_size", med.ag);
+                dra.set("trans_b", true);
+                if (Status st = gb.add_node("core", "moe_i4_w4a8_down_reduce", dr_ins, 1, dra, {}, tmp); !st) return st;
+                mlp_out = tmp[0];
+            } else {
+                std::vector<uint32_t> dn_ins = {ox3[0], ox3[1], ox3[2], topk_ids, w_ed, ws_ed};
+                if (M > 1u) {
+                    dn_ins.push_back(eo_pair[0]);
+                    dn_ins.push_back(eo_pair[1]);
+                }
+                AttrMap dna;
+                dna.set("group_size", med.wg);
+                dna.set("act_group_size", med.ag);
+                dna.set("trans_b", true);
+                if (Status st = gb.add_node("core", "moe_i4_w4a8_down", dn_ins, 1, dna, {}, tmp); !st) return st;
+                if (Status st = gb.add_node("core", "moe_weighted_reduce", {tmp[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
+                mlp_out = tmp[0];
             }
-            AttrMap dna;
-            dna.set("group_size", med.wg);
-            dna.set("act_group_size", med.ag);
-            dna.set("trans_b", true);
-            if (Status st = gb.add_node("core", "moe_i4_w4a8_down", dn_ins, 1, dna, {}, tmp); !st) return st;
-            if (Status st = gb.add_node("core", "moe_weighted_reduce", {tmp[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
-            mlp_out = tmp[0];
 
             if (weights.find(sg_n) != nullptr) {
                 uint32_t shared_out = 0;

@@ -1355,6 +1355,138 @@ def make_moe_i4_w4a8_down_launcher(
     return launch, sample_args
 
 
+def make_moe_i4_down_reduce_launcher(
+    dtype_str: str = "bf16",
+    warps_per_block: int = 4,
+    rows_per_warp: int = 1,
+    cache_mod: int = 2,
+):
+    """Fused M=1 g32_a128 MoE down projection + top-k weighted reduction.
+
+    Computes y[0, h] = sum_k w[k] * down(expert(ids[k]), xq[k])[h] directly with
+    16-lane subwarps (two output rows per warp keep all 32 lanes active for K=512).
+    """
+    assert dtype_str == "bf16"
+    assert rows_per_warp == 1
+    block_size = warps_per_block * 32
+    rows_per_cta = warps_per_block * 2
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _moe_down_reduce_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer, XSUM: fx.Pointer,
+        TOPK_IDS: fx.Pointer, TOPK_W: fx.Pointer,
+        WD: fx.Pointer, WSD: fx.Pointer, Y: fx.Pointer,
+        E: fx.Int32, H_DIM: fx.Int32, K: fx.Int32, top_k: fx.Int32,
+        w_g: fx.Int32, a_g: fx.Int32, s_g: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        sub = lane // fx.Int32(16)
+        sl = lane % fx.Int32(16)
+        row = fx.block_idx.x * fx.Int32(rows_per_cta) + warp * fx.Int32(2) + sub
+        row_safe = fx.min(row, H_DIM - fx.Int32(1))
+
+        z = fx.Int32(0)
+        zf = fx.Float32(0.0)
+        m8 = fx.Int32(8)
+        k_step = K // fx.Int32(32)
+        k_w4 = K // fx.Int32(4)
+        k_i4w = K // fx.Int32(8)
+        ag_per_row = K // a_g
+        sg_per_row = K // s_g
+
+        xq_d = fx.logical_divide(
+            fx.rocdl.make_buffer_tensor(fx.make_view(XQ, fx.make_layout(top_k * k_w4, 1))),
+            fx.make_layout(4, 1),
+        )
+        wd_d = fx.logical_divide(
+            fx.rocdl.make_buffer_tensor(fx.make_view(WD, fx.make_layout(E * H_DIM * k_i4w, 1))),
+            fx.make_layout(4, 1),
+        )
+        x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+        w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+
+        def _pair_body(k_i, st):
+            a0 = st[0]
+            has1 = (k_i + fx.Int32(1)) < top_k
+            k1 = has1.select(k_i + fx.Int32(1), k_i)
+            e0 = TOPK_IDS[k_i]
+            e1 = TOPK_IDS[k1]
+            rw0 = TOPK_W[k_i]
+            rw1 = has1.select(TOPK_W[k1], zf)
+            w_row0 = (e0 * H_DIM + row_safe) * k_step
+            w_row1 = (e1 * H_DIM + row_safe) * k_step
+
+            def _chunk_body(g_i, st2):
+                a = st2[0]
+                xb0 = k_i * (k_step * fx.Int32(2))
+                xb1 = k1 * (k_step * fx.Int32(2))
+                g2 = g_i * fx.Int32(2)
+                x00 = _load_vec(x_atom, 4, fx.Int32, xq_d, xb0 + g2)
+                x01 = _load_vec(x_atom, 4, fx.Int32, xq_d, xb0 + g2 + fx.Int32(1))
+                x10 = _load_vec(x_atom, 4, fx.Int32, xq_d, xb1 + g2)
+                x11 = _load_vec(x_atom, 4, fx.Int32, xq_d, xb1 + g2 + fx.Int32(1))
+                w0 = _load_vec(w_atom, 4, fx.Int32, wd_d, w_row0 + g_i)
+                w1 = _load_vec(w_atom, 4, fx.Int32, wd_d, w_row1 + g_i)
+                d0 = _dot_k32(x00, x01, w0, z)
+                d1 = _dot_k32(x10, x11, w1, z)
+                ws0 = _fp16_load_f32(WSD, w_row0 + g_i)
+                ws1 = _fp16_load_f32(WSD, w_row1 + g_i)
+                ia = g_i >> fx.Int32(2)
+                xs0 = XS[k_i * ag_per_row + ia]
+                xs1 = XS[k1 * ag_per_row + ia]
+                xm0 = m8 * XSUM[k_i * sg_per_row + g_i]
+                xm1 = m8 * XSUM[k1 * sg_per_row + g_i]
+                return [
+                    a + _i32_to_f32(d0 - xm0) * (ws0 * xs0) * rw0
+                      + _i32_to_f32(d1 - xm1) * (ws1 * xs1) * rw1
+                ]
+
+            acc2 = _scf_for(sl, k_step, fx.Int32(16), [a0], _chunk_body)
+            return [acc2[0]]
+
+        acc = _scf_for(z, top_k, fx.Int32(2), [zf], _pair_body)[0]
+        for d in (8, 4, 2, 1):
+            acc = acc + fx.shuffle_xor(acc, d, width=32)
+
+        def _store():
+            Y[row] = acc.to(fx.BFloat16)
+
+        _scf_if((row < H_DIM) & (sl == z), _store)
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer, XSUM: fx.Pointer,
+        TOPK_IDS: fx.Pointer, TOPK_W: fx.Pointer,
+        WD: fx.Pointer, WSD: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, E: fx.Int32, H_DIM: fx.Int32, K: fx.Int32, top_k: fx.Int32,
+        w_g: fx.Int32, a_g: fx.Int32, s_g: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (H_DIM + fx.Int32(rows_per_cta - 1)) // fx.Int32(rows_per_cta)
+        _moe_down_reduce_kernel(
+            XQ, XS, XSUM, TOPK_IDS, TOPK_W, WD, WSD, Y,
+            E, H_DIM, K, top_k, w_g, a_g, s_g,
+        ).launch(grid=(gx, 1, 1), block=(block_size, 1, 1), stream=stream)
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            fx.Int32(1), fx.Int32(160), fx.Int32(2048), fx.Int32(512), fx.Int32(16),
+            fx.Int32(32), fx.Int32(128), fx.Int32(32), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
 def make_moe_i4_w4a8_gu_silu_q8_wmma_launcher(
     dtype_str: str = "bf16",
     mode: str = "pc_a128",

@@ -1399,6 +1399,35 @@ static Status launch_moe_weighted_reduce_{dt}(void* const* bufs, const LaunchCon
     return Status::ok();
 }}""")
 
+    # 5b. fused M=1 g32_a128 down + weighted reduce
+    if _has("flydsl_moe_i4_down_reduce_bf16"):
+        sym = f"loom_aot_flydsl_moe_i4_down_reduce_bf16_{arch}"
+        parts.append(f"""
+static void init_moe_i4_down_reduce_bf16() {{ init_flydsl_moe_i4_down_reduce_bf16(); }}
+static void unload_moe_i4_down_reduce_bf16() {{ unload_flydsl_moe_i4_down_reduce_bf16(); }}
+static Status launch_moe_i4_down_reduce_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[3];
+    const TensorDesc& wd = ctx.inputs[5];
+    const int32_t m_i = static_cast<int32_t>(ids.dims[0]);
+    const int32_t top_k = static_cast<int32_t>(ids.dims[1]);
+    const int32_t e_i = static_cast<int32_t>(wd.dims[0]);
+    const int32_t h_dim = static_cast<int32_t>(wd.dims[1]);
+    const int32_t k_dim = static_cast<int32_t>(wd.dims[2]);
+    int32_t wg = static_cast<int32_t>(ctx.attrs->get_i64("group_size", 32));
+    int32_t raw_ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 128));
+    int32_t ag = (raw_ag <= 0) ? k_dim : raw_ag;
+    int32_t sg = (wg < ag) ? wg : ag;
+    if (m_i != 1 || wg != 32 || ag != 128) {{
+        return Status::error(StatusCode::Unsupported, "moe_i4_w4a8_down_reduce requires M=1 g32_a128");
+    }}
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+        m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "moe_i4_w4a8_down_reduce failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}""")
+
     # 6. moe_i4_w4a8_gu_silu_q8 (direct + grouped)
     gu_ids = [
         "flydsl_moe_i4_gu_q8_g32_a128_bf16",
@@ -1638,6 +1667,24 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_moe_weighted_reduce_{dt};
         ke.init_module = init_moe_weighted_reduce_{dt};
         ke.unload_module = unload_moe_weighted_reduce_{dt};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    if _has("flydsl_moe_i4_down_reduce_bf16"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_i4_w4a8_down_reduce", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_moe_i4_down_reduce_bf16";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT32, DType::INT32, DType::FP32, DType::INT4_SYM_G, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.launch = launch_moe_i4_down_reduce_bf16;
+        ke.init_module = init_moe_i4_down_reduce_bf16;
+        ke.unload_module = unload_moe_i4_down_reduce_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
 

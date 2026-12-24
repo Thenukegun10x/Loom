@@ -548,6 +548,62 @@ int main() {
                         static_cast<unsigned long long>(exec.hip_graph_replay_count()));
             LOOM_CHECK(rel_l2 < 0.015f);
             LOOM_CHECK(cos_sim > 0.9998f);
+            if (mc.wg == 32 && mc.ag == 128 && M == 1) {
+                GraphBuilder fgb(opset, "core", 2);
+                uint32_t fx = 0, fids = 0, fw = 0, fwg = 0, fwsg = 0, fwu = 0, fwsu = 0, fwd = 0, fwsd = 0;
+                LOOM_CHECK(fgb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, H}), fx).is_ok());
+                LOOM_CHECK(fgb.add_input("ids", TensorDesc::make_dense(DType::INT32, {M, K_TOP}), fids).is_ok());
+                LOOM_CHECK(fgb.add_input("w", TensorDesc::make_dense(DType::FP32, {M, K_TOP}), fw).is_ok());
+                LOOM_CHECK(fgb.add_input("wg", TensorDesc::make_packed_i4({E, I, H}), fwg).is_ok());
+                LOOM_CHECK(fgb.add_input("wsg", TensorDesc::make_dense(DType::FP16, {E, I, H / mc.wg}), fwsg).is_ok());
+                LOOM_CHECK(fgb.add_input("wu", TensorDesc::make_packed_i4({E, I, H}), fwu).is_ok());
+                LOOM_CHECK(fgb.add_input("wsu", TensorDesc::make_dense(DType::FP16, {E, I, H / mc.wg}), fwsu).is_ok());
+                LOOM_CHECK(fgb.add_input("wd", TensorDesc::make_packed_i4({E, H, I}), fwd).is_ok());
+                LOOM_CHECK(fgb.add_input("wsd", TensorDesc::make_dense(DType::FP16, {E, H, I / dwg}), fwsd).is_ok());
+                std::vector<uint32_t> fxq;
+                LOOM_CHECK(fgb.add_node("core", "act_rwht_quant_a8", {fx}, 3, aq, {}, fxq).is_ok());
+                std::vector<uint32_t> fgu;
+                LOOM_CHECK(fgb.add_node("core", "moe_i4_w4a8_gu_silu_q8",
+                                        {fxq[0], fxq[1], fxq[2], fids, fwg, fwsg, fwu, fwsu}, 3, guqa, {}, fgu).is_ok());
+                AttrMap fd;
+                fd.set("group_size", static_cast<int64_t>(dwg));
+                fd.set("act_group_size", static_cast<int64_t>(mc.ag));
+                fd.set("trans_b", true);
+                std::vector<uint32_t> fy;
+                LOOM_CHECK(fgb.add_node("core", "moe_i4_w4a8_down_reduce",
+                                        {fgu[0], fgu[1], fgu[2], fids, fw, fwd, fwsd}, 1, fd, {}, fy).is_ok());
+                LOOM_CHECK(fgb.mark_output(fy[0], "y").is_ok());
+                Graph fg;
+                LOOM_CHECK(fgb.finalize(fg).is_ok());
+                Executable fexec;
+                LOOM_CHECK(Executable::compile(fg, opset, kernels, opts, fexec).is_ok());
+                std::vector<uint16_t> hy2(M * H);
+                auto* d_y2 = upload(hy2);
+                Bindings fb(fexec);
+                LOOM_CHECK(fb.set_input(0, d_x).is_ok()); LOOM_CHECK(fb.set_input(1, d_ids).is_ok());
+                LOOM_CHECK(fb.set_input(2, d_w).is_ok());
+                LOOM_CHECK(fb.set_input(3, d_wg).is_ok()); LOOM_CHECK(fb.set_input(4, d_wsg).is_ok());
+                LOOM_CHECK(fb.set_input(5, d_wu).is_ok()); LOOM_CHECK(fb.set_input(6, d_wsu).is_ok());
+                LOOM_CHECK(fb.set_input(7, d_wd).is_ok()); LOOM_CHECK(fb.set_input(8, d_wsd).is_ok());
+                LOOM_CHECK(fb.set_output(0, d_y2).is_ok());
+                LOOM_CHECK(fexec.capture(fb, stream).is_ok());
+                LOOM_CHECK(fexec.run(fb, stream).is_ok());
+                LOOM_CHECK(hipMemcpyAsync(hy2.data(), d_y2, hy2.size() * 2, hipMemcpyDeviceToHost, stream) == hipSuccess);
+                LOOM_CHECK(hipStreamSynchronize(stream) == hipSuccess);
+                std::vector<float> f_unfused(hy.size()), f_fused(hy.size());
+                for (size_t i = 0; i < hy.size(); ++i) {
+                    f_unfused[i] = bf16_to_f32(hy[i]);
+                    f_fused[i] = bf16_to_f32(hy2[i]);
+                }
+                float drel = 0.0f, dcos = 0.0f;
+                compute_err(f_unfused, f_fused, drel, dcos);
+                std::printf("[PASS] moe_i4_down_reduce fused-vs-unfused relL2=%.5f cos=%.6f\n", drel, dcos);
+                // Fused keeps FP32 expert outputs until the final write instead of rounding each
+                // expert output to BF16 before the weighted sum.
+                LOOM_CHECK(drel < 0.005f);
+                LOOM_CHECK(dcos > 0.9999f);
+                (void)hipFree(d_y2);
+            }
             (void)hipFree(d_x); (void)hipFree(d_ids); (void)hipFree(d_w); (void)hipFree(d_y);
         }
         (void)hipFree(d_wg); (void)hipFree(d_wsg);

@@ -1656,6 +1656,7 @@ from zaya import (
 from moe_v2 import (
     make_argmax_launcher,
     make_moe_align_sort_launcher,
+    make_moe_i4_down_reduce_launcher,
     make_moe_i4_w4a8_down_launcher,
     make_moe_i4_w4a8_down_wmma_launcher,
     make_moe_i4_w4a8_gu_silu_q8_launcher,
@@ -1728,6 +1729,7 @@ FACTORIES = {
     "moe_i4_w4a8_gu_silu_q8_wmma": make_moe_i4_w4a8_gu_silu_q8_wmma_launcher,
     "moe_i4_w4a8_down": make_moe_i4_w4a8_down_launcher,
     "moe_i4_w4a8_down_wmma": make_moe_i4_w4a8_down_wmma_launcher,
+    "moe_i4_w4a8_down_reduce": make_moe_i4_down_reduce_launcher,
     "moe_weighted_reduce": make_moe_weighted_reduce_launcher,
     "argmax": make_argmax_launcher,
 }
