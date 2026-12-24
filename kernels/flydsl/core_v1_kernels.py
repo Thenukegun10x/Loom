@@ -1651,6 +1651,7 @@ from zaya import (
     make_moe_gu_launcher,
     make_residual_merge_launcher,
     make_rmsnorm_mixed_launcher,
+    make_rmsnorm_mixed_quant_a8_launcher,
     make_router_launcher,
     make_sdpa_kv_launcher,
 )
@@ -1716,6 +1717,7 @@ FACTORIES = {
     "split_axis_pair": make_split_axis_pair_launcher,
     "split_axis_slice": make_split_axis_slice_launcher,
     "rmsnorm_mixed": make_rmsnorm_mixed_launcher,
+    "rmsnorm_mixed_quant_a8": make_rmsnorm_mixed_quant_a8_launcher,
     "affine_scale": make_affine_scale_launcher,
     "residual_merge": make_residual_merge_launcher,
     "sdpa_kv": make_sdpa_kv_launcher,

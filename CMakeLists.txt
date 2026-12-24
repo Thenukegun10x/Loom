@@ -205,6 +205,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_i4_down_wmma_pc_pt_bf16
     flydsl_moe_i4_down_reduce_bf16
     flydsl_rmsnorm_mixed_bf16
+    flydsl_rmsnorm_mixed_quant_a8_bf16
     flydsl_affine_scale_bf16
     flydsl_residual_merge_bf16
     flydsl_residual_merge_bf16out_bf16

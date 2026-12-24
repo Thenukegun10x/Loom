@@ -867,11 +867,8 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
         if (Status st = bind_weight(p + "input_layernorm.weight", w_n1); !st) return st;
         if (Status st = bind_weight(p + "post_attention_layernorm.weight", w_n2); !st) return st;
 
-        uint32_t xn = 0;
         AttrMap nattr;
         nattr.set("eps", cfg.rms_norm_eps);
-        if (Status st = gb.add_node("core", "rmsnorm_mixed", {residual, w_n1}, 1, nattr, {}, tmp); !st) return st;
-        xn = tmp[0];
 
         uint32_t q_flat = 0, k_flat = 0, vc_tid = 0, vd_tid = 0;
         bool qkv4_done = false;
@@ -893,7 +890,8 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                 if (!qe || qe->scale_tensor.empty()) { ok = false; break; }
                 wss[i] = weights.find(qe->scale_tensor);
                 if (!wss[i] || wss[i]->desc.dtype != DType::FP16) { ok = false; break; }
-                if (wts[i]->desc.dims[1] != wts[0]->desc.dims[1] || (wts[i]->desc.dims[1] % 128) != 0) { ok = false; break; }
+                if (wts[i]->desc.dims[1] != wts[0]->desc.dims[1] || (wts[i]->desc.dims[1] % 128) != 0 ||
+                    wts[i]->desc.dims[1] > 6144) { ok = false; break; }
                 const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
                 const int64_t seed = static_cast<int64_t>(qe->rot_seed);
                 if (i == 0) {
@@ -903,8 +901,16 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                     ok = false;
                 }
             }
-            if (ok) {
-                std::vector<uint32_t> qkv4_in = {xn};
+            if (ok && (rb0 == 0 || rb0 == 128)) {
+                std::vector<uint32_t> qkv4_in;
+                AttrMap fq;
+                fq.set("eps", cfg.rms_norm_eps);
+                fq.set("rot_block", rb0);
+                fq.set("rot_seed", seed0);
+                std::vector<uint32_t> nq_out;
+                if (Status st = gb.add_node("core", "rmsnorm_mixed_quant_a8", {residual, w_n1}, 2, fq, {}, nq_out); !st) return st;
+                qkv4_in.push_back(nq_out[0]);
+                qkv4_in.push_back(nq_out[1]);
                 for (int i = 0; i < 4; ++i) {
                     uint32_t w_id = 0, ws_id = 0;
                     if (Status st = bind_weight(qkv_names[i], w_id); !st) return st;
@@ -912,11 +918,8 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                     qkv4_in.push_back(w_id);
                     qkv4_in.push_back(ws_id);
                 }
-                AttrMap qkv4a;
-                qkv4a.set("rot_block", rb0);
-                qkv4a.set("rot_seed", seed0);
                 std::vector<uint32_t> qkv4_out;
-                if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv4", qkv4_in, 4, qkv4a, {}, qkv4_out); !st) return st;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv4_preq", qkv4_in, 4, AttrMap{}, {}, qkv4_out); !st) return st;
                 q_flat = qkv4_out[0];
                 k_flat = qkv4_out[1];
                 vc_tid = qkv4_out[2];
@@ -925,6 +928,9 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
             }
         }
         if (!qkv4_done) {
+            uint32_t xn = 0;
+            if (Status st = gb.add_node("core", "rmsnorm_mixed", {residual, w_n1}, 1, nattr, {}, tmp); !st) return st;
+            xn = tmp[0];
             if (Status st = emit_linear_generic(xn, ap + "qkv_proj.q_proj.weight", q_flat); !st) return st;
             if (Status st = emit_linear_generic(xn, ap + "qkv_proj.k_proj.weight", k_flat); !st) return st;
             if (Status st = emit_linear_generic(xn, ap + "qkv_proj.v_proj_current.weight", vc_tid); !st) return st;

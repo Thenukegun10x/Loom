@@ -2069,6 +2069,24 @@ static Status launch_linear_i8_w8a8_qkv4_bf16(void* const* bufs, const LaunchCon
     }}
     return Status::ok();
 }}
+""") + ("" if "flydsl_linear_i8_w8a8_qkv4_bf16" not in entry_ids else f"""
+static Status launch_linear_i8_w8a8_qkv4_preq_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(xqd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xqd.dims[1]) * 4;
+    const int32_t N0 = static_cast<int32_t>(ctx.inputs[2].dims[0]);
+    const int32_t N1 = static_cast<int32_t>(ctx.inputs[4].dims[0]);
+    const int32_t N2 = static_cast<int32_t>(ctx.inputs[6].dims[0]);
+    const int32_t N3 = static_cast<int32_t>(ctx.inputs[8].dims[0]);
+    if (M == 0 || (N0 + N1 + N2 + N3) == 0) return Status::ok();
+    int32_t rc = {qkv4_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9],
+        bufs[10], bufs[11], bufs[12], bufs[13], M, N0, N1, N2, N3, K, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "linear_i8_w8a8_qkv4_preq failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
 """) + ("" if "flydsl_linear_i8_w8a8_gu_silu_bf16" not in entry_ids else f"""
 static void init_linear_i8_w8a8_gu_silu_pair_bf16() {{
     init_flydsl_act_rwht_quant_a8_pt_bf16();
@@ -2314,6 +2332,40 @@ def _emit_linear_i8_w8a8_reg(entry_ids: set, arch: str) -> str:
         ke.init_module = init_linear_i8_w8a8_pair_bf16;
         ke.unload_module = unload_linear_i8_w8a8_pair_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""") + ("" if "flydsl_linear_i8_w8a8_qkv4_bf16" not in entry_ids else f"""
+    if (const OpSchema* s = opset.resolve("core", "linear_i8_w8a8_qkv4_preq", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_linear_i8_w8a8_qkv4_preq_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT8, DType::FP16, DType::INT8, DType::FP16, DType::INT8, DType::FP16, DType::INT8, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 10 || !q.outputs || q.outputs->size() != 4) return false;
+            const TensorDesc& xq = (*q.inputs)[0];
+            const TensorDesc& xs = (*q.inputs)[1];
+            if (xq.rank != 2 || xq.dtype != DType::INT32 || xs.rank != 2 || xs.dtype != DType::FP32) return false;
+            if (xs.dims[0] != xq.dims[0] || xs.dims[1] != 1) return false;
+            const int64_t K = xq.dims[1] * 4;
+            if (K <= 0 || (K % 128) != 0) return false;
+            for (size_t i = 0; i < 4; ++i) {{
+                const TensorDesc& wd = (*q.inputs)[2 + i * 2];
+                const TensorDesc& sd = (*q.inputs)[3 + i * 2];
+                if (wd.dtype != DType::INT8 || sd.dtype != DType::FP16) return false;
+                if (wd.layout != LayoutKind::DenseContiguous || sd.layout != LayoutKind::DenseContiguous) return false;
+                if (sd.rank != 1 || sd.dims[0] != wd.dims[0] || wd.dims[1] != K) return false;
+            }}
+            return true;
+        }};
+        ke.launch = launch_linear_i8_w8a8_qkv4_preq_bf16;
+        ke.init_module = init_linear_i8_w8a8_pair_bf16;
+        ke.unload_module = unload_linear_i8_w8a8_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""") + ("" if "flydsl_linear_i8_w8a8_gu_silu_bf16" not in entry_ids else f"""
     if (const OpSchema* s = opset.resolve("core", "linear_i8_w8a8_gu_silu", 2)) {{
         KernelEntry ke;
@@ -2408,6 +2460,22 @@ static Status launch_flydsl_rmsnorm_mixed_bf16(void* const* bufs, const LaunchCo
     const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
     const int32_t rc = {sym("flydsl_rmsnorm_mixed_bf16")}_call(bufs[0], bufs[1], bufs[2], M, H, eps, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "rmsnorm_mixed failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_rmsnorm_mixed_quant_a8_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_rmsnorm_mixed_quant_a8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t H = static_cast<int32_t>(x.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
+    const int32_t rc = {sym("flydsl_rmsnorm_mixed_quant_a8_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], M, H, eps, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "rmsnorm_mixed_quant_a8 failed");
     return Status::ok();
 }}
 """)
@@ -2677,6 +2745,10 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
 
     if "flydsl_rmsnorm_mixed_bf16" in entry_ids:
         reg("rmsnorm_mixed", "flydsl_rmsnorm_mixed_bf16", "launch_flydsl_rmsnorm_mixed_bf16", "flydsl_rmsnorm_mixed_bf16")
+    if "flydsl_rmsnorm_mixed_quant_a8_bf16" in entry_ids:
+        reg("rmsnorm_mixed_quant_a8", "flydsl_rmsnorm_mixed_quant_a8_bf16",
+            "launch_flydsl_rmsnorm_mixed_quant_a8_bf16", "flydsl_rmsnorm_mixed_quant_a8_bf16",
+            in_pat="{DType::FP32, DType::BF16}", out_pat="{DType::INT32, DType::FP32}")
     if "flydsl_affine_scale_bf16" in entry_ids:
         reg("affine_scale", "flydsl_affine_scale_bf16", "launch_flydsl_affine_scale_bf16", "flydsl_affine_scale_bf16")
     if "flydsl_residual_merge_bf16" in entry_ids:

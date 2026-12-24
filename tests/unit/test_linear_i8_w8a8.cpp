@@ -379,6 +379,136 @@ void run_qkv4_case(const OpsetRegistry& opset, const KernelRegistry& kernels) {
     (void)hipFree(dx);
 }
 
+void run_norm_qkv4_case(const OpsetRegistry& opset, const KernelRegistry& kernels, int K, int rot_block) {
+    constexpr int M = 1;
+    constexpr int Ns[4] = {128, 64, 32, 32};
+    std::vector<float> h_x(static_cast<size_t>(K));
+    for (int k = 0; k < K; ++k) h_x[static_cast<size_t>(k)] = std::sin(float(k * 13 + 5) * 0.071f) * 1.3f;
+    std::vector<uint16_t> h_wn(static_cast<size_t>(K));
+    for (int k = 0; k < K; ++k) h_wn[static_cast<size_t>(k)] = f32_to_bf16_rn(0.7f + 0.3f * std::sin(float(k) * 0.13f));
+    std::vector<int8_t> w[4];
+    std::vector<uint16_t> ws[4];
+    for (int p = 0; p < 4; ++p) {
+        w[p].resize(static_cast<size_t>(Ns[p]) * K);
+        ws[p].resize(static_cast<size_t>(Ns[p]));
+        for (int n = 0; n < Ns[p]; ++n) {
+            ws[p][static_cast<size_t>(n)] = f32_to_fp16_rn(0.012f + 0.002f * float((n * 7 + p) % 11));
+            for (int k = 0; k < K; ++k)
+                w[p][static_cast<size_t>(n) * K + k] = static_cast<int8_t>(((n * 29 + k * 13 + p * 5 + 1) % 255) - 127);
+        }
+    }
+    auto alloc_copy = [](const void* src, size_t bytes) {
+        void* p = nullptr;
+        CHECK(hipMalloc(&p, bytes) == hipSuccess);
+        CHECK(hipMemcpy(p, src, bytes, hipMemcpyHostToDevice) == hipSuccess);
+        return p;
+    };
+    void* dx = alloc_copy(h_x.data(), h_x.size() * 4);
+    void* dwn = alloc_copy(h_wn.data(), h_wn.size() * 2);
+    void* dw[4]; void* dws[4]; void* dy_f[4]; void* dy_u[4];
+    for (int p = 0; p < 4; ++p) {
+        dw[p] = alloc_copy(w[p].data(), w[p].size());
+        dws[p] = alloc_copy(ws[p].data(), ws[p].size() * 2);
+        CHECK(hipMalloc(&dy_f[p], static_cast<size_t>(M) * Ns[p] * 2) == hipSuccess);
+        CHECK(hipMalloc(&dy_u[p], static_cast<size_t>(M) * Ns[p] * 2) == hipSuccess);
+    }
+    CompileOptions opts; opts.device = DeviceType::Hip; opts.target_arch = "gfx1201"; opts.enable_hip_graph = true;
+    hipStream_t s = nullptr; CHECK(hipStreamCreate(&s) == hipSuccess);
+
+    // Fused norm+quant + prequantized qkv4.
+    Graph g_f;
+    {
+        GraphBuilder gb(opset, "core", 2);
+        uint32_t tx=0, twn=0;
+        CHECK(gb.add_input("x", TensorDesc::make_dense(DType::FP32, {M, K}), tx).is_ok());
+        CHECK(gb.add_input("wn", TensorDesc::make_dense(DType::BF16, {K}), twn).is_ok());
+        std::vector<uint32_t> q4in;
+        AttrMap fq; fq.set("eps", 1e-5); fq.set("rot_block", static_cast<int64_t>(rot_block)); fq.set("rot_seed", static_cast<int64_t>(1337));
+        std::vector<uint32_t> nqo;
+        CHECK(gb.add_node("core", "rmsnorm_mixed_quant_a8", {tx, twn}, 2, fq, {}, nqo).is_ok());
+        q4in.push_back(nqo[0]); q4in.push_back(nqo[1]);
+        for (int p = 0; p < 4; ++p) {
+            uint32_t tw=0, tws=0;
+            CHECK(gb.add_input("w", TensorDesc::make_dense(DType::INT8, {Ns[p], K}), tw).is_ok());
+            CHECK(gb.add_input("ws", TensorDesc::make_dense(DType::FP16, {Ns[p]}), tws).is_ok());
+            q4in.push_back(tw); q4in.push_back(tws);
+        }
+        std::vector<uint32_t> outs;
+        CHECK(gb.add_node("core", "linear_i8_w8a8_qkv4_preq", q4in, 4, AttrMap{}, {}, outs).is_ok());
+        for (int p = 0; p < 4; ++p) CHECK(gb.mark_output(outs[p], "y").is_ok());
+        CHECK(gb.finalize(g_f).is_ok());
+    }
+    Executable exec_f; CHECK(Executable::compile(g_f, opset, kernels, opts, exec_f).is_ok());
+    CHECK(exec_f.dump().find("flydsl_rmsnorm_mixed_quant_a8_bf16") != std::string::npos);
+    CHECK(exec_f.dump().find("flydsl_linear_i8_w8a8_qkv4_preq_bf16") != std::string::npos);
+    Bindings bf(exec_f);
+    CHECK(bf.set_input(0, dx).is_ok());
+    CHECK(bf.set_input(1, dwn).is_ok());
+    for (int p = 0; p < 4; ++p) {
+        CHECK(bf.set_input(2 + p * 2, dw[p]).is_ok());
+        CHECK(bf.set_input(3 + p * 2, dws[p]).is_ok());
+        CHECK(bf.set_output(p, dy_f[p]).is_ok());
+    }
+    CHECK(exec_f.capture(bf, s).is_ok());
+    CHECK(exec_f.run(bf, s).is_ok());
+
+    // Unfused reference: rmsnorm_mixed + four linear_i8_w8a8 nodes.
+    Graph g_u;
+    {
+        GraphBuilder gb(opset, "core", 2);
+        uint32_t tx=0, twn=0;
+        CHECK(gb.add_input("x", TensorDesc::make_dense(DType::FP32, {M, K}), tx).is_ok());
+        CHECK(gb.add_input("wn", TensorDesc::make_dense(DType::BF16, {K}), twn).is_ok());
+        AttrMap na; na.set("eps", 1e-5);
+        std::vector<uint32_t> xn;
+        CHECK(gb.add_node("core", "rmsnorm_mixed", {tx, twn}, 1, na, {}, xn).is_ok());
+        for (int p = 0; p < 4; ++p) {
+            uint32_t tw=0, tws=0;
+            CHECK(gb.add_input("w", TensorDesc::make_dense(DType::INT8, {Ns[p], K}), tw).is_ok());
+            CHECK(gb.add_input("ws", TensorDesc::make_dense(DType::FP16, {Ns[p]}), tws).is_ok());
+            AttrMap la; la.set("rot_block", static_cast<int64_t>(rot_block)); la.set("rot_seed", static_cast<int64_t>(1337));
+            std::vector<uint32_t> yo;
+            CHECK(gb.add_node("core", "linear_i8_w8a8", {xn[0], tw, tws}, 1, la, {}, yo).is_ok());
+            CHECK(gb.mark_output(yo[0], "y").is_ok());
+        }
+        CHECK(gb.finalize(g_u).is_ok());
+    }
+    Executable exec_u; CHECK(Executable::compile(g_u, opset, kernels, opts, exec_u).is_ok());
+    Bindings bu(exec_u);
+    CHECK(bu.set_input(0, dx).is_ok());
+    CHECK(bu.set_input(1, dwn).is_ok());
+    for (int p = 0; p < 4; ++p) {
+        CHECK(bu.set_input(2 + p * 2, dw[p]).is_ok());
+        CHECK(bu.set_input(3 + p * 2, dws[p]).is_ok());
+        CHECK(bu.set_output(p, dy_u[p]).is_ok());
+    }
+    CHECK(exec_u.capture(bu, s).is_ok());
+    CHECK(exec_u.run(bu, s).is_ok());
+    CHECK(hipStreamSynchronize(s) == hipSuccess);
+
+    std::vector<uint16_t> hf, hu;
+    double max_abs = 0.0, err2 = 0.0, nb2 = 0.0;
+    for (int p = 0; p < 4; ++p) {
+        hf.resize(static_cast<size_t>(Ns[p])); hu.resize(static_cast<size_t>(Ns[p]));
+        CHECK(hipMemcpy(hf.data(), dy_f[p], hf.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(hu.data(), dy_u[p], hu.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+        for (size_t i = 0; i < hf.size(); ++i) {
+            const double a = bf16_to_f32(hf[i]), b = bf16_to_f32(hu[i]);
+            max_abs = std::max(max_abs, std::fabs(a - b));
+            err2 += (a - b) * (a - b); nb2 += b * b;
+        }
+    }
+    const double rel = std::sqrt(err2 / (nb2 + 1e-12));
+    std::fprintf(stderr, "  [fused norm+quant/qkv4_preq rot=%d K=%d] relL2=%.7f max_abs=%.7f\n", rot_block, K, rel, max_abs);
+    CHECK(rel < 0.002); CHECK(max_abs < 0.05);
+
+    (void)hipStreamDestroy(s);
+    for (int p = 0; p < 4; ++p) {
+        (void)hipFree(dw[p]); (void)hipFree(dws[p]); (void)hipFree(dy_f[p]); (void)hipFree(dy_u[p]);
+    }
+    (void)hipFree(dx); (void)hipFree(dwn);
+}
+
 void run_gu_silu_case(const OpsetRegistry& opset, const KernelRegistry& kernels, int M, int N, int K) {
     std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
     for (size_t i = 0; i < h_x.size(); ++i)
@@ -603,6 +733,8 @@ int main() {
     run_case(opset, kernels, 1024, 4096, 256); // large-tile wmma aligned (128x256x64 kp128_fnf)
 
     run_qkv4_case(opset, kernels);
+    run_norm_qkv4_case(opset, kernels, 256, 0);
+    run_norm_qkv4_case(opset, kernels, 2048, 128);
     run_qkv_case(opset, kernels, 7, 4096, 256, 256, 2048);
     run_qkv_case(opset, kernels, 128, 4096, 256, 256, 2048);
     run_qkv_case(opset, kernels, 17, 129, 65, 33, 128);
