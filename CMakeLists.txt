@@ -106,6 +106,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_sdpa_bf16
     flydsl_sdpa_bf16_gqa128
     flydsl_loom_decode_splitk_bf16
+    flydsl_loom_decode_splitk_g4_bf16
     flydsl_loom_decode_combine_bf16
     flydsl_loom_prefill_kv_stats_bf16
     flydsl_loom_prefill_kv_pack_bf16

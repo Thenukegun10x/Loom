@@ -2753,6 +2753,29 @@ static Status launch_hip_reshape_view(void* const* bufs, const LaunchContext& ct
     if "flydsl_loom_decode_splitk_bf16" in entry_ids and "flydsl_loom_decode_combine_bf16" in entry_ids:
         sk_sym = f"loom_aot_flydsl_loom_decode_splitk_bf16_{arch}"
         cb_sym = f"loom_aot_flydsl_loom_decode_combine_bf16_{arch}"
+        has_g4 = "flydsl_loom_decode_splitk_g4_bf16" in entry_ids
+        sk4_sym = f"loom_aot_flydsl_loom_decode_splitk_g4_bf16_{arch}" if has_g4 else ""
+        g4_init = "    init_flydsl_loom_decode_splitk_g4_bf16();" if has_g4 else ""
+        g4_unload = "    unload_flydsl_loom_decode_splitk_g4_bf16();" if has_g4 else ""
+        group_mod = "4" if has_g4 else "8"
+        if has_g4:
+            dispatch_block = f"""    int32_t rc = 0;
+    const int64_t group = static_cast<int64_t>(HQ) / static_cast<int64_t>(HKV);
+    if ((group % 8) == 0) {{
+        rc = {sk_sym}_call(
+            bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+    }} else if ((group % 4) == 0) {{
+        rc = {sk4_sym}_call(
+            bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+    }} else {{
+        return Status::error(StatusCode::Unsupported, "loom_decode requires GQA group multiple of 4");
+    }}"""
+        else:
+            dispatch_block = f"""    int32_t rc = {sk_sym}_call(
+        bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);"""
         decode_cpp = f"""
 static int32_t loom_decode_pick_splits(int32_t kv_cap) {{
     if (kv_cap <= 32) return 1;
@@ -2765,12 +2788,14 @@ static int32_t loom_decode_pick_splits(int32_t kv_cap) {{
 
 static void init_loom_decode_pair_bf16() {{
     init_flydsl_loom_decode_splitk_bf16();
+{g4_init}
     init_flydsl_loom_decode_combine_bf16();
 }}
 
 static void unload_loom_decode_pair_bf16() {{
-    unload_flydsl_loom_decode_splitk_bf16();
     unload_flydsl_loom_decode_combine_bf16();
+{g4_unload}
+    unload_flydsl_loom_decode_splitk_bf16();
 }}
 
 static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContext& ctx) {{
@@ -2808,9 +2833,7 @@ static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContex
     void* p_m = ws ? static_cast<void*>(ws + acc_elems) : out_ptr;
     void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
 
-    int32_t rc = {sk_sym}_call(
-        bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+{dispatch_block}
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_decode splitk failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -2846,7 +2869,46 @@ static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContex
             if (q.inputs->size() >= 4 && (*q.inputs)[3].dtype != DType::INT32) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
-            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 8) == 0;
+            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % {group_mod}) == 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const int64_t hq = (*q.inputs)[0].dims[1];
+            const int32_t kv_cap = static_cast<int32_t>((*q.inputs)[1].dims[0]);
+            const int32_t splits = loom_decode_pick_splits(kv_cap);
+            if (splits <= 1) return 0;
+            return static_cast<size_t>(splits) * static_cast<size_t>(hq) * (128u + 2u) * sizeof(float);
+        }};
+        ke.launch = launch_loom_decode_pair_bf16;
+        ke.init_module = init_loom_decode_pair_bf16;
+        ke.unload_module = unload_loom_decode_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+    if (const OpSchema* dskv = opset.resolve("core", "sdpa_kv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = dskv->id;
+        ke.op_qualified_name = dskv->qualified_name();
+        ke.variant_id = "flydsl_loom_decode_kv_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 300;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            if (!q.attrs || !q.attrs->get_bool("causal", false)) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            const TensorDesc& vd = (*q.inputs)[2];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::BF16 || vd.dtype != DType::BF16) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
+            if (qd.dims[0] != 1 || qd.dims[2] != 128 || !kd.same_shape(vd) || kd.dims[2] != 128) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % {group_mod}) == 0;
         }};
         ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
             if (!q.inputs || q.inputs->size() < 2) return 0;
