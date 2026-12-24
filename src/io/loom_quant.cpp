@@ -337,11 +337,18 @@ Status int4_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64
 
 Status int8_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64_t k,
                            std::vector<int8_t>& q_out,
-                           std::vector<uint16_t>& scales_f16) {
+                           std::vector<uint16_t>& scales_f16,
+                           uint32_t rot_block, uint64_t rot_seed) {
     if (raw == nullptr) return Status::error(StatusCode::InvalidArg, "null source pointer");
     if (rows <= 0 || k <= 0) return Status::error(StatusCode::InvalidArg, "INT8 quantize requires positive rows/K");
     if (k > std::numeric_limits<int64_t>::max() / rows) {
         return Status::error(StatusCode::InvalidArg, "INT8 quantize element count overflow");
+    }
+    if (rot_block != 0u && rot_block != 128u) {
+        return Status::error(StatusCode::InvalidArg, "INT8 rot_block must be 0 or 128");
+    }
+    if (rot_block == 128u && (k % kRotBlock) != 0) {
+        return Status::error(StatusCode::InvalidArg, "INT8 rot_block=128 requires K divisible by 128");
     }
     size_t elem_size = 0;
     if (src_dtype == DType::BF16 || src_dtype == DType::FP16) elem_size = 2u;
@@ -360,9 +367,12 @@ Status int8_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64
 
     const uint8_t* raw_bytes = static_cast<const uint8_t*>(raw);
     const size_t row_bytes = static_cast<size_t>(k) * elem_size;
+    const bool use_rot = rot_block == 128u;
+    const std::vector<float> signs = use_rot ? int4_rwht_signs(k, rot_seed) : std::vector<float>{};
 
     auto worker = [&](int64_t r0, int64_t r1) {
         std::vector<float> frow(static_cast<size_t>(k));
+        std::vector<double> blk(static_cast<size_t>(kRotBlock));
         for (int64_t r = r0; r < r1; ++r) {
             const uint8_t* src = raw_bytes + static_cast<size_t>(r) * row_bytes;
             if (src_dtype == DType::BF16) {
@@ -384,29 +394,35 @@ Status int8_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64
                     frow[static_cast<size_t>(j)] = bits_f32(bits);
                 }
             }
+            if (use_rot) apply_rwht_row(frow.data(), k, signs.data(), blk);
             float amax = 0.0f;
             for (int64_t j = 0; j < k; ++j) {
                 const float a = std::fabs(frow[static_cast<size_t>(j)]);
                 if (a > amax) amax = a;
             }
             int8_t* qrow = q_out.data() + static_cast<size_t>(r) * static_cast<size_t>(k);
-            if (!(amax > 0.0f) || !std::isfinite(amax)) {
-                scales_f16[static_cast<size_t>(r)] = 0u;
-                for (int64_t j = 0; j < k; ++j) qrow[static_cast<size_t>(j)] = 0;
-                continue;
-            }
-            const float raw_scale = amax / 127.0f;
+            float raw_scale = amax / 127.0f;
+            if (raw_scale < 1e-12f) raw_scale = 1e-12f;
             const uint16_t sc_bits = float_to_f16_bits(raw_scale);
             const float sc = f16_bits_to_float(sc_bits);
             scales_f16[static_cast<size_t>(r)] = sc_bits;
-            if (!(sc > 0.0f) || !std::isfinite(sc)) {
-                for (int64_t j = 0; j < k; ++j) qrow[static_cast<size_t>(j)] = 0;
-                continue;
-            }
             for (int64_t j = 0; j < k; ++j) {
-                const float qf = std::nearbyint(frow[static_cast<size_t>(j)] / sc);
-                const float clamped = std::max(-127.0f, std::min(127.0f, qf));
-                qrow[static_cast<size_t>(j)] = static_cast<int8_t>(static_cast<int>(clamped));
+                const float v = frow[static_cast<size_t>(j)];
+                if (sc == 0.0f) {
+                    if (amax == 0.0f || v == 0.0f || std::isnan(v)) {
+                        qrow[static_cast<size_t>(j)] = 0;
+                    } else if (v > 0.0f) {
+                        qrow[static_cast<size_t>(j)] = 127;
+                    } else if (v < 0.0f) {
+                        qrow[static_cast<size_t>(j)] = -127;
+                    } else {
+                        qrow[static_cast<size_t>(j)] = 0;
+                    }
+                } else {
+                    const float qf = std::nearbyint(v / sc);
+                    const float clamped = std::max(-127.0f, std::min(127.0f, qf));
+                    qrow[static_cast<size_t>(j)] = static_cast<int8_t>(static_cast<int>(clamped));
+                }
             }
         }
     };

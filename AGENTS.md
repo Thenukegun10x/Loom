@@ -51,7 +51,7 @@ Notes:
 Pack the real checkpoint (requires ~17 GB source safetensors and ~9.3 GB output):
 
 ```powershell
-.\.venv\Scripts\python.exe tools\loom_pack_i4.py `
+.\build\windows-release\loom_pack.exe `
   --model-dir "G:\Models Hip Inference\Zaya-1.5-8b" `
   --out "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
   --embed-tokenizer --no-checksums
@@ -88,7 +88,8 @@ Synthetic tiny Zaya test model and reference logits live in `build/zaya_tiny/` (
 - `kernels/flydsl/`: FlyDSL kernels. `core_v1_kernels.py`, `moe_v2.py`, `linear_i8_w8a8.py`, `linear_i4_w4a8.py`, `kv_i8.py`, `zaya.py`, etc.
 - `kernels/flydsl/manifest.json`: AOT kernel specializations (op, variant, dtype, params, matching dtypes, internal-only flag).
 - `tools/compile_aot.py`: compiles manifest entries with `flyc.compile(...).export_to_c(...)`, emits generated headers/objects and `register_kernels_<arch>.cpp`. Also emits custom wrappers for composite/workspace ops (including Zaya and INT8 MoE).
-- `tools/loom_pack_i4.py`: Hugging Face safetensors → `.loom` packer (INT8/INT4 quantization, expert stacking, synthetic tied LM head, tokenizer/chat template embedding).
+- `tools/loom_pack.cpp`: native C++ safetensors → `.loom` packer (default `--quant auto` mixed INT8/INT4 policy, expert stacking, synthetic tied LM head, tokenizer/chat template embedding).
+- `tools/loom_pack_i4.py`: deprecated Python reference packer retained for parity checks (prints a deprecation warning; use `loom_pack`).
 - `tools/loom_run.cpp`, `tools/loom_serve.cpp`: CLI generation and HTTP server.
 - `tests/unit/`: C++ CTests. `tests/parity/`: CPU Torch parity scripts.
 

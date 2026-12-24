@@ -76,11 +76,13 @@ ctest --preset windows-cpu --output-on-failure
 ### 1. Pack the Hugging Face checkpoint
 
 ```powershell
-.\.venv\Scripts\python.exe tools\loom_pack_i4.py `
+.\build\windows-release\loom_pack.exe `
   --model-dir "G:\Models Hip Inference\Zaya-1.5-8b" `
   --out "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-mtp-int8.loom" `
   --embed-tokenizer --no-checksums
 ```
+
+`loom_pack` defaults to `--quant auto`, which applies the same mixed-precision policy as the deprecated `tools/loom_pack_i4.py` (kept only as a parity reference). The packer is standalone (no Python/PyTorch at runtime).
 
 Default Zaya pack:
 - Attention and top-1 experts: INT8 (experts unrotated, attention RWHT-128)

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Offline INT4 symmetric packer producing .loom v0.1 containers.
 
+DEPRECATED: use the native C++ packer (tools/loom_pack.cpp / build/windows-release/loom_pack.exe),
+which reproduces this script's default mixed-precision packing policy and container bytes.
+This Python script is retained as a parity reference only.
+
 Reads a HuggingFace safetensors model directory (config.json + model*.safetensors
 + optional tokenizer.json/chat_template.jinja) and emits a 256B-aligned, CRC32C-
 checked .loom file containing packed INT4_SYM_G (raw_dtype=102, layout=100) linear
@@ -176,11 +180,23 @@ def apply_rwht_blocks(w: torch.Tensor, H: torch.Tensor, seed: int) -> torch.Tens
 
 
 def _apply_rwht_inplace(w: torch.Tensor, H: torch.Tensor, seed: int) -> torch.Tensor:
+    """Deterministic offline RWHT-128 matching C++ apply_rwht_row bit-for-bit:
+    fp32 sign multiply, exact fp64 butterfly sums, fp64 scale, fp32 cast."""
     n, k = w.shape
-    block = H.shape[0]
+    block = int(H.shape[0])
     signs = _fmix32_signs_cached(k, seed).view(1, k)
-    w.mul_(signs)
-    return torch.matmul(w.reshape(n, k // block, block), H).reshape(n, k)
+    ws = w * signs
+    blocks = ws.to(torch.float64).reshape(n * (k // block), block)
+    length = 1
+    while length < block:
+        groups = blocks.reshape(-1, block // (2 * length), 2 * length)
+        a = groups[:, :, :length].clone()
+        b = groups[:, :, length : 2 * length].clone()
+        groups[:, :, :length] = a + b
+        groups[:, :, length : 2 * length] = a - b
+        length *= 2
+    inv = 1.0 / math.sqrt(float(block))
+    return (blocks * inv).to(torch.float32).reshape(n, k)
 
 
 def _pack_words_u32(u_words: np.ndarray) -> np.ndarray:
@@ -771,6 +787,11 @@ def main() -> int:
     parser.add_argument("--embed-tokenizer", action="store_true")
     parser.add_argument("--no-checksums", action="store_true")
     args = parser.parse_args()
+    print(
+        "[loom_pack_i4] warning: deprecated; use build/windows-release/loom_pack.exe "
+        "(native C++ packer with parity-identical output)",
+        file=sys.stderr,
+    )
 
     if args.rot_block not in (0, 128):
         print("[loom_pack_i4] error: --rot-block must be 0 or 128", file=sys.stderr)

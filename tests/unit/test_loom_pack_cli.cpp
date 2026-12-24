@@ -387,6 +387,81 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --- 2a. Python-compatible mixed-precision auto path (default --quant auto).
+    {
+        const std::filesystem::path out_path = root / "packed_auto.loom";
+        const std::vector<std::string> args = {
+            "--model-dir", model_dir.string(), "--out", out_path.string(),
+            "--embed-tokenizer", "--no-checksums",
+            "--uuid", "12345678-1234-5678-9abc-def012345678",
+            "--created-by", "loom_pack_i4 0.2",
+        };
+        const int rc = run_packer(packer_exe, args);
+        CHECK(rc == 0);
+
+        LoomContainer c;
+        Status st = LoomContainer::open_file(out_path.string(), c);
+        CHECK(st.is_ok());
+        if (!st.is_ok()) {
+            std::fprintf(stderr, "open_file(auto) failed: %s\n", st.message.c_str());
+        } else {
+            CHECK(!c.has_checksums());
+            CHECK(c.model_uuid_string() == "12345678-1234-5678-9abc-def012345678");
+            CHECK(c.meta_string("build.created_by") == "loom_pack_i4 0.2");
+            CHECK(c.meta_string("model.quant_codec") == "int4_sym_g32_fp16");
+            CHECK(c.meta_string("model.quant_attn_dtype") == "int8");
+            CHECK(c.meta_string("model.quant_dense_dtype") == "int8");
+            CHECK(c.meta_u64("model.quant_rot_block") == 128u);
+            CHECK(c.meta_u64("model.quant_rot_seed") == 1337u);
+            CHECK(c.tensor_count() == 19u);
+            CHECK(c.quant_entries().size() == 7u);
+
+            const LoomTensorEntry* qw = find_entry(c, "model.layers.0.self_attn.q_proj.weight");
+            CHECK(qw != nullptr);
+            if (qw) {
+                CHECK(qw->raw_dtype == static_cast<uint32_t>(DType::INT8));
+                CHECK(qw->rank == 2u);
+                CHECK(qw->dims[0] == 128 && qw->dims[1] == 128);
+                CHECK(qw->byte_size == 128u * 128u);
+            }
+            const LoomQuantEntry* qq = c.find_quant_for_tensor("model.layers.0.self_attn.q_proj.weight");
+            CHECK(qq != nullptr);
+            if (qq) {
+                CHECK(qq->codec == "int8_sym_pc_fp16");
+                CHECK(qq->group_size == 128u);
+                CHECK(qq->qmin == -127 && qq->qmax == 127);
+                CHECK(qq->rot_kind == "rwht");
+                CHECK(qq->rot_block == 128u);
+                CHECK(qq->rot_seed == 1337u);
+                CHECK(qq->rot_folded_offline);
+            }
+
+            const LoomTensorEntry* ew = find_entry(c, "model.layers.0.mlp.experts.gate_proj.weight");
+            CHECK(ew != nullptr);
+            if (ew) {
+                CHECK(ew->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+                CHECK(ew->rank == 3u);
+                CHECK(ew->dims[0] == 2 && ew->dims[1] == 128 && ew->dims[2] == 128);
+            }
+            const LoomQuantEntry* eq = c.find_quant_for_tensor("model.layers.0.mlp.experts.gate_proj.weight");
+            CHECK(eq != nullptr);
+            if (eq) {
+                CHECK(eq->codec == "int4_sym_g32_fp16");
+                CHECK(eq->rot_kind == "rwht");
+                CHECK(eq->rot_block == 128u);
+            }
+            CHECK(c.find_quant_for_tensor("model.embed_tokens.weight") == nullptr);
+            CHECK(c.find_quant_for_tensor("lm_head.weight") == nullptr);
+
+            CHECK(c.tokenizer().present);
+            CHECK(c.tokenizer().bos_id == 0u);
+            CHECK(c.tokenizer().eos_id == 1u);
+            CHECK(c.tokenizer().pad_id == 1u);
+            CHECK(c.tokenizer().extra_eos_ids.size() == 1u &&
+                  c.tokenizer().extra_eos_ids[0] == 2u);
+        }
+    }
+
     // --- 2b. Generic DSpark draft pack: split fc per target tap, quantize projections + markov_w2,
     //        keep embeddings/markov_w1/confidence/norms dense, bind as draft companion.
     {

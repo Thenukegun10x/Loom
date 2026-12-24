@@ -42,7 +42,8 @@ Status int4_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64
 // Stored as row-major int8 [rows, k] plus one FP16 scale per row.
 Status int8_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64_t k,
                            std::vector<int8_t>& q_out,
-                           std::vector<uint16_t>& scales_f16);
+                           std::vector<uint16_t>& scales_f16,
+                           uint32_t rot_block = 0u, uint64_t rot_seed = 1337u);
 
 // Deterministic fmix32 sign vector (length k) for the offline RWHT rotation:
 // sign[i] = -1 if (fmix32(seed ^ (i * 0x9E3779B1)) & 1) else +1.
