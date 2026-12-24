@@ -1637,6 +1637,7 @@ from linear_i8_w8a8 import (
     make_linear_i8_w8a8_qkv_launcher,
     make_linear_i8_w8a8_qkv4_launcher,
     make_linear_i8_w8a8_qkv_wmma_launcher,
+    make_linear_i8_w8a8_qkv4_wmma_launcher,
     make_linear_i8_w8a8_smallk_launcher,
     make_linear_i8_w8a8_wmma_launcher,
     make_linear_i8_w8a8_wmma_s_launcher,
@@ -1657,6 +1658,7 @@ from zaya import (
     make_rmsnorm_mixed_quant_a8_launcher,
     make_router_launcher,
     make_sdpa_kv_launcher,
+    make_sdpa_kv_sf_launcher,
 )
 from moe_v2 import (
     make_argmax_launcher,
@@ -1714,6 +1716,7 @@ FACTORIES = {
     "linear_i8_w8a8_qkv": make_linear_i8_w8a8_qkv_launcher,
     "linear_i8_w8a8_qkv4": make_linear_i8_w8a8_qkv4_launcher,
     "linear_i8_w8a8_qkv_wmma": make_linear_i8_w8a8_qkv_wmma_launcher,
+    "linear_i8_w8a8_qkv4_wmma": make_linear_i8_w8a8_qkv4_wmma_launcher,
     "linear_i8_w8a8_gu_silu": make_linear_i8_w8a8_gu_silu_launcher,
     "markov_i8_w8a8_argmax_part": make_markov_i8_w8a8_argmax_part_launcher,
     "markov_i8_w8a8_argmax_final": make_markov_i8_w8a8_argmax_final_launcher,
@@ -1724,6 +1727,7 @@ FACTORIES = {
     "affine_scale": make_affine_scale_launcher,
     "residual_merge": make_residual_merge_launcher,
     "sdpa_kv": make_sdpa_kv_launcher,
+    "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
     "cca": make_cca_launcher,
     "cca_state": make_cca_state_launcher,
     "zaya_router": make_router_launcher,

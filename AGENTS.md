@@ -6,7 +6,7 @@ This file tells coding agents what this repository is, how it is organized, and 
 
 **Loom Inference Engine** is a C++20 + HIP inference engine for AMD GPUs. GPU kernels are written in FlyDSL (`@flyc.kernel` / `@flyc.jit`) and compiled **ahead of time (AOT)** into native `.obj` files with embedded HSACO. Production binaries (`loom_run`, `loom_serve`, etc.) have **no Python/PyTorch/FlyDSL dependency at runtime**.
 
-Current status: **alpha**, focused on autoregressive (AR) inference for Zaya-1.5-8B on `gfx1201` (RX 9070 XT), while retaining earlier MiniCPM5/DSpark paths.
+Current status: **alpha**, focused on autoregressive (AR) and single-forward self-speculative diffusion inference for Zaya-1.5-8B on `gfx1201` (RX 9070 XT), while retaining earlier MiniCPM5/DSpark paths.
 
 Read `README.md` first for user-facing usage and alpha limitations. `docs/DESIGN.md` is a historical v0 design document (some details are stale); `docs/LOOM_CONTAINER_SPEC.md` describes the `.loom` file format; `docs/SLOW_KERNELS_CHECKLIST.md` tracks known kernel performance gaps.
 
@@ -119,8 +119,9 @@ AOT cache notes:
 - Fabricated/quantized tensors use `WeightStore` names and QMET descriptors; e.g., tied Zaya embeddings keep BF16 `model.embed_tokens.weight` while a separate quantized `lm_head.weight` is preferred by `choose_lm_head_weight_name()`.
 - INT8 linear ops (`linear_i8_w8a8`) expect BF16 activation input, BF16/weight buffers as declared, and produce BF16 output. Wrapper handles activation A8 quantization and workspace.
 - Zaya experts are stacked 3D tensors `[E, N, K]` INT8 with FP16 per-row scales `[E, N]`, no rotation. The `moe_gu_i8`/`moe_down_i8` wrappers quantize BF16 activations to A8, then run vectorized sdot4 kernels with `rows_per_warp=4`.
-- Zaya has CCA recurrent state buffers (`state_conv` `[2, C]`, `state_v` `[KVHALF]`) reset per request; prefix cache/disk prefix reuse is disabled for Zaya initially.
-- Zaya requires `--kv-dtype bf16`; DSpark/diffusion draft heads are unsupported for Zaya AR.
+- Zaya has CCA recurrent state buffers (`state_conv` ring `[16,C]`, `state_v` ring `[16,KVHALF]` per layer) reset per request; prefix cache/disk prefix reuse is disabled for Zaya. Single-forward mixed steps use ring state indexed by absolute position so rejected drafts do not require rollback; canvas rows branch from the anchor row's CCA state and never write state/KV.
+- Single-forward graph: fixed `M = (draft_steps+1) + block_size` rows per request (24 at defaults), custom `sdpa_kv_sf` mask (verify rows causal; canvas rows bidirectional with prefix through anchor and skip drafts), `cca_mix/cca_state` attrs `verify_rows/canvas_rows`/`write_rows`, INT8 diffusion head + `markov_i8_w8a8_chain` seeded from the newly committed token. AR fallback graph remains `M=1` with ring state.
+- Zaya requires `--kv-dtype bf16`; single-forward diffusion uses `draft-heads.safetensors` packed into the main `.loom` (`draft.single_forward` metadata; `diffusion_output_layer.weight` INT8, `diffusion_markov_head.w1` BF16, `diffusion_markov_head.w2` transposed `[vocab,256]` INT8). `--no-draft` forces AR; `--draft-cap N` sets drafts/step (1..7). Companion `--draft` DSpark models are still unsupported for Zaya.
 
 ## Tokenizer/chat template notes
 
@@ -130,7 +131,7 @@ AOT cache notes:
 
 ## Zaya alpha limitations to preserve/document
 
-- AR-only; no DSpark/diffusion self-speculative draft heads for Zaya.
+- AR fallback works; companion DSpark/diffusion draft-head models are not used for Zaya (self-drafting single-forward only; no double-forward / AR-seed / confidence head). Sampled draft verification uses one-hot greedy drafts on host (correct, slower); greedy draft is the fast path. Naive attention kernel scales poorly past ~1k context; mixed 24-row kernel numerics can differ from AR M=1 near ties.
 - BF16 KV only.
 - Prefill uses `--chunk-size 1024` with grouped INT8 WMMA MoE kernels (`moe_gu_i8_preq`, `moe_down_i8`) for prefill; Zaya prompt tails use padded tail buckets (64/256/512 tokens) so short prompts do not fall back to per-token M=1 steps. Measured ~11.4k tok/s at 1k tokens (was ~2.7k at chunk 64 scalar MoE).
 - Tool calling: generic parser exists; full Zaya tool behavior is not complete.

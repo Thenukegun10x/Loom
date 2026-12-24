@@ -48,10 +48,12 @@ struct EngineConfig {
 
 struct DraftInfo {
     bool loaded = false;
+    bool single_forward = false;
     std::string arch;
     int64_t num_layers = 0;
     int64_t hidden_size = 0;
     int64_t block_size = 0;
+    int64_t draft_steps = 0;
     size_t num_taps = 0;
     int64_t markov_rank = 0;
     bool own_embed = false;

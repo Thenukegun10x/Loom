@@ -492,6 +492,141 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
     return launch, sample_args
 
 
+def make_sdpa_kv_sf_launcher(dtype_str: str = "bf16"):
+    """Single-forward mixed attention: verify rows causal over paged KV, canvas
+    rows bidirectional over the canvas and causal through the anchor."""
+    assert dtype_str == "bf16"
+
+    @flyc.kernel
+    def _sdpa_kv_sf_kernel(
+        Q: fx.Pointer, K_CUR: fx.Pointer, V_CUR: fx.Pointer,
+        K_CACHE: fx.Pointer, V_CACHE: fx.Pointer, SEQ_LEN: fx.Pointer,
+        Y: fx.Pointer,
+        HQ: fx.Int32, HKV: fx.Int32, KV_CAP: fx.Int32,
+        scale: fx.Float32, VERIFY_ROWS: fx.Int32, CANVAS_ROWS: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        hq = fx.block_idx.y
+        lane = fx.thread_idx.x
+        group = HQ // HKV
+        hkv = hq // group
+        M = VERIFY_ROWS + CANVAS_ROWS
+        is_canvas = m >= VERIFY_ROWS
+
+        ebits = 16
+        atom = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), ebits)
+        q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(M * HQ * 128, 1)))
+        kc_t = fx.rocdl.make_buffer_tensor(fx.make_view(K_CUR, fx.make_layout(M * HKV * 128, 1)))
+        vc_t = fx.rocdl.make_buffer_tensor(fx.make_view(V_CUR, fx.make_layout(M * HKV * 128, 1)))
+        kcache_t = fx.rocdl.make_buffer_tensor(fx.make_view(K_CACHE, fx.make_layout(KV_CAP * HKV * 128, 1)))
+        vcache_t = fx.rocdl.make_buffer_tensor(fx.make_view(V_CACHE, fx.make_layout(KV_CAP * HKV * 128, 1)))
+        y_t = fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * HQ * 128, 1)))
+        q_div = fx.logical_divide(q_t, fx.make_layout(4, 1))
+        kc_div = fx.logical_divide(kc_t, fx.make_layout(4, 1))
+        vc_div = fx.logical_divide(vc_t, fx.make_layout(4, 1))
+        kcache_div = fx.logical_divide(kcache_t, fx.make_layout(4, 1))
+        vcache_div = fx.logical_divide(vcache_t, fx.make_layout(4, 1))
+        y_div = fx.logical_divide(y_t, fx.make_layout(4, 1))
+
+        q_vidx = (m * HQ + hq) * 32 + lane
+        qv = fx.make_rmem_tensor(4, fx.BFloat16)
+        fx.copy(atom, fx.slice(q_div, (None, q_vidx)), qv)
+        qfv = fx.memref_load_vec(qv).to(fx.Float32)
+
+        o0 = fx.Float32(0.0)
+        o1 = fx.Float32(0.0)
+        o2 = fx.Float32(0.0)
+        o3 = fx.Float32(0.0)
+        m_prev = fx.Float32(-1e30)
+        l_prev = fx.Float32(0.0)
+        scale_l2 = scale * fx.Float32(_LOG2E)
+
+        seq_len = SEQ_LEN[0]
+        anchor = seq_len - VERIFY_ROWS
+        verify_len = fx.min(fx.max(anchor + m + fx.Int32(1), fx.Int32(0)), KV_CAP)
+        canvas_len = fx.min(fx.max(anchor + fx.Int32(1), fx.Int32(0)), KV_CAP)
+        n_cache = is_canvas.select(canvas_len, verify_len)
+        n_self = is_canvas.select(CANVAS_ROWS, fx.Int32(0))
+
+        for j in fx.range(0, n_cache, 1):
+            kv_vidx = (j * HKV + hkv) * 32 + lane
+            kv = fx.make_rmem_tensor(4, fx.BFloat16)
+            fx.copy(atom, fx.slice(kcache_div, (None, kv_vidx)), kv)
+            kfv = fx.memref_load_vec(kv).to(fx.Float32)
+            dot = (qfv * kfv).reduce(ReductionOp.ADD)
+            score = fx.coop.warp_sum(dot, width=32) * scale_l2
+            vv = fx.make_rmem_tensor(4, fx.BFloat16)
+            fx.copy(atom, fx.slice(vcache_div, (None, kv_vidx)), vv)
+            vfv = fx.memref_load_vec(vv).to(fx.Float32)
+            m_new = (score > m_prev).select(score, m_prev)
+            alpha = fmath.exp2(m_prev - m_new)
+            p = fmath.exp2(score - m_new)
+            l_prev = l_prev * alpha + p
+            m_prev = m_new
+            o0 = o0 * alpha + p * vfv[0]
+            o1 = o1 * alpha + p * vfv[1]
+            o2 = o2 * alpha + p * vfv[2]
+            o3 = o3 * alpha + p * vfv[3]
+
+        for j in fx.range(0, n_self, 1):
+            row = VERIFY_ROWS + j
+            kv_vidx = (row * HKV + hkv) * 32 + lane
+            kv = fx.make_rmem_tensor(4, fx.BFloat16)
+            fx.copy(atom, fx.slice(kc_div, (None, kv_vidx)), kv)
+            kfv = fx.memref_load_vec(kv).to(fx.Float32)
+            dot = (qfv * kfv).reduce(ReductionOp.ADD)
+            score = fx.coop.warp_sum(dot, width=32) * scale_l2
+            vv = fx.make_rmem_tensor(4, fx.BFloat16)
+            fx.copy(atom, fx.slice(vc_div, (None, kv_vidx)), vv)
+            vfv = fx.memref_load_vec(vv).to(fx.Float32)
+            m_new = (score > m_prev).select(score, m_prev)
+            alpha = fmath.exp2(m_prev - m_new)
+            p = fmath.exp2(score - m_new)
+            l_prev = l_prev * alpha + p
+            m_prev = m_new
+            o0 = o0 * alpha + p * vfv[0]
+            o1 = o1 * alpha + p * vfv[1]
+            o2 = o2 * alpha + p * vfv[2]
+            o3 = o3 * alpha + p * vfv[3]
+
+        inv_l = fx.Float32(1.0) / l_prev
+        out_f = fx.Vector.from_elements(
+            [o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l], fx.Float32
+        )
+        out_e = fx.make_rmem_tensor(4, fx.BFloat16)
+        fx.memref_store_vec(out_f.to(fx.BFloat16), out_e)
+        fx.copy(atom, out_e, fx.slice(y_div, (None, q_vidx)))
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer, K_CUR: fx.Pointer, V_CUR: fx.Pointer,
+        K_CACHE: fx.Pointer, V_CACHE: fx.Pointer, SEQ_LEN: fx.Pointer,
+        Y: fx.Pointer,
+        HQ: fx.Int32, HKV: fx.Int32, KV_CAP: fx.Int32,
+        scale: fx.Float32, VERIFY_ROWS: fx.Int32, CANVAS_ROWS: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _sdpa_kv_sf_kernel(
+            Q, K_CUR, V_CUR, K_CACHE, V_CACHE, SEQ_LEN, Y,
+            HQ, HKV, KV_CAP, scale, VERIFY_ROWS, CANVAS_ROWS,
+        ).launch(
+            grid=(fx.max(VERIFY_ROWS + CANVAS_ROWS, fx.Int32(1)), HQ, 1),
+            block=(32, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+        return (
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.Int32), p(fx.BFloat16),
+            fx.Int32(8), fx.Int32(2), fx.Int32(4096),
+            fx.Float32(0.0883883476), fx.Int32(8), fx.Int32(16),
+            fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
 # ---------------------------------------------------------------------------
 # Fused CCA mix + state update
 # ---------------------------------------------------------------------------
@@ -518,6 +653,8 @@ def make_cca_launcher(dtype_str: str = "bf16"):
         STATE_CONV: fx.Pointer, STATE_V: fx.Pointer,
         QOUT: fx.Pointer, KOUT: fx.Pointer, VOUT: fx.Pointer,
         M: fx.Int32, HQ: fx.Int32, HKV: fx.Int32, ROT: fx.Int32,
+        STATE_W: fx.Int32, STATE_W_V: fx.Int32,
+        VERIFY_ROWS: fx.Int32, CANVAS_ROWS: fx.Int32,
     ):
         tid = fx.thread_idx.x
         m = fx.block_idx.x
@@ -528,35 +665,47 @@ def make_cca_launcher(dtype_str: str = "bf16"):
         gqa = HQ // HKV
         kv_half = kv_dim // fx.Int32(2)
         total_heads = HQ + HKV
+        C = total_heads * D
         is_q = g < HQ
         is_k = g >= HQ
         kvh_k = fx.max(g - HQ, fx.Int32(0))
         qh_clamped = fx.min(g, HQ - fx.Int32(1))
         kvh_q = qh_clamped // gqa
 
+        pos = POS[m]
+        pos_use = fx.max(pos, fx.Int32(0))
+        is_canvas = (CANVAS_ROWS > fx.Int32(0)) & (m >= VERIFY_ROWS)
+        c_idx = m - VERIFY_ROWS
+        pm1 = fx.max(m - fx.Int32(1), fx.Int32(0))
+        pm2 = fx.max(m - fx.Int32(2), fx.Int32(0))
+        pos_m1 = POS[pm1]
+        pos_m2 = POS[pm2]
+        adj1 = (pos >= fx.Int32(0)) & (m >= fx.Int32(1)) & (pos_m1 == pos - fx.Int32(1))
+        adj2 = (pos >= fx.Int32(0)) & (m >= fx.Int32(2)) & (pos_m1 == pos - fx.Int32(1)) & (pos_m2 == pos - fx.Int32(2))
+        row1_canvas = (c_idx == fx.Int32(0)).select(fx.Int32(0), pm1)
+        row2_canvas = (c_idx == fx.Int32(1)).select(fx.Int32(0), pm2)
+        row1_idx = is_canvas.select(row1_canvas, pm1)
+        row2_idx = is_canvas.select(row2_canvas, pm2)
+        use_row1 = is_canvas | adj1
+        use_row2 = (is_canvas & (c_idx >= fx.Int32(1))) | adj2
+        slot1 = (pos_use + STATE_W - fx.Int32(1)) % STATE_W
+        slot2 = (pos_use + STATE_W - fx.Int32(2)) % STATE_W
+        slot_v = (pos_use + STATE_W_V - fx.Int32(1)) % STATE_W_V
+
         if g < total_heads:
             smem = fx.SharedAllocator().allocate(CcaShared).peek()
             ch = g * D + tid
-            c_base = g * D
-            # raw q/k values for current, t-1, t-2
-            tm1 = fx.max(m - fx.Int32(1), fx.Int32(0))
-            tm2 = fx.max(m - fx.Int32(2), fx.Int32(0))
-            # helper inline: load raw for token row t and channel ch (clamped branches)
-            q_idx0 = m * q_dim + qh_clamped * D + tid
-            k_idx0 = m * kv_dim + kvh_k * D + tid
-            r0v = fx.Float32(is_q.select(QRAW[q_idx0], KRAW[k_idx0]))
-            q_idx1 = tm1 * q_dim + qh_clamped * D + tid
-            k_idx1 = tm1 * kv_dim + kvh_k * D + tid
-            raw1 = fx.Float32(is_q.select(QRAW[q_idx1], KRAW[k_idx1]))
-            q_idx2 = tm2 * q_dim + qh_clamped * D + tid
-            k_idx2 = tm2 * kv_dim + kvh_k * D + tid
-            raw2 = fx.Float32(is_q.select(QRAW[q_idx2], KRAW[k_idx2]))
-            # STATE_CONV layout [2, C]; C = (HQ+HKV)*D (1280 for Zaya)
-            C = total_heads * D
-            s_row0 = STATE_CONV[ch].to(fx.Float32)
-            s_row1 = STATE_CONV[C + ch].to(fx.Float32)
-            r1v = (m >= fx.Int32(1)).select(raw1, s_row1)
-            r2v = (m >= fx.Int32(2)).select(raw2, (m == fx.Int32(1)).select(s_row1, s_row0))
+            raw0 = is_q.select(QRAW[m * q_dim + qh_clamped * D + tid],
+                               KRAW[m * kv_dim + kvh_k * D + tid]).to(fx.Float32)
+            raw1 = is_q.select(QRAW[row1_idx * q_dim + qh_clamped * D + tid],
+                               KRAW[row1_idx * kv_dim + kvh_k * D + tid]).to(fx.Float32)
+            raw2 = is_q.select(QRAW[row2_idx * q_dim + qh_clamped * D + tid],
+                               KRAW[row2_idx * kv_dim + kvh_k * D + tid]).to(fx.Float32)
+            st1 = STATE_CONV[slot1 * C + g * D + tid].to(fx.Float32)
+            st2 = STATE_CONV[slot2 * C + g * D + tid].to(fx.Float32)
+            r0v = raw0
+            r1v = use_row1.select(raw1, st1)
+            r2v = use_row2.select(raw2, st2)
             smem.r0[tid] = r0v
             smem.r1[tid] = r1v
             smem.r2[tid] = r2v
@@ -575,7 +724,6 @@ def make_cca_launcher(dtype_str: str = "bf16"):
                 gw1 = GROUP_W[wbase + fx.Int32(1)].to(fx.Float32)
                 acc = acc + gw0 * z0 + gw1 * z1
 
-            # Q/K residual mixing
             q_res = (QRAW[m * q_dim + qh_clamped * D + tid].to(fx.Float32) +
                      KRAW[m * kv_dim + kvh_q * D + tid].to(fx.Float32)) * fx.Float32(0.5)
             mean_q = fx.Float32(0.0)
@@ -600,7 +748,6 @@ def make_cca_launcher(dtype_str: str = "bf16"):
             smem.vals[tid] = val
             fx.gpu.barrier()
 
-            pos = POS[m]
             valid_pos = pos >= fx.Int32(0)
             pos_safe = valid_pos.select(pos, fx.Int32(0))
             half_rot = ROT // fx.Int32(2)
@@ -619,21 +766,16 @@ def make_cca_launcher(dtype_str: str = "bf16"):
             else:
                 KOUT[(m * HKV + kvh_k) * D + tid] = out_val
         else:
-            # value path: cat([v_cur, delayed_v]) flattened into [M, HKV, D]
             total_v = kv_dim
-            pos = POS[m]
-            pm1_idx = fx.max(m - fx.Int32(1), fx.Int32(0))
-            pm1 = POS[pm1_idx]
-            prev_in_chunk = (m >= fx.Int32(1)) & (pm1 == pos - fx.Int32(1))
             for idx in fx.range(tid, total_v, fx.Int32(128)):
                 use_cur = idx < kv_half
                 j = fx.max(idx - kv_half, fx.Int32(0))
                 j_safe = fx.min(j, fx.max(kv_half - fx.Int32(1), fx.Int32(0)))
                 cur_safe = fx.min(idx, fx.max(kv_half - fx.Int32(1), fx.Int32(0)))
                 cur_val = VCUR[m * kv_half + cur_safe].to(fx.Float32)
-                del_prev = VDEL[pm1_idx * kv_half + j_safe].to(fx.Float32)
-                del_state = STATE_V[j_safe].to(fx.Float32)
-                del_val = prev_in_chunk.select(del_prev, del_state)
+                del_prev = VDEL[row1_idx * kv_half + j_safe].to(fx.Float32)
+                del_state = STATE_V[slot_v * kv_half + j_safe].to(fx.Float32)
+                del_val = use_row1.select(del_prev, del_state)
                 vout = use_cur.select(cur_val, del_val)
                 VOUT[m * total_v + idx] = fx.BFloat16(vout)
 
@@ -645,12 +787,14 @@ def make_cca_launcher(dtype_str: str = "bf16"):
         STATE_CONV: fx.Pointer, STATE_V: fx.Pointer,
         QOUT: fx.Pointer, KOUT: fx.Pointer, VOUT: fx.Pointer,
         M: fx.Int32, HQ: fx.Int32, HKV: fx.Int32, ROT: fx.Int32,
+        STATE_W: fx.Int32, STATE_W_V: fx.Int32,
+        VERIFY_ROWS: fx.Int32, CANVAS_ROWS: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         _cca_kernel(
             QRAW, KRAW, VCUR, VDEL, DEPTH_W, DEPTH_B, GROUP_W, GROUP_B,
             TEMP, COS, SIN, POS, STATE_CONV, STATE_V, QOUT, KOUT, VOUT,
-            M, HQ, HKV, ROT,
+            M, HQ, HKV, ROT, STATE_W, STATE_W_V, VERIFY_ROWS, CANVAS_ROWS,
         ).launch(grid=(fx.max(M, fx.Int32(1)), HQ + HKV + fx.Int32(1), 1),
                  block=(block_size, 1, 1), stream=stream)
 
@@ -662,7 +806,9 @@ def make_cca_launcher(dtype_str: str = "bf16"):
             p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16), p(fx.Int32),
             p(fx.BFloat16), p(fx.BFloat16),
             p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
-            fx.Int32(4), fx.Int32(8), fx.Int32(2), fx.Int32(64), fx.Stream(None),
+            fx.Int32(4), fx.Int32(8), fx.Int32(2), fx.Int32(64),
+            fx.Int32(16), fx.Int32(16), fx.Int32(0), fx.Int32(0),
+            fx.Stream(None),
         )
 
     return launch, sample_args
@@ -681,6 +827,7 @@ def make_cca_state_launcher(dtype_str: str = "bf16"):
         QRAW: fx.Pointer, KRAW: fx.Pointer, VDEL: fx.Pointer, POS: fx.Pointer,
         STATE_CONV: fx.Pointer, STATE_V: fx.Pointer,
         M: fx.Int32, HQ: fx.Int32, HKV: fx.Int32,
+        STATE_W: fx.Int32, STATE_W_V: fx.Int32, WRITE_ROWS: fx.Int32,
     ):
         tid = fx.thread_idx.x
         D = fx.Int32(128)
@@ -688,51 +835,68 @@ def make_cca_state_launcher(dtype_str: str = "bf16"):
         kv_dim = HKV * D
         C = (HQ + HKV) * D
         kv_half = kv_dim // fx.Int32(2)
-        smem = fx.SharedAllocator().allocate(StateShared).peek()
-        if tid == 0:
-            last = fx.Int32(-1)
-            prev = fx.Int32(-1)
-            for mi in fx.range(0, M, 1):
-                ok = POS[mi] >= fx.Int32(0)
-                prev = ok.select(last, prev)
-                last = ok.select(mi, last)
-            smem.idx[0] = last
-            smem.idx[1] = prev
-        fx.gpu.barrier()
-        L = smem.idx[0]
-        L2 = smem.idx[1]
-        L_safe = fx.max(L, fx.Int32(0))
-        L2_safe = fx.max(L2, fx.Int32(0))
-        for c in fx.range(tid, C, block_size):
-            in_q = c < q_dim
-            old = STATE_CONV[C + c].to(fx.Float32)
-            q_c = fx.min(c, q_dim - fx.Int32(1))
-            k_c = fx.max(c - q_dim, fx.Int32(0))
-            raw2 = fx.Float32(in_q.select(
-                QRAW[L2_safe * q_dim + q_c],
-                KRAW[L2_safe * kv_dim + k_c],
-            ))
-            raw1 = fx.Float32(in_q.select(
-                QRAW[L_safe * q_dim + q_c],
-                KRAW[L_safe * kv_dim + k_c],
-            ))
-            n0 = (L2 >= fx.Int32(0)).select(raw2, old)
-            n1 = (L >= fx.Int32(0)).select(raw1, old)
-            STATE_CONV[c] = n0.to(fx.BFloat16)
-            STATE_CONV[C + c] = n1.to(fx.BFloat16)
-        for j in fx.range(tid, kv_half, block_size):
-            if L >= fx.Int32(0):
-                STATE_V[j] = VDEL[L * kv_half + j].to(fx.BFloat16)
+
+        if WRITE_ROWS > fx.Int32(0):
+            for r in fx.range(0, WRITE_ROWS, 1):
+                pos = POS[r]
+                slot = pos % STATE_W
+                slot_v = pos % STATE_W_V
+                for c in fx.range(tid, C, fx.Int32(128)):
+                    in_q = c < q_dim
+                    q_c = fx.min(c, q_dim - fx.Int32(1))
+                    k_c = fx.max(c - q_dim, fx.Int32(0))
+                    raw = in_q.select(QRAW[r * q_dim + q_c], KRAW[r * kv_dim + k_c])
+                    STATE_CONV[slot * C + c] = raw
+                for j in fx.range(tid, kv_half, fx.Int32(128)):
+                    STATE_V[slot_v * kv_half + j] = VDEL[r * kv_half + j]
+        else:
+            smem = fx.SharedAllocator().allocate(StateShared).peek()
+            if tid == 0:
+                last = fx.Int32(-1)
+                prev = fx.Int32(-1)
+                for mi in fx.range(0, M, 1):
+                    ok = POS[mi] >= fx.Int32(0)
+                    prev = ok.select(last, prev)
+                    last = ok.select(mi, last)
+                smem.idx[0] = last
+                smem.idx[1] = prev
+            fx.gpu.barrier()
+            L = smem.idx[0]
+            L2 = smem.idx[1]
+            L_safe = fx.max(L, fx.Int32(0))
+            L2_safe = fx.max(L2, fx.Int32(0))
+            posL = POS[L_safe]
+            posL2 = POS[L2_safe]
+            slotL = fx.max(posL, fx.Int32(0)) % STATE_W
+            slotL2 = fx.max(posL2, fx.Int32(0)) % STATE_W
+            slotLv = fx.max(posL, fx.Int32(0)) % STATE_W_V
+            for c in fx.range(tid, C, fx.Int32(128)):
+                in_q = c < q_dim
+                q_c = fx.min(c, q_dim - fx.Int32(1))
+                k_c = fx.max(c - q_dim, fx.Int32(0))
+                raw1 = fx.Float32(in_q.select(
+                    QRAW[L_safe * q_dim + q_c], KRAW[L_safe * kv_dim + k_c]))
+                raw2 = fx.Float32(in_q.select(
+                    QRAW[L2_safe * q_dim + q_c], KRAW[L2_safe * kv_dim + k_c]))
+                if L >= fx.Int32(0):
+                    STATE_CONV[slotL * C + c] = raw1.to(fx.BFloat16)
+                if L2 >= fx.Int32(0):
+                    STATE_CONV[slotL2 * C + c] = raw2.to(fx.BFloat16)
+            for j in fx.range(tid, kv_half, fx.Int32(128)):
+                if L >= fx.Int32(0):
+                    STATE_V[slotLv * kv_half + j] = VDEL[L_safe * kv_half + j].to(fx.BFloat16)
 
     @flyc.jit
     def launch(
         QRAW: fx.Pointer, KRAW: fx.Pointer, VDEL: fx.Pointer, POS: fx.Pointer,
         STATE_CONV: fx.Pointer, STATE_V: fx.Pointer,
         M: fx.Int32, HQ: fx.Int32, HKV: fx.Int32,
+        STATE_W: fx.Int32, STATE_W_V: fx.Int32, WRITE_ROWS: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         _cca_state_kernel(
-            QRAW, KRAW, VDEL, POS, STATE_CONV, STATE_V, M, HQ, HKV
+            QRAW, KRAW, VDEL, POS, STATE_CONV, STATE_V,
+            M, HQ, HKV, STATE_W, STATE_W_V, WRITE_ROWS,
         ).launch(grid=(1, 1, 1), block=(block_size, 1, 1), stream=stream)
 
     def sample_args():
@@ -740,7 +904,9 @@ def make_cca_state_launcher(dtype_str: str = "bf16"):
         return (
             p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16), p(fx.Int32),
             p(fx.BFloat16), p(fx.BFloat16),
-            fx.Int32(4), fx.Int32(8), fx.Int32(2), fx.Stream(None),
+            fx.Int32(4), fx.Int32(8), fx.Int32(2),
+            fx.Int32(16), fx.Int32(16), fx.Int32(0),
+            fx.Stream(None),
         )
 
     return launch, sample_args
@@ -1378,30 +1544,10 @@ def make_moe_down_i8_fused_launcher(dtype_str: str = "bf16", warps_per_block: in
 
     return launch, sample_args
 # ---------------------------------------------------------------------------
-# Prefill INT8 top-1 expert WMMA kernels (grouped token input, Zaya stacked
-# [E, N, K] weights).  Tiles: BM=64, BN=128, BK=128, 8 warps (256 threads).
+# Prefill / small-batch grouped INT8 top-1 expert WMMA kernels (Zaya stacked
+# [E, N, K] weights).  The small variant uses BM=16 to avoid 64-row padding
+# waste when decoding with ~16-32 target+canvas rows.
 # ---------------------------------------------------------------------------
-
-_GW_BM = 64
-_GW_BN = 128
-_GW_BK = 128
-_GW_REG_M = 2
-_GW_REG_N = 2
-_GW_WAVES_M = 2
-_GW_WAVES_N = 4
-_GW_NTHR = 256
-_GW_BK_W4 = _GW_BK // 4          # 32 int32 words per k tile row
-_GW_BK_V4 = _GW_BK_W4 // 4       # 8 x 16-byte groups per k tile row
-_GW_A_STRIDE = _GW_BK_W4 + 2     # 34
-_GW_B_STRIDE = _GW_BK_W4 + 2     # 34
-_GW_A_BUF = _GW_BM * _GW_A_STRIDE
-_GW_B_BUF = _GW_BN * _GW_B_STRIDE
-_GW_V4_PER_ROW = _GW_BK_W4 // 4  # 8
-_GW_A_LOADS = (_GW_BM * _GW_V4_PER_ROW) // _GW_NTHR   # 2
-_GW_B_LOADS = (_GW_BN * _GW_V4_PER_ROW) // _GW_NTHR   # 4
-_GW_A_ROWS_PER_IT = _GW_NTHR // _GW_V4_PER_ROW        # 32
-_GW_B_ROWS_PER_IT = _GW_NTHR // _GW_V4_PER_ROW        # 32
-_GW_K_STEPS = _GW_BK // 16       # 8
 
 
 def _scf_if_do(cond, fn):
@@ -1411,78 +1557,91 @@ def _scf_if_do(cond, fn):
         scf.yield_([])
 
 
-def _grouped_i8_wmma_pass(XQ, W_off, TOK_LDS, a_lds, b_lds, M, K):
-    """Compute one BMxBN int32 GEMM tile pass for the current sorted token group.
+def _grouped_wmma_cfg(small: bool):
+    if small:
+        return dict(BM=16, BN=128, BK=128, REG_M=1, REG_N=2, WAVES_M=1, WAVES_N=4)
+    return dict(BM=64, BN=128, BK=128, REG_M=2, REG_N=2, WAVES_M=2, WAVES_N=4)
 
-    XQ is [M, K/4] INT32 A8 words; TOK_LDS[row] holds the token index for each
-    of the BM rows; W_off points at the expert/output-row tile start of the
-    stacked INT8 weight tensor (viewed as INT32 words, row stride K/4).
-    Returns a flat list of REG_M*REG_N fx.Vector(8xINT32) accumulators.
-    """
+
+def _grouped_i8_wmma_pass(
+    XQ, W_off, TOK_LDS, a_lds, b_lds, M, K,
+    BM, BN, BK, REG_M, REG_N, WAVES_M, WAVES_N, NTHR,
+):
+    """Compute one BMxBN int32 GEMM tile pass for the current sorted token group."""
     tid = fx.thread_idx.x
     wave = tid // fx.Int32(32)
     lane = tid % fx.Int32(32)
-    wave_m = wave // fx.Int32(_GW_WAVES_N)
-    wave_n = wave % fx.Int32(_GW_WAVES_N)
+    wave_m = wave // fx.Int32(WAVES_N)
+    wave_n = wave % fx.Int32(WAVES_N)
     lg = lane // fx.Int32(16)
     lw = lane % fx.Int32(16)
-    c4_idx = tid % fx.Int32(_GW_V4_PER_ROW)
+    BK_W4 = BK // 4
+    V4_PER_ROW = BK_W4 // 4
+    A_STRIDE = BK_W4 + 2
+    B_STRIDE = BK_W4 + 2
+    A_BUF = BM * A_STRIDE
+    B_BUF = BN * B_STRIDE
+    A_LOADS = (BM * V4_PER_ROW) // NTHR
+    B_LOADS = (BN * V4_PER_ROW) // NTHR
+    ROWS_PER_IT = NTHR // V4_PER_ROW
+    K_STEPS = BK // 16
+    c4_idx = tid % fx.Int32(V4_PER_ROW)
     c4 = c4_idx * fx.Int32(4)
-    r0 = tid // fx.Int32(_GW_V4_PER_ROW)
+    r0 = tid // fx.Int32(V4_PER_ROW)
 
     k_w4 = K // fx.Int32(4)
     k_v4 = k_w4 // fx.Int32(4)
-    k_tiles = K // fx.Int32(_GW_BK)
+    k_tiles = K // fx.Int32(BK)
 
     xq_t = fx.rocdl.make_buffer_tensor(fx.make_view(XQ, fx.make_layout(M * k_w4, 1)))
-    w_t = fx.rocdl.make_buffer_tensor(fx.make_view(W_off, fx.make_layout(k_w4 * fx.Int32(_GW_BN), 1)))
+    w_t = fx.rocdl.make_buffer_tensor(fx.make_view(W_off, fx.make_layout(k_w4 * fx.Int32(BN), 1)))
     xq_d = fx.logical_divide(xq_t, fx.make_layout(4, 1))
     w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
     atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
 
-    wm_off = wave_m * fx.Int32(_GW_REG_M * 16) + lw
-    wn_off = wave_n * fx.Int32(_GW_REG_N * 16) + lw
+    wm_off = wave_m * fx.Int32(REG_M * 16) + lw
+    wn_off = wave_n * fx.Int32(REG_N * 16) + lw
 
     def _load_tile(kt):
-        dv = kt * fx.Int32(_GW_BK_V4)
+        dv = kt * fx.Int32(V4_PER_ROW)
         ag = []
-        for it in range_constexpr(_GW_A_LOADS):
-            row = r0 + fx.Int32(it * _GW_A_ROWS_PER_IT)
+        for it in range_constexpr(A_LOADS):
+            row = r0 + fx.Int32(it * ROWS_PER_IT)
             tok = (TOK_LDS.ptr + row).load(fx.Int32)
             idx = tok * k_v4 + c4_idx + dv
             ag.append(_load_vec(atom, 4, fx.Int32, xq_d, idx))
         bg = []
-        for it in range_constexpr(_GW_B_LOADS):
-            row = r0 + fx.Int32(it * _GW_B_ROWS_PER_IT)
+        for it in range_constexpr(B_LOADS):
+            row = r0 + fx.Int32(it * ROWS_PER_IT)
             idx = row * k_v4 + c4_idx + dv
             bg.append(_load_vec(atom, 4, fx.Int32, w_d, idx))
         return ag, bg
 
     def _store_tile(stage, ag, bg):
-        a_base = a_lds.ptr + stage * fx.Int32(_GW_A_BUF) + c4
-        b_base = b_lds.ptr + stage * fx.Int32(_GW_B_BUF) + c4
-        for it in range_constexpr(_GW_A_LOADS):
-            ap = a_base + (r0 + fx.Int32(it * _GW_A_ROWS_PER_IT)) * fx.Int32(_GW_A_STRIDE)
+        a_base = a_lds.ptr + stage * fx.Int32(A_BUF) + c4
+        b_base = b_lds.ptr + stage * fx.Int32(B_BUF) + c4
+        for it in range_constexpr(A_LOADS):
+            ap = a_base + (r0 + fx.Int32(it * ROWS_PER_IT)) * fx.Int32(A_STRIDE)
             ap.store(_extract_i32x2(ag[it], 0).ir_value())
             (ap + fx.Int32(2)).store(_extract_i32x2(ag[it], 1).ir_value())
-        for it in range_constexpr(_GW_B_LOADS):
-            bp = b_base + (r0 + fx.Int32(it * _GW_B_ROWS_PER_IT)) * fx.Int32(_GW_B_STRIDE)
+        for it in range_constexpr(B_LOADS):
+            bp = b_base + (r0 + fx.Int32(it * ROWS_PER_IT)) * fx.Int32(B_STRIDE)
             bp.store(_extract_i32x2(bg[it], 0).ir_value())
             (bp + fx.Int32(2)).store(_extract_i32x2(bg[it], 1).ir_value())
 
     def _mma_stage(stage, state):
         out = list(state)
-        ab = a_lds.ptr + stage * fx.Int32(_GW_A_BUF) + wm_off * fx.Int32(_GW_A_STRIDE) + lg * fx.Int32(2)
-        bb = b_lds.ptr + stage * fx.Int32(_GW_B_BUF) + wn_off * fx.Int32(_GW_B_STRIDE) + lg * fx.Int32(2)
-        for ki in range_constexpr(_GW_K_STEPS):
+        ab = a_lds.ptr + stage * fx.Int32(A_BUF) + wm_off * fx.Int32(A_STRIDE) + lg * fx.Int32(2)
+        bb = b_lds.ptr + stage * fx.Int32(B_BUF) + wn_off * fx.Int32(B_STRIDE) + lg * fx.Int32(2)
+        for ki in range_constexpr(K_STEPS):
             koff = fx.Int32(ki * 4)
-            af = [(ab + fx.Int32(rm * 16 * _GW_A_STRIDE) + koff).load(fx.Int32x2)
-                  for rm in range_constexpr(_GW_REG_M)]
-            bf = [(bb + fx.Int32(rn * 16 * _GW_B_STRIDE) + koff).load(fx.Int32x2)
-                  for rn in range_constexpr(_GW_REG_N)]
-            for rm in range_constexpr(_GW_REG_M):
-                for rn in range_constexpr(_GW_REG_N):
-                    idx = rm * _GW_REG_N + rn
+            af = [(ab + fx.Int32(rm * 16 * A_STRIDE) + koff).load(fx.Int32x2)
+                  for rm in range_constexpr(REG_M)]
+            bf = [(bb + fx.Int32(rn * 16 * B_STRIDE) + koff).load(fx.Int32x2)
+                  for rn in range_constexpr(REG_N)]
+            for rm in range_constexpr(REG_M):
+                for rn in range_constexpr(REG_N):
+                    idx = rm * REG_N + rn
                     out[idx] = _wmma_iu8(af[rm], bf[rn], out[idx])
         return out
 
@@ -1491,7 +1650,7 @@ def _grouped_i8_wmma_pass(XQ, W_off, TOK_LDS, a_lds, b_lds, M, K):
     fx.gpu.barrier()
 
     zero_v = fx.Vector.from_elements([fx.Int32(0)] * 8, fx.Int32)
-    init_v = [zero_v for _ in range_constexpr(_GW_REG_M * _GW_REG_N)]
+    init_v = [zero_v for _ in range_constexpr(REG_M * REG_N)]
 
     def _body(kt, state):
         s = kt & fx.Int32(1)
@@ -1505,26 +1664,29 @@ def _grouped_i8_wmma_pass(XQ, W_off, TOK_LDS, a_lds, b_lds, M, K):
     return _scf_for_vecs(fx.Int32(0), k_tiles, fx.Int32(1), init_v, _body)
 
 
-def _make_grouped_wmma_shared():
+def _make_grouped_wmma_shared(BM, A_BUF, B_BUF):
     @fx.struct
     class GroupedWmmaShared:
-        a_lds: fx.Array[fx.Int32, 2 * _GW_A_BUF, 16]
-        b_lds: fx.Array[fx.Int32, 2 * _GW_B_BUF, 16]
-        tok_lds: fx.Array[fx.Int32, _GW_BM, 16]
+        a_lds: fx.Array[fx.Int32, 2 * A_BUF, 16]
+        b_lds: fx.Array[fx.Int32, 2 * B_BUF, 16]
+        tok_lds: fx.Array[fx.Int32, BM, 16]
     return GroupedWmmaShared
 
 
-def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16"):
-    """Grouped top-1 INT8 gate+up prefill WMMA kernel.
-
-    Inputs: XQ [M,K/4] INT32, XS [M] FP32, SORTED_SLOT [M] INT32,
-    EXPERT_OFFSETS [E+1] INT32, W [E,2I,K] INT8, WS [E,2I] FP16.
-    Output: ACT [M,I] BF16. Requires K % 128 == 0 and I % 128 == 0.
-    """
+def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False):
+    """Grouped top-1 INT8 gate+up WMMA kernel."""
     assert dtype_str == "bf16"
-    GroupedWmmaShared = _make_grouped_wmma_shared()
+    cfg = _grouped_wmma_cfg(small)
+    BM, BN, BK = cfg["BM"], cfg["BN"], cfg["BK"]
+    REG_M, REG_N = cfg["REG_M"], cfg["REG_N"]
+    WAVES_M, WAVES_N = cfg["WAVES_M"], cfg["WAVES_N"]
+    NTHR = WAVES_M * WAVES_N * 32
+    BK_W4 = BK // 4
+    A_BUF = BM * (BK_W4 + 2)
+    B_BUF = BN * (BK_W4 + 2)
+    GroupedWmmaShared = _make_grouped_wmma_shared(BM, A_BUF, B_BUF)
 
-    @flyc.kernel(known_block_size=[_GW_NTHR, 1, 1])
+    @flyc.kernel(known_block_size=[NTHR, 1, 1])
     def _moe_gu_i8_wmma_kernel(
         XQ: fx.Pointer, XS: fx.Pointer, SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer,
         W: fx.Pointer, WS: fx.Pointer, ACT: fx.Pointer,
@@ -1535,8 +1697,8 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16"):
         lane = tid % fx.Int32(32)
         lg = lane // fx.Int32(16)
         lw = lane % fx.Int32(16)
-        wave_m = wave // fx.Int32(_GW_WAVES_N)
-        wave_n = wave % fx.Int32(_GW_WAVES_N)
+        wave_m = wave // fx.Int32(WAVES_N)
+        wave_n = wave % fx.Int32(WAVES_N)
         blk_n = fx.block_idx.x
         e_idx = fx.block_idx.y
         smem = fx.SharedAllocator().allocate(GroupedWmmaShared).peek()
@@ -1544,27 +1706,27 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16"):
         b_lds = smem.b_lds
         tok_lds = smem.tok_lds
 
-        col_base = blk_n * fx.Int32(_GW_BN)
+        col_base = blk_n * fx.Int32(BN)
         p_beg = EXPERT_OFFSETS[e_idx]
         p_end = EXPERT_OFFSETS[e_idx + fx.Int32(1)]
         idx_ty = ir.IndexType.get()
         i32_ty = ir.IntegerType.get_signless(32)
 
-        def _init_tok(base, t_len):
+        def _init_tok(base):
             def _do():
                 pos = base + tid
                 safe = (pos < p_end).select(pos, p_end - fx.Int32(1))
                 sl = SORTED_SLOT[safe]
                 (tok_lds.ptr + tid).store(sl.ir_value())
-            _scf_if_do(tid < fx.Int32(_GW_BM), _do)
+            _scf_if_do(tid < fx.Int32(BM), _do)
 
         def _epilogue_gate(acc_flat, t_cnt):
-            for rm in range_constexpr(_GW_REG_M):
-                for rn in range_constexpr(_GW_REG_N):
-                    out_v = acc_flat[rm * _GW_REG_N + rn]
-                    mr_base = wave_m * fx.Int32(_GW_REG_M * 16) + fx.Int32(rm * 16) + lg * fx.Int32(8)
-                    nr = col_base + wave_n * fx.Int32(_GW_REG_N * 16) + fx.Int32(rn * 16) + lw
-                    ws_v = WS[e_idx * (fx.Int32(2) * I) + col_base + wave_n * fx.Int32(_GW_REG_N * 16) + fx.Int32(rn * 16) + lw].to(fx.Float32)
+            for rm in range_constexpr(REG_M):
+                for rn in range_constexpr(REG_N):
+                    out_v = acc_flat[rm * REG_N + rn]
+                    mr_base = wave_m * fx.Int32(REG_M * 16) + fx.Int32(rm * 16) + lg * fx.Int32(8)
+                    nr = col_base + wave_n * fx.Int32(REG_N * 16) + fx.Int32(rn * 16) + lw
+                    ws_v = WS[e_idx * (fx.Int32(2) * I) + col_base + wave_n * fx.Int32(REG_N * 16) + fx.Int32(rn * 16) + lw].to(fx.Float32)
                     for ev in range_constexpr(8):
                         mr = mr_base + fx.Int32(ev)
                         def _wr():
@@ -1575,12 +1737,12 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16"):
                         _scf_if_do(mr < t_cnt, _wr)
 
         def _epilogue_up(acc_flat, t_cnt):
-            for rm in range_constexpr(_GW_REG_M):
-                for rn in range_constexpr(_GW_REG_N):
-                    out_v = acc_flat[rm * _GW_REG_N + rn]
-                    mr_base = wave_m * fx.Int32(_GW_REG_M * 16) + fx.Int32(rm * 16) + lg * fx.Int32(8)
-                    nr_col = col_base + wave_n * fx.Int32(_GW_REG_N * 16) + fx.Int32(rn * 16) + lw
-                    ws_v = WS[e_idx * (fx.Int32(2) * I) + I + col_base + wave_n * fx.Int32(_GW_REG_N * 16) + fx.Int32(rn * 16) + lw].to(fx.Float32)
+            for rm in range_constexpr(REG_M):
+                for rn in range_constexpr(REG_N):
+                    out_v = acc_flat[rm * REG_N + rn]
+                    mr_base = wave_m * fx.Int32(REG_M * 16) + fx.Int32(rm * 16) + lg * fx.Int32(8)
+                    nr_col = col_base + wave_n * fx.Int32(REG_N * 16) + fx.Int32(rn * 16) + lw
+                    ws_v = WS[e_idx * (fx.Int32(2) * I) + I + col_base + wave_n * fx.Int32(REG_N * 16) + fx.Int32(rn * 16) + lw].to(fx.Float32)
                     for ev in range_constexpr(8):
                         mr = mr_base + fx.Int32(ev)
                         def _wr():
@@ -1596,14 +1758,14 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16"):
         for_op = scf.ForOp(
             arith.index_cast(idx_ty, p_beg.ir_value()),
             arith.index_cast(idx_ty, p_end.ir_value()),
-            arith.index_cast(idx_ty, fx.Int32(_GW_BM).ir_value()),
+            arith.index_cast(idx_ty, fx.Int32(BM).ir_value()),
             [],
         )
         with ir.InsertionPoint(for_op.body):
             base = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
             rem = p_end - base
-            t_cnt = (rem < fx.Int32(_GW_BM)).select(rem, fx.Int32(_GW_BM))
-            _init_tok(base, p_end)
+            t_cnt = (rem < fx.Int32(BM)).select(rem, fx.Int32(BM))
+            _init_tok(base)
             fx.gpu.barrier()
 
             k_w4 = H // fx.Int32(4)
@@ -1612,9 +1774,13 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16"):
             W_gate = W + wb_gate * k_w4
             W_up = W + wb_up * k_w4
 
-            gate_acc = _grouped_i8_wmma_pass(XQ, W_gate, tok_lds, a_lds, b_lds, M, H)
+            gate_acc = _grouped_i8_wmma_pass(
+                XQ, W_gate, tok_lds, a_lds, b_lds, M, H,
+                BM, BN, BK, REG_M, REG_N, WAVES_M, WAVES_N, NTHR)
             _epilogue_gate(gate_acc, t_cnt)
-            up_acc = _grouped_i8_wmma_pass(XQ, W_up, tok_lds, a_lds, b_lds, M, H)
+            up_acc = _grouped_i8_wmma_pass(
+                XQ, W_up, tok_lds, a_lds, b_lds, M, H,
+                BM, BN, BK, REG_M, REG_N, WAVES_M, WAVES_N, NTHR)
             _epilogue_up(up_acc, t_cnt)
             fx.gpu.barrier()
             scf.yield_([])
@@ -1628,8 +1794,8 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16"):
     ):
         _moe_gu_i8_wmma_kernel(
             XQ, XS, SORTED_SLOT, EXPERT_OFFSETS, W, WS, ACT, M, E, I, H,
-        ).launch(grid=(fx.max(I // fx.Int32(_GW_BN), fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
-                 block=(_GW_NTHR, 1, 1), stream=stream)
+        ).launch(grid=(fx.max(I // fx.Int32(BN), fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
+                 block=(NTHR, 1, 1), stream=stream)
 
     def sample_args():
         p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
@@ -1643,17 +1809,20 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16"):
     return launch, sample_args
 
 
-def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16"):
-    """Grouped top-1 INT8 down-projection prefill WMMA kernel.
-
-    Inputs: XQ [M,I/4] INT32, XS [M] FP32, SORTED_SLOT [M] INT32,
-    EXPERT_OFFSETS [E+1] INT32, W [E,H,I] INT8, WS [E,H] FP16, WEIGHT [M] FP32.
-    Output: Y [M,H] BF16. Requires I % 128 == 0 and H % 128 == 0.
-    """
+def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False):
+    """Grouped top-1 INT8 down-projection WMMA kernel."""
     assert dtype_str == "bf16"
-    GroupedWmmaShared = _make_grouped_wmma_shared()
+    cfg = _grouped_wmma_cfg(small)
+    BM, BN, BK = cfg["BM"], cfg["BN"], cfg["BK"]
+    REG_M, REG_N = cfg["REG_M"], cfg["REG_N"]
+    WAVES_M, WAVES_N = cfg["WAVES_M"], cfg["WAVES_N"]
+    NTHR = WAVES_M * WAVES_N * 32
+    BK_W4 = BK // 4
+    A_BUF = BM * (BK_W4 + 2)
+    B_BUF = BN * (BK_W4 + 2)
+    GroupedWmmaShared = _make_grouped_wmma_shared(BM, A_BUF, B_BUF)
 
-    @flyc.kernel(known_block_size=[_GW_NTHR, 1, 1])
+    @flyc.kernel(known_block_size=[NTHR, 1, 1])
     def _moe_down_i8_wmma_kernel(
         XQ: fx.Pointer, XS: fx.Pointer, SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer,
         W: fx.Pointer, WS: fx.Pointer, WEIGHT: fx.Pointer, Y: fx.Pointer,
@@ -1664,8 +1833,8 @@ def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16"):
         lane = tid % fx.Int32(32)
         lg = lane // fx.Int32(16)
         lw = lane % fx.Int32(16)
-        wave_m = wave // fx.Int32(_GW_WAVES_N)
-        wave_n = wave % fx.Int32(_GW_WAVES_N)
+        wave_m = wave // fx.Int32(WAVES_N)
+        wave_n = wave % fx.Int32(WAVES_N)
         blk_n = fx.block_idx.x
         e_idx = fx.block_idx.y
         smem = fx.SharedAllocator().allocate(GroupedWmmaShared).peek()
@@ -1673,7 +1842,7 @@ def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16"):
         b_lds = smem.b_lds
         tok_lds = smem.tok_lds
 
-        col_base = blk_n * fx.Int32(_GW_BN)
+        col_base = blk_n * fx.Int32(BN)
         p_beg = EXPERT_OFFSETS[e_idx]
         p_end = EXPERT_OFFSETS[e_idx + fx.Int32(1)]
         idx_ty = ir.IndexType.get()
@@ -1685,15 +1854,15 @@ def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16"):
                 safe = (pos < p_end).select(pos, p_end - fx.Int32(1))
                 sl = SORTED_SLOT[safe]
                 (tok_lds.ptr + tid).store(sl.ir_value())
-            _scf_if_do(tid < fx.Int32(_GW_BM), _do)
+            _scf_if_do(tid < fx.Int32(BM), _do)
 
         def _epilogue(acc_flat, t_cnt):
-            for rm in range_constexpr(_GW_REG_M):
-                for rn in range_constexpr(_GW_REG_N):
-                    out_v = acc_flat[rm * _GW_REG_N + rn]
-                    mr_base = wave_m * fx.Int32(_GW_REG_M * 16) + fx.Int32(rm * 16) + lg * fx.Int32(8)
-                    nr_base = col_base + wave_n * fx.Int32(_GW_REG_N * 16) + fx.Int32(rn * 16) + lw
-                    ws_v = WS[e_idx * H + col_base + wave_n * fx.Int32(_GW_REG_N * 16) + fx.Int32(rn * 16) + lw].to(fx.Float32)
+            for rm in range_constexpr(REG_M):
+                for rn in range_constexpr(REG_N):
+                    out_v = acc_flat[rm * REG_N + rn]
+                    mr_base = wave_m * fx.Int32(REG_M * 16) + fx.Int32(rm * 16) + lg * fx.Int32(8)
+                    nr_base = col_base + wave_n * fx.Int32(REG_N * 16) + fx.Int32(rn * 16) + lw
+                    ws_v = WS[e_idx * H + col_base + wave_n * fx.Int32(REG_N * 16) + fx.Int32(rn * 16) + lw].to(fx.Float32)
                     for ev in range_constexpr(8):
                         mr = mr_base + fx.Int32(ev)
                         def _wr():
@@ -1707,20 +1876,22 @@ def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16"):
         for_op = scf.ForOp(
             arith.index_cast(idx_ty, p_beg.ir_value()),
             arith.index_cast(idx_ty, p_end.ir_value()),
-            arith.index_cast(idx_ty, fx.Int32(_GW_BM).ir_value()),
+            arith.index_cast(idx_ty, fx.Int32(BM).ir_value()),
             [],
         )
         with ir.InsertionPoint(for_op.body):
             base = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
             rem = p_end - base
-            t_cnt = (rem < fx.Int32(_GW_BM)).select(rem, fx.Int32(_GW_BM))
+            t_cnt = (rem < fx.Int32(BM)).select(rem, fx.Int32(BM))
             _init_tok(base)
             fx.gpu.barrier()
 
             k_w4 = I // fx.Int32(4)
             wb = e_idx * H + col_base
             W_e = W + wb * k_w4
-            acc = _grouped_i8_wmma_pass(XQ, W_e, tok_lds, a_lds, b_lds, M, I)
+            acc = _grouped_i8_wmma_pass(
+                XQ, W_e, tok_lds, a_lds, b_lds, M, I,
+                BM, BN, BK, REG_M, REG_N, WAVES_M, WAVES_N, NTHR)
             _epilogue(acc, t_cnt)
             fx.gpu.barrier()
             scf.yield_([])
@@ -1734,8 +1905,8 @@ def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16"):
     ):
         _moe_down_i8_wmma_kernel(
             XQ, XS, SORTED_SLOT, EXPERT_OFFSETS, W, WS, WEIGHT, Y, M, E, H, I,
-        ).launch(grid=(fx.max(H // fx.Int32(_GW_BN), fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
-                 block=(_GW_NTHR, 1, 1), stream=stream)
+        ).launch(grid=(fx.max(H // fx.Int32(BN), fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
+                 block=(NTHR, 1, 1), stream=stream)
 
     def sample_args():
         p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
@@ -1747,3 +1918,4 @@ def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16"):
         )
 
     return launch, sample_args
+

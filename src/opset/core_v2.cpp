@@ -2119,6 +2119,8 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                      {"k_out", dtype_bit(DType::BF16), false, false},
                      {"v_out", dtype_bit(DType::BF16), false, false}};
         s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.attrs = {{"verify_rows", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+                   {"canvas_rows", AttrKind::I64, false, true, static_cast<int64_t>(0)}};
         s.verify = [](const OpCallView& c) {
             const TensorDesc& q = c.inputs[0]; const TensorDesc& k = c.inputs[1];
             const TensorDesc& vc = c.inputs[2]; const TensorDesc& vd = c.inputs[3];
@@ -2140,9 +2142,14 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                 (c.inputs[9].dims[1] % 2) != 0 || c.inputs[9].dims[1] > D)
                 return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: cos/sin shape mismatch");
             if (c.inputs[11].rank != 1 || c.inputs[11].dims[0] != M ||
-                c.inputs[12].rank != 2 || c.inputs[12].dims[0] != 2 || c.inputs[12].dims[1] != C ||
-                c.inputs[13].rank != 1 || c.inputs[13].dims[0] != vc.dims[1])
+                c.inputs[12].rank != 2 || c.inputs[12].dims[0] < 2 || c.inputs[12].dims[1] != C ||
+                c.inputs[13].rank != 2 || c.inputs[13].dims[0] < 2 || c.inputs[13].dims[1] != vc.dims[1])
                 return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: pos/state shape mismatch");
+            const int64_t vr = c.attrs.get_i64("verify_rows", 0);
+            const int64_t cr = c.attrs.get_i64("canvas_rows", 0);
+            if (cr > 0 && (vr <= 0 || M != vr + cr)) {
+                return Status::error(StatusCode::VerifyFailed, "core.cca_mix@v2: verify_rows + canvas_rows must equal M");
+            }
             if (!c.explicit_outputs.empty()) {
                 if (c.explicit_outputs.size() != 3 ||
                     !c.explicit_outputs[0].same_shape_and_dtype(q) ||
@@ -2171,6 +2178,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                     {"pos", dtype_bit(DType::INT32), false, false},
                     {"state_conv", dtype_bit(DType::BF16), false, true},
                     {"state_v", dtype_bit(DType::BF16), false, true}};
+        s.attrs = {{"write_rows", AttrKind::I64, false, true, static_cast<int64_t>(0)}};
         s.flags = OpFlags::HipGraphSafe;
         s.verify = [](const OpCallView& c) {
             const TensorDesc& q = c.inputs[0]; const TensorDesc& k = c.inputs[1];
@@ -2181,9 +2189,11 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                 c.inputs[3].rank != 1 || c.inputs[3].dims[0] != M)
                 return Status::error(StatusCode::VerifyFailed, "core.cca_state@v2: shape mismatch");
             const int64_t C = (HQ + HKV) * D;
-            if (c.inputs[4].rank != 2 || c.inputs[4].dims[0] != 2 || c.inputs[4].dims[1] != C ||
-                c.inputs[5].rank != 1 || c.inputs[5].dims[0] != vd.dims[1])
+            if (c.inputs[4].rank != 2 || c.inputs[4].dims[0] < 2 || c.inputs[4].dims[1] != C ||
+                c.inputs[5].rank != 2 || c.inputs[5].dims[0] < 2 || c.inputs[5].dims[1] != vd.dims[1])
                 return Status::error(StatusCode::VerifyFailed, "core.cca_state@v2: state shape mismatch");
+            const int64_t wr = c.attrs.get_i64("write_rows", 0);
+            if (wr < 0 || wr > M) return Status::error(StatusCode::VerifyFailed, "core.cca_state@v2: write_rows out of range");
             return Status::ok();
         };
         s.infer_outputs = [](const OpCallView&, std::vector<TensorDesc>& out) { out.clear(); return Status::ok(); };
@@ -2211,6 +2221,46 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                 return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv@v2: seq_len INT32[1] required");
             if (!c.explicit_outputs.empty() && !q.same_shape_and_dtype(c.explicit_outputs[0]))
                 return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(c.inputs[0]); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "sdpa_kv_sf"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"q", dtype_bit(DType::BF16), false, false},
+                    {"k_cur", dtype_bit(DType::BF16), false, false},
+                    {"v_cur", dtype_bit(DType::BF16), false, false},
+                    {"k_cache", dtype_bit(DType::BF16), false, false},
+                    {"v_cache", dtype_bit(DType::BF16), false, false},
+                    {"seq_len", dtype_bit(DType::INT32), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"scale", AttrKind::F64, false, true, 0.0},
+                   {"verify_rows", AttrKind::I64, false, true, static_cast<int64_t>(8)},
+                   {"canvas_rows", AttrKind::I64, false, true, static_cast<int64_t>(16)}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& q = c.inputs[0];
+            const TensorDesc& kc = c.inputs[1]; const TensorDesc& vc = c.inputs[2];
+            const TensorDesc& kcache = c.inputs[3]; const TensorDesc& vcache = c.inputs[4];
+            if (q.rank != 3 || kc.rank != 3 || vc.rank != 3 || kcache.rank != 3 || vcache.rank != 3 ||
+                q.dims[2] != 128 || kc.dims[0] != q.dims[0] || kc.dims[2] != 128 ||
+                !kc.same_shape(vc) || !kcache.same_shape(vcache) ||
+                kcache.dims[1] != kc.dims[1] || kcache.dims[2] != 128 ||
+                (q.dims[1] % kc.dims[1]) != 0 || q.dims[0] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv_sf@v2: bad q/k/v/cache shapes");
+            if (c.inputs[5].dtype != DType::INT32 || c.inputs[5].rank != 1 || c.inputs[5].dims[0] != 1)
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv_sf@v2: seq_len INT32[1] required");
+            const int64_t vr = c.attrs.get_i64("verify_rows", 8);
+            const int64_t cr = c.attrs.get_i64("canvas_rows", 16);
+            if (vr <= 0 || cr < 0 || q.dims[0] != vr + cr)
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv_sf@v2: rows must equal verify_rows + canvas_rows");
+            if (!c.explicit_outputs.empty() && !q.same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv_sf@v2: output mismatch");
             return Status::ok();
         };
         s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {

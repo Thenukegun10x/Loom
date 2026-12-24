@@ -2,7 +2,7 @@
 
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-> **Status: alpha.** Current focus is Zaya-1.5-8B autoregressive decoding on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+> **Status: alpha.** Current focus is Zaya-1.5-8B autoregressive and single-forward diffusion decoding on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
 
 ---
 
@@ -14,7 +14,7 @@
 - **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation) and grouped INT4 W4A8 kernels, plus vectorized INT8 MoE and quantized LM head paths.
 - **HIP Graph decode:** Static graph capture/replay for decode; chunked prefill with padded-tail graph reuse.
 - **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with chat templates, streaming, stop sequences, and reasoning/answer splitting.
-- **Zaya support (AR only):** CCA projection/state, fused router with cross-layer EDA state, top-1 MoE experts, partial RoPE, custom chat template, INT8 experts/attention/LM head.
+- **Zaya support (AR + single-forward diffusion):** CCA projection/ring state, fused router with cross-layer EDA state, top-1 MoE experts, partial RoPE, custom chat template, INT8 experts/attention/LM head, plus Zaya single-forward self-speculative decoding (16-row mask canvas, 8 causal verify rows, INT8 diffusion head + rank-256 Markov chain).
 
 ---
 
@@ -78,15 +78,16 @@ ctest --preset windows-cpu --output-on-failure
 ```powershell
 .\.venv\Scripts\python.exe tools\loom_pack_i4.py `
   --model-dir "G:\Models Hip Inference\Zaya-1.5-8b" `
-  --out "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
+  --out "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-mtp-int8.loom" `
   --embed-tokenizer --no-checksums
 ```
 
 Default Zaya pack:
 - Attention and top-1 experts: INT8 (experts unrotated, attention RWHT-128)
 - LM head: INT8 (separate from the BF16 tied embedding table)
+- Diffusion draft heads (when `config.json` has `single_forward`): `diffusion_output_layer.weight` INT8, `diffusion_markov_head.w1` BF16, `diffusion_markov_head.w2` transposed `[vocab, 256]` INT8 with FP16 row scales
 - Router, CCA convs, norms, embeddings: BF16
-- Output: ~9.31 GB, 1565 tensors, fits RX 9070 XT without spilling
+- Output: ~10.0 GB, 1570 tensors, fits RX 9070 XT without spilling (older ~9.31 GB `.loom` files without draft heads still load as AR-only)
 
 Useful packer flags: `--lm-head-dtype bf16|int8|int4|auto`, `--attn-dtype`, `--dense-dtype`, `--rot-block`, `--no-checksums`, `--embed-tokenizer`.
 
@@ -94,11 +95,13 @@ Useful packer flags: `--lm-head-dtype bf16|int8|int4|auto`, `--attn-dtype`, `--d
 
 ```powershell
 .\build\windows-release\loom_run.exe `
-  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
+  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-mtp-int8.loom" `
   --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
   --prompt "What is 2+2? Answer briefly." `
   --no-thinking --max-new 16 --temperature 0
 ```
+
+Diffusion single-forward drafting is enabled automatically when the `.loom` contains draft-head metadata (`--no-draft` forces plain AR for comparison; `--draft-cap N` overrides drafts/step in `[1,7]`).
 
 Output:
 
@@ -117,7 +120,7 @@ GENERATED_TEXT:4
 
 ```powershell
 .\build\windows-release\loom_serve.exe `
-  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
+  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-mtp-int8.loom" `
   --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 --port 8000
 ```
 
@@ -146,6 +149,17 @@ RX 9070 XT (`gfx1201`), packed INT8 model, `--chunk-size 1024`, BF16 KV, sequent
 | Decode, ~207–270 context | ~5.2 ms/tok (~193 tok/s) |
 | INT8 LM head node (1x2048→262272) | 0.894 ms |
 
+Single-forward diffusion (`zaya-1.5-8b-mtp-int8.loom`, greedy, same GPU):
+
+| Prompt | AR | Single-forward | Acceptance |
+|---|---:|---:|---:|
+| Python prime checker, 120 tok | 5.11 ms/tok | 3.03 ms/tok (1.7x) | 4.55 drafts/round |
+| List first 20 primes, 70 tok | 5.10 ms/tok | 2.05 ms/tok (2.5x) | 6.10 drafts/round |
+| `def fibonacci(n):`, 100 tok | 5.05 ms/tok | 3.63 ms/tok (1.4x) | 3.55 drafts/round |
+| Short prose paragraph | 5.1 ms/tok | ~6.1–6.9 ms/tok (slower) | ~1.3 drafts/round |
+
+Single-forward is bandwidth-bound on the 16 mask canvas rows through all 40 layers: the MoE expert subset needed for ~22 rows dominates each pass (~12.7 ms main graph vs ~4.7 ms AR), so high-entropy prose with ~2 tokens committed per pass is slower than AR on RX 9070 XT while code/list/repeated-agent text wins clearly.
+
 Prefill profile at `M=1024`: 91.3 ms total (sum of events), led by `sdpa_kv` (29.2 ms), `cca_mix` (18.8 ms), grouped WMMA `moe_gu_i8_preq` (15.5 ms), and `moe_down_i8` (8.6 ms).
 
 ---
@@ -153,7 +167,10 @@ Prefill profile at `M=1024`: 91.3 ms total (sum of events), led by `sdpa_kv` (29
 ## Known limitations
 
 ### Zaya alpha
-- **AR-only:** `draft-heads.safetensors` / DSpark diffusion self-speculative decoding is ignored and unsupported.
+- **Diffusion scope:** single-forward self-speculative decoding (8 verify rows + 16 mask canvas rows + INT8 draft output layer + rank-256 Markov chain) is supported; double-forward / AR-seeded 15-draft mode and confidence truncation are not.
+- **Draft precision / sampling:** draft heads are INT8 (BF16 w1); sampled requests verify one-hot greedy drafts through host rejection sampling, which is correct but slower than greedy decode (host vocab scan per draft).
+- **Numerical parity:** the 22–24-row mixed forward uses different WMMA accumulation/activation-quant kernels than AR `M=1`, so greedy sequences can diverge from AR on near ties; both remain coherent.
+- **Long context:** `sdpa_kv_sf` is a simple warp-per-(row,head) online-softmax kernel; attention grows linearly with context and becomes significant above ~1k tokens.
 - **BF16 KV only:** `kv_dtype=int8` is rejected for Zaya.
 - **Short prompts:** prompt tails use padded Zaya tail buckets (64/256/512 tokens) rather than variable-M prefill, so very short prompts still pay some padding.
 - **Validation:** matches Hugging Face on a synthetic Zaya reference model; the real checkpoint has coherent-output checks, not a full logit-parity/eval suite yet.

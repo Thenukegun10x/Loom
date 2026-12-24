@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
     std::string prefix_cache_path;
     int max_new = 32;
     bool ignore_eos = false;
+    bool no_draft = false;
     bool do_profile = false;
     double temperature_cli = 0.0;
     bool temperature_set = false;
@@ -77,6 +78,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeat-penalty" && i + 1 < argc) repeat_penalty_cli = std::strtod(argv[++i], nullptr);
         else if (a == "--seed" && i + 1 < argc) seed_cli = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else if (a == "--ignore-eos") ignore_eos = true;
+        else if (a == "--no-draft") no_draft = true;
         else if (a == "--profile") do_profile = true;
     }
 
@@ -140,14 +142,20 @@ int main(int argc, char** argv) {
 
     if (engine->has_draft()) {
         const DraftInfo& di = engine->draft_info();
-        std::fprintf(stderr, "[loom_run] DSpark draft: arch=%s L=%lld hidden=%lld block=%lld taps=%zu markov_rank=%lld own_embed=%d own_lm_head=%d (%.2f MB)\n",
-                     di.arch.c_str(), static_cast<long long>(di.num_layers),
-                     static_cast<long long>(di.hidden_size), static_cast<long long>(di.block_size),
-                     di.num_taps, static_cast<long long>(di.markov_rank),
-                     di.own_embed ? 1 : 0, di.own_lm_head ? 1 : 0,
-                     static_cast<double>(di.vram_bytes) / (1024.0 * 1024.0));
-        std::fprintf(stderr, "[loom_run] DSpark drafter window: %lld context tokens%s\n",
-                     static_cast<long long>(di.window_tokens), di.window_unlimited ? " (unlimited)" : "");
+        if (di.single_forward) {
+            std::fprintf(stderr, "[loom_run] Zaya single-forward diffusion: canvas_rows=%lld verify_rows=%lld drafts/step=%lld markov_rank=%lld\n",
+                         static_cast<long long>(di.block_size), static_cast<long long>(di.draft_steps + 1),
+                         static_cast<long long>(di.draft_steps), static_cast<long long>(di.markov_rank));
+        } else {
+            std::fprintf(stderr, "[loom_run] DSpark draft: arch=%s L=%lld hidden=%lld block=%lld taps=%zu markov_rank=%lld own_embed=%d own_lm_head=%d (%.2f MB)\n",
+                         di.arch.c_str(), static_cast<long long>(di.num_layers),
+                         static_cast<long long>(di.hidden_size), static_cast<long long>(di.block_size),
+                         di.num_taps, static_cast<long long>(di.markov_rank),
+                         di.own_embed ? 1 : 0, di.own_lm_head ? 1 : 0,
+                         static_cast<double>(di.vram_bytes) / (1024.0 * 1024.0));
+            std::fprintf(stderr, "[loom_run] DSpark drafter window: %lld context tokens%s\n",
+                         static_cast<long long>(di.window_tokens), di.window_unlimited ? " (unlimited)" : "");
+        }
     }
     std::fprintf(stderr, "[loom_run] decode graph: nodes=%zu arena=%.2f MB ws=%.2f MB kv=%.2f MB hip_graph=%d\n",
                  engine->decode_node_count(),
@@ -155,7 +163,7 @@ int main(int argc, char** argv) {
                  static_cast<double>(engine->decode_workspace_bytes()) / (1024.0 * 1024.0),
                  static_cast<double>(engine->kv_vram_bytes()) / (1024.0 * 1024.0),
                  engine->decode_hip_graph_eligible() ? 1 : 0);
-    if (engine->has_draft()) {
+    if (engine->has_draft() && !engine->draft_info().single_forward) {
         const DraftInfo& di = engine->draft_info();
         std::fprintf(stderr, "[loom_run] draft verify graphs (M=1..%lld): nodes(M=%lld)=%zu arena=%.2f MB ws=%.2f MB\n",
                      static_cast<long long>(di.block_size + 1), static_cast<long long>(di.block_size + 1),
@@ -181,7 +189,7 @@ int main(int argc, char** argv) {
     req.sampler = sampler_cfg;
     req.ignore_eos = ignore_eos;
     // Keep legacy CLI contract: explicit --draft + sampling flags fails with exit code 2.
-    req.draft_mode = engine->has_draft() ? DraftMode::ForceOn : DraftMode::ForceOff;
+    req.draft_mode = (engine->has_draft() && !no_draft) ? DraftMode::ForceOn : DraftMode::ForceOff;
     req.prefix_cache_path = prefix_cache_path;
     req.capture_prefill_logits = !dump_logits_path.empty();
 

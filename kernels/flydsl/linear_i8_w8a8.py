@@ -1568,3 +1568,131 @@ def make_linear_i8_w8a8_qkv_wmma_launcher(dtype_str: str = "bf16", **kw):
         )
 
     return launch, sample_args
+
+
+def make_linear_i8_w8a8_qkv4_wmma_launcher(dtype_str: str = "bf16", **kw):
+    """4-way fused Q/K/Vcur/Vdel INT8 W8A8 WMMA kernel (same tiles as qkv_wmma)."""
+    assert dtype_str == "bf16"
+    reg_m = int(kw.get("reg_m", 2))
+    reg_n = int(kw.get("reg_n", 2))
+    waves_m = int(kw.get("waves_m", 4))
+    waves_n = int(kw.get("waves_n", 2))
+    bk = int(kw.get("bk", 128))
+    lds_pad_i32 = int(kw.get("lds_pad_i32", 2))
+    group_m = int(kw.get("group_m", 8))
+    BM = 16 * reg_m * waves_m
+    BN = 16 * reg_n * waves_n
+    BK_W4 = bk // 4
+    N_THR = waves_m * waves_n * 32
+    A_STRIDE = BK_W4 + lds_pad_i32
+    B_STRIDE = BK_W4 + lds_pad_i32
+    A_BUF = BM * A_STRIDE
+    B_BUF = BN * B_STRIDE
+
+    @fx.struct
+    class WmmaQkv4I8Shared:
+        a_lds: fx.Array[fx.Int32, 2 * A_BUF, 16]
+        b_lds: fx.Array[fx.Int32, 2 * B_BUF, 16]
+
+    @flyc.kernel(**({"known_block_size": [N_THR, 1, 1]} if N_THR > 256 else {}))
+    def _wmma_qkv4_i8_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer,
+        W0: fx.Pointer, WS0: fx.Pointer,
+        W1: fx.Pointer, WS1: fx.Pointer,
+        W2: fx.Pointer, WS2: fx.Pointer,
+        W3: fx.Pointer, WS3: fx.Pointer,
+        Y0: fx.Pointer, Y1: fx.Pointer, Y2: fx.Pointer, Y3: fx.Pointer,
+        M: fx.Int32, N0: fx.Int32, N1: fx.Int32, N2: fx.Int32, N3: fx.Int32, K: fx.Int32,
+    ):
+        gn0 = (N0 + fx.Int32(BN - 1)) // fx.Int32(BN)
+        gn1 = (N1 + fx.Int32(BN - 1)) // fx.Int32(BN)
+        gn2 = (N2 + fx.Int32(BN - 1)) // fx.Int32(BN)
+        gn3 = (N3 + fx.Int32(BN - 1)) // fx.Int32(BN)
+        grid_n = gn0 + gn1 + gn2 + gn3
+        grid_m = (M + fx.Int32(BM - 1)) // fx.Int32(BM)
+        if fx.const_expr(group_m > 0):
+            pid = fx.block_idx.x
+            gm_c = fx.Int32(group_m)
+            eff_gm = (grid_m < gm_c).select(grid_m, gm_c)
+            n_in_g = eff_gm * grid_n
+            gid = pid // n_in_g
+            first_m = gid * eff_gm
+            p_in_g = pid % n_in_g
+            bm_idx = first_m + (p_in_g % eff_gm)
+            bn_all = p_in_g // eff_gm
+        else:
+            bn_all = fx.block_idx.x
+            bm_idx = fx.block_idx.y
+
+        s0 = bn_all < gn0
+        s1 = (bn_all >= gn0) & (bn_all < (gn0 + gn1))
+        s2 = (bn_all >= (gn0 + gn1)) & (bn_all < (gn0 + gn1 + gn2))
+
+        w_ptr = s0.select(W0, s1.select(W1, s2.select(W2, W3)))
+        ws_ptr = s0.select(WS0, s1.select(WS1, s2.select(WS2, WS3)))
+        y_ptr = s0.select(Y0, s1.select(Y1, s2.select(Y2, Y3)))
+        n_sel = s0.select(N0, s1.select(N1, s2.select(N2, N3)))
+        bn0 = bn_all
+        bn1 = bn_all - gn0
+        bn2 = bn_all - (gn0 + gn1)
+        bn3 = bn_all - (gn0 + gn1 + gn2)
+        bn_sel = s0.select(bn0, s1.select(bn1, s2.select(bn2, bn3)))
+
+        smem = fx.SharedAllocator().allocate(WmmaQkv4I8Shared).peek()
+        _emit_wmma_i8_tile(
+            XQ, XS, w_ptr, ws_ptr, y_ptr,
+            M, n_sel, K, bm_idx, bn_sel, smem.a_lds, smem.b_lds,
+            reg_m=reg_m, reg_n=reg_n, waves_m=waves_m, waves_n=waves_n,
+            bk=bk, lds_pad_i32=lds_pad_i32, ki_pair_lds=False, n_first=False,
+            a_cache_mod=0, b_cache_mod=0,
+        )
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer,
+        W0: fx.Pointer, WS0: fx.Pointer,
+        W1: fx.Pointer, WS1: fx.Pointer,
+        W2: fx.Pointer, WS2: fx.Pointer,
+        W3: fx.Pointer, WS3: fx.Pointer,
+        Y0: fx.Pointer, Y1: fx.Pointer, Y2: fx.Pointer, Y3: fx.Pointer,
+        M: fx.Int32, N0: fx.Int32, N1: fx.Int32, N2: fx.Int32, N3: fx.Int32, K: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gn = (
+            (N0 + fx.Int32(BN - 1)) // fx.Int32(BN)
+            + (N1 + fx.Int32(BN - 1)) // fx.Int32(BN)
+            + (N2 + fx.Int32(BN - 1)) // fx.Int32(BN)
+            + (N3 + fx.Int32(BN - 1)) // fx.Int32(BN)
+        )
+        gm = (M + fx.Int32(BM - 1)) // fx.Int32(BM)
+        if fx.const_expr(group_m > 0):
+            _wmma_qkv4_i8_kernel(
+                XQ, XS, W0, WS0, W1, WS1, W2, WS2, W3, WS3,
+                Y0, Y1, Y2, Y3, M, N0, N1, N2, N3, K,
+            ).launch(grid=(gn * gm, 1, 1), block=(N_THR, 1, 1), stream=stream)
+        else:
+            _wmma_qkv4_i8_kernel(
+                XQ, XS, W0, WS0, W1, WS1, W2, WS2, W3, WS3,
+                Y0, Y1, Y2, Y3, M, N0, N1, N2, N3, K,
+            ).launch(grid=(gn, gm, 1), block=(N_THR, 1, 1), stream=stream)
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            fx.Int32(24), fx.Int32(1024), fx.Int32(256), fx.Int32(128), fx.Int32(128), fx.Int32(2048), fx.Stream(None),
+        )
+
+    return launch, sample_args

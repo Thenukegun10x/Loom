@@ -651,6 +651,50 @@ def _quantize_tensor_i8_streamed(
     return total_w, scales
 
 
+def _quantize_transposed_i8_streamed(
+    df,
+    fh: BinaryIO,
+    file_offset: int,
+    shape: List[int],
+    st_dt: str,
+) -> Tuple[int, List[np.ndarray]]:
+    """Streams a BF16 [R, V] tensor as dense row-major INT8 [V, R] + FP16 [V] scales.
+
+    Zaya's diffusion Markov head stores w2 as [rank, vocab], while the Loom
+    Markov op consumes [vocab, rank] rows with one scale per vocab row.
+    """
+    r_dim, v_dim = shape
+    if st_dt not in ("BF16", "F16"):
+        raise PackError(f"transposed INT8 source dtype unsupported: {st_dt}")
+    itemsize = _ST_ITEMSIZE[st_dt]
+    row_bytes = v_dim * itemsize
+    vchunk = max(1, kMaxChunkElements // max(r_dim, 1))
+    total_w = 0
+    scales: List[np.ndarray] = []
+    v0 = 0
+    while v0 < v_dim:
+        v1 = min(v_dim, v0 + vchunk)
+        width = v1 - v0
+        parts: List[torch.Tensor] = []
+        for r in range(r_dim):
+            buf = _read_exact_at(fh, file_offset + r * row_bytes + v0 * itemsize, width * itemsize)
+            if st_dt == "BF16":
+                u16 = np.frombuffer(buf, dtype="<u2")
+                f = np.left_shift(u16.astype(np.uint32), np.uint32(16)).view(np.float32)
+            else:
+                f = np.frombuffer(buf, dtype="<f2").astype(np.float32)
+            parts.append(torch.from_numpy(f.reshape(1, width)))
+        mat = torch.cat(parts, dim=0)  # [R, width]
+        wt = mat.t().contiguous()      # [width, R]
+        q_np, sc_np = _quantize_i8_chunk(wt)
+        total_w += _write_obj(df, q_np)
+        scales.append(sc_np)
+        v0 = v1
+    if v_dim == 0:
+        raise PackError(f"cannot quantize empty tensor with shape {shape}")
+    return total_w, scales
+
+
 def _quantize_tensor_streamed(
     df,
     fh: BinaryIO,
@@ -775,7 +819,8 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
         raise PackError("config.json root must be an object")
     _validate_config(cfg)
     st_entries = scan_safetensors_dir(args.model_dir)
-    if cfg.get("model_type") == "zaya":
+    sf_cfg = cfg.get("single_forward") if isinstance(cfg.get("single_forward"), dict) else None
+    if cfg.get("model_type") == "zaya" and sf_cfg is None:
         st_entries = [e for e in st_entries if not str(e[0]).startswith("diffusion_")]
     H128 = _make_hadamard(128) if args.rot_block == 128 else None
     do_crc = (not args.no_checksums) and _has_fast_crc32c()
@@ -861,6 +906,22 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
             ("model.partial_rotary_factor", 3, partial_v),
             ("model.rotary_dim", 1, rot_v),
         ])
+        if sf_cfg is not None:
+            sf_rank = int(sf_cfg.get("markov_rank", 256))
+            sf_block = int(sf_cfg.get("block_size", 16))
+            sf_mask = int(sf_cfg.get("mask_token_id", 4))
+            sf_steps = int(sf_cfg.get("num_speculative_tokens", 7))
+            if sf_rank <= 0 or sf_block <= 0 or sf_steps <= 0:
+                raise PackError("single_forward config has non-positive block/rank/steps")
+            meta_items.extend([
+                ("draft.single_forward", 4, True),
+                ("draft.block_size", 1, sf_block),
+                ("draft.draft_steps", 1, sf_steps),
+                ("draft.markov_rank", 1, sf_rank),
+                ("draft.mask_token_id", 1, sf_mask),
+                ("draft.vocab_size", 1, int(cfg["vocab_size"])),
+                ("draft.temperature_scale", 3, float(sf_cfg.get("draft_temperature_scale", 0.6))),
+            ])
 
     # Group contiguous *.experts.<id>.<suffix> tensors generically when stacking is enabled.
     expert_groups: Dict[Tuple[str, str], List[Tuple[int, tuple]]] = {}
@@ -916,6 +977,96 @@ def _pack(args, tmp_data: Path, tmp_out: Path) -> None:
         df = open(tmp_data, "wb")
         for name, spath, st_dt, shape, foff, nbytes in regular_entries:
             fh = pool.get(spath)
+            if name == "diffusion_output_layer.weight":
+                if len(shape) != 2:
+                    raise PackError(f"diffusion_output_layer.weight must be 2D, got {shape}")
+                loc_args = argparse.Namespace(**vars(args))
+                loc_args.rot_block = 0
+                n_out, k_in = shape
+                w_off = _align_stream(df, data_cursor, args.align)
+                w_bytes, scales = _quantize_tensor_i8_streamed(df, fh, foff, shape, st_dt, loc_args, None)
+                data_cursor = w_off + w_bytes
+                s_name = f"{name}.scales"
+                q_idx = len(qmet_entries)
+                qmet_entries.append({
+                    "codec": "int8_sym_pc_fp16",
+                    "group_size": k_in,
+                    "qmin": -127,
+                    "qmax": 127,
+                    "offset": 0,
+                    "pack": "i8_row",
+                    "scale_tensor": s_name,
+                    "rotation": {"kind": "none"},
+                })
+                tndx.append({
+                    "name": name,
+                    "raw_dtype": DTYPE_INT8,
+                    "layout_kind": LAYOUT_DENSE,
+                    "dims": [n_out, k_in],
+                    "quant_meta_idx": q_idx,
+                    "data_offset": w_off,
+                    "byte_size": w_bytes,
+                })
+                s_off = _align_stream(df, data_cursor, args.align)
+                s_bytes = _write_scales(df, scales)
+                data_cursor = s_off + s_bytes
+                tndx.append({
+                    "name": s_name,
+                    "raw_dtype": DTYPE_FP16,
+                    "layout_kind": LAYOUT_DENSE,
+                    "dims": [n_out],
+                    "quant_meta_idx": 0xFFFFFFFF,
+                    "data_offset": s_off,
+                    "byte_size": s_bytes,
+                })
+                q8_count += 1
+                total_w_elems += n_out * k_in
+                total_w_bytes += w_bytes + s_bytes
+                continue
+            if name == "diffusion_markov_head.w2":
+                if len(shape) != 2:
+                    raise PackError(f"diffusion_markov_head.w2 must be 2D, got {shape}")
+                r_dim, v_dim = shape
+                v_off = _align_stream(df, data_cursor, args.align)
+                w_bytes, scales = _quantize_transposed_i8_streamed(df, fh, foff, shape, st_dt)
+                data_cursor = v_off + w_bytes
+                s_name = f"{name}.scales"
+                q_idx = len(qmet_entries)
+                qmet_entries.append({
+                    "codec": "int8_sym_pc_fp16",
+                    "group_size": r_dim,
+                    "qmin": -127,
+                    "qmax": 127,
+                    "offset": 0,
+                    "pack": "i8_row",
+                    "scale_tensor": s_name,
+                    "rotation": {"kind": "none"},
+                })
+                tndx.append({
+                    "name": name,
+                    "raw_dtype": DTYPE_INT8,
+                    "layout_kind": LAYOUT_DENSE,
+                    "dims": [v_dim, r_dim],
+                    "quant_meta_idx": q_idx,
+                    "data_offset": v_off,
+                    "byte_size": w_bytes,
+                })
+                s_off = _align_stream(df, data_cursor, args.align)
+                s_bytes = _write_scales(df, scales)
+                data_cursor = s_off + s_bytes
+                tndx.append({
+                    "name": s_name,
+                    "raw_dtype": DTYPE_FP16,
+                    "layout_kind": LAYOUT_DENSE,
+                    "dims": [v_dim],
+                    "quant_meta_idx": 0xFFFFFFFF,
+                    "data_offset": s_off,
+                    "byte_size": s_bytes,
+                })
+                q8_count += 1
+                total_w_elems += r_dim * v_dim
+                total_w_bytes += w_bytes + s_bytes
+                continue
             target_dt = _tensor_quant_dtype(name, shape, quant_lm_head, eff_attn_dtype, eff_dense_dtype, eff_lm_head_dtype)
             if target_dt == "int4":
                 n_out, k_in = shape

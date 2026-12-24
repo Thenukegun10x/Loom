@@ -166,6 +166,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_linear_i8_w8a8_qkv_m8_bf16
     flydsl_linear_i8_w8a8_qkv4_bf16
     flydsl_linear_i8_w8a8_qkv_wmma_bf16
+    flydsl_linear_i8_w8a8_qkv4_wmma_bf16
     flydsl_linear_i8_w8a8_gu_silu_bf16
     flydsl_linear_i8_w8a8_gu_silu_m1_bf16
     flydsl_linear_i8_w8a8_gu_silu_m8_bf16
@@ -211,6 +212,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_residual_merge_bf16
     flydsl_residual_merge_bf16out_bf16
     flydsl_sdpa_kv_bf16
+    flydsl_sdpa_kv_sf_bf16
     flydsl_cca_bf16
     flydsl_cca_state_bf16
     flydsl_zaya_router_bf16
@@ -220,7 +222,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_down_i8_bf16
     flydsl_moe_down_i8_fused_bf16
     flydsl_moe_gu_i8_wmma_bf16
+    flydsl_moe_gu_i8_wmma_small_bf16
     flydsl_moe_down_i8_wmma_bf16
+    flydsl_moe_down_i8_wmma_small_bf16
   )
 
   if(WIN32)
