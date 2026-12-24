@@ -293,6 +293,148 @@ def make_rmsnorm_mixed_quant_a8_launcher(dtype_str: str = "bf16", write_bf16: bo
     return launch, sample_args
 
 
+def make_residual_rmsnorm_quant_a8_launcher(dtype_str: str = "bf16", write_bf16: bool = False):
+    """Fused residual_merge -> FP32 residual + RMSNorm-mixed (+ optional BF16 stream) + A8 quant.
+
+    Bit-exact with residual_merge followed by rmsnorm_mixed_quant_a8[_out]: the merged
+    residual is written to RES_OUT and the BF16-rounded residual is staged in LDS for
+    the normalization/quantization pass.
+    """
+    assert dtype_str == "bf16"
+    warps_per_cta = 8
+    block_size = 256
+
+    def _merge_val(H, HS, HB, R, RS, RB, idx, c):
+        hf = H[idx].to(fx.Float32)
+        hb = HB[c].to(fx.Float32)
+        hs = HS[c].to(fx.Float32)
+        rf = R[idx]
+        rb = RB[c].to(fx.Float32)
+        rs = RS[c].to(fx.Float32)
+        return (hf + hb) * hs + (rf + rb) * rs
+
+    @fx.struct
+    class ResRmsMixedQ8Shared:
+        red: fx.Array[fx.Float32, 256, 16]
+        aux: fx.Array[fx.Float32, 4, 16]
+        x_lds: fx.Array[fx.Float32, 6144, 16]
+
+    @flyc.kernel
+    def _residual_rmsnorm_mixed_q8_kernel(
+        H: fx.Pointer, HS: fx.Pointer, HB: fx.Pointer,
+        R: fx.Pointer, RS: fx.Pointer, RB: fx.Pointer, W: fx.Pointer,
+        RES_OUT: fx.Pointer, Y: fx.Pointer, XQ: fx.Pointer, XS: fx.Pointer,
+        rows: fx.Int32, cols: fx.Int32, eps: fx.Float32,
+        rot_block: fx.Int32, rot_seed: fx.Int32,
+    ):
+        row = fx.block_idx.x
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        if row < rows:
+            smem = fx.SharedAllocator().allocate(ResRmsMixedQ8Shared).peek()
+            x_lds = smem.x_lds
+            base = row * cols
+            partial = fx.Float32(0.0)
+            for c in fx.range(tid, cols, block_size):
+                idx = base + c
+                val = _merge_val(H, HS, HB, R, RS, RB, idx, c)
+                RES_OUT[idx] = val
+                xb_f = val.to(fx.BFloat16).to(fx.Float32)
+                x_lds.ptr[c] = xb_f
+                partial = partial + xb_f * xb_f
+            smem.red[tid] = partial
+            fx.gpu.barrier()
+            if tid == 0:
+                total = fx.Float32(0.0)
+                for i in fx.range(0, block_size, 1):
+                    total = total + smem.red[i]
+                smem.aux[0] = fmath.rsqrt(total / cols.to(fx.Float32) + eps)
+            fx.gpu.barrier()
+            inv = smem.aux[0]
+
+            chunks = cols // fx.Int32(128)
+            row_w4 = cols // fx.Int32(4)
+            amax_l = fx.Float32(0.0)
+            for c_idx in fx.range(warp, chunks, warps_per_cta):
+                k_base = c_idx * fx.Int32(128) + lane * fx.Int32(4)
+                m0 = x_lds.ptr[k_base]
+                m1 = x_lds.ptr[k_base + fx.Int32(1)]
+                m2 = x_lds.ptr[k_base + fx.Int32(2)]
+                m3 = x_lds.ptr[k_base + fx.Int32(3)]
+                x0 = (m0 * inv).to(fx.BFloat16).to(fx.Float32) * W[k_base].to(fx.Float32)
+                x1 = (m1 * inv).to(fx.BFloat16).to(fx.Float32) * W[k_base + fx.Int32(1)].to(fx.Float32)
+                x2 = (m2 * inv).to(fx.BFloat16).to(fx.Float32) * W[k_base + fx.Int32(2)].to(fx.Float32)
+                x3 = (m3 * inv).to(fx.BFloat16).to(fx.Float32) * W[k_base + fx.Int32(3)].to(fx.Float32)
+                v0 = x0.to(fx.BFloat16).to(fx.Float32)
+                v1 = x1.to(fx.BFloat16).to(fx.Float32)
+                v2 = x2.to(fx.BFloat16).to(fx.Float32)
+                v3 = x3.to(fx.BFloat16).to(fx.Float32)
+                if const_expr(write_bf16):
+                    Y[base + k_base] = v0.to(fx.BFloat16)
+                    Y[base + k_base + fx.Int32(1)] = v1.to(fx.BFloat16)
+                    Y[base + k_base + fx.Int32(2)] = v2.to(fx.BFloat16)
+                    Y[base + k_base + fx.Int32(3)] = v3.to(fx.BFloat16)
+                if rot_block == fx.Int32(128):
+                    v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
+                    v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
+                    v2 = _fmix32_sign_flip(v2, k_base + fx.Int32(2), rot_seed)
+                    v3 = _fmix32_sign_flip(v3, k_base + fx.Int32(3), rot_seed)
+                    v0, v1, v2, v3 = _fwht128_wave32(v0, v1, v2, v3, lane)
+                vv = fx.Vector.from_elements([v0, v1, v2, v3], fx.Float32)
+                (x_lds.ptr + k_base).store(vv.ir_value())
+                la = fx.max(fx.max(fmath.absf(v0), fmath.absf(v1)), fx.max(fmath.absf(v2), fmath.absf(v3)))
+                amax_l = fx.max(amax_l, la)
+
+            smem.red[tid] = amax_l
+            fx.gpu.barrier()
+            if tid == 0:
+                amax = fx.Float32(0.0)
+                for i in fx.range(0, block_size, 1):
+                    amax = fx.max(amax, smem.red[i])
+                scale = amax * fx.Float32(1.0 / 127.0)
+                inv_scale = (amax > fx.Float32(0.0)).select(fx.Float32(127.0) / amax, fx.Float32(0.0))
+                smem.aux[1] = inv_scale
+                XS[row] = scale
+            fx.gpu.barrier()
+            inv_scale = smem.aux[1]
+
+            for c_idx in fx.range(warp, chunks, warps_per_cta):
+                k_base = c_idx * fx.Int32(128) + lane * fx.Int32(4)
+                vv = (x_lds.ptr + k_base).load(fx.Float32x4)
+                q0 = _quant_i8_elem(vv[0], inv_scale)
+                q1 = _quant_i8_elem(vv[1], inv_scale)
+                q2 = _quant_i8_elem(vv[2], inv_scale)
+                q3 = _quant_i8_elem(vv[3], inv_scale)
+                XQ[row * row_w4 + c_idx * fx.Int32(32) + lane] = _pack_4_i8(q0, q1, q2, q3)
+
+    @flyc.jit
+    def launch(
+        H: fx.Pointer, HS: fx.Pointer, HB: fx.Pointer,
+        R: fx.Pointer, RS: fx.Pointer, RB: fx.Pointer, W: fx.Pointer,
+        RES_OUT: fx.Pointer, Y: fx.Pointer, XQ: fx.Pointer, XS: fx.Pointer,
+        rows: fx.Int32, cols: fx.Int32, eps: fx.Float32,
+        rot_block: fx.Int32, rot_seed: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _residual_rmsnorm_mixed_q8_kernel(
+            H, HS, HB, R, RS, RB, W, RES_OUT, Y, XQ, XS,
+            rows, cols, eps, rot_block, rot_seed,
+        ).launch(grid=(fx.max(rows, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream)
+
+    def sample_args():
+        p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+        return (
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
+            p(fx.Float32), p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
+            p(fx.Float32), p(fx.BFloat16), p(fx.Int32), p(fx.Float32),
+            fx.Int32(1), fx.Int32(2048), fx.Float32(1e-5),
+            fx.Int32(0), fx.Int32(0), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
 def make_affine_scale_launcher(dtype_str: str = "bf16"):
     """y = (x + bias) * scale with BF16 input/params and FP32 output."""
     assert dtype_str == "bf16"

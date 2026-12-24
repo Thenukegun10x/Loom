@@ -2538,6 +2538,44 @@ static Status launch_flydsl_rmsnorm_mixed_quant_a8_out_bf16(void* const* bufs, c
     return Status::ok();
 }}
 """)
+    if "flydsl_residual_rmsnorm_quant_a8_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_residual_rmsnorm_quant_a8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& h = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(h.dims[0]);
+    const int32_t H = static_cast<int32_t>(h.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym("flydsl_residual_rmsnorm_quant_a8_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        bufs[ob], bufs[0], bufs[ob + 1], bufs[ob + 2],
+        M, H, eps, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "residual_rmsnorm_quant_a8 failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_residual_rmsnorm_quant_a8_out_bf16" in entry_ids:
+        parts.append(f"""
+static Status launch_flydsl_residual_rmsnorm_quant_a8_out_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& h = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(h.dims[0]);
+    const int32_t H = static_cast<int32_t>(h.dims[1]);
+    if (M == 0 || H == 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0));
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337));
+    const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym("flydsl_residual_rmsnorm_quant_a8_out_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        bufs[ob], bufs[ob + 1], bufs[ob + 2], bufs[ob + 3],
+        M, H, eps, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "residual_rmsnorm_quant_a8_out failed");
+    return Status::ok();
+}}
+""")
     if "flydsl_affine_scale_bf16" in entry_ids:
         parts.append(f"""
 static Status launch_flydsl_affine_scale_bf16(void* const* bufs, const LaunchContext& ctx) {{
@@ -2994,6 +3032,16 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
         reg("rmsnorm_mixed_quant_a8_out", "flydsl_rmsnorm_mixed_quant_a8_out_bf16",
             "launch_flydsl_rmsnorm_mixed_quant_a8_out_bf16", "flydsl_rmsnorm_mixed_quant_a8_out_bf16",
             in_pat="{DType::FP32, DType::BF16}", out_pat="{DType::BF16, DType::INT32, DType::FP32}")
+    if "flydsl_residual_rmsnorm_quant_a8_bf16" in entry_ids:
+        reg("residual_rmsnorm_quant_a8", "flydsl_residual_rmsnorm_quant_a8_bf16",
+            "launch_flydsl_residual_rmsnorm_quant_a8_bf16", "flydsl_residual_rmsnorm_quant_a8_bf16",
+            in_pat="{DType::BF16, DType::BF16, DType::BF16, DType::FP32, DType::BF16, DType::BF16, DType::BF16}",
+            out_pat="{DType::FP32, DType::INT32, DType::FP32}")
+    if "flydsl_residual_rmsnorm_quant_a8_out_bf16" in entry_ids:
+        reg("residual_rmsnorm_quant_a8_out", "flydsl_residual_rmsnorm_quant_a8_out_bf16",
+            "launch_flydsl_residual_rmsnorm_quant_a8_out_bf16", "flydsl_residual_rmsnorm_quant_a8_out_bf16",
+            in_pat="{DType::BF16, DType::BF16, DType::BF16, DType::FP32, DType::BF16, DType::BF16, DType::BF16}",
+            out_pat="{DType::FP32, DType::BF16, DType::INT32, DType::FP32}")
     if "flydsl_affine_scale_bf16" in entry_ids:
         reg("affine_scale", "flydsl_affine_scale_bf16", "launch_flydsl_affine_scale_bf16", "flydsl_affine_scale_bf16")
     if "flydsl_residual_merge_bf16" in entry_ids:

@@ -211,6 +211,8 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_affine_scale_bf16
     flydsl_residual_merge_bf16
     flydsl_residual_merge_bf16out_bf16
+    flydsl_residual_rmsnorm_quant_a8_bf16
+    flydsl_residual_rmsnorm_quant_a8_out_bf16
     flydsl_sdpa_kv_bf16
     flydsl_sdpa_kv_sf_bf16
     flydsl_cca_bf16

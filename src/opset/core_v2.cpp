@@ -2098,6 +2098,115 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
     {
+        // Additive v2 op: fused residual_merge + RMSNorm-mixed + A8 quant.
+        OpSchema s;
+        s.domain = "core"; s.name = "residual_rmsnorm_quant_a8"; s.since_version = 2;
+        s.min_inputs = 7; s.max_inputs = 7; s.min_outputs = 3; s.max_outputs = 3;
+        s.inputs = {{"hidden", dtype_bit(DType::BF16), false, false},
+                    {"hidden_scale", dtype_bit(DType::BF16), false, false},
+                    {"hidden_bias", dtype_bit(DType::BF16), false, false},
+                    {"residual", dtype_bit(DType::FP32), false, false},
+                    {"residual_scale", dtype_bit(DType::BF16), false, false},
+                    {"residual_bias", dtype_bit(DType::BF16), false, false},
+                    {"norm_weight", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"residual_out", dtype_bit(DType::FP32), false, false},
+                     {"x_q", dtype_bit(DType::INT32), false, false},
+                     {"x_scale", dtype_bit(DType::FP32), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6},
+                   {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+                   {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& h = c.inputs[0]; const TensorDesc& r = c.inputs[3]; const TensorDesc& w = c.inputs[6];
+            if (h.rank != 2 || r.rank != 2 || w.rank != 1 || h.dims[0] != r.dims[0] || h.dims[1] != r.dims[1] ||
+                h.dims[1] != w.dims[0] || h.dims[0] <= 0 || h.dims[1] <= 0 || (h.dims[1] % 128) != 0 || h.dims[1] > 6144)
+                return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8@v2: shape mismatch");
+            const int64_t H = h.dims[1];
+            for (int i : {1, 2, 4, 5}) {
+                if (c.inputs[i].rank != 1 || c.inputs[i].dims[0] != H)
+                    return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8@v2: per-channel params [H] required");
+            }
+            const int64_t rb = c.attrs.get_i64("rot_block", 0);
+            if (rb != 0 && rb != 128)
+                return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8@v2: rot_block must be 0 or 128");
+            if (c.attrs.get_f64("eps", 1e-6) <= 0.0)
+                return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8@v2: eps must be > 0");
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 3 ||
+                    !TensorDesc::make_dense(DType::FP32, {h.dims[0], H}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::INT32, {h.dims[0], H / 4}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::FP32, {h.dims[0], 1}).same_shape_and_dtype(c.explicit_outputs[2]))
+                    return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& h = c.inputs[0];
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::FP32, {h.dims[0], h.dims[1]}));
+            out.push_back(TensorDesc::make_dense(DType::INT32, {h.dims[0], h.dims[1] / 4}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {h.dims[0], 1}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        // Additive v2 op: fused residual_merge + RMSNorm-mixed + A8 quant + BF16 normalized stream.
+        OpSchema s;
+        s.domain = "core"; s.name = "residual_rmsnorm_quant_a8_out"; s.since_version = 2;
+        s.min_inputs = 7; s.max_inputs = 7; s.min_outputs = 4; s.max_outputs = 4;
+        s.inputs = {{"hidden", dtype_bit(DType::BF16), false, false},
+                    {"hidden_scale", dtype_bit(DType::BF16), false, false},
+                    {"hidden_bias", dtype_bit(DType::BF16), false, false},
+                    {"residual", dtype_bit(DType::FP32), false, false},
+                    {"residual_scale", dtype_bit(DType::BF16), false, false},
+                    {"residual_bias", dtype_bit(DType::BF16), false, false},
+                    {"norm_weight", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"residual_out", dtype_bit(DType::FP32), false, false},
+                     {"y", dtype_bit(DType::BF16), false, false},
+                     {"x_q", dtype_bit(DType::INT32), false, false},
+                     {"x_scale", dtype_bit(DType::FP32), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6},
+                   {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+                   {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& h = c.inputs[0]; const TensorDesc& r = c.inputs[3]; const TensorDesc& w = c.inputs[6];
+            if (h.rank != 2 || r.rank != 2 || w.rank != 1 || h.dims[0] != r.dims[0] || h.dims[1] != r.dims[1] ||
+                h.dims[1] != w.dims[0] || h.dims[0] <= 0 || h.dims[1] <= 0 || (h.dims[1] % 128) != 0 || h.dims[1] > 6144)
+                return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8_out@v2: shape mismatch");
+            const int64_t H = h.dims[1];
+            for (int i : {1, 2, 4, 5}) {
+                if (c.inputs[i].rank != 1 || c.inputs[i].dims[0] != H)
+                    return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8_out@v2: per-channel params [H] required");
+            }
+            const int64_t rb = c.attrs.get_i64("rot_block", 0);
+            if (rb != 0 && rb != 128)
+                return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8_out@v2: rot_block must be 0 or 128");
+            if (c.attrs.get_f64("eps", 1e-6) <= 0.0)
+                return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8_out@v2: eps must be > 0");
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 4 ||
+                    !TensorDesc::make_dense(DType::FP32, {h.dims[0], H}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::BF16, {h.dims[0], H}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::INT32, {h.dims[0], H / 4}).same_shape_and_dtype(c.explicit_outputs[2]) ||
+                    !TensorDesc::make_dense(DType::FP32, {h.dims[0], 1}).same_shape_and_dtype(c.explicit_outputs[3]))
+                    return Status::error(StatusCode::VerifyFailed, "core.residual_rmsnorm_quant_a8_out@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& h = c.inputs[0];
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::FP32, {h.dims[0], h.dims[1]}));
+            out.push_back(TensorDesc::make_dense(DType::BF16, {h.dims[0], h.dims[1]}));
+            out.push_back(TensorDesc::make_dense(DType::INT32, {h.dims[0], h.dims[1] / 4}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {h.dims[0], 1}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
         OpSchema s;
         s.domain = "core"; s.name = "cca_mix"; s.since_version = 2;
         s.min_inputs = 14; s.max_inputs = 14; s.min_outputs = 3; s.max_outputs = 3;

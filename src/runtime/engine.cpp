@@ -883,6 +883,10 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
 
     uint32_t prev_router = 0;
     bool has_prev_router = false;
+    uint32_t pending_moe_out = 0;
+    uint32_t pending_mhs = 0, pending_mhb = 0, pending_mrs = 0, pending_mrb = 0;
+    uint32_t pending_residual2 = 0;
+    bool has_pending_residual = false;
 
     for (uint32_t l = 0; l < num_layers; ++l) {
         const std::string p = "model.layers." + std::to_string(l) + ".";
@@ -927,13 +931,26 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                 }
             }
             if (ok && (rb0 == 0 || rb0 == 128)) {
-                std::vector<uint32_t> qkv4_in;
                 AttrMap fq;
                 fq.set("eps", cfg.rms_norm_eps);
                 fq.set("rot_block", rb0);
                 fq.set("rot_seed", seed0);
                 std::vector<uint32_t> nq_out;
-                if (Status st = gb.add_node("core", "rmsnorm_mixed_quant_a8", {residual, w_n1}, 2, fq, {}, nq_out); !st) return st;
+                if (has_pending_residual) {
+                    // Fuse previous layer's post-MLP residual_merge into the current
+                    // input RMSNorm+quant (uses the same rot_block/seed as qkv4).
+                    std::vector<uint32_t> rout;
+                    if (Status st = gb.add_node("core", "residual_rmsnorm_quant_a8",
+                        {pending_moe_out, pending_mhs, pending_mhb, pending_residual2,
+                         pending_mrs, pending_mrb, w_n1}, 3, fq, {}, rout); !st) return st;
+                    residual = rout[0];
+                    nq_out.push_back(rout[1]);
+                    nq_out.push_back(rout[2]);
+                    has_pending_residual = false;
+                } else {
+                    if (Status st = gb.add_node("core", "rmsnorm_mixed_quant_a8", {residual, w_n1}, 2, fq, {}, nq_out); !st) return st;
+                }
+                std::vector<uint32_t> qkv4_in;
                 qkv4_in.push_back(nq_out[0]);
                 qkv4_in.push_back(nq_out[1]);
                 for (int i = 0; i < 4; ++i) {
@@ -953,9 +970,15 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
             }
         }
         if (!qkv4_done) {
-            uint32_t xn = 0;
+            if (has_pending_residual) {
+                if (Status st = gb.add_node("core", "residual_merge",
+                    {pending_moe_out, pending_mhs, pending_mhb, pending_residual2,
+                     pending_mrs, pending_mrb}, 1, AttrMap{}, {}, tmp); !st) return st;
+                residual = tmp[0];
+                has_pending_residual = false;
+            }
             if (Status st = gb.add_node("core", "rmsnorm_mixed", {residual, w_n1}, 1, nattr, {}, tmp); !st) return st;
-            xn = tmp[0];
+            uint32_t xn = tmp[0];
             if (Status st = emit_linear_generic(xn, ap + "qkv_proj.q_proj.weight", q_flat); !st) return st;
             if (Status st = emit_linear_generic(xn, ap + "qkv_proj.k_proj.weight", k_flat); !st) return st;
             if (Status st = emit_linear_generic(xn, ap + "qkv_proj.v_proj_current.weight", vc_tid); !st) return st;
@@ -1040,10 +1063,6 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
         if (Status st = bind_weight(p + "post_attention_residual_scale.hidden_states_bias", w_rhb); !st) return st;
         if (Status st = bind_weight(p + "post_attention_residual_scale.residual_scale", w_rrs); !st) return st;
         if (Status st = bind_weight(p + "post_attention_residual_scale.residual_bias", w_rrb); !st) return st;
-        uint32_t residual2 = 0;
-        if (Status st = gb.add_node("core", "residual_merge",
-            {attn_out, w_rhs, w_rhb, residual, w_rrs, w_rrb}, 1, AttrMap{}, {}, tmp); !st) return st;
-        residual2 = tmp[0];
 
         // Experts (BF16 or INT8 quantized stacked weights)
         const std::string gu_name = mp + "experts.gate_up_proj";
@@ -1071,6 +1090,7 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                                Hdim > 0 && (Hdim % 128) == 0 && Hdim <= 6144);
         }
 
+        uint32_t residual2 = 0;
         uint32_t xn2 = 0;
         uint32_t gu_xq = 0, gu_xs = 0;
         if (fused_post_norm) {
@@ -1078,12 +1098,17 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
             fq.set("eps", cfg.rms_norm_eps);
             fq.set("rot_block", static_cast<int64_t>(0));
             fq.set("rot_seed", static_cast<int64_t>(0));
-            std::vector<uint32_t> nq_out;
-            if (Status st = gb.add_node("core", "rmsnorm_mixed_quant_a8_out", {residual2, w_n2}, 3, fq, {}, nq_out); !st) return st;
-            xn2 = nq_out[0];
-            gu_xq = nq_out[1];
-            gu_xs = nq_out[2];
+            std::vector<uint32_t> rq_out;
+            if (Status st = gb.add_node("core", "residual_rmsnorm_quant_a8_out",
+                {attn_out, w_rhs, w_rhb, residual, w_rrs, w_rrb, w_n2}, 4, fq, {}, rq_out); !st) return st;
+            residual2 = rq_out[0];
+            xn2 = rq_out[1];
+            gu_xq = rq_out[2];
+            gu_xs = rq_out[3];
         } else {
+            if (Status st = gb.add_node("core", "residual_merge",
+                {attn_out, w_rhs, w_rhb, residual, w_rrs, w_rrb}, 1, AttrMap{}, {}, tmp); !st) return st;
+            residual2 = tmp[0];
             if (Status st = gb.add_node("core", "rmsnorm_mixed", {residual2, w_n2}, 1, nattr, {}, tmp); !st) return st;
             xn2 = tmp[0];
         }
@@ -1153,12 +1178,23 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
         if (Status st = bind_weight(p + "post_mlp_residual_scale.hidden_states_bias", w_mhb); !st) return st;
         if (Status st = bind_weight(p + "post_mlp_residual_scale.residual_scale", w_mrs); !st) return st;
         if (Status st = bind_weight(p + "post_mlp_residual_scale.residual_bias", w_mrb); !st) return st;
-        AttrMap rs_attrs;
         const bool last_layer = (l + 1 == num_layers);
-        if (last_layer) rs_attrs.set("out_dtype", std::string("bf16"));
-        if (Status st = gb.add_node("core", "residual_merge",
-            {moe_out, w_mhs, w_mhb, residual2, w_mrs, w_mrb}, 1, rs_attrs, {}, tmp); !st) return st;
-        residual = tmp[0];
+        if (last_layer) {
+            AttrMap rs_attrs;
+            rs_attrs.set("out_dtype", std::string("bf16"));
+            if (Status st = gb.add_node("core", "residual_merge",
+                {moe_out, w_mhs, w_mhb, residual2, w_mrs, w_mrb}, 1, rs_attrs, {}, tmp); !st) return st;
+            residual = tmp[0];
+        } else {
+            // Defer post-MLP residual merge into the next layer's input norm/quant.
+            pending_moe_out = moe_out;
+            pending_mhs = w_mhs;
+            pending_mhb = w_mhb;
+            pending_mrs = w_mrs;
+            pending_mrb = w_mrb;
+            pending_residual2 = residual2;
+            has_pending_residual = true;
+        }
     }
 
     if (!emit_lm_head) {

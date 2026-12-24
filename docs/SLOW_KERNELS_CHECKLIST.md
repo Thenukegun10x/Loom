@@ -3,6 +3,9 @@
 Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollute MALL > 64 MB) with `batch=1`; single-buffer or write-flush runs are skewed by Infinity Cache / dirty writeback. Short kernels also need `batch` large enough to amortize HIP event timing (`batch=1` can produce bogus ~0.5 us samples).
 
 ## Done
+- [x] Zaya residual_merge + RMSNorm/quant fusion:
+  - Added `residual_rmsnorm_quant_a8` and `residual_rmsnorm_quant_a8_out` ops/kernels that fuse `residual_merge` into the adjacent RMSNorm(+A8 quant/BF16 out) pass; merged residual is written to the FP32 stream output and staged in LDS for the norm pass. Bit-exact with the unfused pair.
+  - Zaya decode graph fuses the post-attention residual+norm_out and 39 post-MLP residual+next-layer input norms (layer 0 input norm and final BF16 residual remain unfused): decode graph **605 -> 526 nodes**. Fused op cost ~4.7 us/node; AR wall **4.26 -> 4.14 ms/tok (~235 -> ~242 tok/s)**, generated IDs/text unchanged; MTP coherent at ~3.01 ms/tok (graph 642 -> 563 nodes).
 - [x] Zaya AR in-graph greedy argmax:
   - `build_zaya_decoder_graph` now appends `core.argmax@v2` after the LM-head logits when a greedy buffer is supplied; Zaya AR decode enables `greedy_out`, so `step_token_greedy` copies 4 bytes D2H instead of the full 262272-vocab BF16 logits row plus host argmax/memcpy.
   - Same 31-token real Zaya prompt: generated IDs/text unchanged, decode **4.61 -> 4.26 ms/tok** (~217 -> 235 tok/s; ~0.20 ms/tok saved, graph 4.13 ms + ~0.13 ms host). Sampling path unchanged (full logits still copied when temperature > 0); MTP path unaffected.
