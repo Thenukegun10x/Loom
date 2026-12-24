@@ -79,6 +79,20 @@ def _scf_for(start: fx.Int32, stop: fx.Int32, step: fx.Int32, inits: list, body_
     return [fx.Int32(res) for res in for_op.results]
 
 
+def _scf_for_f32(start: fx.Int32, stop: fx.Int32, step: fx.Int32, inits: list, body_fn):
+    idx_ty = ir.IndexType.get()
+    lb = arith.index_cast(idx_ty, start.ir_value())
+    ub = arith.index_cast(idx_ty, stop.ir_value())
+    st = arith.index_cast(idx_ty, step.ir_value())
+    for_op = scf.ForOp(lb, ub, st, [v.ir_value() for v in inits])
+    with ir.InsertionPoint(for_op.body):
+        iv = fx.Int32(arith.index_cast(ir.IntegerType.get_signless(32), for_op.induction_variable))
+        iter_args = [fx.Float32(arg) for arg in for_op.inner_iter_args]
+        nxt = body_fn(iv, iter_args)
+        scf.yield_([v.ir_value() for v in nxt])
+    return [fx.Float32(res) for res in for_op.results]
+
+
 def _load_i32_vec(copy_atom, div_tensor, idx):
     r = fx.make_rmem_tensor(4, fx.Int32)
     fx.copy(copy_atom, fx.slice(div_tensor, (None, idx)), r)
@@ -1069,15 +1083,18 @@ def make_cca_state_launcher(dtype_str: str = "bf16"):
 # Fused router MLP
 # ---------------------------------------------------------------------------
 
-def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4):
+def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4,
+                              rows_per_warp: int = 4, tile_m: int = 1):
     """Down projection [M,K] x [256,K]^T + bias (+ EDA carry) -> RH_OUT [M,256].
 
     Splits the 256 output rows across CTAs so M=1 decode uses many SMs instead of
-    one 16-warp CTA. Per-row fdot2 accumulation order matches the old fused router.
+    one 16-warp CTA. `tile_m > 1` reuses each weight load across a small token tile
+    (used for MTP/prefill where many tokens route through the same layer).
+    Per-row fdot2 accumulation order matches the old fused router.
     """
     assert dtype_str == "bf16"
+    assert tile_m >= 1 and rows_per_warp >= 1
     R = 256
-    rows_per_warp = 4
     block_size = warps_per_block * 32
     rows_per_cta = warps_per_block * rows_per_warp
     assert R % rows_per_cta == 0
@@ -1107,12 +1124,12 @@ def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4)
         PREV: fx.Pointer, RSCALE: fx.Pointer, RH_OUT: fx.Pointer,
         M: fx.Int32, K: fx.Int32, use_eda: fx.Int32,
     ):
-        m = fx.block_idx.x
+        m_base = fx.block_idx.x * fx.Int32(tile_m)
         row0 = fx.block_idx.y * fx.Int32(rows_per_cta)
         tid = fx.thread_idx.x
         warp = tid // fx.Int32(32)
         lane = tid % fx.Int32(32)
-        if m < M:
+        if m_base < M:
             k_vec = K // fx.Int32(vec_w)
             hidden_t = fx.rocdl.make_buffer_tensor(fx.make_view(HIDDEN, fx.make_layout(M * K, 1)))
             dw_t = fx.rocdl.make_buffer_tensor(fx.make_view(DW, fx.make_layout(R * K, 1)))
@@ -1122,32 +1139,33 @@ def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4)
             w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
 
             r0 = row0 + warp * fx.Int32(rows_per_warp)
-            a0 = fx.Float32(0.0)
-            a1 = fx.Float32(0.0)
-            a2 = fx.Float32(0.0)
-            a3 = fx.Float32(0.0)
-            for kv in fx.range(lane, k_vec, fx.Int32(32)):
-                xv = _load_vec(x_atom, hidden_div, m * k_vec + kv)
-                w0 = _load_vec(w_atom, dw_div, (r0 + fx.Int32(0)) * k_vec + kv)
-                w1 = _load_vec(w_atom, dw_div, (r0 + fx.Int32(1)) * k_vec + kv)
-                w2 = _load_vec(w_atom, dw_div, (r0 + fx.Int32(2)) * k_vec + kv)
-                w3 = _load_vec(w_atom, dw_div, (r0 + fx.Int32(3)) * k_vec + kv)
-                a0 = _dot8(xv, w0, a0)
-                a1 = _dot8(xv, w1, a1)
-                a2 = _dot8(xv, w2, a2)
-                a3 = _dot8(xv, w3, a3)
-            s0 = fx.coop.warp_sum(a0, width=32)
-            s1 = fx.coop.warp_sum(a1, width=32)
-            s2 = fx.coop.warp_sum(a2, width=32)
-            s3 = fx.coop.warp_sum(a3, width=32)
-            if lane == 0:
-                for r in fx.range_constexpr(4):
+            z = fx.Float32(0.0)
+            n_acc = rows_per_warp * tile_m
+
+            def _body(kv, state):
+                na = list(state)
+                wv = [_load_vec(w_atom, dw_div, (r0 + fx.Int32(r)) * k_vec + kv)
+                      for r in range_constexpr(rows_per_warp)]
+                for t in range_constexpr(tile_m):
+                    mt = m_base + fx.Int32(t)
+                    xv = _load_vec(x_atom, hidden_div, mt * k_vec + kv)
+                    bi = t * rows_per_warp
+                    for r in range_constexpr(rows_per_warp):
+                        na[bi + r] = _dot8(xv, wv[r], na[bi + r])
+                return na
+
+            accs = _scf_for_f32(lane, k_vec, fx.Int32(32),
+                                [z for _ in range_constexpr(n_acc)], _body)
+            for t in range_constexpr(tile_m):
+                mt = m_base + fx.Int32(t)
+                for r in range_constexpr(rows_per_warp):
                     row = r0 + fx.Int32(r)
-                    sval = (s0 if r == 0 else (s1 if r == 1 else (s2 if r == 2 else s3)))
-                    val = sval + DB[row].to(fx.Float32)
-                    if use_eda != 0:
-                        val = val + PREV[m * fx.Int32(256) + row].to(fx.Float32) * RSCALE[row].to(fx.Float32)
-                    RH_OUT[m * fx.Int32(256) + row] = val.to(fx.BFloat16)
+                    sval = fx.coop.warp_sum(accs[t * rows_per_warp + r], width=32)
+                    if lane == 0:
+                        val = sval + DB[row].to(fx.Float32)
+                        if use_eda != 0:
+                            val = val + PREV[mt * fx.Int32(256) + row].to(fx.Float32) * RSCALE[row].to(fx.Float32)
+                        RH_OUT[mt * fx.Int32(256) + row] = val.to(fx.BFloat16)
 
     @flyc.jit
     def launch(
@@ -1157,9 +1175,10 @@ def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4)
         stream: fx.Stream = fx.Stream(None),
     ):
         gy = fx.Int32(R // rows_per_cta)
+        gx = fx.max((M + fx.Int32(tile_m - 1)) // fx.Int32(tile_m), fx.Int32(1))
         _router_down_kernel(
             HIDDEN, DW, DB, PREV, RSCALE, RH_OUT, M, K, use_eda,
-        ).launch(grid=(fx.max(M, fx.Int32(1)), gy, 1), block=(block_size, 1, 1), stream=stream)
+        ).launch(grid=(gx, gy, 1), block=(block_size, 1, 1), stream=stream)
 
     def sample_args():
         p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)

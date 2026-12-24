@@ -1778,10 +1778,12 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
     has_reg4 = "flydsl_act_rwht_quant_a8_pt_reg4_bf16" in entry_ids
     has_reg16 = "flydsl_act_rwht_quant_a8_pt_reg16_bf16" in entry_ids
     has_reg32 = "flydsl_act_rwht_quant_a8_pt_reg32_bf16" in entry_ids
+    has_nosum = "flydsl_act_rwht_quant_a8_pt_nosum_bf16" in entry_ids
+    nosum_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_nosum_bf16_{arch}" if has_nosum else qpt_sym
     has_coal = "flydsl_linear_i8_w8a8_coal_r2c1_bf16" in entry_ids
-    reg4_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg4_bf16_{arch}" if has_reg4 else qpt_sym
-    reg16_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg16_bf16_{arch}" if has_reg16 else qpt_sym
-    reg32_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg32_bf16_{arch}" if has_reg32 else qpt_sym
+    reg4_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg4_bf16_{arch}" if has_reg4 else nosum_sym
+    reg16_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg16_bf16_{arch}" if has_reg16 else nosum_sym
+    reg32_sym = f"loom_aot_flydsl_act_rwht_quant_a8_pt_reg32_bf16_{arch}" if has_reg32 else nosum_sym
     coal_sym = f"loom_aot_flydsl_linear_i8_w8a8_coal_r2c1_bf16_{arch}" if has_coal else m1_sym
     reg_init = "\n".join(
         f"    init_{kid}();"
@@ -1819,6 +1821,7 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
     init_extras = "\n".join(
         f"    init_{kid}();"
         for kid, ok in [
+            ("flydsl_act_rwht_quant_a8_pt_nosum_bf16", has_nosum),
             ("flydsl_linear_i8_w8a8_mt8_u2_bf16", has_u2),
             ("flydsl_linear_i8_w8a8_m1_bf16", has_m1),
             ("flydsl_linear_i8_w8a8_sk8_bf16", has_sk8),
@@ -1835,6 +1838,7 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
         f"    unload_{kid}();"
         for kid, ok in [
             ("flydsl_linear_i8_w8a8_coal_r2c1_bf16", has_coal),
+            ("flydsl_act_rwht_quant_a8_pt_nosum_bf16", has_nosum),
             ("flydsl_linear_i8_w8a8_qkv4_bf16", has_qkv4),
             ("flydsl_linear_i8_w8a8_qkv4_wmma_bf16", has_qkv4_wmma),
             ("flydsl_linear_i8_w8a8_m8r4_bf16", has_m8r4),
@@ -1872,7 +1876,7 @@ static int32_t linear_i8_w8a8_quant_pt(
     if (M == 1 && K <= 8192 && {int(has_reg32)}) {{
         return {reg32_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
     }}
-    return {qpt_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
+    return {nosum_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
 }}
 
 static void init_linear_i8_w8a8_pair_bf16() {{
@@ -2693,22 +2697,32 @@ static Status launch_flydsl_cca_state_bf16(void* const* bufs, const LaunchContex
 """)
     if "flydsl_zaya_router_bf16" in entry_ids:
         router_has_down = "flydsl_zaya_router_down_bf16" in entry_ids
+        router_has_m4 = "flydsl_zaya_router_down_m4_bf16" in entry_ids
         router_init = (
             "static void init_zaya_router_pair_bf16() {\n"
             "    init_flydsl_zaya_router_down_bf16();\n"
-            "    init_flydsl_zaya_router_bf16();\n"
+            + ("    init_flydsl_zaya_router_down_m4_bf16();\n" if router_has_m4 else "")
+            + "    init_flydsl_zaya_router_bf16();\n"
             "}\n"
             "static void unload_zaya_router_pair_bf16() {\n"
             "    unload_flydsl_zaya_router_bf16();\n"
-            "    unload_flydsl_zaya_router_down_bf16();\n"
+            + ("    unload_flydsl_zaya_router_down_m4_bf16();\n" if router_has_m4 else "")
+            + "    unload_flydsl_zaya_router_down_bf16();\n"
             "}\n"
         ) if router_has_down else ""
-        router_down_call = f"""
-    const int32_t rc_down = {sym("flydsl_zaya_router_down_bf16")}_call(
-        bufs[0], bufs[1], bufs[2], prev, rscale, bufs[ob + 2], M, K, use_eda, ctx.stream);
+        if router_has_down:
+            down_sym = sym("flydsl_zaya_router_down_bf16")
+            down_m4_sym = sym("flydsl_zaya_router_down_m4_bf16") if router_has_m4 else down_sym
+            router_down_call = f"""
+    const int32_t rc_down = ((M >= 4 && (M % 4) == 0 && {1 if router_has_m4 else 0}) ? {down_m4_sym}_call(
+        bufs[0], bufs[1], bufs[2], prev, rscale, bufs[ob + 2], M, K, use_eda, ctx.stream)
+        : {down_sym}_call(
+        bufs[0], bufs[1], bufs[2], prev, rscale, bufs[ob + 2], M, K, use_eda, ctx.stream));
     if (rc_down != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "zaya_router down failed");
-    }}""" if router_has_down else ""
+    }}"""
+        else:
+            router_down_call = ""
         parts.append(f"""
 {router_init}static Status launch_flydsl_zaya_router_bf16(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& h = ctx.inputs[0];

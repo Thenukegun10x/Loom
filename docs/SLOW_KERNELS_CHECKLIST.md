@@ -3,6 +3,10 @@
 Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollute MALL > 64 MB) with `batch=1`; single-buffer or write-flush runs are skewed by Infinity Cache / dirty writeback. Short kernels also need `batch` large enough to amortize HIP event timing (`batch=1` can produce bogus ~0.5 us samples).
 
 ## Done
+- [x] Zaya MTP verify micro-optimizations (o_proj activation quant + router down token tiling):
+  - Added a no-XSUM `act_rwht_quant_a8_pt_nosum` variant for `linear_i8_w8a8` (the op never consumes XSUM), removing dead sum reduction for M>1 linear projections such as M=24 o_proj; kept M=1 register-quant paths unchanged.
+  - Added a token-tiled (`tile_m=4`) router down-projection kernel selected for M divisible by 4 (MTP M=24, prefill buckets), reusing each weight load across 4 tokens.
+  - Real MTP generated IDs/text unchanged; AR decode unchanged at ~4.14 ms/tok. Synthetic M24 profile: o_proj event 1.59 -> 1.41 ms, router event 1.28 -> 1.15 ms; prefill router also lower. Real MTP verify phase remained ~12.9 ms/round: the mixed M=24 graph is dominated by active-expert union bandwidth (~MoE), so these two small per-op wins are largely masked in verify wall time.
 - [x] Zaya residual_merge + RMSNorm/quant fusion:
   - Added `residual_rmsnorm_quant_a8` and `residual_rmsnorm_quant_a8_out` ops/kernels that fuse `residual_merge` into the adjacent RMSNorm(+A8 quant/BF16 out) pass; merged residual is written to the FP32 stream output and staged in LDS for the norm pass. Bit-exact with the unfused pair.
   - Zaya decode graph fuses the post-attention residual+norm_out and 39 post-MLP residual+next-layer input norms (layer 0 input norm and final BF16 residual remain unfused): decode graph **605 -> 526 nodes**. Fused op cost ~4.7 us/node; AR wall **4.26 -> 4.14 ms/tok (~235 -> ~242 tok/s)**, generated IDs/text unchanged; MTP coherent at ~3.01 ms/tok (graph 642 -> 563 nodes).

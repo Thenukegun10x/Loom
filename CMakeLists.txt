@@ -125,6 +125,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_loom_prefill_kv_pack_i8_bf16
     flydsl_act_rwht_quant_a8_g_bf16
     flydsl_act_rwht_quant_a8_pt_bf16
+    flydsl_act_rwht_quant_a8_pt_nosum_bf16
     flydsl_act_rwht_quant_a8_pt_reg4_bf16
     flydsl_act_rwht_quant_a8_pt_reg16_bf16
     flydsl_act_rwht_quant_a8_pt_reg32_bf16
@@ -218,6 +219,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_cca_bf16
     flydsl_cca_state_bf16
     flydsl_zaya_router_down_bf16
+    flydsl_zaya_router_down_m4_bf16
     flydsl_zaya_router_bf16
     flydsl_moe_gu_bf16
     flydsl_moe_down_bf16
