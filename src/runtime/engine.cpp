@@ -4173,6 +4173,21 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
     out = ProfileReport{};
     std::lock_guard<std::mutex> lock(impl_->mu);
     Impl& s = *impl_;
+    const auto section_enabled = [](const char* name) -> bool {
+        const char* filt = std::getenv("LOOM_PROFILE_SECTIONS");
+        if (!filt || !filt[0]) return true;
+        const std::string fs(filt);
+        const std::string ns(name);
+        size_t s0 = 0;
+        while (s0 <= fs.size()) {
+            size_t s1 = fs.find(',', s0);
+            if (s1 == std::string::npos) s1 = fs.size();
+            const std::string tok = fs.substr(s0, s1 - s0);
+            if (!tok.empty() && ns.find(tok) != std::string::npos) return true;
+            s0 = s1 + 1;
+        }
+        return false;
+    };
     if (s.use_chunked) {
         s.pf_exec.set_profile_ablate(true);
         const bool have_prompt = !s.last_prompt_ids.empty();
@@ -4193,25 +4208,28 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
             (void)s.kv.prepare_step(0, static_cast<int32_t>(M), static_cast<int32_t>(M), s.stream);
             return Status::ok();
         };
-        if (Status st = prep_prefill(s.chunk_size, 0x5eedu); !st) return st;
-        std::vector<Executable::NodeProfile> pprof;
-        double wall_ms = 0.0;
-        if (Status st = s.pf_exec.profile_nodes(*s.pf_b, s.stream, 5, pprof, &wall_ms); st) {
-            dump_profile_section("prefill M=chunk", pprof, wall_ms, out);
+        if (section_enabled("prefill M=chunk")) {
+            if (Status st = prep_prefill(s.chunk_size, 0x5eedu); !st) return st;
+            std::vector<Executable::NodeProfile> pprof;
+            double wall_ms = 0.0;
+            if (Status st = s.pf_exec.profile_nodes(*s.pf_b, s.stream, 5, pprof, &wall_ms); st) {
+                dump_profile_section("prefill M=chunk", pprof, wall_ms, out);
+            }
         }
         for (auto& tp : s.pf_tails) {
+            char tname[48];
+            std::snprintf(tname, sizeof(tname), "prefill M=%u", tp.m);
+            if (!section_enabled(tname)) continue;
             tp.exec.set_profile_ablate(true);
             if (Status st = prep_prefill(tp.m, 0x5eedu + tp.m); !st) return st;
             std::vector<Executable::NodeProfile> tprof;
             double twall_ms = 0.0;
             if (Status st = tp.exec.profile_nodes(*tp.bind, s.stream, 5, tprof, &twall_ms); st) {
-                char tname[48];
-                std::snprintf(tname, sizeof(tname), "prefill M=%u", tp.m);
                 dump_profile_section(tname, tprof, twall_ms, out);
             }
         }
     }
-    {
+    if (section_enabled("decode M=1")) {
         std::vector<int32_t> dtok = make_profile_tokens(
             1, s.cfg.vocab_size, 0xdec0deu, s.last_prompt_ids.empty() ? nullptr : &s.last_prompt_ids);
         int32_t dval = dtok[0];
@@ -4219,15 +4237,17 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
         if (hipMemcpyAsync(s.d_tok, &dval, sizeof(int32_t), hipMemcpyHostToDevice, s.stream) != hipSuccess) {
             return Status::error(StatusCode::BackendError, "profile H2D decode token failed");
         }
+        std::vector<Executable::NodeProfile> dprof;
+        double dwall_ms = 0.0;
+        (void)s.kv.prepare_step(static_cast<int32_t>(prompt_len), 1, 1, s.stream);
+        s.exec.set_profile_ablate(true);
+        if (Status st = s.exec.profile_nodes(*s.b, s.stream, 10, dprof, &dwall_ms); st) {
+            dump_profile_section("decode M=1", dprof, dwall_ms, out);
+        }
     }
-    std::vector<Executable::NodeProfile> dprof;
-    double dwall_ms = 0.0;
-    (void)s.kv.prepare_step(static_cast<int32_t>(prompt_len), 1, 1, s.stream);
-    s.exec.set_profile_ablate(true);
-    if (Status st = s.exec.profile_nodes(*s.b, s.stream, 10, dprof, &dwall_ms); st) {
-        dump_profile_section("decode M=1", dprof, dwall_ms, out);
-    }
-    if (s.use_sf) {
+    if (s.use_sf && (section_enabled("single-forward mixed M") ||
+                     section_enabled("single-forward draft head") ||
+                     section_enabled("single-forward markov"))) {
         const int64_t M = s.sf_M;
         const int32_t prof_anchor = 0;
         std::vector<int32_t> vtok = make_profile_tokens(static_cast<size_t>(s.sf_verify_rows), s.cfg.vocab_size, 0x5f00du);
@@ -4246,37 +4266,50 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
         (void)hipMemcpyAsync(s.d_sf_pos, pos.data(), static_cast<size_t>(M) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
         (void)hipMemcpyAsync(s.d_sf_kvpos, kvpos.data(), static_cast<size_t>(M) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
         (void)s.kv.prepare_explicit(kvpos.data(), static_cast<int32_t>(M), static_cast<int32_t>(s.sf_verify_rows), s.stream);
-        std::vector<Executable::NodeProfile> sfprof;
-        double sfwall_ms = 0.0;
-        s.sf_exec.set_profile_ablate(true);
-        if (Status st = s.sf_exec.profile_nodes(*s.sf_b, s.stream, 5, sfprof, &sfwall_ms); st) {
-            dump_profile_section("single-forward mixed M", sfprof, sfwall_ms, out);
+        if (section_enabled("single-forward mixed M")) {
+            std::vector<Executable::NodeProfile> sfprof;
+            double sfwall_ms = 0.0;
+            s.sf_exec.set_profile_ablate(true);
+            if (Status st = s.sf_exec.profile_nodes(*s.sf_b, s.stream, 5, sfprof, &sfwall_ms); st) {
+                dump_profile_section("single-forward mixed M", sfprof, sfwall_ms, out);
+            }
         }
-        std::vector<Executable::NodeProfile> dhprof, mkprof;
-        double dhwall_ms = 0.0, mkwall_ms = 0.0;
-        if (Status st = s.sf_draft_head_exec.profile_nodes(*s.sf_draft_head_b, s.stream, 5, dhprof, &dhwall_ms); st) {
-            dump_profile_section("single-forward draft head", dhprof, dhwall_ms, out);
+        if (section_enabled("single-forward draft head")) {
+            std::vector<Executable::NodeProfile> dhprof;
+            double dhwall_ms = 0.0;
+            if (Status st = s.sf_draft_head_exec.profile_nodes(*s.sf_draft_head_b, s.stream, 5, dhprof, &dhwall_ms); st) {
+                dump_profile_section("single-forward draft head", dhprof, dhwall_ms, out);
+            }
         }
-        if (Status st = s.sf_markov_exec.profile_nodes(*s.sf_markov_b, s.stream, 5, mkprof, &mkwall_ms); st) {
-            dump_profile_section("single-forward markov", mkprof, mkwall_ms, out);
+        if (section_enabled("single-forward markov")) {
+            std::vector<Executable::NodeProfile> mkprof;
+            double mkwall_ms = 0.0;
+            if (Status st = s.sf_markov_exec.profile_nodes(*s.sf_markov_b, s.stream, 5, mkprof, &mkwall_ms); st) {
+                dump_profile_section("single-forward markov", mkprof, mkwall_ms, out);
+            }
         }
     }
     if (s.use_draft) {
-        std::vector<Executable::NodeProfile> bprof, vprof;
-        double bwall_ms = 0.0;
-        if (Status st = s.block_exec.profile_nodes(*s.block_b, s.stream, 5, bprof, &bwall_ms); st) {
-            dump_profile_section("draft block", bprof, bwall_ms, out);
+        if (section_enabled("draft block")) {
+            std::vector<Executable::NodeProfile> bprof;
+            double bwall_ms = 0.0;
+            if (Status st = s.block_exec.profile_nodes(*s.block_b, s.stream, 5, bprof, &bwall_ms); st) {
+                dump_profile_section("draft block", bprof, bwall_ms, out);
+            }
         }
-        size_t vidx = s.vf_execs.size() - 1;
-        if (const char* vm = std::getenv("LOOM_PROFILE_VERIFY_M"); vm && vm[0]) {
-            const long m = std::strtol(vm, nullptr, 10);
-            if (m >= 1 && static_cast<size_t>(m) <= s.vf_execs.size()) vidx = static_cast<size_t>(m - 1);
-        }
-        std::fprintf(stderr, "[profile] target verify graph M=%zu\n", vidx + 1);
-        s.vf_execs[vidx].set_profile_ablate(true);
-        double vwall_ms = 0.0;
-        if (Status st = s.vf_execs[vidx].profile_nodes(*s.vf_bs[vidx], s.stream, 5, vprof, &vwall_ms); st) {
-            dump_profile_section("target verify", vprof, vwall_ms, out);
+        if (section_enabled("target verify")) {
+            std::vector<Executable::NodeProfile> vprof;
+            size_t vidx = s.vf_execs.size() - 1;
+            if (const char* vm = std::getenv("LOOM_PROFILE_VERIFY_M"); vm && vm[0]) {
+                const long m = std::strtol(vm, nullptr, 10);
+                if (m >= 1 && static_cast<size_t>(m) <= s.vf_execs.size()) vidx = static_cast<size_t>(m - 1);
+            }
+            std::fprintf(stderr, "[profile] target verify graph M=%zu\n", vidx + 1);
+            s.vf_execs[vidx].set_profile_ablate(true);
+            double vwall_ms = 0.0;
+            if (Status st = s.vf_execs[vidx].profile_nodes(*s.vf_bs[vidx], s.stream, 5, vprof, &vwall_ms); st) {
+                dump_profile_section("target verify", vprof, vwall_ms, out);
+            }
         }
     }
     s.clear_prefix_cache_unlocked();

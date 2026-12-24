@@ -244,9 +244,12 @@ int main(int argc, char** argv) {
             for (const auto& sec : rep.sections) {
                 const double event_sum = sec.event_sum_ms;
                 const double overhead = sec.wall_ms > 0.0 ? event_sum - sec.wall_ms : 0.0;
+                const char* warn = (sec.wall_ms > 0.0 && event_sum > sec.wall_ms * 1.25)
+                                       ? " [event-inflated; use LOOM_PROFILE_ABLATE=1]"
+                                       : "";
                 std::fprintf(stderr,
-                             "\n[profile %s] wall=%.3f ms | event-sum=%.3f ms (overhead=%+.3f ms) | host-views=%u\n",
-                             sec.name.c_str(), sec.wall_ms, event_sum, overhead, sec.host_view_count);
+                             "\n[profile %s] wall=%.3f ms | event-sum=%.3f ms (overhead=%+.3f ms) | host-views=%u%s\n",
+                             sec.name.c_str(), sec.wall_ms, event_sum, overhead, sec.host_view_count, warn);
                 for (const auto& e : sec.entries) {
                     if (e.host_only) {
                         std::fprintf(stderr, "  (host view, not timed) x%3u  %s\n",
