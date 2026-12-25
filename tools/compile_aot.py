@@ -223,6 +223,24 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "kv_append_i8":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& kd = ctx.inputs[0];
+    const TensorDesc& kc = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kc.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kc.dims[0]);
+    if (M == 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        M, HKV, KV_CAP, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "rope_kv_append_i8":
         body = f"""
 static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
@@ -338,6 +356,70 @@ static Status launch_loom_decode_i8_pair_bf16(void* const* bufs, const LaunchCon
         rc = {cb_sym}_call(p_acc, p_m, p_l, out_ptr, HQ, num_splits, ctx.stream);
         if (rc != FLYDSL_AOT_SUCCESS) {{
             return Status::error(StatusCode::BackendError, "loom_decode_i8 combine failed (rc=" + std::to_string(rc) + ")");
+        }}
+    }}
+    return Status::ok();
+}}
+""")
+    if (
+        "flydsl_loom_decode_i8_splitk_g4_bf16" in entry_ids
+        and "flydsl_loom_decode_combine_bf16" in entry_ids
+    ):
+        sk4_sym = f"loom_aot_flydsl_loom_decode_i8_splitk_g4_bf16_{arch}"
+        cb_sym = f"loom_aot_flydsl_loom_decode_combine_bf16_{arch}"
+        parts.append(f"""
+static void init_loom_decode_i8_g4_pair_bf16() {{
+    init_flydsl_loom_decode_i8_splitk_g4_bf16();
+    init_flydsl_loom_decode_combine_bf16();
+}}
+
+static void unload_loom_decode_i8_g4_pair_bf16() {{
+    unload_flydsl_loom_decode_i8_splitk_g4_bf16();
+    unload_flydsl_loom_decode_combine_bf16();
+}}
+
+static Status launch_loom_decode_i8_g4_pair_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t D = static_cast<int32_t>(qd.dims[2]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(D)));
+    const int32_t num_splits = loom_decode_i8_pick_splits(KV_CAP);
+
+    int32_t has_seq_len = 0;
+    void* seq_len_ptr = bufs[0];
+    if (ctx.num_inputs == 6 && ctx.inputs[5].dtype == DType::INT32) {{
+        has_seq_len = 1;
+        seq_len_ptr = bufs[5];
+    }}
+
+    void* out_ptr = bufs[ctx.num_inputs];
+    float* ws = static_cast<float*>(ctx.workspace);
+    const size_t acc_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(HQ) * 128u;
+    const size_t ml_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(HQ);
+    const size_t need_bytes = (acc_elems + 2u * ml_elems) * sizeof(float);
+    if (num_splits > 1 && (!ws || ctx.workspace_bytes < need_bytes)) {{
+        return Status::error(StatusCode::OutOfMemory, "loom_decode_i8_g4 workspace too small");
+    }}
+    void* p_acc = ws ? static_cast<void*>(ws) : out_ptr;
+    void* p_m = ws ? static_cast<void*>(ws + acc_elems) : out_ptr;
+    void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
+
+    int32_t rc = {sk4_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "loom_decode_i8_g4 splitk failed (rc=" + std::to_string(rc) + ")");
+    }}
+    if (num_splits > 1) {{
+        rc = {cb_sym}_call(p_acc, p_m, p_l, out_ptr, HQ, num_splits, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "loom_decode_i8_g4 combine failed (rc=" + std::to_string(rc) + ")");
         }}
     }}
     return Status::ok();
@@ -468,6 +550,43 @@ def _emit_kv_i8_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_loom_decode_i8_pair_bf16;
         ke.init_module = init_loom_decode_i8_pair_bf16;
         ke.unload_module = unload_loom_decode_i8_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if (
+        "flydsl_loom_decode_i8_splitk_g4_bf16" in entry_ids
+        and "flydsl_loom_decode_combine_bf16" in entry_ids
+    ):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv_i8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_loom_decode_i8_g4_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 245;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 5 && q.inputs->size() != 6) || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::INT8) return false;
+            if (qd.rank != 3 || kd.rank != 3 || qd.dims[0] != 1 || qd.dims[2] != 128) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 4) == 0 && ((hq / hkv) % 8) != 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const int64_t hq = (*q.inputs)[0].dims[1];
+            const int32_t kv_cap = static_cast<int32_t>((*q.inputs)[1].dims[0]);
+            const int32_t splits = loom_decode_i8_pick_splits(kv_cap);
+            if (splits <= 1) return 0;
+            return static_cast<size_t>(splits) * static_cast<size_t>(hq) * (128u + 2u) * sizeof(float);
+        }};
+        ke.launch = launch_loom_decode_i8_g4_pair_bf16;
+        ke.init_module = init_loom_decode_i8_g4_pair_bf16;
+        ke.unload_module = unload_loom_decode_i8_g4_pair_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
     if {
@@ -2693,6 +2812,61 @@ static Status launch_flydsl_sdpa_kv_sf_wmma_bf16(void* const* bufs, const Launch
     return Status::ok();
 }}
 """)
+    if "flydsl_sdpa_kv_sf_wmma_i8_bf16" in entry_ids and "flydsl_loom_decode_combine_bf16" in entry_ids:
+        cb_sym = sym("flydsl_loom_decode_combine_bf16")
+        parts.append(f"""
+static void init_sdpa_kv_sf_wmma_i8_pair_bf16() {{
+    init_flydsl_sdpa_kv_sf_wmma_i8_bf16();
+    init_flydsl_loom_decode_combine_bf16();
+}}
+
+static void unload_sdpa_kv_sf_wmma_i8_pair_bf16() {{
+    unload_flydsl_loom_decode_combine_bf16();
+    unload_flydsl_sdpa_kv_sf_wmma_i8_bf16();
+}}
+
+static Status launch_flydsl_sdpa_kv_sf_wmma_i8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kcache = ctx.inputs[3];
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t HKV = static_cast<int32_t>(kcache.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kcache.dims[0]);
+    const int32_t verify_rows = static_cast<int32_t>(ctx.attrs->get_i64("verify_rows", 8));
+    const int32_t canvas_rows = static_cast<int32_t>(ctx.attrs->get_i64("canvas_rows", 16));
+    const int32_t M = verify_rows + canvas_rows;
+    if (verify_rows <= 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t num_splits = sdpa_kv_sf_pick_splits(KV_CAP);
+    const int32_t hq_total = M * HQ;
+    void* out_ptr = bufs[ctx.num_inputs];
+    float* ws = static_cast<float*>(ctx.workspace);
+    const size_t acc_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(hq_total) * 128u;
+    const size_t ml_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(hq_total);
+    const size_t need_bytes = (acc_elems + 2u * ml_elems) * sizeof(float);
+    if (num_splits > 1 && (!ws || ctx.workspace_bytes < need_bytes)) {{
+        return Status::error(StatusCode::OutOfMemory, "sdpa_kv_sf_wmma_i8 workspace too small");
+    }}
+    void* p_acc = ws ? static_cast<void*>(ws) : out_ptr;
+    void* p_m = ws ? static_cast<void*>(ws + acc_elems) : out_ptr;
+    void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
+    int32_t rc = {sym("flydsl_sdpa_kv_sf_wmma_i8_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+        out_ptr, p_acc, p_m, p_l,
+        HQ, HKV, KV_CAP, scale, verify_rows, canvas_rows, num_splits, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "sdpa_kv_sf_wmma_i8 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    if (num_splits > 1) {{
+        rc = {cb_sym}_call(p_acc, p_m, p_l, out_ptr, hq_total, num_splits, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "sdpa_kv_sf_wmma_i8 combine failed (rc=" + std::to_string(rc) + ")");
+        }}
+    }}
+    return Status::ok();
+}}
+""")
     if "flydsl_sdpa_kv_sf_bf16" in entry_ids:
         parts.append(f"""
 static Status launch_flydsl_sdpa_kv_sf_bf16(void* const* bufs, const LaunchContext& ctx) {{
@@ -3180,6 +3354,41 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_flydsl_sdpa_kv_sf_wmma_bf16;
         ke.init_module = init_sdpa_kv_sf_wmma_pair_bf16;
         ke.unload_module = unload_sdpa_kv_sf_wmma_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    if "flydsl_sdpa_kv_sf_wmma_i8_bf16" in entry_ids and "flydsl_loom_decode_combine_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv_sf_i8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_sf_wmma_i8_bf16";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.hip_graph_safe = true;
+        ke.priority = 300;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT8, DType::INT8, DType::FP16, DType::FP16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 8 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kcache = (*q.inputs)[3];
+            return qd.rank == 3 && kcache.rank == 3 && qd.dims[2] == 128 &&
+                   kcache.dims[1] > 0 && (qd.dims[1] % kcache.dims[1]) == 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 4) return 0;
+            const int64_t m = (*q.inputs)[0].dims[0];
+            const int64_t hq = (*q.inputs)[0].dims[1];
+            const int32_t kv_cap = static_cast<int32_t>((*q.inputs)[3].dims[0]);
+            const int32_t splits = sdpa_kv_sf_pick_splits(kv_cap);
+            if (splits <= 1) return 0;
+            return static_cast<size_t>(splits) * static_cast<size_t>(m * hq) * (128u + 2u) * sizeof(float);
+        }};
+        ke.launch = launch_flydsl_sdpa_kv_sf_wmma_i8_bf16;
+        ke.init_module = init_sdpa_kv_sf_wmma_i8_pair_bf16;
+        ke.unload_module = unload_sdpa_kv_sf_wmma_i8_pair_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
 """)

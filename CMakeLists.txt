@@ -121,7 +121,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_rope_kv_append_fp32
     flydsl_rope_kv_append_bf16
     flydsl_rope_kv_append_i8_bf16
+    flydsl_kv_append_i8_bf16
     flydsl_loom_decode_i8_splitk_bf16
+    flydsl_loom_decode_i8_splitk_g4_bf16
     flydsl_loom_prefill_kv_stats_i8_bf16
     flydsl_loom_prefill_kv_pack_i8_bf16
     flydsl_act_rwht_quant_a8_g_bf16
@@ -218,6 +220,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_sdpa_kv_bf16
     flydsl_sdpa_kv_sf_bf16
     flydsl_sdpa_kv_sf_wmma_bf16
+    flydsl_sdpa_kv_sf_wmma_i8_bf16
     flydsl_cca_bf16
     flydsl_cca_state_bf16
     flydsl_zaya_router_down_bf16

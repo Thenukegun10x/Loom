@@ -1028,12 +1028,21 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
             if (Status st = gb.add_node("core", "cca_state", {q3, k3, vd_tid, pos_ids, sc_tid, sv_tid}, 0, sa, {}, no); !st) return st;
         }
 
-        uint32_t kc_tid = 0, vc_tid2 = 0;
+        uint32_t kc_tid = 0, vc_tid2 = 0, ks_tid = 0, vs_tid = 0;
         if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv.kv_desc(), kv.layer_k(l), kc_tid); !st) return st;
         if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv.kv_desc(), kv.layer_v(l), vc_tid2); !st) return st;
+        if (kv.is_int8()) {
+            const TensorDesc kvs_desc = kv.kv_scale_desc();
+            if (Status st = bind_in("l" + std::to_string(l) + ".k_scale", kvs_desc, kv.layer_k_scale(l), ks_tid); !st) return st;
+            if (Status st = bind_in("l" + std::to_string(l) + ".v_scale", kvs_desc, kv.layer_v_scale(l), vs_tid); !st) return st;
+        }
         {
             std::vector<uint32_t> no;
-            if (Status st = gb.add_node("core", "kv_append", {k_rot, v_tid, kc_tid, vc_tid2, kv_pos_ids}, 0, AttrMap{}, {}, no); !st) return st;
+            if (kv.is_int8()) {
+                if (Status st = gb.add_node("core", "kv_append_i8", {k_rot, v_tid, kc_tid, vc_tid2, ks_tid, vs_tid, kv_pos_ids}, 0, AttrMap{}, {}, no); !st) return st;
+            } else {
+                if (Status st = gb.add_node("core", "kv_append", {k_rot, v_tid, kc_tid, vc_tid2, kv_pos_ids}, 0, AttrMap{}, {}, no); !st) return st;
+            }
         }
         uint32_t attn3 = 0;
         {
@@ -1042,10 +1051,18 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
             if (sf_mode) {
                 sa.set("verify_rows", static_cast<int64_t>(verify_rows));
                 sa.set("canvas_rows", static_cast<int64_t>(canvas_rows));
-                if (Status st = gb.add_node("core", "sdpa_kv_sf", {q_rot, k_rot, v_tid, kc_tid, vc_tid2, seq_len}, 1, sa, {}, tmp); !st) return st;
+                if (kv.is_int8()) {
+                    if (Status st = gb.add_node("core", "sdpa_kv_sf_i8", {q_rot, k_rot, v_tid, kc_tid, vc_tid2, ks_tid, vs_tid, seq_len}, 1, sa, {}, tmp); !st) return st;
+                } else {
+                    if (Status st = gb.add_node("core", "sdpa_kv_sf", {q_rot, k_rot, v_tid, kc_tid, vc_tid2, seq_len}, 1, sa, {}, tmp); !st) return st;
+                }
             } else {
                 sa.set("causal", true);
-                if (Status st = gb.add_node("core", "sdpa_kv", {q_rot, kc_tid, vc_tid2, seq_len}, 1, sa, {}, tmp); !st) return st;
+                if (kv.is_int8()) {
+                    if (Status st = gb.add_node("core", "sdpa_kv_i8", {q_rot, kc_tid, vc_tid2, ks_tid, vs_tid, seq_len}, 1, sa, {}, tmp); !st) return st;
+                } else {
+                    if (Status st = gb.add_node("core", "sdpa_kv", {q_rot, kc_tid, vc_tid2, seq_len}, 1, sa, {}, tmp); !st) return st;
+                }
             }
             attn3 = tmp[0];
         }
@@ -2644,9 +2661,6 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     kv_cfg.num_kv_heads = s.cfg.num_key_value_heads;
     kv_cfg.head_dim = s.cfg.head_dim;
     if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
-        if (s.use_zaya) {
-            return Status::error(StatusCode::Unsupported, "Zaya AR currently requires --kv-dtype bf16");
-        }
         kv_cfg.dtype = DType::INT8;
     } else if (s.eng_cfg.kv_dtype == "bf16") {
         kv_cfg.dtype = s.cfg.dtype;
