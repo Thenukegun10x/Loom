@@ -3992,6 +3992,8 @@ def main() -> int:
     zaya_file = kernels_dir / "zaya.py"
     if zaya_file.is_file():
         dep_files.append(zaya_file.resolve())
+    expert_copy_file = kernels_dir / "expert_copy.py"
+    expert_copy_file = expert_copy_file.resolve() if expert_copy_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -4055,7 +4057,8 @@ def main() -> int:
         stamp_path = out_dir / f"{kid}.stamp.json"
 
         sig = json.dumps({"entry": e, "params": params, "arch": args.arch, "flydsl": flydsl.__version__}, sort_keys=True)
-        digest = _sha256_files(dep_files, sig)
+        entry_deps = dep_files + ([expert_copy_file] if (expert_copy_file and e.get("factory") == "expert_copy_batch") else [])
+        digest = _sha256_files(entry_deps, sig)
 
         if obj_path.is_file() and hdr_path.is_file() and stamp_path.is_file():
             old = json.loads(stamp_path.read_text(encoding="utf-8"))

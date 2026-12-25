@@ -138,8 +138,19 @@ public:
         if (misses_needed > free_for_misses) {
             return false;
         }
-        touched_experts_.clear();
+        // Pre-pin all already-resident requested experts BEFORE allocating victims
+        // for misses so an earlier miss in a multi-token batch (M > 1) never evicts
+        // a hot expert needed by a later token in the very same resolve_layer() call.
         layer_tick_[layer] = now;
+        for (int32_t e : touched_experts_) {
+            const int32_t s = slot_of_[pair_base + static_cast<size_t>(e)];
+            if (s != kEmpty) {
+                const size_t sidx = slot_base + static_cast<size_t>(s);
+                slot_stamp_[sidx] = now;
+                slot_busy_[sidx] = 1u;
+            }
+        }
+        touched_experts_.clear();
 
         for (size_t i = 0; i < n_req; ++i) {
             const int32_t e = req_ids[i];

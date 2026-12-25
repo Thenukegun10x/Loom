@@ -47,6 +47,7 @@ struct ExpertTierStats {
     uint64_t verify_calls = 0;
     uint64_t verify_hits = 0;
     uint64_t verify_misses = 0;
+    uint32_t max_verify_unique = 0;
     uint64_t verify_h2d_bytes = 0;
     uint64_t verify_d2d_bytes = 0;
     uint64_t pref_issued = 0;            // LES speculative experts queued for H2D
@@ -183,6 +184,11 @@ private:
     size_t vram_pool_bytes_ = 0;
     void* stage_base_ = nullptr;
     size_t stage_bytes_ = 0;
+    bool use_fused_d2d_ = false;
+    int32_t* d_plane_meta_ = nullptr;
+    int32_t* d_op_idx_ = nullptr;
+    int32_t* h_op_idx_pin_ = nullptr;
+    size_t op_idx_stride_ = 0;      // ints per slice (3 * n_experts_)
 
     void* copy_stream_ = nullptr;
     void* copy_done_ev_ = nullptr;
@@ -219,6 +225,7 @@ private:
     uint64_t verify_calls_ = 0;
     uint64_t verify_hits_ = 0;
     uint64_t verify_misses_ = 0;
+    uint32_t max_verify_unique_ = 0;
     uint64_t verify_h2d_bytes_ = 0;
     uint64_t verify_d2d_bytes_ = 0;
     uint64_t pref_issued_ = 0;

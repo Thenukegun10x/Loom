@@ -166,7 +166,8 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                             const std::vector<int32_t>* tap_layers = nullptr,
                             void* d_greedy_tok = nullptr,
                             ExpertTier* expert_tier = nullptr,
-                            bool full_stage_experts = false) {
+                            bool full_stage_experts = false,
+                            bool emit_les_preds = false) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -611,7 +612,7 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             // Optional MiniCPM-style LES predictor: feed already-computed n2_L directly
             // into router_{L+1} (zero extra RMSNorm) before router_L so its D2H overlaps
             // router_L and drains in the single sync inside prepare_and_remap(L).
-            if (use_tier && !full_stage_experts && expert_tier->les_k() > 0u &&
+            if (use_tier && emit_les_preds && expert_tier->les_k() > 0u &&
                 expert_tier->has_contiguous_next_moe(static_cast<uint32_t>(tier_mi))) {
                 const std::string p_next = "model.layers." + std::to_string(l + 1u) + ".";
                 const std::string nr_n = p_next + "mlp.gate.weight";
@@ -3043,13 +3044,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
 
     const bool has_tier = (s.expert_tier && s.expert_tier->active());
     enum class TierHookMode { None = 0, DecodeRemap = 1, FullStage = 2, SparseVerify = 3 };
-    auto attach_tier_hooks = [&](Executable& ex, TierHookMode mode) -> Status {
+    auto attach_tier_hooks = [&](Executable& ex, TierHookMode mode, bool expect_les = false) -> Status {
         if (!has_tier || mode == TierHookMode::None) return Status::ok();
         std::vector<Executable::NodeHook> hooks;
         uint32_t moe_idx = 0;
         const auto& nodes = ex.nodes();
         ExpertTier* tier_ptr = s.expert_tier.get();
-        const bool expect_les = (mode == TierHookMode::DecodeRemap && tier_ptr->les_k() > 0u);
         bool waiting_for_pred = expect_les && tier_ptr->has_contiguous_next_moe(0u);
         for (uint32_t ni = 0; ni < static_cast<uint32_t>(nodes.size()); ++ni) {
             if (nodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
@@ -3108,12 +3108,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                const std::vector<void*>& outs, Executable& ex,
                                std::unique_ptr<Bindings>& bptr,
                                bool allow_graph = true,
-                               TierHookMode tier_mode = TierHookMode::None) -> Status {
+                               TierHookMode tier_mode = TierHookMode::None,
+                               bool expect_les = false) -> Status {
         CompileOptions local_opts = opts;
         local_opts.enable_hip_graph = opts.enable_hip_graph && allow_graph;
         if (Status st = Executable::compile(gr, s.opset, s.kernels, local_opts, ex); !st) return st;
         if (tier_mode != TierHookMode::None) {
-            if (Status st = attach_tier_hooks(ex, tier_mode); !st) return st;
+            if (Status st = attach_tier_hooks(ex, tier_mode, expect_les); !st) return st;
         }
         bptr = std::make_unique<Bindings>(ex);
         for (const InputBind& ib : gbinds) {
@@ -3146,7 +3147,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
                                       g, binds, tap_layers_ptr, greedy_out,
-                                      has_tier ? s.expert_tier.get() : nullptr, false);
+                                      has_tier ? s.expert_tier.get() : nullptr, false,
+                                      has_tier && s.expert_tier->les_k() > 0u);
         }
         if (!bst) return bst;
         std::vector<void*> outs = {s.d_logits};
@@ -3160,7 +3162,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             }
         }
         if (Status st = compile_capture(g, binds, outs, s.exec, s.b, !has_tier,
-                                        has_tier ? TierHookMode::DecodeRemap : TierHookMode::None); !st) return st;
+                                        has_tier ? TierHookMode::DecodeRemap : TierHookMode::None,
+                                        has_tier && s.expert_tier->les_k() > 0u); !st) return st;
         s.greedy_graph_ok = (greedy_out != nullptr);
     }
 
@@ -3209,18 +3212,27 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.use_draft) {
         s.vf_execs.resize(static_cast<size_t>(s.verify_M));
         s.vf_bs.resize(static_cast<size_t>(s.verify_M));
+        const bool vf_direct_pool =
+            has_tier && (s.expert_tier->n_total() >=
+                         std::min<uint32_t>(s.expert_tier->n_experts(),
+                                            static_cast<uint32_t>(std::max<int64_t>(1, s.cfg.num_experts_per_tok) * s.verify_M)));
         for (int64_t mv = 1; mv <= s.verify_M; ++mv) {
             Graph vg;
             std::vector<InputBind> vbinds;
+            const bool use_direct = vf_direct_pool ||
+                                    (has_tier && s.expert_tier->n_total() >=
+                                                     std::min<uint32_t>(s.expert_tier->n_experts(),
+                                                                        static_cast<uint32_t>(std::max<int64_t>(1, s.cfg.num_experts_per_tok) * mv)));
             if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                                 s.kv, s.kv_seq_cap, static_cast<uint32_t>(mv), false,
                                                 s.d_verify_tok, s.d_cos, s.d_sin, vg, vbinds, tap_layers_ptr, nullptr,
-                                                has_tier ? s.expert_tier.get() : nullptr, true); !st) return st;
+                                                has_tier ? s.expert_tier.get() : nullptr, !use_direct, false); !st) return st;
             std::vector<void*> vouts = {s.d_verify_hidden};
             for (size_t t = 0; t < n_taps; ++t) vouts.push_back(s.tap_verify[t]);
+            const TierHookMode vf_mode = !has_tier ? TierHookMode::None
+                                                   : (use_direct ? TierHookMode::DecodeRemap : TierHookMode::SparseVerify);
             if (Status st = compile_capture(vg, vbinds, vouts, s.vf_execs[static_cast<size_t>(mv - 1)],
-                                            s.vf_bs[static_cast<size_t>(mv - 1)], !has_tier,
-                                            has_tier ? TierHookMode::SparseVerify : TierHookMode::None); !st) return st;
+                                            s.vf_bs[static_cast<size_t>(mv - 1)], !has_tier, vf_mode, false); !st) return st;
         }
         {
             Graph vlg;
@@ -4618,7 +4630,7 @@ std::string LoomEngine::expert_tier_summary() const {
     std::snprintf(buf, sizeof(buf),
                   "[expert_tier] slots=%u/%u (perm=%u scratch=%u) hit=%.1f%% (%llu/%llu) "
                   "miss=%llu (promo=%llu scratch=%llu evict=%llu) h2d=%.1fMB (enq=%.1fms) "
-                  "pf_stage=%llu (%.1fMB enq=%.1fms) vf_sparse=%llu (hit=%llu miss=%llu d2d=%.1fMB) "
+                  "pf_stage=%llu (%.1fMB enq=%.1fms) vf_sparse=%llu (hit=%llu miss=%llu max_u=%u d2d=%.1fMB) "
                   "les=%llu/%llu (%.1f%%, %.1fMB, cap=%s%u/%u bw=%.1fGB/s sh=%.2fms) "
                   "cache=%.1fMiB stage=%.1fMiB host=%.1fMiB",
                   st.n_total, st.n_experts, st.n_perm, st.n_scratch, hit_pct,
@@ -4633,6 +4645,7 @@ std::string LoomEngine::expert_tier_summary() const {
                   static_cast<unsigned long long>(st.verify_calls),
                   static_cast<unsigned long long>(st.verify_hits),
                   static_cast<unsigned long long>(st.verify_misses),
+                  st.max_verify_unique,
                   vf_d2d_mb,
                   static_cast<unsigned long long>(st.pref_hits),
                   static_cast<unsigned long long>(st.pref_issued),

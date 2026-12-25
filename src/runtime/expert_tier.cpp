@@ -12,6 +12,7 @@
 
 #if LOOM_HAS_HIP
 #include <hip/hip_runtime.h>
+#include "flydsl_expert_copy_batch_i32.h"
 #endif
 
 #if defined(_WIN32)
@@ -130,6 +131,11 @@ void ExpertTier::release() {
     pending_pred_k_ = 0;
     if (stage_base_) { (void)hipFree(stage_base_); stage_base_ = nullptr; }
     stage_bytes_ = 0;
+    if (d_plane_meta_) { (void)hipFree(d_plane_meta_); d_plane_meta_ = nullptr; }
+    if (d_op_idx_) { (void)hipFree(d_op_idx_); d_op_idx_ = nullptr; }
+    if (h_op_idx_pin_) { (void)hipHostFree(h_op_idx_pin_); h_op_idx_pin_ = nullptr; }
+    op_idx_stride_ = 0;
+    use_fused_d2d_ = false;
     if (vram_pool_) { (void)hipFree(vram_pool_); vram_pool_ = nullptr; }
     vram_pool_bytes_ = 0;
     if (host_slab_) { (void)hipHostFree(host_slab_); host_slab_ = nullptr; }
@@ -364,7 +370,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     }
     vram_pool_bytes_ = vram_off;
 
-    // Optional full-layer reusable staging buffer for prefill / multi-token verify.
+    // Optional full-layer reusable staging buffer for prefill / sparse verify.
     if (tier_cfg.allocate_full_stage) {
         for (LayerMeta& lm : layers_) {
             size_t so = 0;
@@ -381,6 +387,57 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                                  std::string("ExpertTier prefill staging hipMalloc failed: ") + hipGetErrorString(he));
         }
         stage_bytes_ = max_layer_full_bytes;
+    }
+
+    // Batched 128-bit D2D gather/scatter kernel for sparse verify (PoolToStage / StageToPool)
+    // WITHOUT an intermediate blob_stage_ H2D roundtrip (saves 270 MiB VRAM and avoids extra
+    // GDDR6 traffic on AR/prefill, where direct 6-plane H2D measured 4-10% faster).
+    bool aligned_16 = tier_cfg.allocate_full_stage;
+    for (const LayerMeta& lm : layers_) {
+        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+            const PlaneInfo& pi = lm.planes[k];
+            if ((pi.expert_bytes % 16u) != 0u || (pi.vram_offset % 16u) != 0u ||
+                (pi.stage_offset % 16u) != 0u) {
+                aligned_16 = false;
+            }
+        }
+    }
+    if (aligned_16) {
+        const bool mod_ok =
+            (loom_aot_flydsl_expert_copy_batch_i32_gfx1201__module_init() == FLYDSL_AOT_SUCCESS) &&
+            (loom_aot_flydsl_expert_copy_batch_i32_gfx1201__module_load(-1) == FLYDSL_AOT_SUCCESS);
+        if (mod_ok) {
+            constexpr size_t kPlanes = static_cast<size_t>(MoETensorKind::Count);
+            // 2 plane-meta tables per layer: 0 = PoolToStage, 1 = StageToPool
+            const size_t meta_ints = static_cast<size_t>(n_moe_layers_) * 2u * kPlanes * 7u;
+            std::vector<int32_t> h_meta(meta_ints, 0);
+            for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+                const LayerMeta& lm = layers_[mi];
+                for (size_t k = 0; k < kPlanes; ++k) {
+                    const PlaneInfo& pi = lm.planes[k];
+                    const int32_t len_u4 = static_cast<int32_t>(pi.expert_bytes / 16u);
+                    const int32_t pool_po = static_cast<int32_t>(pi.vram_offset / 16u);
+                    const int32_t stg_po = static_cast<int32_t>(pi.stage_offset / 16u);
+                    int32_t* r0 = h_meta.data() + ((static_cast<size_t>(mi) * 2u + 0u) * kPlanes + k) * 7u;
+                    r0[0] = pool_po; r0[1] = stg_po; r0[2] = 0; r0[3] = len_u4; r0[4] = len_u4; r0[5] = len_u4; r0[6] = 0;
+                    int32_t* r1 = h_meta.data() + ((static_cast<size_t>(mi) * 2u + 1u) * kPlanes + k) * 7u;
+                    r1[0] = stg_po; r1[1] = pool_po; r1[2] = 0; r1[3] = len_u4; r1[4] = len_u4; r1[5] = len_u4; r1[6] = 0;
+                }
+            }
+            op_idx_stride_ = static_cast<size_t>(n_experts_) * 3u;
+            const size_t total_op_ints = op_idx_stride_ * 2u; // 0 = hits (hs), 1 = fill (hs)
+            if (hipMalloc(&d_plane_meta_, meta_ints * sizeof(int32_t)) == hipSuccess &&
+                hipMalloc(&d_op_idx_, total_op_ints * sizeof(int32_t)) == hipSuccess &&
+                hipHostMalloc(&h_op_idx_pin_, total_op_ints * sizeof(int32_t), hipHostMallocDefault) == hipSuccess &&
+                hipMemcpy(d_plane_meta_, h_meta.data(), meta_ints * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess) {
+                use_fused_d2d_ = true;
+            } else {
+                if (d_plane_meta_) { (void)hipFree(d_plane_meta_); d_plane_meta_ = nullptr; }
+                if (d_op_idx_) { (void)hipFree(d_op_idx_); d_op_idx_ = nullptr; }
+                if (h_op_idx_pin_) { (void)hipHostFree(h_op_idx_pin_); h_op_idx_pin_ = nullptr; }
+                op_idx_stride_ = 0;
+            }
+        }
     }
 
     // Side copy stream + completion event + tiny pinned ID buffers.
@@ -520,10 +577,10 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     active_ = true;
     std::fprintf(stderr,
                  "[expert_tier] active: layers=%u E=%u K=%u perm=%u scratch=%u total=%u "
-                 "les_k=%u les_cap=%s%u bw=%.1fGB/s cache_vram=%.2f MiB pf_stage=%.2f MiB host_pinned=%.2f MiB\n",
+                 "les_k=%u les_cap=%s%u bw=%.1fGB/s fused_d2d=%d cache_vram=%.2f MiB pf_stage=%.2f MiB host_pinned=%.2f MiB\n",
                  n_moe_layers_, n_experts_, top_k_, policy_.n_perm(), policy_.n_scratch(), policy_.n_total(),
                  les_k_, les_auto_tune_ ? "auto/" : "", les_auto_tune_ ? les_cap_ceiling_ : les_max_copy_,
-                 bw_h2d_gbps_,
+                 bw_h2d_gbps_, use_fused_d2d_ ? 1 : 0,
                  static_cast<double>(vram_pool_bytes_) / (1024.0 * 1024.0),
                  static_cast<double>(stage_bytes_) / (1024.0 * 1024.0),
                  static_cast<double>(host_slab_bytes_) / (1024.0 * 1024.0));
@@ -651,7 +708,7 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
                              "ExpertTier slot resolution failed at moe layer " + std::to_string(moe_idx));
     }
 
-    // 3. Issue async H2D DMAs on copy_stream for any misses (6 planes per expert).
+    // 3. Issue direct 6-plane async H2D DMAs on copy_stream for misses (zero GDDR6 bounce).
     if (!copies_.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
         const LayerMeta& lm = layers_[moe_idx];
@@ -859,7 +916,9 @@ Status ExpertTier::stage_sparse_verify(uint32_t moe_idx, void* topk_ids_dev,
     uint64_t h2d_bytes = 0;
     uint64_t d2d_bytes = 0;
 
-    // 4. Issue H2D misses on copy_stream_ first so PCIe runs concurrently with D2D hits on hs.
+    max_verify_unique_ = std::max<uint32_t>(max_verify_unique_, static_cast<uint32_t>(verify_unique_.size()));
+
+    // 4. Direct 6-plane H2D misses onto copy_stream_ (no blob_stage_ roundtrip).
     for (int32_t e : verify_miss_experts_) {
         const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
         for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
@@ -881,44 +940,106 @@ Status ExpertTier::stage_sparse_verify(uint32_t moe_idx, void* topk_ids_dev,
         }
     }
 
-    // 5. Copy resident hits D2D (vram_pool_ -> stage_base_) on compute_stream (disjoint experts).
-    for (const VerifyHit& vh : verify_hit_list_) {
-        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
-            const PlaneInfo& pi = lm.planes[k];
-            const uint8_t* src = layer_vram + pi.vram_offset + static_cast<size_t>(vh.slot) * pi.expert_bytes;
-            uint8_t* dst = stage + pi.stage_offset + static_cast<size_t>(vh.expert) * pi.expert_bytes;
-            he = hipMemcpyAsync(dst, src, pi.expert_bytes, hipMemcpyDeviceToDevice, hs);
-            if (he != hipSuccess) {
-                policy_.release_layer(moe_idx);
-                return Status::error(StatusCode::BackendError,
-                                     std::string("ExpertTier verify D2D hit copy failed: ") + hipGetErrorString(he));
+    // 5. Concurrently copy resident hits D2D (vram_pool_ -> stage_base_) via 1 fused kernel launch (vs 6*n_hits memcpys).
+    if (use_fused_d2d_ && !verify_hit_list_.empty()) {
+        constexpr size_t kPlanes = static_cast<size_t>(MoETensorKind::Count);
+        const int32_t pool_u4 = static_cast<int32_t>((vram_pool_bytes_ - lm.vram_layer_offset) / 16u);
+        const int32_t stg_u4 = static_cast<int32_t>(stage_bytes_ / 16u);
+        const size_t n_hits = verify_hit_list_.size();
+        int32_t* h_ops = h_op_idx_pin_;
+        int32_t* d_ops = d_op_idx_;
+        for (size_t i = 0; i < n_hits; ++i) {
+            h_ops[i * 3u + 0u] = verify_hit_list_[i].slot;
+            h_ops[i * 3u + 1u] = verify_hit_list_[i].expert;
+            h_ops[i * 3u + 2u] = -1;
+            d2d_bytes += lm.expert_blob_bytes;
+        }
+        he = hipMemcpyAsync(d_ops, h_ops, n_hits * 3u * sizeof(int32_t), hipMemcpyHostToDevice, hs);
+        if (he != hipSuccess) {
+            policy_.release_layer(moe_idx);
+            return Status::error(StatusCode::BackendError, "ExpertTier verify hit op_idx H2D failed");
+        }
+        int32_t* meta_ptr = d_plane_meta_ + (static_cast<size_t>(moe_idx) * 2u + 0u) * kPlanes * 7u;
+        const int32_t rc = loom_aot_flydsl_expert_copy_batch_i32_gfx1201_call(
+            layer_vram, stage, stage, meta_ptr, d_ops,
+            pool_u4, stg_u4, stg_u4,
+            static_cast<int32_t>(n_hits), static_cast<int32_t>(kPlanes), 4, hs);
+        if (rc != FLYDSL_AOT_SUCCESS) {
+            policy_.release_layer(moe_idx);
+            return Status::error(StatusCode::BackendError, "ExpertTier verify hit gather launch failed");
+        }
+    } else {
+        for (const VerifyHit& vh : verify_hit_list_) {
+            for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+                const PlaneInfo& pi = lm.planes[k];
+                const uint8_t* src = layer_vram + pi.vram_offset + static_cast<size_t>(vh.slot) * pi.expert_bytes;
+                uint8_t* dst = stage + pi.stage_offset + static_cast<size_t>(vh.expert) * pi.expert_bytes;
+                he = hipMemcpyAsync(dst, src, pi.expert_bytes, hipMemcpyDeviceToDevice, hs);
+                if (he != hipSuccess) {
+                    policy_.release_layer(moe_idx);
+                    return Status::error(StatusCode::BackendError,
+                                         std::string("ExpertTier verify D2D hit copy failed: ") + hipGetErrorString(he));
+                }
+                d2d_bytes += pi.expert_bytes;
             }
-            d2d_bytes += pi.expert_bytes;
         }
     }
 
+    // 6. Wait for miss H2D, then cache misses back into unpinned LRU slots in 1 fused StageToPool launch.
     if (!verify_miss_experts_.empty()) {
         if (hipStreamWaitEvent(hs, ev, 0) != hipSuccess) {
             policy_.release_layer(moe_idx);
             return Status::error(StatusCode::BackendError, "ExpertTier verify event wait failed");
         }
-        // 6. Write newly fetched misses back into unpinned LRU slots via D2D so cache stays warm.
-        //    Safe: ev wait guarantees H2D finished; insert_if_unpinned never selects busy hit slots.
-        for (int32_t e : verify_miss_experts_) {
-            const int32_t cache_slot = policy_.insert_if_unpinned(moe_idx, e);
-            if (cache_slot < 0) break;
-            for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
-                const PlaneInfo& pi = lm.planes[k];
-                const uint8_t* src = stage + pi.stage_offset + static_cast<size_t>(e) * pi.expert_bytes;
-                uint8_t* dst = layer_vram + pi.vram_offset +
-                               static_cast<size_t>(cache_slot) * pi.expert_bytes;
-                he = hipMemcpyAsync(dst, src, pi.expert_bytes, hipMemcpyDeviceToDevice, hs);
+        if (use_fused_d2d_) {
+            constexpr size_t kPlanes = static_cast<size_t>(MoETensorKind::Count);
+            const int32_t stg_u4 = static_cast<int32_t>(stage_bytes_ / 16u);
+            const int32_t pool_u4 = static_cast<int32_t>((vram_pool_bytes_ - lm.vram_layer_offset) / 16u);
+            int32_t* h_ops = h_op_idx_pin_ + op_idx_stride_;
+            int32_t* d_ops = d_op_idx_ + op_idx_stride_;
+            size_t n_fill = 0;
+            for (int32_t e : verify_miss_experts_) {
+                const int32_t cache_slot = policy_.insert_if_unpinned(moe_idx, e);
+                if (cache_slot < 0) break;
+                h_ops[n_fill * 3u + 0u] = e;
+                h_ops[n_fill * 3u + 1u] = cache_slot;
+                h_ops[n_fill * 3u + 2u] = -1;
+                d2d_bytes += lm.expert_blob_bytes;
+                ++n_fill;
+            }
+            if (n_fill > 0u) {
+                he = hipMemcpyAsync(d_ops, h_ops, n_fill * 3u * sizeof(int32_t), hipMemcpyHostToDevice, hs);
                 if (he != hipSuccess) {
                     policy_.release_layer(moe_idx);
-                    return Status::error(StatusCode::BackendError,
-                                         std::string("ExpertTier verify D2D cache-fill failed: ") + hipGetErrorString(he));
+                    return Status::error(StatusCode::BackendError, "ExpertTier verify fill op_idx H2D failed");
                 }
-                d2d_bytes += pi.expert_bytes;
+                int32_t* meta_ptr = d_plane_meta_ + (static_cast<size_t>(moe_idx) * 2u + 1u) * kPlanes * 7u;
+                const int32_t rc = loom_aot_flydsl_expert_copy_batch_i32_gfx1201_call(
+                    stage, layer_vram, layer_vram, meta_ptr, d_ops,
+                    stg_u4, pool_u4, pool_u4,
+                    static_cast<int32_t>(n_fill), static_cast<int32_t>(kPlanes), 4, hs);
+                if (rc != FLYDSL_AOT_SUCCESS) {
+                    policy_.release_layer(moe_idx);
+                    return Status::error(StatusCode::BackendError, "ExpertTier verify cache-fill launch failed");
+                }
+            }
+        } else {
+            for (int32_t e : verify_miss_experts_) {
+                const int32_t cache_slot = policy_.insert_if_unpinned(moe_idx, e);
+                if (cache_slot < 0) break;
+                for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+                    const PlaneInfo& pi = lm.planes[k];
+                    const uint8_t* src = stage + pi.stage_offset + static_cast<size_t>(e) * pi.expert_bytes;
+                    uint8_t* dst = layer_vram + pi.vram_offset +
+                                   static_cast<size_t>(cache_slot) * pi.expert_bytes;
+                    he = hipMemcpyAsync(dst, src, pi.expert_bytes, hipMemcpyDeviceToDevice, hs);
+                    if (he != hipSuccess) {
+                        policy_.release_layer(moe_idx);
+                        return Status::error(StatusCode::BackendError,
+                                             std::string("ExpertTier verify D2D cache-fill failed: ") + hipGetErrorString(he));
+                    }
+                    d2d_bytes += pi.expert_bytes;
+                }
             }
         }
     }
@@ -966,6 +1087,7 @@ void ExpertTier::reset_stats() {
     verify_calls_ = 0;
     verify_hits_ = 0;
     verify_misses_ = 0;
+    max_verify_unique_ = 0;
     verify_h2d_bytes_ = 0;
     verify_d2d_bytes_ = 0;
     pref_issued_ = 0;
@@ -990,6 +1112,7 @@ ExpertTierStats ExpertTier::stats() const {
     out.verify_calls = verify_calls_;
     out.verify_hits = verify_hits_;
     out.verify_misses = verify_misses_;
+    out.max_verify_unique = max_verify_unique_;
     out.verify_h2d_bytes = verify_h2d_bytes_;
     out.verify_d2d_bytes = verify_d2d_bytes_;
     out.pref_issued = pref_issued_;

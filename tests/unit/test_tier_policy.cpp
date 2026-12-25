@@ -175,6 +175,18 @@ void test_atomic_failure_and_sparse_verify() {
 
     pol.reset_stats();
     check(pol.stats().lookups == 0 && pol.stats().hits == 0 && pol.stats().promotions == 0, "reset_stats clears counters");
+
+    // Multi-token self-eviction regression: in one resolve_layer() batch, an early miss
+    // must NOT evict an already-resident expert requested later in the same call.
+    ExpertCachePolicy mp;
+    check(mp.init(1, 16, 4, 4, 0, 64), "init multi-token self-evict test");
+    for (uint32_t s = 0; s < 4; ++s) mp.mark_resident(0, s, static_cast<int32_t>(s));
+    int32_t batch[4] = {10, 11, 0, 1}; // 0 and 1 are oldest LRU residents, requested AFTER misses 10, 11!
+    check(mp.resolve_layer(0, batch, 4, slots, copies), "resolve batch with late hits");
+    check(copies.size() == 2, "only 2 copies for 2 misses (late hits 0, 1 preserved)");
+    check(mp.stats().hits == 2, "both late hits counted as hits, not self-evicted");
+    check(mp.slot_of(0, 0) == 0 && mp.slot_of(0, 1) == 1, "late hits kept their original slots");
+    mp.release_layer(0);
 }
 
 } // namespace
