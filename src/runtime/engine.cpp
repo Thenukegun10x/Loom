@@ -178,6 +178,11 @@ Status build_decoder_graph(const OpsetRegistry& opset,
     std::vector<int32_t> tap_list;
     std::vector<uint32_t> tap_tids;
     std::vector<int32_t> tap_slot_by_layer;
+    struct LesPredOut {
+        uint32_t next_mi = 0;
+        uint32_t tid = kInvalidId;
+    };
+    std::vector<LesPredOut> les_pred_outs;
     if (tap_layers && !tap_layers->empty()) {
         tap_list = *tap_layers;
         tap_tids.assign(tap_list.size(), kInvalidId);
@@ -596,21 +601,57 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             if (Status st = gb.add_node("core", "rmsnorm", {h, w_n2}, 1, norm_attrs, {}, tmp); !st) return st;
             const uint32_t n2 = tmp[0];
 
+            const WeightTensor* wt_eg = weights.find(eg_n);
+            const int32_t tier_mi = (expert_tier && expert_tier->active()) ? expert_tier->moe_index(l) : -1;
+            const bool use_tier = (tier_mi >= 0);
+            const int64_t top_k = cfg.num_experts_per_tok > 0 ? static_cast<int64_t>(cfg.num_experts_per_tok) : 1;
+            const bool has_rbias = (weights.find(rbias_n) != nullptr);
+            const std::string score_fn = cfg.router_score_fn.empty() ? (has_rbias ? "sigmoid" : "softmax") : cfg.router_score_fn;
+
+            // Optional MiniCPM-style LES predictor: feed already-computed n2_L directly
+            // into router_{L+1} (zero extra RMSNorm) before router_L so its D2H overlaps
+            // router_L and drains in the single sync inside prepare_and_remap(L).
+            if (use_tier && !full_stage_experts && expert_tier->les_k() > 0u &&
+                expert_tier->has_contiguous_next_moe(static_cast<uint32_t>(tier_mi))) {
+                const std::string p_next = "model.layers." + std::to_string(l + 1u) + ".";
+                const std::string nr_n = p_next + "mlp.gate.weight";
+                const std::string nrb_n = p_next + "mlp.gate.e_score_correction_bias";
+                const WeightTensor* wt_nr = weights.find(nr_n);
+                if (!wt_nr) {
+                    return Status::error(StatusCode::NotFound, "LES missing next-layer router: " + nr_n);
+                }
+                uint32_t w_nr = 0;
+                if (Status st = bind_in(nr_n + "#les", wt_nr->desc, wt_nr->device_ptr, w_nr); !st) return st;
+                uint32_t pred_logits = 0;
+                if (Status st = emit_linear(n2, nr_n, w_nr, pred_logits); !st) return st;
+                std::vector<uint32_t> pred_ins = {pred_logits};
+                if (const WeightTensor* wt_nrb = weights.find(nrb_n)) {
+                    uint32_t w_nrb = 0;
+                    if (Status st = bind_in(nrb_n + "#les", wt_nrb->desc, wt_nrb->device_ptr, w_nrb); !st) return st;
+                    pred_ins.push_back(w_nrb);
+                }
+                const int64_t pk = static_cast<int64_t>(expert_tier->les_k());
+                AttrMap pra;
+                pra.set("top_k", pk);
+                pra.set("score_fn", (weights.find(nrb_n) != nullptr && cfg.router_score_fn.empty()) ? "sigmoid" : score_fn);
+                pra.set("norm_topk_prob", cfg.norm_topk_prob);
+                pra.set("route_scale", cfg.routed_scaling_factor);
+                std::vector<uint32_t> pred_out;
+                if (Status st = gb.add_node("core", "moe_topk_route", pred_ins, 2, pra, {}, pred_out); !st) return st;
+                les_pred_outs.push_back(LesPredOut{static_cast<uint32_t>(tier_mi + 1), pred_out[0]});
+            }
+
             uint32_t w_r = 0;
             if (Status st = bind_w(router_n, w_r); !st) return st;
             uint32_t r_logits = 0;
             if (Status st = emit_linear(n2, router_n, w_r, r_logits); !st) return st;
 
-            const bool has_rbias = (weights.find(rbias_n) != nullptr);
             std::vector<uint32_t> route_ins = {r_logits};
             if (has_rbias) {
                 uint32_t w_rb = 0;
                 if (Status st = bind_w(rbias_n, w_rb); !st) return st;
                 route_ins.push_back(w_rb);
             }
-            const WeightTensor* wt_eg = weights.find(eg_n);
-            const int32_t tier_mi = (expert_tier && expert_tier->active()) ? expert_tier->moe_index(l) : -1;
-            const bool use_tier = (tier_mi >= 0);
             int64_t num_e = 0;
             if (use_tier) {
                 num_e = full_stage_experts ? static_cast<int64_t>(expert_tier->n_experts())
@@ -621,8 +662,6 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 }
                 num_e = wt_eg->desc.dims[0];
             }
-            const int64_t top_k = cfg.num_experts_per_tok > 0 ? static_cast<int64_t>(cfg.num_experts_per_tok) : 1;
-            const std::string score_fn = cfg.router_score_fn.empty() ? (has_rbias ? "sigmoid" : "softmax") : cfg.router_score_fn;
             AttrMap ra;
             ra.set("top_k", top_k);
             ra.set("score_fn", score_fn);
@@ -798,10 +837,17 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         }
         return Status::ok();
     };
+    auto mark_les_preds = [&]() -> Status {
+        for (const LesPredOut& lp : les_pred_outs) {
+            if (Status st = gb.mark_output(lp.tid, "les_pred_m" + std::to_string(lp.next_mi)); !st) return st;
+        }
+        return Status::ok();
+    };
 
     if (!emit_lm_head) {
         if (Status st = gb.mark_output(h, "hidden"); !st) return st;
         if (Status st = mark_taps(); !st) return st;
+        if (Status st = mark_les_preds(); !st) return st;
         return gb.finalize(out_graph);
     }
 
@@ -824,6 +870,7 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         if (Status st = gb.mark_output(amax_out[0], "greedy_tok"); !st) return st;
     }
     if (Status st = mark_taps(); !st) return st;
+    if (Status st = mark_les_preds(); !st) return st;
     return gb.finalize(out_graph);
 }
 
@@ -2556,6 +2603,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = s.loom_weights->to_model_config(s.cfg); !st) return st;
             ExpertTierConfig tcfg;
             tcfg.cache_budget_gb = s.eng_cfg.expert_cache_gb;
+            tcfg.les_k = s.eng_cfg.les_k;
+            tcfg.les_max_copy = s.eng_cfg.les_max_copy;
             tcfg.allocate_full_stage = (s.eng_cfg.chunk_size > 1u) || !s.eng_cfg.draft_model_path.empty();
             s.expert_tier = std::make_unique<ExpertTier>();
             if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
@@ -3000,35 +3049,52 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         uint32_t moe_idx = 0;
         const auto& nodes = ex.nodes();
         ExpertTier* tier_ptr = s.expert_tier.get();
+        const bool expect_les = (mode == TierHookMode::DecodeRemap && tier_ptr->les_k() > 0u);
+        bool waiting_for_pred = expect_les && tier_ptr->has_contiguous_next_moe(0u);
         for (uint32_t ni = 0; ni < static_cast<uint32_t>(nodes.size()); ++ni) {
             if (nodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
-            const uint32_t mi = moe_idx++;
             Executable::NodeHook hk;
             hk.node_index = ni;
-            if (mode == TierHookMode::FullStage) {
-                hk.after_launch = [tier_ptr, mi](void* const*, const LaunchContext&, void* st) -> Status {
-                    return tier_ptr->stage_full_layer(mi, st);
-                };
-            } else if (mode == TierHookMode::SparseVerify) {
-                hk.after_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
+            if (waiting_for_pred) {
+                const uint32_t target_mi = moe_idx + 1u;
+                hk.after_launch = [tier_ptr, target_mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
                     if (ctx.num_outputs == 0 || !ctx.outputs) {
-                        return Status::error(StatusCode::Internal, "moe_topk_route hook missing output desc");
+                        return Status::error(StatusCode::Internal, "LES pred moe_topk_route hook missing output desc");
                     }
                     const TensorDesc& ids = ctx.outputs[0];
-                    return tier_ptr->stage_sparse_verify(mi, bufs[ctx.num_inputs], ids.dims[0], ids.dims[1], st);
+                    return tier_ptr->enqueue_les_pred_copy(target_mi, bufs[ctx.num_inputs], ids.dims[0], ids.dims[1], st);
                 };
+                waiting_for_pred = false;
             } else {
-                hk.after_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
-                    if (ctx.num_outputs == 0 || !ctx.outputs) {
-                        return Status::error(StatusCode::Internal, "moe_topk_route hook missing output desc");
-                    }
-                    const TensorDesc& ids = ctx.outputs[0];
-                    return tier_ptr->prepare_and_remap(mi, bufs[ctx.num_inputs], ids.dims[0], ids.dims[1], st);
-                };
+                const uint32_t mi = moe_idx++;
+                if (mode == TierHookMode::FullStage) {
+                    hk.after_launch = [tier_ptr, mi](void* const*, const LaunchContext&, void* st) -> Status {
+                        return tier_ptr->stage_full_layer(mi, st);
+                    };
+                } else if (mode == TierHookMode::SparseVerify) {
+                    hk.after_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
+                        if (ctx.num_outputs == 0 || !ctx.outputs) {
+                            return Status::error(StatusCode::Internal, "moe_topk_route hook missing output desc");
+                        }
+                        const TensorDesc& ids = ctx.outputs[0];
+                        return tier_ptr->stage_sparse_verify(mi, bufs[ctx.num_inputs], ids.dims[0], ids.dims[1], st);
+                    };
+                } else {
+                    hk.after_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
+                        if (ctx.num_outputs == 0 || !ctx.outputs) {
+                            return Status::error(StatusCode::Internal, "moe_topk_route hook missing output desc");
+                        }
+                        const TensorDesc& ids = ctx.outputs[0];
+                        return tier_ptr->prepare_and_remap(mi, bufs[ctx.num_inputs], ids.dims[0], ids.dims[1], st);
+                    };
+                }
+                if (expect_les && moe_idx < tier_ptr->n_moe_layers()) {
+                    waiting_for_pred = tier_ptr->has_contiguous_next_moe(moe_idx);
+                }
             }
             hooks.push_back(std::move(hk));
         }
-        if (moe_idx != s.expert_tier->n_moe_layers()) {
+        if (moe_idx != s.expert_tier->n_moe_layers() || waiting_for_pred) {
             return Status::error(StatusCode::Internal,
                                  "ExpertTier hook count mismatch: got " + std::to_string(moe_idx) +
                                  " expected " + std::to_string(s.expert_tier->n_moe_layers()));
@@ -3086,6 +3152,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         std::vector<void*> outs = {s.d_logits};
         if (greedy_out) outs.push_back(greedy_out);
         for (size_t t = 0; t < n_taps; ++t) outs.push_back(s.tap_decode[t]);
+        if (has_tier && s.expert_tier->les_k() > 0u) {
+            for (uint32_t mi = 0; mi < s.expert_tier->n_moe_layers(); ++mi) {
+                if (s.expert_tier->has_contiguous_next_moe(mi)) {
+                    outs.push_back(s.expert_tier->les_pred_dev_ptr(mi + 1u));
+                }
+            }
+        }
         if (Status st = compile_capture(g, binds, outs, s.exec, s.b, !has_tier,
                                         has_tier ? TierHookMode::DecodeRemap : TierHookMode::None); !st) return st;
         s.greedy_graph_ok = (greedy_out != nullptr);
@@ -4539,11 +4612,14 @@ std::string LoomEngine::expert_tier_summary() const {
     const double h2d_mb = static_cast<double>(st.bytes_h2d) / 1e6;
     const double stage_h2d_mb = static_cast<double>(st.stage_bytes_h2d) / 1e6;
     const double vf_d2d_mb = static_cast<double>(st.verify_d2d_bytes) / 1e6;
-    char buf[512];
+    const double pref_h2d_mb = static_cast<double>(st.pref_h2d_bytes) / 1e6;
+    const double pref_prec = st.pref_issued > 0 ? (100.0 * static_cast<double>(st.pref_hits) / static_cast<double>(st.pref_issued)) : 0.0;
+    char buf[704];
     std::snprintf(buf, sizeof(buf),
                   "[expert_tier] slots=%u/%u (perm=%u scratch=%u) hit=%.1f%% (%llu/%llu) "
                   "miss=%llu (promo=%llu scratch=%llu evict=%llu) h2d=%.1fMB (enq=%.1fms) "
                   "pf_stage=%llu (%.1fMB enq=%.1fms) vf_sparse=%llu (hit=%llu miss=%llu d2d=%.1fMB) "
+                  "les=%llu/%llu (%.1f%%, %.1fMB, cap=%s%u/%u bw=%.1fGB/s sh=%.2fms) "
                   "cache=%.1fMiB stage=%.1fMiB host=%.1fMiB",
                   st.n_total, st.n_experts, st.n_perm, st.n_scratch, hit_pct,
                   static_cast<unsigned long long>(st.hits),
@@ -4558,6 +4634,11 @@ std::string LoomEngine::expert_tier_summary() const {
                   static_cast<unsigned long long>(st.verify_hits),
                   static_cast<unsigned long long>(st.verify_misses),
                   vf_d2d_mb,
+                  static_cast<unsigned long long>(st.pref_hits),
+                  static_cast<unsigned long long>(st.pref_issued),
+                  pref_prec, pref_h2d_mb,
+                  st.les_auto_tune ? "auto:" : "",
+                  st.les_active_cap, st.les_cap_ceiling, st.bw_h2d_gbps, st.est_shadow_ms,
                   static_cast<double>(st.cache_vram_bytes) / (1024.0 * 1024.0),
                   static_cast<double>(st.stage_vram_bytes) / (1024.0 * 1024.0),
                   static_cast<double>(st.host_pinned_bytes) / (1024.0 * 1024.0));

@@ -36,6 +36,8 @@ void print_usage() {
         "  --no-draft              Disable speculative drafting (force AR)\n"
         "  --kv-dtype <bf16|int8>  KV cache dtype (default: bf16)\n"
         "  --expert-cache-gb <f>   Offload routed MoE experts to pinned RAM with VRAM LRU cache budget (GB)\n"
+        "  --les-k <auto|0|n>      Look-ahead expert prefetch top-K (default: auto; 0=off, max 32)\n"
+        "  --les-max-copy <n>      Cap speculative LES H2D copies per layer (default: 0=auto-tuned)\n"
         "  --max-seq <n>           Maximum sequence length (default: 4096)\n"
         "  --chunk-size <n>        Prefill chunk size\n"
         "  --prompt <text>         Prompt text (uses embedded chat template unless --raw-prompt)\n"
@@ -96,6 +98,11 @@ int main(int argc, char** argv) {
         else if (a == "--vision" && i + 1 < argc) ecfg.vision_path = argv[++i];
         else if (a == "--kv-dtype" && i + 1 < argc) ecfg.kv_dtype = argv[++i];
         else if (a == "--expert-cache-gb" && i + 1 < argc) ecfg.expert_cache_gb = std::strtod(argv[++i], nullptr);
+        else if (a == "--les-k" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            ecfg.les_k = (v == "auto") ? -1 : static_cast<int32_t>(std::strtol(v.c_str(), nullptr, 10));
+        }
+        else if (a == "--les-max-copy" && i + 1 < argc) ecfg.les_max_copy = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--act-group" && i + 1 < argc) ecfg.act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) { prompt_text = argv[++i]; prompt_text_set = true; }

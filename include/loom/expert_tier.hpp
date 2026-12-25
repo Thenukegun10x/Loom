@@ -26,6 +26,8 @@ struct ExpertTierConfig {
     double cache_budget_gb = 0.0;        // Total VRAM budget for per-layer LRU (+ optional scratch) pool (decimal GB)
     uint32_t scratch_slots = 0u;         // 0 = pure LRU (all slots cached, zero double-DMA); >0 reserves stateless scratch
     uint32_t promote_window = 64u;       // Repeat-miss promotion window (tokens per layer) when scratch_slots > 0
+    int32_t les_k = -1;                  // -1 = auto (default 16 when offloaded), 0 = off, >0 = explicit top-K (max 32)
+    uint32_t les_max_copy = 0u;          // 0 = auto (startup BW/shadow probe + online precision guard), >0 = fixed cap
     bool allocate_full_stage = false;    // Allocate one full-layer staging buffer for prefill / sparse verify
     double max_pinned_ram_frac = 0.45;   // Windows WDDM safety roof on single pinned host arena
 };
@@ -37,7 +39,7 @@ struct ExpertTierStats {
     uint64_t promotions = 0;
     uint64_t scratch_stages = 0;
     uint64_t evictions = 0;
-    uint64_t bytes_h2d = 0;              // Decode + sparse-verify PCIe H2D bytes
+    uint64_t bytes_h2d = 0;              // Decode + sparse-verify PCIe H2D bytes (demand + LES prefetch)
     uint64_t stage_bytes_h2d = 0;        // Full-layer staging PCIe H2D bytes (prefill)
     double dma_enqueue_ms = 0.0;         // CPU enqueue time only (not async DMA wall time)
     uint64_t full_stage_calls = 0;
@@ -47,6 +49,14 @@ struct ExpertTierStats {
     uint64_t verify_misses = 0;
     uint64_t verify_h2d_bytes = 0;
     uint64_t verify_d2d_bytes = 0;
+    uint64_t pref_issued = 0;            // LES speculative experts queued for H2D
+    uint64_t pref_hits = 0;              // LES prefetched experts actually selected by layer L+1
+    uint64_t pref_h2d_bytes = 0;
+    double bw_h2d_gbps = 0.0;
+    double est_shadow_ms = 0.0;
+    uint32_t les_active_cap = 0;
+    uint32_t les_cap_ceiling = 0;
+    bool les_auto_tune = false;
     size_t host_pinned_bytes = 0;
     size_t cache_vram_bytes = 0;
     size_t stage_vram_bytes = 0;
@@ -87,6 +97,16 @@ public:
 
     // Layer index helper: maps model layer `l` -> compact MoE index [0, n_moe_layers).
     int32_t moe_index(uint32_t model_layer) const;
+    bool has_contiguous_next_moe(uint32_t moe_idx) const;
+    uint32_t les_k() const { return les_k_; }
+    void* les_pred_dev_ptr(uint32_t target_moe_idx) const;
+
+    // Async LES hook (called right after the speculative pred moe_topk_route node
+    // on layer L before real moe_topk_route on layer L). Enqueues D2H into
+    // `h_pred_pin_` without syncing so the immediately following prepare_and_remap(L)
+    // observes both real and predicted IDs with a single sync and no arena aliasing.
+    Status enqueue_les_pred_copy(uint32_t target_moe_idx, void* pred_ids_dev,
+                                 int64_t m, int64_t pred_k, void* compute_stream);
 
     // Tensor descriptor & device pointer for binding into decoder graphs.
     // When `full_stage == true`, dims[0] == n_experts (reusable staging buffer).
@@ -166,9 +186,30 @@ private:
 
     void* copy_stream_ = nullptr;
     void* copy_done_ev_ = nullptr;
+    std::vector<void*> pref_done_evs_;
+    std::vector<uint8_t> pref_live_;
+    std::vector<std::vector<int32_t>> pref_issued_ids_;
     int32_t* h_ids_pin_ = nullptr;
     int32_t* h_slots_pin_ = nullptr;
+    int32_t* h_pred_pin_ = nullptr;
+    int32_t* d_les_pred_ = nullptr;
     size_t h_ids_cap_ = 0;
+    uint32_t les_k_ = 0;
+    uint32_t les_max_copy_ = 0;
+    uint32_t les_cap_ceiling_ = 0;
+    bool les_auto_tune_ = false;
+    bool shadow_calibrated_ = false;
+    double bw_h2d_gbps_ = 0.0;
+    double est_shadow_ms_ = 0.0;
+    double avg_expert_bytes_ = 0.0;
+    uint64_t shadow_t0_ns_ = 0;
+    int32_t shadow_prev_moe_ = -1;
+    uint32_t shadow_prev_misses_ = 0;
+    uint64_t win_pref_issued_ = 0;
+    uint64_t win_pref_hits_ = 0;
+    std::vector<double> shadow_samples_ms_;
+    int32_t pending_pred_moe_ = -1;
+    size_t pending_pred_k_ = 0;
 
     uint64_t bytes_h2d_ = 0;
     uint64_t stage_bytes_h2d_ = 0;
@@ -180,6 +221,9 @@ private:
     uint64_t verify_misses_ = 0;
     uint64_t verify_h2d_bytes_ = 0;
     uint64_t verify_d2d_bytes_ = 0;
+    uint64_t pref_issued_ = 0;
+    uint64_t pref_hits_ = 0;
+    uint64_t pref_h2d_bytes_ = 0;
     int32_t last_staged_moe_ = -1;
 
     struct VerifyHit {
@@ -187,6 +231,7 @@ private:
         int32_t slot = -1;
     };
     std::vector<ExpertCachePolicy::CopyOp> copies_;
+    std::vector<ExpertCachePolicy::CopyOp> pref_copies_;
     std::vector<uint8_t> verify_seen_;
     std::vector<int32_t> verify_unique_;
     std::vector<VerifyHit> verify_hit_list_;

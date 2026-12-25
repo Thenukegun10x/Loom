@@ -41,6 +41,8 @@ struct EngineConfig {
     int32_t draft_cap = -1;             // -1 = full block_size, else [1..block_size]
     double conf_threshold = 0.0;        // >0 enables confidence-scheduled truncation
     double expert_cache_gb = 0.0;       // >0 enables MoE expert offloading (VRAM LRU+scratch cache budget in GB)
+    int32_t les_k = -1;                 // -1 = auto (default 16 when offloaded), 0 = off, >0 = explicit top-K (max 32)
+    uint32_t les_max_copy = 0u;         // 0 = auto (startup BW/shadow probe + online precision guard), >0 = fixed cap
     std::string target_arch = "gfx1201";
     int device_index = -1;              // -1 = auto-select matching target_arch
     bool enable_hip_graph = true;

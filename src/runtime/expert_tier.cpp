@@ -90,6 +90,15 @@ void ExpertTier::release() {
     if (copy_stream_) {
         (void)hipStreamSynchronize(static_cast<hipStream_t>(copy_stream_));
     }
+    for (void*& ep : pref_done_evs_) {
+        if (ep) {
+            (void)hipEventDestroy(static_cast<hipEvent_t>(ep));
+            ep = nullptr;
+        }
+    }
+    pref_done_evs_.clear();
+    pref_live_.clear();
+    pref_issued_ids_.clear();
     if (copy_done_ev_) {
         (void)hipEventDestroy(static_cast<hipEvent_t>(copy_done_ev_));
         copy_done_ev_ = nullptr;
@@ -100,7 +109,25 @@ void ExpertTier::release() {
     }
     if (h_ids_pin_) { (void)hipHostFree(h_ids_pin_); h_ids_pin_ = nullptr; }
     if (h_slots_pin_) { (void)hipHostFree(h_slots_pin_); h_slots_pin_ = nullptr; }
+    if (h_pred_pin_) { (void)hipHostFree(h_pred_pin_); h_pred_pin_ = nullptr; }
+    if (d_les_pred_) { (void)hipFree(d_les_pred_); d_les_pred_ = nullptr; }
     h_ids_cap_ = 0;
+    les_k_ = 0;
+    les_max_copy_ = 0;
+    les_cap_ceiling_ = 0;
+    les_auto_tune_ = false;
+    shadow_calibrated_ = false;
+    bw_h2d_gbps_ = 0.0;
+    est_shadow_ms_ = 0.0;
+    avg_expert_bytes_ = 0.0;
+    shadow_t0_ns_ = 0;
+    shadow_prev_moe_ = -1;
+    shadow_prev_misses_ = 0;
+    win_pref_issued_ = 0;
+    win_pref_hits_ = 0;
+    shadow_samples_ms_.clear();
+    pending_pred_moe_ = -1;
+    pending_pred_k_ = 0;
     if (stage_base_) { (void)hipFree(stage_base_); stage_base_ = nullptr; }
     stage_bytes_ = 0;
     if (vram_pool_) { (void)hipFree(vram_pool_); vram_pool_ = nullptr; }
@@ -117,6 +144,16 @@ void ExpertTier::release() {
 int32_t ExpertTier::moe_index(uint32_t model_layer) const {
     if (model_layer >= model_to_moe_.size()) return -1;
     return model_to_moe_[model_layer];
+}
+
+bool ExpertTier::has_contiguous_next_moe(uint32_t moe_idx) const {
+    return (moe_idx + 1u < layers_.size()) &&
+           (layers_[moe_idx + 1u].model_layer == layers_[moe_idx].model_layer + 1u);
+}
+
+void* ExpertTier::les_pred_dev_ptr(uint32_t target_moe_idx) const {
+    if (!d_les_pred_ || target_moe_idx >= n_moe_layers_) return nullptr;
+    return d_les_pred_ + static_cast<size_t>(target_moe_idx) * 32u;
 }
 
 TensorDesc ExpertTier::tensor_desc(uint32_t moe_idx, MoETensorKind kind, bool full_stage) const {
@@ -361,13 +398,95 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
 
     h_ids_cap_ = std::max<size_t>(static_cast<size_t>(top_k_) * 16u, 256u);
     if (hipHostMalloc(&h_ids_pin_, h_ids_cap_ * sizeof(int32_t), hipHostMallocDefault) != hipSuccess ||
-        hipHostMalloc(&h_slots_pin_, h_ids_cap_ * sizeof(int32_t), hipHostMallocDefault) != hipSuccess) {
+        hipHostMalloc(&h_slots_pin_, h_ids_cap_ * sizeof(int32_t), hipHostMallocDefault) != hipSuccess ||
+        hipHostMalloc(&h_pred_pin_, h_ids_cap_ * sizeof(int32_t), hipHostMallocDefault) != hipSuccess) {
         release();
         return Status::error(StatusCode::OutOfMemory, "ExpertTier failed allocating pinned ID buffers");
     }
 
+    uint32_t resolved_les_k = 0u;
+    if (tier_cfg.les_k < 0) {
+        // Auto mode: enable LES with top-16 candidates whenever offloading is active.
+        resolved_les_k = (n_perm < n_experts_ && n_moe_layers_ > 1u)
+                             ? std::min<uint32_t>(std::max<uint32_t>(top_k_, 16u), std::min<uint32_t>(n_experts_, 32u))
+                             : 0u;
+    } else if (tier_cfg.les_k > 0) {
+        resolved_les_k = std::min<uint32_t>(static_cast<uint32_t>(tier_cfg.les_k), std::min<uint32_t>(n_experts_, 32u));
+    }
+    les_k_ = resolved_les_k;
+    les_auto_tune_ = (les_k_ > 0u) && (tier_cfg.les_max_copy == 0u);
+    double sum_eb = 0.0;
+    for (const LayerMeta& lm : layers_) sum_eb += static_cast<double>(lm.expert_blob_bytes);
+    avg_expert_bytes_ = layers_.empty() ? 0.0 : (sum_eb / static_cast<double>(layers_.size()));
+    shadow_calibrated_ = false;
+    bw_h2d_gbps_ = 0.0;
+    est_shadow_ms_ = 0.0;
+    shadow_t0_ns_ = 0;
+    shadow_prev_moe_ = -1;
+    shadow_prev_misses_ = 0;
+    win_pref_issued_ = 0;
+    win_pref_hits_ = 0;
+    shadow_samples_ms_.clear();
+    shadow_samples_ms_.reserve(32u);
+
+    if (les_auto_tune_) {
+        // Quick H2D bandwidth probe reusing host_slab_ -> vram_pool_ before warm-fill (~2 ms).
+        const size_t max_probe = std::min<size_t>(host_slab_bytes_, vram_pool_bytes_);
+        const size_t probe_bytes = std::min<size_t>(max_probe, 32u * 1024u * 1024u);
+        const size_t warm_bytes = std::min<size_t>(max_probe, 16u * 1024u * 1024u);
+        if (probe_bytes >= 1024u * 1024u) {
+            if (hipMemcpyAsync(vram_pool_, host_slab_, warm_bytes, hipMemcpyHostToDevice, cs) == hipSuccess &&
+                hipStreamSynchronize(cs) == hipSuccess) {
+                const auto p0 = std::chrono::steady_clock::now();
+                if (hipMemcpyAsync(vram_pool_, host_slab_, probe_bytes, hipMemcpyHostToDevice, cs) == hipSuccess &&
+                    hipStreamSynchronize(cs) == hipSuccess) {
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count();
+                    if (sec > 0.0) bw_h2d_gbps_ = (static_cast<double>(probe_bytes) / 1e9) / sec;
+                }
+            }
+        }
+        // Conservative bootstrap ceiling before shadow calibration completes on the first AR decode token.
+        uint32_t boot_cap = 0u;
+        if (bw_h2d_gbps_ >= 20.0) boot_cap = 2u;
+        else if (bw_h2d_gbps_ >= 10.0) boot_cap = 1u;
+        les_cap_ceiling_ = std::min<uint32_t>(boot_cap, n_perm);
+        les_max_copy_ = 0u; // Wait for ~1 token shadow calibration (26 layer intervals).
+    } else if (les_k_ > 0u) {
+        les_cap_ceiling_ = std::min<uint32_t>(tier_cfg.les_max_copy, n_perm);
+        les_max_copy_ = les_cap_ceiling_;
+        shadow_calibrated_ = true;
+    } else {
+        les_cap_ceiling_ = 0u;
+        les_max_copy_ = 0u;
+        shadow_calibrated_ = true;
+    }
+
+    pending_pred_moe_ = -1;
+    pending_pred_k_ = 0;
+    if (les_k_ > 0u) {
+        const size_t les_bytes = static_cast<size_t>(n_moe_layers_) * 32u * sizeof(int32_t);
+        if (hipMalloc(&d_les_pred_, les_bytes) != hipSuccess) {
+            release();
+            return Status::error(StatusCode::OutOfMemory, "ExpertTier failed allocating LES pred buffer");
+        }
+    }
+
+    pref_done_evs_.assign(n_moe_layers_, nullptr);
+    pref_live_.assign(n_moe_layers_, 0u);
+    pref_issued_ids_.assign(n_moe_layers_, {});
+    for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+        hipEvent_t pev = nullptr;
+        if (hipEventCreateWithFlags(&pev, hipEventDisableTiming) != hipSuccess) {
+            release();
+            return Status::error(StatusCode::BackendError, "ExpertTier failed creating prefetch event");
+        }
+        pref_done_evs_[mi] = pev;
+        pref_issued_ids_[mi].reserve(les_k_ > 0u ? les_k_ : 1u);
+    }
+
     // Pre-allocate reusable per-call scratch vectors to avoid hot-path heap allocations.
     copies_.reserve(n_experts_);
+    pref_copies_.reserve(n_experts_);
     verify_seen_.assign(n_experts_, 0u);
     verify_unique_.reserve(n_experts_);
     verify_hit_list_.reserve(n_experts_);
@@ -401,11 +520,37 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     active_ = true;
     std::fprintf(stderr,
                  "[expert_tier] active: layers=%u E=%u K=%u perm=%u scratch=%u total=%u "
-                 "cache_vram=%.2f MiB pf_stage=%.2f MiB host_pinned=%.2f MiB\n",
+                 "les_k=%u les_cap=%s%u bw=%.1fGB/s cache_vram=%.2f MiB pf_stage=%.2f MiB host_pinned=%.2f MiB\n",
                  n_moe_layers_, n_experts_, top_k_, policy_.n_perm(), policy_.n_scratch(), policy_.n_total(),
+                 les_k_, les_auto_tune_ ? "auto/" : "", les_auto_tune_ ? les_cap_ceiling_ : les_max_copy_,
+                 bw_h2d_gbps_,
                  static_cast<double>(vram_pool_bytes_) / (1024.0 * 1024.0),
                  static_cast<double>(stage_bytes_) / (1024.0 * 1024.0),
                  static_cast<double>(host_slab_bytes_) / (1024.0 * 1024.0));
+    return Status::ok();
+#endif
+}
+
+Status ExpertTier::enqueue_les_pred_copy(uint32_t target_moe_idx, void* pred_ids_dev,
+                                         int64_t m, int64_t pred_k, void* compute_stream) {
+#if !LOOM_HAS_HIP
+    (void)target_moe_idx; (void)pred_ids_dev; (void)m; (void)pred_k; (void)compute_stream;
+    return Status::error(StatusCode::Unsupported, "ExpertTier requires HIP");
+#else
+    if (!active_ || target_moe_idx >= layers_.size() || !pred_ids_dev || m <= 0 || pred_k <= 0) {
+        return Status::error(StatusCode::InvalidArg, "ExpertTier::enqueue_les_pred_copy invalid args");
+    }
+    const size_t n_pred = static_cast<size_t>(m) * static_cast<size_t>(pred_k);
+    if (n_pred > h_ids_cap_) {
+        return Status::error(StatusCode::InvalidArg, "ExpertTier::enqueue_les_pred_copy exceeds cap");
+    }
+    hipStream_t hs = static_cast<hipStream_t>(compute_stream);
+    hipError_t he = hipMemcpyAsync(h_pred_pin_, pred_ids_dev, n_pred * sizeof(int32_t), hipMemcpyDeviceToHost, hs);
+    if (he != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "ExpertTier LES D2H pred_ids failed");
+    }
+    pending_pred_moe_ = static_cast<int32_t>(target_moe_idx);
+    pending_pred_k_ = n_pred;
     return Status::ok();
 #endif
 }
@@ -428,13 +573,80 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
     hipEvent_t ev = static_cast<hipEvent_t>(copy_done_ev_);
 
     // 1. Pull router IDs to pinned host (tiny: 64 bytes at M=1, top_k=16).
+    //    Also drains the optional async LES pred_ids copy queued immediately before this node.
     hipError_t he = hipMemcpyAsync(h_ids_pin_, topk_ids_dev, n_req * sizeof(int32_t), hipMemcpyDeviceToHost, hs);
     if (he != hipSuccess || hipStreamSynchronize(hs) != hipSuccess) {
+        shadow_prev_moe_ = -1;
         return Status::error(StatusCode::BackendError, "ExpertTier D2H topk_ids failed");
+    }
+
+    // 1a. One-time analytical shadow calibration (first ~24 adjacent layer intervals on AR decode).
+    if (les_auto_tune_ && !shadow_calibrated_ && shadow_prev_moe_ == static_cast<int32_t>(moe_idx) - 1 &&
+        bw_h2d_gbps_ > 0.0 && avg_expert_bytes_ > 0.0) {
+        const uint64_t now_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (now_ns > shadow_t0_ns_) {
+            const double dt_ms = static_cast<double>(now_ns - shadow_t0_ns_) * 1e-6;
+            const double dma_est_ms = (static_cast<double>(shadow_prev_misses_) * avg_expert_bytes_ / 1e9) / bw_h2d_gbps_ * 1e3;
+            const double sh_ms = std::max(0.0, dt_ms - dma_est_ms);
+            if (dt_ms < 20.0) { // Skip OS scheduling outliers.
+                shadow_samples_ms_.push_back(sh_ms);
+            }
+            if (shadow_samples_ms_.size() >= 20u) {
+                std::vector<double> sorted = shadow_samples_ms_;
+                std::sort(sorted.begin(), sorted.end());
+                est_shadow_ms_ = sorted[sorted.size() / 2u];
+                const double expert_mb = avg_expert_bytes_ / 1e6;
+                // Alpha = 0.35 balances compute+launch overlap against tail precision drop.
+                const double raw_cap = (0.35 * est_shadow_ms_ * bw_h2d_gbps_) / expert_mb;
+                uint32_t cap = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::floor(raw_cap)), 0, 4));
+                cap = std::min<uint32_t>(cap, policy_.n_perm());
+                les_cap_ceiling_ = cap;
+                les_max_copy_ = cap;
+                shadow_calibrated_ = true;
+            }
+        }
+    }
+    shadow_prev_moe_ = -1;
+
+    // 1b. If LES prefetched this layer from layer L-1, score recall and unpin its
+    //     prefetch busy bits before resolve_layer runs (copy_stream_ FIFO preserves order).
+    const bool had_pref = (pref_live_[moe_idx] != 0u);
+    if (had_pref) {
+        const auto& issued = pref_issued_ids_[moe_idx];
+        uint64_t layer_hits = 0;
+        for (int32_t pe : issued) {
+            for (size_t i = 0; i < n_req; ++i) {
+                if (h_ids_pin_[i] == pe) {
+                    ++layer_hits;
+                    break;
+                }
+            }
+        }
+        pref_hits_ += layer_hits;
+        if (les_auto_tune_ && shadow_calibrated_) {
+            win_pref_hits_ += layer_hits;
+            win_pref_issued_ += issued.size();
+            if (win_pref_issued_ >= 128u) {
+                const double prec = static_cast<double>(win_pref_hits_) / static_cast<double>(win_pref_issued_);
+                if (prec < 0.42 && les_max_copy_ <= 1u) {
+                    les_max_copy_ = 0u;
+                } else if (prec < 0.55 && les_max_copy_ > 1u) {
+                    --les_max_copy_;
+                } else if (prec >= 0.70 && les_max_copy_ < les_cap_ceiling_) {
+                    ++les_max_copy_;
+                }
+                win_pref_hits_ = 0u;
+                win_pref_issued_ = 0u;
+            }
+        }
+        pref_issued_ids_[moe_idx].clear();
+        policy_.release_layer(moe_idx);
     }
 
     // 2. Resolve slots via pure-CPU LRU (+ optional scratch) policy.
     if (!policy_.resolve_layer(moe_idx, h_ids_pin_, n_req, h_slots_pin_, copies_)) {
+        pending_pred_moe_ = -1;
         return Status::error(StatusCode::Internal,
                              "ExpertTier slot resolution failed at moe layer " + std::to_string(moe_idx));
     }
@@ -454,6 +666,7 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
                 uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(op.slot) * pi.expert_bytes;
                 he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
                 if (he != hipSuccess) {
+                    pending_pred_moe_ = -1;
                     policy_.release_layer(moe_idx);
                     return Status::error(StatusCode::BackendError,
                                          std::string("ExpertTier H2D miss copy failed: ") + hipGetErrorString(he));
@@ -462,21 +675,85 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
             }
         }
         if (hipEventRecord(ev, cs) != hipSuccess || hipStreamWaitEvent(hs, ev, 0) != hipSuccess) {
+            pending_pred_moe_ = -1;
             policy_.release_layer(moe_idx);
             return Status::error(StatusCode::BackendError, "ExpertTier copy event handoff failed");
         }
+        // Demand event is recorded strictly after any prior prefetch on copy_stream_.
+        pref_live_[moe_idx] = 0u;
         // CPU enqueue cost only (ROCm 7.2 Windows hipEventElapsedTime is broken for H2D).
         const auto t1 = std::chrono::steady_clock::now();
         dma_enqueue_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
         bytes_h2d_ += layer_bytes;
+    } else if (had_pref) {
+        // Zero demand misses, but a hit may have come from an in-flight LES prefetch.
+        if (hipStreamWaitEvent(hs, static_cast<hipEvent_t>(pref_done_evs_[moe_idx]), 0) != hipSuccess) {
+            pending_pred_moe_ = -1;
+            policy_.release_layer(moe_idx);
+            return Status::error(StatusCode::BackendError, "ExpertTier prefetch event wait failed");
+        }
+        pref_live_[moe_idx] = 0u;
     }
 
     // 4. Write remapped slot IDs back into topk_ids_dev in-place before moe_align_sort/gu/down.
     // Note: h_slots_pin_ reuse across layers is safe because entry sync drains the prior call.
     he = hipMemcpyAsync(topk_ids_dev, h_slots_pin_, n_req * sizeof(int32_t), hipMemcpyHostToDevice, hs);
     if (he != hipSuccess) {
+        pending_pred_moe_ = -1;
         policy_.release_layer(moe_idx);
         return Status::error(StatusCode::BackendError, "ExpertTier H2D slot_ids remap failed");
+    }
+
+    // Record layer start timestamp for one-time analytical shadow calibration.
+    if (les_auto_tune_ && !shadow_calibrated_ && has_contiguous_next_moe(moe_idx)) {
+        shadow_t0_ns_ = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        shadow_prev_moe_ = static_cast<int32_t>(moe_idx);
+        shadow_prev_misses_ = static_cast<uint32_t>(copies_.size());
+    }
+
+    // 5. Enqueue speculative LES prefetch for layer L+1 onto copy_stream_ AFTER ev_demand_L
+    //    so layer L's compute launches immediately while layer L+1's H2D overlaps behind it.
+    if (pending_pred_moe_ == static_cast<int32_t>(moe_idx + 1u) && les_k_ > 0u && les_max_copy_ > 0u) {
+        const uint32_t next_mi = moe_idx + 1u;
+        pending_pred_moe_ = -1;
+        policy_.plan_prefetch(next_mi, h_pred_pin_, pending_pred_k_, les_max_copy_, pref_copies_);
+        if (!pref_copies_.empty()) {
+            const auto tp0 = std::chrono::steady_clock::now();
+            const LayerMeta& nlm = layers_[next_mi];
+            const uint8_t* n_host = static_cast<const uint8_t*>(host_slab_) + nlm.host_layer_offset;
+            uint8_t* n_vram = static_cast<uint8_t*>(vram_pool_) + nlm.vram_layer_offset;
+            uint64_t p_bytes = 0;
+            pref_issued_ids_[next_mi].clear();
+            for (const ExpertCachePolicy::CopyOp& op : pref_copies_) {
+                const uint8_t* src_e = n_host + static_cast<size_t>(op.expert) * nlm.expert_blob_bytes;
+                for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+                    const PlaneInfo& pi = nlm.planes[k];
+                    uint8_t* dst = n_vram + pi.vram_offset + static_cast<size_t>(op.slot) * pi.expert_bytes;
+                    he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
+                    if (he != hipSuccess) {
+                        policy_.release_layer(next_mi);
+                        pref_issued_ids_[next_mi].clear();
+                        return Status::error(StatusCode::BackendError,
+                                             std::string("ExpertTier LES prefetch H2D failed: ") + hipGetErrorString(he));
+                    }
+                    p_bytes += pi.expert_bytes;
+                }
+                pref_issued_ids_[next_mi].push_back(op.expert);
+            }
+            if (hipEventRecord(static_cast<hipEvent_t>(pref_done_evs_[next_mi]), cs) != hipSuccess) {
+                policy_.release_layer(next_mi);
+                pref_issued_ids_[next_mi].clear();
+                return Status::error(StatusCode::BackendError, "ExpertTier LES event record failed");
+            }
+            pref_live_[next_mi] = 1u;
+            pref_issued_ += pref_copies_.size();
+            pref_h2d_bytes_ += p_bytes;
+            bytes_h2d_ += p_bytes;
+            dma_enqueue_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        }
+    } else {
+        pending_pred_moe_ = -1;
     }
     return Status::ok();
 #endif
@@ -659,6 +936,21 @@ Status ExpertTier::stage_sparse_verify(uint32_t moe_idx, void* topk_ids_dev,
 }
 
 void ExpertTier::release_all_layers() {
+#if LOOM_HAS_HIP
+    bool any_live = false;
+    for (uint8_t f : pref_live_) {
+        if (f != 0u) { any_live = true; break; }
+    }
+    if (any_live && copy_stream_) {
+        (void)hipStreamSynchronize(static_cast<hipStream_t>(copy_stream_));
+    }
+    for (uint32_t l = 0; l < n_moe_layers_; ++l) {
+        if (l < pref_live_.size()) pref_live_[l] = 0u;
+        if (l < pref_issued_ids_.size()) pref_issued_ids_[l].clear();
+    }
+    pending_pred_moe_ = -1;
+    shadow_prev_moe_ = -1;
+#endif
     for (uint32_t l = 0; l < n_moe_layers_; ++l) {
         policy_.release_layer(l);
     }
@@ -676,6 +968,9 @@ void ExpertTier::reset_stats() {
     verify_misses_ = 0;
     verify_h2d_bytes_ = 0;
     verify_d2d_bytes_ = 0;
+    pref_issued_ = 0;
+    pref_hits_ = 0;
+    pref_h2d_bytes_ = 0;
 }
 
 ExpertTierStats ExpertTier::stats() const {
@@ -697,6 +992,14 @@ ExpertTierStats ExpertTier::stats() const {
     out.verify_misses = verify_misses_;
     out.verify_h2d_bytes = verify_h2d_bytes_;
     out.verify_d2d_bytes = verify_d2d_bytes_;
+    out.pref_issued = pref_issued_;
+    out.pref_hits = pref_hits_;
+    out.pref_h2d_bytes = pref_h2d_bytes_;
+    out.bw_h2d_gbps = bw_h2d_gbps_;
+    out.est_shadow_ms = est_shadow_ms_;
+    out.les_active_cap = les_max_copy_;
+    out.les_cap_ceiling = les_cap_ceiling_;
+    out.les_auto_tune = les_auto_tune_;
     out.host_pinned_bytes = host_slab_bytes_;
     out.cache_vram_bytes = vram_pool_bytes_;
     out.stage_vram_bytes = stage_bytes_;
