@@ -833,7 +833,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     }
     const ChatTemplateKind chat_kind = detect_chat_template_kind(state.engine->chat_template());
     if (enable_thinking == -1 && chat_kind != ChatTemplateKind::Zaya &&
-        state.engine->chat_template().find(" thinking") != std::string::npos) {
+        state.engine->chat_template().find("<think>") != std::string::npos) {
         enable_thinking = 1;
     }
 
@@ -1039,9 +1039,10 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             const size_t lt = s.find('<', pos);
             if (lt == std::string_view::npos) return std::string_view::npos;
             if (s.compare(lt, 11, "<tool_call>") == 0) return lt;
+            if (s.compare(lt, 18, "<zyphra_tool_call>") == 0) return lt;
             if (s.compare(lt, 9, "<function") == 0 && lt + 9 < s.size()) {
                 const char c = s[lt + 9];
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '>') return lt;
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '>' || c == '=') return lt;
             }
             pos = lt + 1;
         }
@@ -1049,15 +1050,15 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     };
 
     auto tool_tag_hold_len = [](std::string_view s) -> size_t {
-        constexpr std::string_view kTags[2] = {"<function", "<tool_call>"};
+        constexpr std::string_view kTags[3] = {"<function", "<tool_call>", "<zyphra_tool_call>"};
         size_t hold = 0;
         for (std::string_view tag : kTags) {
             const size_t max_k = std::min(s.size(), tag.size());
             for (size_t k = max_k; k > 0; --k) {
                 if (s.compare(s.size() - k, k, tag, 0, k) == 0) {
-                    // For "<tool_call>" an exact match is already handled by find_tool_tag_start;
+                    // For wrapper tags an exact match is already handled by find_tool_tag_start;
                     // for "<function" an exact match still waits one char to exclude "<functional".
-                    if (tag == "<tool_call>" && k == tag.size()) continue;
+                    if (tag != "<function" && k == tag.size()) continue;
                     hold = std::max(hold, k);
                     break;
                 }

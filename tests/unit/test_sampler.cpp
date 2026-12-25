@@ -348,6 +348,11 @@ int main() {
         const auto by_arch = lookup_sampling_preset("custom-quant-file", "minicpm5_moe");
         CHECK(by_arch.matched && by_arch.preset != nullptr && by_arch.preset->name == "minicpm5");
 
+        // Zaya-1.5-8B official model card defaults (temperature=0.6, top_p=0.95).
+        const auto zaya = lookup_sampling_preset("zaya-1.5-8b-mtp-int8", "zaya");
+        CHECK(zaya.matched && zaya.preset != nullptr && zaya.preset->name == "zaya");
+        CHECK(zaya.config.temperature == 0.6 && zaya.config.top_p == 0.95 && zaya.config.top_k == 0);
+
         // Case-insensitive + thinking vs non-thinking preset switching.
         const auto q3_t = lookup_sampling_preset("Qwen3-30B-A3B", "", 1);
         CHECK(q3_t.matched && q3_t.preset != nullptr && q3_t.preset->name == "qwen3");

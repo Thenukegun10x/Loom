@@ -54,6 +54,15 @@ const std::vector<SamplingPreset>& sampler_preset_registry() {
             SamplerConfig{},
         },
         {
+            "zaya",
+            "Zyphra",
+            "ZAYA1.5-8B-Diffusion model card",
+            {"zaya1.5", "zaya-1.5", "zaya1", "zaya"},
+            make_cfg(/*temperature=*/0.6, /*top_p=*/0.95, /*top_k=*/0, /*min_p=*/0.0, /*repetition_penalty=*/1.0),
+            false,
+            SamplerConfig{},
+        },
+        {
             "qwen3",
             "Alibaba Qwen",
             "Qwen3 model card (thinking/non-thinking)",

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <unordered_map>
 
 namespace loom {
@@ -143,7 +144,7 @@ bool starts_with_tag_open(std::string_view text, size_t pos, std::string_view ta
     const size_t after = pos + 1 + tag_name.size();
     if (after >= text.size()) return false;
     const char c = text[after];
-    return is_ascii_ws(c) || c == '/' || c == '>';
+    return is_ascii_ws(c) || c == '/' || c == '>' || c == '=';
 }
 
 // Finds the closing '>' of an XML opening tag, skipping single/double quoted attribute values.
@@ -415,29 +416,222 @@ std::string make_call_id() {
     return "call_" + std::to_string(id);
 }
 
-// Removes matching empty "<tool_call>...</tool_call>" wrappers left around parsed <function> blocks.
+// Removes matching empty "<tool_call>...</tool_call>" or "<zyphra_tool_call>...</zyphra_tool_call>"
+// wrappers left around parsed <function> blocks.
 std::string strip_empty_tool_call_wrappers(std::string_view s) {
-    constexpr std::string_view kOpen = "<tool_call>";
-    constexpr std::string_view kClose = "</tool_call>";
-    std::string out;
-    out.reserve(s.size());
-    size_t pos = 0;
-    while (pos < s.size()) {
-        const size_t os = s.find(kOpen, pos);
-        if (os == std::string_view::npos) {
-            out.append(s.substr(pos));
-            break;
+    constexpr std::pair<std::string_view, std::string_view> kWrappers[] = {
+        {"<tool_call>", "</tool_call>"},
+        {"<zyphra_tool_call>", "</zyphra_tool_call>"},
+    };
+    std::string cur(s);
+    for (const auto& [kOpen, kClose] : kWrappers) {
+        std::string out;
+        out.reserve(cur.size());
+        size_t pos = 0;
+        while (pos < cur.size()) {
+            const size_t os = cur.find(kOpen, pos);
+            if (os == std::string::npos) {
+                out.append(cur, pos, std::string::npos);
+                break;
+            }
+            const size_t ce = cur.find(kClose, os + kOpen.size());
+            if (ce != std::string::npos &&
+                trim_ws(std::string_view(cur).substr(os + kOpen.size(), ce - (os + kOpen.size()))).empty()) {
+                out.append(cur, pos, os - pos);
+                pos = ce + kClose.size();
+                continue;
+            }
+            out.append(cur, pos, os + kOpen.size() - pos);
+            pos = os + kOpen.size();
         }
-        const size_t ce = s.find(kClose, os + kOpen.size());
-        if (ce != std::string_view::npos && trim_ws(s.substr(os + kOpen.size(), ce - (os + kOpen.size()))).empty()) {
-            out.append(s.substr(pos, os - pos));
-            pos = ce + kClose.size();
+        cur = std::move(out);
+    }
+    return cur;
+}
+
+std::string json_compact_value(const JsonValue& val) {
+    if (val.is_null()) return "null";
+    if (val.is_bool()) return std::get<bool>(val.v) ? "true" : "false";
+    if (val.is_number()) {
+        const double d = std::get<double>(val.v);
+        char buf[64];
+        if (d == static_cast<double>(static_cast<int64_t>(d)) && d > -1e15 && d < 1e15) {
+            std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(d));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.12g", d);
+        }
+        return buf;
+    }
+    if (val.is_string()) return json_quote(std::get<std::string>(val.v));
+    if (val.is_array()) {
+        const auto& arr = std::get<JsonArray>(val.v);
+        std::string out = "[";
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            out.append(json_compact_value(arr[i]));
+        }
+        out.push_back(']');
+        return out;
+    }
+    const auto& obj = std::get<JsonObject>(val.v);
+    std::vector<std::string> keys;
+    keys.reserve(obj.size());
+    for (const auto& [k, _] : obj) keys.push_back(k);
+    std::sort(keys.begin(), keys.end());
+    std::string out = "{";
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out.append(json_quote(keys[i]));
+        out.push_back(':');
+        out.append(json_compact_value(obj.at(keys[i])));
+    }
+    out.push_back('}');
+    return out;
+}
+
+void append_zaya_extra_keys(std::string& out,
+                            const JsonObject& obj,
+                            const std::vector<std::string_view>& handled) {
+    std::vector<std::string> keys;
+    for (const auto& [k, _] : obj) {
+        bool skip = false;
+        for (std::string_view hk : handled) {
+            if (k == hk) { skip = true; break; }
+        }
+        if (!skip) keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
+    for (const std::string& k : keys) {
+        const JsonValue& v = obj.at(k);
+        out.append("\n<");
+        out.append(k);
+        out.push_back('>');
+        if (v.is_object() || v.is_array()) {
+            out.append(json_compact_value(v));
+        } else if (v.is_string()) {
+            out.append(std::get<std::string>(v.v));
+        } else {
+            out.append(json_compact_value(v));
+        }
+        out.append("</");
+        out.append(k);
+        out.push_back('>');
+    }
+}
+
+std::string format_zaya_tool_definitions(const std::vector<std::string>& tools_json) {
+    std::string out = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+    for (const std::string& tj : tools_json) {
+        JsonValue root;
+        JsonParser parser(tj, 32u);
+        if (!parser.parse(root) || !root.is_object()) {
+            out.push_back('\n');
+            out.append(tj);
             continue;
         }
-        out.append(s.substr(pos, os + kOpen.size() - pos));
-        pos = os + kOpen.size();
+        const JsonValue* tool_v = &root;
+        if (const JsonValue* fn_v = root.get("function"); fn_v && fn_v->is_object()) {
+            tool_v = fn_v;
+        }
+        const auto& tool_obj = std::get<JsonObject>(tool_v->v);
+        out.append("\n<function>\n<name>");
+        if (const JsonValue* nv = tool_v->get("name"); nv && nv->is_string()) {
+            out.append(std::get<std::string>(nv->v));
+        }
+        out.append("</name>");
+        if (const JsonValue* dv = tool_v->get("description"); dv && dv->is_string()) {
+            out.append("\n<description>");
+            out.append(trim_ws(std::get<std::string>(dv->v)));
+            out.append("</description>");
+        }
+        out.append("\n<parameters>");
+        if (const JsonValue* pv = tool_v->get("parameters"); pv && pv->is_object()) {
+            if (const JsonValue* props_v = pv->get("properties"); props_v && props_v->is_object()) {
+                const auto& props = std::get<JsonObject>(props_v->v);
+                std::vector<std::string> pnames;
+                pnames.reserve(props.size());
+                for (const auto& [pn, _] : props) pnames.push_back(pn);
+                std::sort(pnames.begin(), pnames.end());
+                for (const std::string& pn : pnames) {
+                    const JsonValue& pf = props.at(pn);
+                    out.append("\n<parameter>\n<name>");
+                    out.append(pn);
+                    out.append("</name>");
+                    if (pf.is_object()) {
+                        if (const JsonValue* tv = pf.get("type")) {
+                            out.append("\n<type>");
+                            out.append(tv->is_string() ? std::get<std::string>(tv->v) : json_compact_value(*tv));
+                            out.append("</type>");
+                        }
+                        if (const JsonValue* pd = pf.get("description"); pd && pd->is_string()) {
+                            out.append("\n<description>");
+                            out.append(trim_ws(std::get<std::string>(pd->v)));
+                            out.append("</description>");
+                        }
+                        if (const JsonValue* ev = pf.get("enum")) {
+                            out.append("\n<enum>");
+                            out.append(json_compact_value(*ev));
+                            out.append("</enum>");
+                        }
+                        append_zaya_extra_keys(out, std::get<JsonObject>(pf.v), {"name", "type", "description", "enum"});
+                    }
+                    out.append("\n</parameter>");
+                }
+            }
+            append_zaya_extra_keys(out, std::get<JsonObject>(pv->v), {"type", "properties", "required"});
+            if (const JsonValue* req_v = pv->get("required")) {
+                out.append("\n<required>");
+                out.append(json_compact_value(*req_v));
+                out.append("</required>");
+            }
+        }
+        out.append("\n</parameters>");
+        append_zaya_extra_keys(out, tool_obj, {"type", "name", "description", "parameters"});
+        out.append("\n</function>");
     }
+    out.append(
+        "\n</tools>\n\n"
+        "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<zyphra_tool_call>\n"
+        "<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\n"
+        "value_1\n"
+        "</parameter>\n"
+        "<parameter=example_parameter_2>\n"
+        "This is the value for the second parameter\n"
+        "that can span\n"
+        "multiple lines\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</zyphra_tool_call>\n\n"
+        "<IMPORTANT>\n"
+        "Reminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <zyphra_tool_call></zyphra_tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+        "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+        "</IMPORTANT>");
     return out;
+}
+
+std::string strip_one_edge_newline(std::string_view s) {
+    if (s.size() >= 2 && s[0] == '\r' && s[1] == '\n') s.remove_prefix(2);
+    else if (!s.empty() && s[0] == '\n') s.remove_prefix(1);
+    if (s.size() >= 2 && s[s.size() - 2] == '\r' && s[s.size() - 1] == '\n') s.remove_suffix(2);
+    else if (!s.empty() && s[s.size() - 1] == '\n') s.remove_suffix(1);
+    return std::string(s);
+}
+
+std::string extract_eq_tag_name(std::string_view after_tag_eq) {
+    std::string_view name = trim_ws(after_tag_eq);
+    if (!name.empty() && (name.back() == '/')) {
+        name = trim_ws(name.substr(0, name.size() - 1));
+    }
+    if (name.size() >= 2 &&
+        ((name.front() == '"' && name.back() == '"') || (name.front() == '\'' && name.back() == '\''))) {
+        name = name.substr(1, name.size() - 2);
+    }
+    return xml_unescape_basic(name);
 }
 
 } // namespace
@@ -479,13 +673,14 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
         if (!opts.bos_token.empty()) out.append(opts.bos_token);
 
         const bool first_is_sys = !messages.empty() && (normalize_role(messages[0].role) == "system");
-        if (first_is_sys) {
-            out.append("<|im_start|>system\n");
-            out.append(messages[0].content);
-            out.append("<|im_end|>\n");
-        } else {
-            out.append("<|im_start|>system\n<|im_end|>\n");
+        const std::string_view sys_msg = first_is_sys ? std::string_view(messages[0].content) : std::string_view{};
+        out.append("<|im_start|>system\n");
+        out.append(sys_msg);
+        if (!opts.tools_json.empty()) {
+            if (!sys_msg.empty()) out.append("\n\n");
+            out.append(format_zaya_tool_definitions(opts.tools_json));
         }
+        out.append("<|im_end|>\n");
 
         for (size_t i = 0; i < messages.size(); ++i) {
             const std::string role = normalize_role(messages[i].role);
@@ -499,33 +694,74 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
                 out.append("<|im_end|>\n");
             } else if (role == "assistant") {
                 out.append("<|im_start|>assistant\n");
-                std::string content = raw_content;
-                if (content.empty() && !messages[i].reasoning_content.empty()) {
-                    content = messages[i].reasoning_content;
+                std::string content;
+                if (!trim_ws(messages[i].reasoning_content).empty()) {
+                    std::string reasoning = strip_one_edge_newline(messages[i].reasoning_content);
+                    std::string_view answer = raw_content;
+                    if (answer.size() >= 2 && answer[0] == '\n' && answer[1] == '\n') answer.remove_prefix(2);
+                    content = "<think>\n" + reasoning + "\n</think>\n\n" + std::string(answer);
+                } else if (raw_content.find("<think>") == std::string::npos &&
+                           raw_content.find("</think>") == std::string::npos) {
+                    std::string_view answer = raw_content;
+                    if (answer.size() >= 2 && answer[0] == '\n' && answer[1] == '\n') answer.remove_prefix(2);
+                    content = "<think></think>\n\n" + std::string(answer);
+                } else {
+                    content = raw_content;
                 }
-                out.append(trim_ws(content));
                 if (!messages[i].tool_calls.empty()) {
-                    if (!content.empty()) out.push_back('\n');
+                    const std::string_view trimmed = trim_ws(content);
+                    if (!trimmed.empty()) {
+                        out.append(trimmed);
+                        out.append("\n\n");
+                    } else {
+                        out.append("<think></think>\n\n");
+                    }
                     for (const auto& tc : messages[i].tool_calls) {
                         out.append("<zyphra_tool_call>\n<function=");
                         out.append(tc.name);
                         out.append(">\n");
-                        if (!tc.arguments_json.empty()) {
-                            out.append("<parameter=arguments>\n");
-                            out.append(tc.arguments_json);
-                            out.append("\n</parameter>\n");
-                        }
-                        for (const auto& kv : tc.params) {
-                            out.append("<parameter=");
-                            out.append(kv.first);
-                            out.append(">\n");
-                            out.append(kv.second);
-                            out.append("\n</parameter>\n");
+                        if (!tc.params.empty()) {
+                            for (const auto& kv : tc.params) {
+                                out.append("<parameter=");
+                                out.append(kv.first);
+                                out.append(">\n");
+                                out.append(kv.second);
+                                out.append("\n</parameter>\n");
+                            }
+                        } else if (!tc.arguments_json.empty()) {
+                            JsonValue parsed;
+                            JsonParser ap(tc.arguments_json, 32u);
+                            if (ap.parse(parsed) && parsed.is_object()) {
+                                const auto& obj = std::get<JsonObject>(parsed.v);
+                                std::vector<std::string> keys;
+                                keys.reserve(obj.size());
+                                for (const auto& [k, _] : obj) keys.push_back(k);
+                                std::sort(keys.begin(), keys.end());
+                                for (const std::string& k : keys) {
+                                    const JsonValue& v = obj.at(k);
+                                    out.append("<parameter=");
+                                    out.append(k);
+                                    out.append(">\n");
+                                    if (v.is_string()) {
+                                        out.append(std::get<std::string>(v.v));
+                                    } else {
+                                        out.append(json_compact_value(v));
+                                    }
+                                    out.append("\n</parameter>\n");
+                                }
+                            } else {
+                                out.append("<parameter=arguments>\n");
+                                out.append(tc.arguments_json);
+                                out.append("\n</parameter>\n");
+                            }
                         }
                         out.append("</function>\n</zyphra_tool_call>\n");
                     }
+                    out.append("<|im_end|>\n");
+                } else {
+                    out.append(trim_ws(content));
+                    out.append("<|im_end|>\n");
                 }
-                out.append("<|im_end|>\n");
             } else if (role == "tool") {
                 const bool prev_tool = (i > 0 && normalize_role(messages[i - 1].role) == "tool");
                 const bool next_tool = (i + 1 < messages.size() && normalize_role(messages[i + 1].role) == "tool");
@@ -540,11 +776,11 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
         if (opts.add_generation_prompt) {
             out.append("<|im_start|>assistant\n");
             if (opts.enable_thinking == 0) {
-                out.append(" thinking</think>\n\n");
+                out.append("<think></think>\n\n");
             } else if (opts.enable_thinking == 1) {
-                out.append(" thinking\n");
+                out.append("<think>\n");
             } else {
-                out.append(" thinking");
+                out.append("<think>");
             }
         }
         return out;
@@ -700,7 +936,11 @@ size_t parse_xml_tool_calls(std::string_view text,
 
         ToolCallItem item;
         item.call_id = make_call_id();
-        item.name = extract_attr_value(fn_attrs, "name");
+        if (!fn_attrs.empty() && fn_attrs[0] == '=') {
+            item.name = extract_eq_tag_name(fn_attrs.substr(1));
+        } else {
+            item.name = extract_attr_value(fn_attrs, "name");
+        }
         if (item.name.empty()) {
             cleaned_text.append(text.substr(pos, next_pos - pos));
             pos = next_pos;
@@ -733,7 +973,9 @@ size_t parse_xml_tool_calls(std::string_view text,
             const size_t pt = find_tag_end(body, pattrs_start, p_self_closing);
             if (pt == std::string_view::npos) break;
             const std::string_view pattrs = body.substr(pattrs_start, pt - pattrs_start);
-            const std::string pname = extract_attr_value(pattrs, "name");
+            const bool eq_syntax = !pattrs.empty() && pattrs[0] == '=';
+            const std::string pname = eq_syntax ? extract_eq_tag_name(pattrs.substr(1))
+                                                : extract_attr_value(pattrs, "name");
             if (p_self_closing) {
                 if (!pname.empty()) item.params.emplace_back(pname, std::string());
                 ppos = pt + 1;
@@ -745,7 +987,8 @@ size_t parse_xml_tool_calls(std::string_view text,
             if (pe == std::string_view::npos) break;
             const std::string_view raw_val = body.substr(val_start, pe - val_start);
             if (!pname.empty()) {
-                item.params.emplace_back(pname, extract_param_value(raw_val));
+                item.params.emplace_back(pname, eq_syntax ? strip_one_edge_newline(raw_val)
+                                                          : extract_param_value(raw_val));
             }
             ppos = pe + close_tag.size();
         }

@@ -92,22 +92,101 @@ void test_zaya_template() {
     const std::string expected =
         "<|im_start|>system\n<|im_end|>\n"
         "<|im_start|>user\nHi!<|im_end|>\n"
-        "<|im_start|>assistant\n thinking";
+        "<|im_start|>assistant\n<think>";
     check(p == expected, "Zaya default hybrid prompt matches HF template");
 
     opts.enable_thinking = 0;
     check(render_chat_prompt(msgs, opts) ==
               "<|im_start|>system\n<|im_end|>\n"
               "<|im_start|>user\nHi!<|im_end|>\n"
-              "<|im_start|>assistant\n thinking</think>\n\n",
+              "<|im_start|>assistant\n<think></think>\n\n",
           "Zaya no-thinking prompt matches HF template");
 
     opts.enable_thinking = 1;
     check(render_chat_prompt(msgs, opts) ==
               "<|im_start|>system\n<|im_end|>\n"
               "<|im_start|>user\nHi!<|im_end|>\n"
-              "<|im_start|>assistant\n thinking\n",
+              "<|im_start|>assistant\n<think>\n",
           "Zaya thinking prompt matches HF template");
+
+    // Multi-turn tool definitions + reasoning + <zyphra_tool_call> + tool response.
+    opts.enable_thinking = -1;
+    opts.tools_json = {
+        R"({"type":"function","function":{"name":"bash","description":"Run shell","parameters":{"type":"object","properties":{"command":{"type":"string","description":"cmd"},"timeout":{"type":"integer"}},"required":["command"]}}})",
+    };
+    ToolCallItem tc;
+    tc.name = "bash";
+    tc.params = {{"command", "git status"}, {"timeout", "30"}};
+    tc.arguments_json = R"({"command":"git status","timeout":30})";
+    std::vector<ChatMessage> tool_msgs = {
+        {"system", "Sys.", "", {}},
+        {"user", "Status?", "", {}},
+        {"assistant", "", "Checking.", {tc}},
+        {"tool", "clean", "", {}},
+        {"user", "Thanks", "", {}},
+    };
+    const std::string tp = render_chat_prompt(tool_msgs, opts);
+    const std::string expected_tp =
+        "<|im_start|>system\nSys.\n\n"
+        "# Tools\n\nYou have access to the following functions:\n\n<tools>\n"
+        "<function>\n<name>bash</name>\n<description>Run shell</description>\n<parameters>\n"
+        "<parameter>\n<name>command</name>\n<type>string</type>\n<description>cmd</description>\n</parameter>\n"
+        "<parameter>\n<name>timeout</name>\n<type>integer</type>\n</parameter>\n"
+        "<required>[\"command\"]</required>\n</parameters>\n</function>\n</tools>\n\n"
+        "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<zyphra_tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+        "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n"
+        "</function>\n</zyphra_tool_call>\n\n"
+        "<IMPORTANT>\nReminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <zyphra_tool_call></zyphra_tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+        "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+        "</IMPORTANT><|im_end|>\n"
+        "<|im_start|>user\nStatus?<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nChecking.\n</think>\n\n"
+        "<zyphra_tool_call>\n<function=bash>\n<parameter=command>\ngit status\n</parameter>\n"
+        "<parameter=timeout>\n30\n</parameter>\n</function>\n</zyphra_tool_call>\n<|im_end|>\n"
+        "<|im_start|>user\n<zyphra_tool_response>\nclean\n</zyphra_tool_response>\n<|im_end|>\n"
+        "<|im_start|>user\nThanks<|im_end|>\n"
+        "<|im_start|>assistant\n<think>";
+    check(tp == expected_tp, "Zaya multi-turn tools prompt matches HF template byte-for-byte");
+
+    // Parse Zaya <zyphra_tool_call><function=...> output with schema typing and raw && preservation.
+    const std::string zout =
+        "Let me check.\n"
+        "<zyphra_tool_call>\n"
+        "<function=bash>\n"
+        "<parameter=command>\ngit status --short && echo ok\n</parameter>\n"
+        "<parameter=timeout>\n30\n</parameter>\n"
+        "</function>\n"
+        "</zyphra_tool_call>";
+    std::string zclean;
+    std::vector<ToolCallItem> zcalls;
+    check(parse_xml_tool_calls(zout, opts.tools_json, zclean, zcalls) == 1, "parsed 1 Zaya tool call");
+    check(zclean.find("<zyphra_tool_call>") == std::string::npos &&
+              zclean.find("</zyphra_tool_call>") == std::string::npos,
+          "strips empty <zyphra_tool_call> wrapper");
+    check(zclean == "Let me check.\n", "preserves pre-tool text cleanly");
+    if (zcalls.size() == 1) {
+        check(zcalls[0].name == "bash", "parsed Zaya function= name");
+        check(zcalls[0].params.size() == 2, "parsed 2 Zaya parameter= entries");
+        check(zcalls[0].params[0].first == "command" &&
+                  zcalls[0].params[0].second == "git status --short && echo ok",
+              "strips one edge newline and preserves raw &&");
+        check(zcalls[0].arguments_json == R"({"command":"git status --short && echo ok","timeout":30})",
+              "produces schema-typed JSON for Zaya tool call");
+    }
+
+    // Fallback when only arguments_json is set (no params).
+    ToolCallItem tc_json_only;
+    tc_json_only.name = "bash";
+    tc_json_only.arguments_json = R"({"command":"ls","timeout":5})";
+    const std::string json_only_prompt = render_chat_prompt({{"assistant", "", "", {tc_json_only}}}, opts);
+    check(json_only_prompt.find("<parameter=command>\nls\n</parameter>\n<parameter=timeout>\n5\n</parameter>") !=
+              std::string::npos &&
+              json_only_prompt.find("<parameter=arguments>") == std::string::npos,
+          "Zaya expands arguments_json into parameter tags instead of <parameter=arguments>");
 }
 
 void test_harness_xml_edge_cases() {
