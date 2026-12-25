@@ -1114,6 +1114,137 @@ Status LoomContainer::open_and_load_file(const std::string& path, LoomContainer&
     return Status::ok();
 }
 
+Status LoomContainer::open_and_load_file_if(const std::string& path, LoomContainer& out,
+                                            const std::function<bool(std::string_view)>& skip_pred,
+                                            const LoomContainerLimits& limits) {
+    LoomContainer tmp;
+    if (Status st = open_file(path, tmp, limits); !st) return st;
+    if (Status st = tmp.load_weights_if(skip_pred); !st) return st;
+    out = std::move(tmp);
+    return Status::ok();
+}
+
+Status LoomContainer::load_weights_if(const std::function<bool(std::string_view)>& skip_pred) {
+    if (!skip_pred) return load_weights();
+#if !LOOM_HAS_HIP
+    return Status::error(StatusCode::Unsupported, "HIP disabled; cannot load .loom weights to VRAM");
+#else
+    const LoomSectionEntry* sec_data = find_section(kLoomTagData);
+    if (!sec_data || tensor_entries_.empty()) {
+        return Status::error(StatusCode::VerifyFailed, "loom container has no DATA/TNDX tensors to load");
+    }
+    if (slab_alloc_ptr_) return Status::ok();
+    if (has_checksums()) {
+        std::fprintf(stderr, "[loom] note: filtered load_weights_if skips DATA CRC32C verification\n");
+    }
+
+    const size_t align = static_cast<size_t>(header_.tensor_align > 0 ? header_.tensor_align : kLoomDefaultAlign);
+    std::vector<const LoomTensorEntry*> keep;
+    keep.reserve(tensor_entries_.size());
+    std::vector<size_t> dst_offsets;
+    dst_offsets.reserve(tensor_entries_.size());
+    size_t packed_bytes = 0;
+    for (const LoomTensorEntry& te : tensor_entries_) {
+        if (skip_pred(te.name)) continue;
+        packed_bytes = align_up(packed_bytes, align);
+        keep.push_back(&te);
+        dst_offsets.push_back(packed_bytes);
+        packed_bytes += static_cast<size_t>(te.byte_size);
+    }
+    if (keep.empty()) {
+        return Status::error(StatusCode::VerifyFailed, "filtered .loom load skipped every tensor");
+    }
+
+    const size_t alloc_bytes = align_up(packed_bytes + (align > 256u ? align : 0u), 256u);
+    void* slab = nullptr;
+    hipError_t he = hipMalloc(&slab, alloc_bytes);
+    if (he != hipSuccess) {
+        return Status::error(StatusCode::OutOfMemory,
+                             std::string("loom filtered weight slab hipMalloc failed: ") + hipGetErrorString(he));
+    }
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(slab);
+    const uintptr_t aligned_addr = (base_addr + align - 1u) & ~static_cast<uintptr_t>(align - 1u);
+    uint8_t* dst_base = reinterpret_cast<uint8_t*>(aligned_addr);
+
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) {
+        (void)hipFree(slab);
+        return Status::error(StatusCode::NotFound, "failed opening loom file for filtered load: " + path_);
+    }
+
+    const size_t chunk_cap = kLoadChunkBytes;
+    void* h_pin = nullptr;
+    hipStream_t cs = nullptr;
+    const bool use_pin = (hipStreamCreateWithFlags(&cs, hipStreamNonBlocking) == hipSuccess) &&
+                         (hipHostMalloc(&h_pin, chunk_cap, hipHostMallocDefault) == hipSuccess);
+    std::vector<uint8_t> bounce;
+    if (!use_pin) bounce.resize(chunk_cap);
+
+    Status err = Status::ok();
+    for (size_t i = 0; i < keep.size() && err; ++i) {
+        const LoomTensorEntry& te = *keep[i];
+        in.seekg(static_cast<std::streamoff>(sec_data->offset + te.data_offset), std::ios::beg);
+        if (!in) {
+            err = Status::error(StatusCode::VerifyFailed, "seek failed for tensor: " + te.name);
+            break;
+        }
+        size_t rem = static_cast<size_t>(te.byte_size);
+        size_t off = 0;
+        while (rem > 0) {
+            const size_t n = std::min(rem, chunk_cap);
+            void* buf = use_pin ? h_pin : bounce.data();
+            if (!in.read(static_cast<char*>(buf), static_cast<std::streamsize>(n))) {
+                err = Status::error(StatusCode::VerifyFailed, "short read for tensor: " + te.name);
+                break;
+            }
+            if (use_pin) {
+                he = hipMemcpyAsync(dst_base + dst_offsets[i] + off, h_pin, n, hipMemcpyHostToDevice, cs);
+                if (he == hipSuccess) he = hipStreamSynchronize(cs);
+            } else {
+                he = hipMemcpy(dst_base + dst_offsets[i] + off, buf, n, hipMemcpyHostToDevice);
+            }
+            if (he != hipSuccess) {
+                err = Status::error(StatusCode::BackendError,
+                                    std::string("filtered H2D copy failed: ") + hipGetErrorString(he));
+                break;
+            }
+            off += n;
+            rem -= n;
+        }
+    }
+    if (h_pin) (void)hipHostFree(h_pin);
+    if (cs) (void)hipStreamDestroy(cs);
+    if (!err) {
+        (void)hipFree(slab);
+        return err;
+    }
+
+    std::unordered_map<std::string, WeightTensor> map;
+    map.reserve(keep.size());
+    for (size_t i = 0; i < keep.size(); ++i) {
+        const LoomTensorEntry& te = *keep[i];
+        WeightTensor wt;
+        std::vector<int64_t> dims_v(te.dims.begin(), te.dims.begin() + te.rank);
+        if (te.raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G) &&
+            te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedI4NibbleK)) {
+            wt.desc = TensorDesc::make_packed_i4(dims_v, header_.tensor_align);
+        } else {
+            const DType dt = te.dtype != DType::Invalid ? te.dtype : DType::INT8;
+            wt.desc = TensorDesc::make_dense_vec(dt, dims_v, header_.tensor_align);
+        }
+        wt.device_ptr = dst_base + dst_offsets[i];
+        wt.byte_size = static_cast<size_t>(te.byte_size);
+        map.emplace(te.name, wt);
+    }
+
+    slab_alloc_ptr_ = slab;
+    slab_aligned_ptr_ = dst_base;
+    slab_bytes_ = packed_bytes;
+    tensors_ = std::move(map);
+    return Status::ok();
+#endif
+}
+
 Status LoomContainer::verify_checksums() const {
     if (!has_checksums()) return Status::ok();
     std::ifstream in(path_, std::ios::binary);

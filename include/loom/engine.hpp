@@ -40,6 +40,7 @@ struct EngineConfig {
     int32_t draft_window = -1;          // -1 auto, 0 unlimited, >0 explicit tokens
     int32_t draft_cap = -1;             // -1 = full block_size, else [1..block_size]
     double conf_threshold = 0.0;        // >0 enables confidence-scheduled truncation
+    double expert_cache_gb = 0.0;       // >0 enables MoE expert offloading (VRAM LRU+scratch cache budget in GB)
     std::string target_arch = "gfx1201";
     int device_index = -1;              // -1 = auto-select matching target_arch
     bool enable_hip_graph = true;
@@ -182,6 +183,8 @@ public:
     size_t block_node_count() const;
     size_t block_arena_bytes() const;
     size_t block_workspace_bytes() const;
+    bool has_expert_tier() const;
+    std::string expert_tier_summary() const;
 
 private:
     LoomEngine();

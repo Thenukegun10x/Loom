@@ -35,6 +35,7 @@ void print_usage() {
         "  --conf-threshold <f>    Draft confidence threshold\n"
         "  --no-draft              Disable speculative drafting (force AR)\n"
         "  --kv-dtype <bf16|int8>  KV cache dtype (default: bf16)\n"
+        "  --expert-cache-gb <f>   Offload routed MoE experts to pinned RAM with VRAM LRU cache budget (GB)\n"
         "  --max-seq <n>           Maximum sequence length (default: 4096)\n"
         "  --chunk-size <n>        Prefill chunk size\n"
         "  --prompt <text>         Prompt text (uses embedded chat template unless --raw-prompt)\n"
@@ -94,6 +95,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefix-cache" && i + 1 < argc) prefix_cache_path = argv[++i];
         else if (a == "--vision" && i + 1 < argc) ecfg.vision_path = argv[++i];
         else if (a == "--kv-dtype" && i + 1 < argc) ecfg.kv_dtype = argv[++i];
+        else if (a == "--expert-cache-gb" && i + 1 < argc) ecfg.expert_cache_gb = std::strtod(argv[++i], nullptr);
         else if (a == "--act-group" && i + 1 < argc) ecfg.act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) { prompt_text = argv[++i]; prompt_text_set = true; }
@@ -270,6 +272,9 @@ int main(int argc, char** argv) {
                  dc_n > 0 && res.decode_ms > 0.0 ? (dc_n * 1000.0 / res.decode_ms) : 0.0,
                  static_cast<unsigned long long>(res.prefill_replays),
                  static_cast<unsigned long long>(res.decode_replays));
+    if (engine->has_expert_tier()) {
+        std::fprintf(stderr, "%s\n", engine->expert_tier_summary().c_str());
+    }
 
     if (res.used_draft) {
         std::fprintf(stderr,

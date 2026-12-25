@@ -389,7 +389,9 @@ Status Executable::run_linear(const Bindings& bindings, void* stream) {
     const auto& outs = bindings.outputs();
     auto* arena_bytes = static_cast<uint8_t*>(arena_ptr_);
 
-    for (const CompiledNode& cn : nodes_) {
+    size_t hook_cursor = 0;
+    for (uint32_t ni = 0; ni < static_cast<uint32_t>(nodes_.size()); ++ni) {
+        const CompiledNode& cn = nodes_[ni];
         for (size_t i = 0; i < cn.buffer_slots.size(); ++i) {
             const BufferSlot& slot = cn.buffer_slots[i];
             if (slot.kind == SlotKind::ExternalInput) {
@@ -412,6 +414,14 @@ Status Executable::run_linear(const Bindings& bindings, void* stream) {
         ctx.attrs = &cn.attrs;
 
         if (Status st = cn.kernel->launch(flat_buffers_.data(), ctx); !st) return st;
+        while (hook_cursor < node_hooks_.size() && node_hooks_[hook_cursor].node_index == ni) {
+            if (node_hooks_[hook_cursor].after_launch) {
+                if (Status st = node_hooks_[hook_cursor].after_launch(flat_buffers_.data(), ctx, stream); !st) {
+                    return st;
+                }
+            }
+            ++hook_cursor;
+        }
     }
     return Status::ok();
 }
@@ -428,10 +438,15 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
 #if LOOM_HAS_HIP
     hipStream_t hs = static_cast<hipStream_t>(stream);
     // Warm up once before timing.
-    if (Status st = run_linear(bindings, stream); !st) return st;
+    if (Status st = run_linear(bindings, stream); !st) {
+        if (after_run_cleanup_) after_run_cleanup_();
+        return st;
+    }
     if (hipStreamSynchronize(hs) != hipSuccess) {
+        if (after_run_cleanup_) after_run_cleanup_();
         return Status::error(StatusCode::BackendError, "profile warmup sync failed");
     }
+    if (after_run_cleanup_) after_run_cleanup_();
     // Event-free graph wall time: this is the trustworthy total. Per-node HIP
     // events add stream/record overhead that can dominate tiny M=1 kernels.
     // Match runtime execution by using hipGraphLaunch when eligible.
@@ -457,14 +472,20 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
                 if (hipGraphLaunch(wpge, hs) != hipSuccess) {
                     if (wpge) (void)hipGraphExecDestroy(wpge);
                     if (wpg) (void)hipGraphDestroy(wpg);
+                    if (after_run_cleanup_) after_run_cleanup_();
                     return Status::error(StatusCode::BackendError, "profile wall hipGraphLaunch failed");
                 }
             } else {
                 if (Status st = enqueue_plain(); !st) {
                     if (wpge) (void)hipGraphExecDestroy(wpge);
                     if (wpg) (void)hipGraphDestroy(wpg);
+                    if (after_run_cleanup_) after_run_cleanup_();
                     return st;
                 }
+            }
+            if (after_run_cleanup_) {
+                (void)hipStreamSynchronize(hs);
+                after_run_cleanup_();
             }
         }
         const hipError_t wsync = hipStreamSynchronize(hs);
@@ -476,6 +497,11 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
         const auto w1 = std::chrono::steady_clock::now();
         const double wall_ms = std::chrono::duration<double, std::milli>(w1 - w0).count() / iters;
         if (out_wall_ms) *out_wall_ms = wall_ms;
+    }
+    if (!node_hooks_.empty()) {
+        // Per-node event replay below does not invoke host node hooks; skip to avoid
+        // executing hooked graphs (e.g. offloaded MoE) with un-remapped/unstaged buffers.
+        return Status::ok();
     }
     std::vector<int> ev_start(nodes_.size(), -1), ev_end(nodes_.size(), -1);
     size_t timed_nodes = 0;
@@ -985,7 +1011,7 @@ Status Executable::run(const Bindings& bindings, void* stream) {
     ++launch_count_;
 
 #if LOOM_HAS_HIP
-    if (hip_graph_exec_ && pointers_match_capture(bindings)) {
+    if (node_hooks_.empty() && hip_graph_exec_ && pointers_match_capture(bindings)) {
         hipStream_t hs = static_cast<hipStream_t>(stream);
         hipError_t e = hipGraphLaunch(static_cast<hipGraphExec_t>(hip_graph_exec_), hs);
         if (e != hipSuccess) {
@@ -1011,7 +1037,7 @@ Status Executable::run_async(const Bindings& bindings, void* stream) {
     }
     ++launch_count_;
 #if LOOM_HAS_HIP
-    if (hip_graph_exec_ && pointers_match_capture(bindings)) {
+    if (node_hooks_.empty() && hip_graph_exec_ && pointers_match_capture(bindings)) {
         hipStream_t hs = static_cast<hipStream_t>(stream);
         hipError_t e = hipGraphLaunch(static_cast<hipGraphExec_t>(hip_graph_exec_), hs);
         if (e != hipSuccess) {

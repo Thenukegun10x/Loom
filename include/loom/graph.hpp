@@ -4,8 +4,10 @@
 #include "loom/registry.hpp"
 #include "loom/types.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -213,8 +215,24 @@ public:
     // cost per op bucket (T(full) - T(without bucket)) for executables with this flag set.
     void set_profile_ablate(bool on) { profile_ablate_ = on; }
 
+    // Optional post-node hook (used by ExpertTier offloading to remap expert slot IDs
+    // or stage full layers). When non-empty, HIP Graph replay is bypassed.
+    struct NodeHook {
+        uint32_t node_index = 0;
+        std::function<Status(void* const* bufs, const LaunchContext& ctx, void* stream)> after_launch;
+    };
+    void set_node_hooks(std::vector<NodeHook> hooks) {
+        std::stable_sort(hooks.begin(), hooks.end(),
+                         [](const NodeHook& a, const NodeHook& b) { return a.node_index < b.node_index; });
+        node_hooks_ = std::move(hooks);
+    }
+    void set_after_run_cleanup(std::function<void()> fn) { after_run_cleanup_ = std::move(fn); }
+    const std::vector<CompiledNode>& nodes() const { return nodes_; }
+
 private:
     bool profile_ablate_ = false;
+    std::vector<NodeHook> node_hooks_;
+    std::function<void()> after_run_cleanup_;
 
 private:
     Status allocate_storage();

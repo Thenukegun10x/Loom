@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -213,8 +214,14 @@ public:
                             const LoomContainerLimits& limits = {});
     static Status open_and_load_file(const std::string& path, LoomContainer& out,
                                      const LoomContainerLimits& limits = {});
+    static Status open_and_load_file_if(const std::string& path, LoomContainer& out,
+                                        const std::function<bool(std::string_view)>& skip_pred,
+                                        const LoomContainerLimits& limits = {});
 
     Status load_weights();
+    // Loads only tensors for which `skip_pred(name)` returns false into a tightly
+    // packed VRAM slab (used by ExpertTier offloading to keep routed experts out of VRAM).
+    Status load_weights_if(const std::function<bool(std::string_view)>& skip_pred);
     Status verify_checksums() const;
 
     // Populates ModelConfig from standard META keys (no external config.json needed).

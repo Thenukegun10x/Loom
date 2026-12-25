@@ -445,6 +445,11 @@ if(LOOM_BUILD_TESTS)
   target_include_directories(test_chat_template PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
   add_test(NAME test_chat_template COMMAND test_chat_template)
 
+  add_executable(test_tier_policy tests/unit/test_tier_policy.cpp)
+  target_link_libraries(test_tier_policy PRIVATE loom_core)
+  target_include_directories(test_tier_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_tier_policy COMMAND test_tier_policy)
+
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
     target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
@@ -498,6 +503,7 @@ if(LOOM_BUILD_TESTS)
 
     add_library(loom_engine STATIC
       src/runtime/engine.cpp
+      src/runtime/expert_tier.cpp
     )
     target_include_directories(loom_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(loom_engine PUBLIC loom_text loom_io loom_kv loom_flydsl_kernels loom_core hip::host)

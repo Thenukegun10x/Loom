@@ -1,4 +1,5 @@
 #include "loom/engine.hpp"
+#include "loom/expert_tier.hpp"
 #include "loom/graph.hpp"
 #include "loom/kv_cache.hpp"
 #include "loom/loom_container.hpp"
@@ -163,7 +164,9 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                             Graph& out_graph,
                             std::vector<InputBind>& out_binds,
                             const std::vector<int32_t>* tap_layers = nullptr,
-                            void* d_greedy_tok = nullptr) {
+                            void* d_greedy_tok = nullptr,
+                            ExpertTier* expert_tier = nullptr,
+                            bool full_stage_experts = false) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -606,10 +609,18 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 route_ins.push_back(w_rb);
             }
             const WeightTensor* wt_eg = weights.find(eg_n);
-            if (!wt_eg || wt_eg->desc.rank != 3) {
-                return Status::error(StatusCode::NotFound, "MoE layer requires stacked 3D expert tensor: " + eg_n);
+            const int32_t tier_mi = (expert_tier && expert_tier->active()) ? expert_tier->moe_index(l) : -1;
+            const bool use_tier = (tier_mi >= 0);
+            int64_t num_e = 0;
+            if (use_tier) {
+                num_e = full_stage_experts ? static_cast<int64_t>(expert_tier->n_experts())
+                                           : static_cast<int64_t>(expert_tier->n_total());
+            } else {
+                if (!wt_eg || wt_eg->desc.rank != 3) {
+                    return Status::error(StatusCode::NotFound, "MoE layer requires stacked 3D expert tensor: " + eg_n);
+                }
+                num_e = wt_eg->desc.dims[0];
             }
-            const int64_t num_e = wt_eg->desc.dims[0];
             const int64_t top_k = cfg.num_experts_per_tok > 0 ? static_cast<int64_t>(cfg.num_experts_per_tok) : 1;
             const std::string score_fn = cfg.router_score_fn.empty() ? (has_rbias ? "sigmoid" : "softmax") : cfg.router_score_fn;
             AttrMap ra;
@@ -623,17 +634,58 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             const uint32_t topk_w = route_out[1];
 
             I4Meta meg, meu, med;
-            if (!get_i4_meta(eg_n, meg, true) || !get_i4_meta(eu_n, meu, true) || !get_i4_meta(ed_n, med, true) ||
-                !same_i4_cfg(meg, meu)) {
-                return Status::error(StatusCode::Unsupported, "MoE layer requires matching INT4 stacked experts: " + p);
-            }
             uint32_t w_eg = 0, w_eu = 0, w_ed = 0, ws_eg = 0, ws_eu = 0, ws_ed = 0;
-            if (Status st = bind_w(eg_n, w_eg); !st) return st;
-            if (Status st = bind_w(eu_n, w_eu); !st) return st;
-            if (Status st = bind_w(ed_n, w_ed); !st) return st;
-            if (Status st = bind_w(meg.qe->scale_tensor, ws_eg); !st) return st;
-            if (Status st = bind_w(meu.qe->scale_tensor, ws_eu); !st) return st;
-            if (Status st = bind_w(med.qe->scale_tensor, ws_ed); !st) return st;
+            if (use_tier) {
+                auto fill_tier_i4 = [&](const std::string& wname, MoETensorKind wk, I4Meta& m) -> bool {
+                    if (!loom_c) return false;
+                    m.qe = loom_c->find_quant_for_tensor(wname);
+                    if (!m.qe || m.qe->scale_tensor.empty()) return false;
+                    const TensorDesc td = expert_tier->tensor_desc(static_cast<uint32_t>(tier_mi), wk, full_stage_experts);
+                    if (td.dtype != DType::INT4_SYM_G) return false;
+                    m.wg = static_cast<int64_t>(m.qe->group_size);
+                    const int64_t k_dim = td.dims[td.rank - 1];
+                    m.rb = (m.qe->rot_kind == "rwht") ? static_cast<int64_t>(m.qe->rot_block) : 0;
+                    m.ag = act_group_override;
+                    if (m.ag < 0) {
+                        if (m.rb == 128 && m.wg == k_dim) m.ag = 128;
+                        else if (m.rb == 128) m.ag = 128;
+                        else m.ag = 32;
+                    } else if (m.ag == 0) {
+                        m.ag = 128;
+                    }
+                    m.seed = static_cast<int64_t>(m.qe->rot_seed);
+                    return true;
+                };
+                if (!fill_tier_i4(eg_n, MoETensorKind::GateW, meg) ||
+                    !fill_tier_i4(eu_n, MoETensorKind::UpW, meu) ||
+                    !fill_tier_i4(ed_n, MoETensorKind::DownW, med) ||
+                    meg.wg != meu.wg || meg.ag != meu.ag || meg.rb != meu.rb || meg.seed != meu.seed) {
+                    return Status::error(StatusCode::Unsupported, "Offloaded MoE layer requires matching INT4 QMET: " + p);
+                }
+                auto bind_tier = [&](const std::string& name, MoETensorKind kind, uint32_t& tid) -> Status {
+                    const TensorDesc td = expert_tier->tensor_desc(static_cast<uint32_t>(tier_mi), kind, full_stage_experts);
+                    void* ptr = expert_tier->device_ptr(static_cast<uint32_t>(tier_mi), kind, full_stage_experts);
+                    if (!ptr) return Status::error(StatusCode::Internal, "ExpertTier null device ptr: " + name);
+                    return bind_in(name, td, ptr, tid);
+                };
+                if (Status st = bind_tier(eg_n, MoETensorKind::GateW, w_eg); !st) return st;
+                if (Status st = bind_tier(eu_n, MoETensorKind::UpW, w_eu); !st) return st;
+                if (Status st = bind_tier(ed_n, MoETensorKind::DownW, w_ed); !st) return st;
+                if (Status st = bind_tier(meg.qe->scale_tensor, MoETensorKind::GateS, ws_eg); !st) return st;
+                if (Status st = bind_tier(meu.qe->scale_tensor, MoETensorKind::UpS, ws_eu); !st) return st;
+                if (Status st = bind_tier(med.qe->scale_tensor, MoETensorKind::DownS, ws_ed); !st) return st;
+            } else {
+                if (!get_i4_meta(eg_n, meg, true) || !get_i4_meta(eu_n, meu, true) || !get_i4_meta(ed_n, med, true) ||
+                    !same_i4_cfg(meg, meu)) {
+                    return Status::error(StatusCode::Unsupported, "MoE layer requires matching INT4 stacked experts: " + p);
+                }
+                if (Status st = bind_w(eg_n, w_eg); !st) return st;
+                if (Status st = bind_w(eu_n, w_eu); !st) return st;
+                if (Status st = bind_w(ed_n, w_ed); !st) return st;
+                if (Status st = bind_w(meg.qe->scale_tensor, ws_eg); !st) return st;
+                if (Status st = bind_w(meu.qe->scale_tensor, ws_eu); !st) return st;
+                if (Status st = bind_w(med.qe->scale_tensor, ws_ed); !st) return st;
+            }
 
             AttrMap aq_attrs;
             aq_attrs.set("group_size", meg.wg);
@@ -2186,6 +2238,7 @@ struct LoomEngine::Impl {
     std::unique_ptr<SafetensorsLoader> st_weights;
     std::unique_ptr<LoomContainer> loom_weights;
     const WeightStore* weights = nullptr;
+    std::unique_ptr<ExpertTier> expert_tier;
     std::unique_ptr<LoomContainer> draft_loom;
     const WeightStore* draft_weights = nullptr;
 
@@ -2353,6 +2406,17 @@ struct LoomEngine::Impl {
     }
 
     bool step_token(int32_t tok, int32_t pos, bool fetch_logits, std::string& err) {
+        struct TierGuard {
+            ExpertTier* t = nullptr;
+            hipStream_t s = nullptr;
+            bool need_sync = false;
+            ~TierGuard() {
+                if (t) {
+                    if (need_sync) (void)hipStreamSynchronize(s);
+                    t->release_all_layers();
+                }
+            }
+        } tg{(expert_tier && expert_tier->active()) ? expert_tier.get() : nullptr, stream, true};
         // Pinned H2D source only when this step syncs before the buffer can be reused.
         int32_t* tok_src = &tok;
         if (fetch_logits && h_tok_pinned) {
@@ -2370,7 +2434,12 @@ struct LoomEngine::Impl {
             if (he != hipSuccess) { err = std::string("D2H logits: ") + hipGetErrorString(he); return false; }
             he = hipStreamSynchronize(stream);
             if (he != hipSuccess) { err = std::string("sync logits: ") + hipGetErrorString(he); return false; }
+            tg.need_sync = false;
             if (h_logits_pinned) std::memcpy(h_logits.data(), h_logits_pinned, logits_bytes);
+        } else if (tg.t) {
+            he = hipStreamSynchronize(stream);
+            if (he != hipSuccess) { err = std::string("sync step_token: ") + hipGetErrorString(he); return false; }
+            tg.need_sync = false;
         }
         return true;
     }
@@ -2378,6 +2447,17 @@ struct LoomEngine::Impl {
     // Greedy decode step: the in-graph argmax writes the next token on device, so only
     // 4 bytes cross PCIe instead of the full vocab-sized logits row.
     bool step_token_greedy(int32_t tok, int32_t pos, int32_t& next_tok, std::string& err) {
+        struct TierGuard {
+            ExpertTier* t = nullptr;
+            hipStream_t s = nullptr;
+            bool need_sync = false;
+            ~TierGuard() {
+                if (t) {
+                    if (need_sync) (void)hipStreamSynchronize(s);
+                    t->release_all_layers();
+                }
+            }
+        } tg{(expert_tier && expert_tier->active()) ? expert_tier.get() : nullptr, stream, true};
         *h_tok_pinned = tok;
         hipError_t he = hipMemcpyAsync(d_tok, h_tok_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream);
         if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
@@ -2387,6 +2467,7 @@ struct LoomEngine::Impl {
         if (he != hipSuccess) { err = std::string("D2H greedy tok: ") + hipGetErrorString(he); return false; }
         he = hipStreamSynchronize(stream);
         if (he != hipSuccess) { err = std::string("sync greedy tok: ") + hipGetErrorString(he); return false; }
+        tg.need_sync = false;
         next_tok = *h_greedy_tok;
         return true;
     }
@@ -2467,8 +2548,21 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     const auto t_load0 = std::chrono::steady_clock::now();
     if (std::filesystem::is_regular_file(s.eng_cfg.model_path)) {
         s.loom_weights = std::make_unique<LoomContainer>();
-        if (Status st = LoomContainer::open_and_load_file(s.eng_cfg.model_path, *s.loom_weights); !st) return st;
-        if (Status st = s.loom_weights->to_model_config(s.cfg); !st) return st;
+        if (s.eng_cfg.expert_cache_gb > 0.0) {
+            if (Status st = LoomContainer::open_and_load_file_if(
+                    s.eng_cfg.model_path, *s.loom_weights, ExpertTier::is_routed_expert_tensor); !st) {
+                return st;
+            }
+            if (Status st = s.loom_weights->to_model_config(s.cfg); !st) return st;
+            ExpertTierConfig tcfg;
+            tcfg.cache_budget_gb = s.eng_cfg.expert_cache_gb;
+            tcfg.allocate_full_stage = (s.eng_cfg.chunk_size > 1u) || !s.eng_cfg.draft_model_path.empty();
+            s.expert_tier = std::make_unique<ExpertTier>();
+            if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
+        } else {
+            if (Status st = LoomContainer::open_and_load_file(s.eng_cfg.model_path, *s.loom_weights); !st) return st;
+            if (Status st = s.loom_weights->to_model_config(s.cfg); !st) return st;
+        }
         s.weights = s.loom_weights.get();
         if (!s.eng_cfg.vision_path.empty()) {
             LoomContainer vloom;
@@ -2478,6 +2572,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                std::to_string(vloom.tensor_count()) + ")";
         }
     } else {
+        if (s.eng_cfg.expert_cache_gb > 0.0) {
+            return Status::error(StatusCode::Unsupported, "--expert-cache-gb requires a .loom container file");
+        }
         if (Status st = ModelConfig::load_json(s.eng_cfg.model_path + "/config.json", s.cfg); !st) return st;
         s.st_weights = std::make_unique<SafetensorsLoader>();
         if (Status st = SafetensorsLoader::load_dir(s.eng_cfg.model_path, *s.st_weights); !st) return st;
@@ -2895,10 +2992,63 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     opts.target_arch = s.eng_cfg.target_arch;
     opts.enable_hip_graph = s.eng_cfg.enable_hip_graph;
 
+    const bool has_tier = (s.expert_tier && s.expert_tier->active());
+    enum class TierHookMode { None = 0, DecodeRemap = 1, FullStage = 2, SparseVerify = 3 };
+    auto attach_tier_hooks = [&](Executable& ex, TierHookMode mode) -> Status {
+        if (!has_tier || mode == TierHookMode::None) return Status::ok();
+        std::vector<Executable::NodeHook> hooks;
+        uint32_t moe_idx = 0;
+        const auto& nodes = ex.nodes();
+        ExpertTier* tier_ptr = s.expert_tier.get();
+        for (uint32_t ni = 0; ni < static_cast<uint32_t>(nodes.size()); ++ni) {
+            if (nodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
+            const uint32_t mi = moe_idx++;
+            Executable::NodeHook hk;
+            hk.node_index = ni;
+            if (mode == TierHookMode::FullStage) {
+                hk.after_launch = [tier_ptr, mi](void* const*, const LaunchContext&, void* st) -> Status {
+                    return tier_ptr->stage_full_layer(mi, st);
+                };
+            } else if (mode == TierHookMode::SparseVerify) {
+                hk.after_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
+                    if (ctx.num_outputs == 0 || !ctx.outputs) {
+                        return Status::error(StatusCode::Internal, "moe_topk_route hook missing output desc");
+                    }
+                    const TensorDesc& ids = ctx.outputs[0];
+                    return tier_ptr->stage_sparse_verify(mi, bufs[ctx.num_inputs], ids.dims[0], ids.dims[1], st);
+                };
+            } else {
+                hk.after_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
+                    if (ctx.num_outputs == 0 || !ctx.outputs) {
+                        return Status::error(StatusCode::Internal, "moe_topk_route hook missing output desc");
+                    }
+                    const TensorDesc& ids = ctx.outputs[0];
+                    return tier_ptr->prepare_and_remap(mi, bufs[ctx.num_inputs], ids.dims[0], ids.dims[1], st);
+                };
+            }
+            hooks.push_back(std::move(hk));
+        }
+        if (moe_idx != s.expert_tier->n_moe_layers()) {
+            return Status::error(StatusCode::Internal,
+                                 "ExpertTier hook count mismatch: got " + std::to_string(moe_idx) +
+                                 " expected " + std::to_string(s.expert_tier->n_moe_layers()));
+        }
+        ex.set_node_hooks(std::move(hooks));
+        ex.set_after_run_cleanup([tier_ptr]() { tier_ptr->release_all_layers(); });
+        return Status::ok();
+    };
+
     auto compile_capture = [&](Graph& gr, const std::vector<InputBind>& gbinds,
                                const std::vector<void*>& outs, Executable& ex,
-                               std::unique_ptr<Bindings>& bptr) -> Status {
-        if (Status st = Executable::compile(gr, s.opset, s.kernels, opts, ex); !st) return st;
+                               std::unique_ptr<Bindings>& bptr,
+                               bool allow_graph = true,
+                               TierHookMode tier_mode = TierHookMode::None) -> Status {
+        CompileOptions local_opts = opts;
+        local_opts.enable_hip_graph = opts.enable_hip_graph && allow_graph;
+        if (Status st = Executable::compile(gr, s.opset, s.kernels, local_opts, ex); !st) return st;
+        if (tier_mode != TierHookMode::None) {
+            if (Status st = attach_tier_hooks(ex, tier_mode); !st) return st;
+        }
         bptr = std::make_unique<Bindings>(ex);
         for (const InputBind& ib : gbinds) {
             if (Status st = bptr->set_input(ib.idx, ib.ptr); !st) return st;
@@ -2906,7 +3056,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         for (size_t oi = 0; oi < outs.size(); ++oi) {
             if (Status st = bptr->set_output(static_cast<uint32_t>(oi), outs[oi]); !st) return st;
         }
-        if (Status st = ex.capture(*bptr, s.stream); !st) return st;
+        if (local_opts.enable_hip_graph) {
+            if (Status st = ex.capture(*bptr, s.stream); !st) return st;
+        }
         return Status::ok();
     };
 
@@ -2927,13 +3079,15 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
-                                      g, binds, tap_layers_ptr, greedy_out);
+                                      g, binds, tap_layers_ptr, greedy_out,
+                                      has_tier ? s.expert_tier.get() : nullptr, false);
         }
         if (!bst) return bst;
         std::vector<void*> outs = {s.d_logits};
         if (greedy_out) outs.push_back(greedy_out);
         for (size_t t = 0; t < n_taps; ++t) outs.push_back(s.tap_decode[t]);
-        if (Status st = compile_capture(g, binds, outs, s.exec, s.b); !st) return st;
+        if (Status st = compile_capture(g, binds, outs, s.exec, s.b, !has_tier,
+                                        has_tier ? TierHookMode::DecodeRemap : TierHookMode::None); !st) return st;
         s.greedy_graph_ok = (greedy_out != nullptr);
     }
 
@@ -2948,12 +3102,14 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         } else {
             pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                        s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
-                                       pg, pbinds, tap_layers_ptr);
+                                       pg, pbinds, tap_layers_ptr, nullptr,
+                                       has_tier ? s.expert_tier.get() : nullptr, true);
         }
         if (!pbst) return pbst;
         std::vector<void*> pouts = {s.d_h_chunk};
         for (size_t t = 0; t < n_taps; ++t) pouts.push_back(s.tap_chunk[t]);
-        if (Status st = compile_capture(pg, pbinds, pouts, s.pf_exec, s.pf_b); !st) return st;
+        if (Status st = compile_capture(pg, pbinds, pouts, s.pf_exec, s.pf_b, !has_tier,
+                                        has_tier ? TierHookMode::FullStage : TierHookMode::None); !st) return st;
         if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                             s.d_h_last, lg, lbinds); !st) return st;
         if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
@@ -2985,11 +3141,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             std::vector<InputBind> vbinds;
             if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                                 s.kv, s.kv_seq_cap, static_cast<uint32_t>(mv), false,
-                                                s.d_verify_tok, s.d_cos, s.d_sin, vg, vbinds, tap_layers_ptr); !st) return st;
+                                                s.d_verify_tok, s.d_cos, s.d_sin, vg, vbinds, tap_layers_ptr, nullptr,
+                                                has_tier ? s.expert_tier.get() : nullptr, true); !st) return st;
             std::vector<void*> vouts = {s.d_verify_hidden};
             for (size_t t = 0; t < n_taps; ++t) vouts.push_back(s.tap_verify[t]);
             if (Status st = compile_capture(vg, vbinds, vouts, s.vf_execs[static_cast<size_t>(mv - 1)],
-                                            s.vf_bs[static_cast<size_t>(mv - 1)]); !st) return st;
+                                            s.vf_bs[static_cast<size_t>(mv - 1)], !has_tier,
+                                            has_tier ? TierHookMode::SparseVerify : TierHookMode::None); !st) return st;
         }
         {
             Graph vlg;
@@ -3215,6 +3373,9 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
 
     std::lock_guard<std::mutex> lock(impl_->mu);
     Impl& s = *impl_;
+    if (s.expert_tier && s.expert_tier->active()) {
+        s.expert_tier->reset_stats();
+    }
     s.last_prompt_ids = req.prompt_ids;
     out.prompt_tokens = req.prompt_ids.size();
     out.used_draft = run_draft;
@@ -3388,7 +3549,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         // Reuse the captured chunk graph with the real tail rows aligned to the
         // causal window end, masked pos_ids (-1) for the leading pad rows, and
         // seq_len set to the true prompt length. Small tails stay on M=1 steps.
-        constexpr size_t kPaddedTailMinTokens = 32;
+        const size_t kPaddedTailMinTokens = (s.expert_tier && s.expert_tier->active()) ? 16u : 32u;
         const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
         size_t tail_tier = s.pf_tails.size();
         if (s.use_zaya && !s.use_draft && tail_tokens > 0) {
@@ -4034,6 +4195,17 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return st;
                 }
+                struct VerifyTierGuard {
+                    ExpertTier* t = nullptr;
+                    hipStream_t s = nullptr;
+                    bool need_sync = false;
+                    ~VerifyTierGuard() {
+                        if (t) {
+                            if (need_sync) (void)hipStreamSynchronize(s);
+                            t->release_all_layers();
+                        }
+                    }
+                } vtg{(s.expert_tier && s.expert_tier->active()) ? s.expert_tier.get() : nullptr, s.stream, true};
                 if (Status st = s.vf_execs[static_cast<size_t>(proposed_count)].run_async(
                         *s.vf_bs[static_cast<size_t>(proposed_count)], s.stream); !st) {
                     s.clear_prefix_cache_unlocked();
@@ -4061,6 +4233,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         s.clear_prefix_cache_unlocked();
                         return Status::error(StatusCode::BackendError, "D2H/sync verify argmax failed");
                     }
+                    vtg.need_sync = false;
                     while (m < proposed_count) {
                         if (dst[static_cast<size_t>(m)] != draft_tokens[static_cast<size_t>(m)]) break;
                         ++m;
@@ -4074,6 +4247,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         s.clear_prefix_cache_unlocked();
                         return Status::error(StatusCode::BackendError, "D2H/sync verify logits failed");
                     }
+                    vtg.need_sync = false;
                     // Exact speculative rejection sampling (one-hot proposal q = delta(draft_tokens[m])).
                     // Accepts draft_tokens[m] with probability p(draft_tokens[m]), else resamples from p \ {d}.
                     accepted_lps.reserve(static_cast<size_t>(proposed_count));
@@ -4357,5 +4531,37 @@ size_t LoomEngine::verify_workspace_bytes() const { return impl_->vf_execs.empty
 size_t LoomEngine::block_node_count() const { return impl_->use_draft ? impl_->block_exec.node_count() : 0u; }
 size_t LoomEngine::block_arena_bytes() const { return impl_->use_draft ? impl_->block_exec.arena_bytes() : 0u; }
 size_t LoomEngine::block_workspace_bytes() const { return impl_->use_draft ? impl_->block_exec.workspace_bytes() : 0u; }
+bool LoomEngine::has_expert_tier() const { return impl_->expert_tier && impl_->expert_tier->active(); }
+std::string LoomEngine::expert_tier_summary() const {
+    if (!impl_->expert_tier || !impl_->expert_tier->active()) return {};
+    const ExpertTierStats st = impl_->expert_tier->stats();
+    const double hit_pct = st.lookups > 0 ? (100.0 * static_cast<double>(st.hits) / static_cast<double>(st.lookups)) : 0.0;
+    const double h2d_mb = static_cast<double>(st.bytes_h2d) / 1e6;
+    const double stage_h2d_mb = static_cast<double>(st.stage_bytes_h2d) / 1e6;
+    const double vf_d2d_mb = static_cast<double>(st.verify_d2d_bytes) / 1e6;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "[expert_tier] slots=%u/%u (perm=%u scratch=%u) hit=%.1f%% (%llu/%llu) "
+                  "miss=%llu (promo=%llu scratch=%llu evict=%llu) h2d=%.1fMB (enq=%.1fms) "
+                  "pf_stage=%llu (%.1fMB enq=%.1fms) vf_sparse=%llu (hit=%llu miss=%llu d2d=%.1fMB) "
+                  "cache=%.1fMiB stage=%.1fMiB host=%.1fMiB",
+                  st.n_total, st.n_experts, st.n_perm, st.n_scratch, hit_pct,
+                  static_cast<unsigned long long>(st.hits),
+                  static_cast<unsigned long long>(st.lookups),
+                  static_cast<unsigned long long>(st.cold_misses),
+                  static_cast<unsigned long long>(st.promotions),
+                  static_cast<unsigned long long>(st.scratch_stages),
+                  static_cast<unsigned long long>(st.evictions),
+                  h2d_mb, st.dma_enqueue_ms,
+                  static_cast<unsigned long long>(st.full_stage_calls), stage_h2d_mb, st.full_stage_enqueue_ms,
+                  static_cast<unsigned long long>(st.verify_calls),
+                  static_cast<unsigned long long>(st.verify_hits),
+                  static_cast<unsigned long long>(st.verify_misses),
+                  vf_d2d_mb,
+                  static_cast<double>(st.cache_vram_bytes) / (1024.0 * 1024.0),
+                  static_cast<double>(st.stage_vram_bytes) / (1024.0 * 1024.0),
+                  static_cast<double>(st.host_pinned_bytes) / (1024.0 * 1024.0));
+    return buf;
+}
 
 } // namespace loom
