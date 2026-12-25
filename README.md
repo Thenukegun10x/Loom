@@ -2,7 +2,7 @@
 
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-> **Status: 0.0.1-alpha.** Current focus is Zaya-1.5-8B (AR + single-forward diffusion), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+> **Status: 0.0.2-alpha.** Current focus is Zaya-1.5-8B (AR + single-forward diffusion), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
 >
 > *Note: Loom is an independent project and is not affiliated with AMD's HRX ("Loom") compiler/IR stack.*
 
@@ -22,13 +22,13 @@
 
 ## Supported models
 
-| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.1-alpha`) |
+| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.2-alpha`) |
 |---|---|---|---|---|
 | **Zaya-1.5-8B** | Zaya decoder (CCA + router EDA + top-1 MoE) | `zaya-1.5-8b-mtp-i8.loom` (~10.0 GiB) or `zaya-1.5-8b-ar-i8.loom` (~9.3 GiB) | Built-in single-forward diffusion (16-row canvas, 8 verify rows) | Tested (AR + MTP) |
 | **MiniCPM5-15B-A2.5B** | Generic Llama-style MoE decoder (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-15b-a2.5b-i4.loom` (~8.7 GiB) + `minicpm5-15b-a2.5b-dspark-i8.loom` (~441 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 | **MiniCPM5-2B** | Generic Llama-style dense transformer (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-2b-i8.loom` (~2.6 GiB) + `minicpm5-2b-dspark-i8.loom` (~341 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 
-Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the three models above are validated for `0.0.1-alpha`.
+Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the three models above are validated for `0.0.2-alpha`.
 
 ---
 
@@ -50,7 +50,7 @@ CMakeLists.txt         Build and AOT kernel codegen
 
 ## Requirements
 
-### Prebuilt binaries (`0.0.1-alpha`)
+### Prebuilt binaries (`0.0.2-alpha`)
 
 - Windows x64, AMD RDNA 4 (`gfx1201`, tested on RX 9070 XT; Radeon AI PRO R9700 32 GB uses the same `gfx1201` silicon and should be binary-compatible, no VRAM hard caps, untested on hardware)
 - AMD GPU driver installed; `amdhip64_7.dll` (from ROCm 7.2) bundled next to the `.exe`s or available on `PATH`
@@ -269,7 +269,7 @@ Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify
 - **Numerical parity:** the 22–24-row mixed forward uses different WMMA accumulation/activation-quant kernels than AR `M=1`, so greedy sequences can diverge from AR on near ties; both remain coherent.
 - **Long context:** `sdpa_kv_sf` now uses a BF16 WMMA Split-K kernel (1.0× HBM KV read across all 24 rows, reusing `loom_decode_combine_bf16`); verify latency stays flat through ~3k+ context (~73 us/layer at 32k ctx).
 - **Serving API:** OpenAI Responses-compatible (`POST /v1/responses`) only; `/v1/chat/completions` is not implemented yet.
-- **BF16 KV only:** `kv_dtype=int8` is rejected for Zaya.
+- **KV cache:** both `--kv-dtype bf16` and `--kv-dtype int8` (`g32_fp16`) are supported for Zaya.
 - **Short prompts:** prompt tails use padded Zaya tail buckets (64/256/512 tokens) rather than variable-M prefill, so very short prompts still pay some padding.
 - **Validation:** matches Hugging Face on a synthetic Zaya reference model; the real checkpoint has coherent-output checks, not a full logit-parity/eval suite yet.
 - **Tool calling:** Zaya-specific tool output parsing is not fully wired; generic chat/tool rendering exists.
