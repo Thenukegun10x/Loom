@@ -1503,6 +1503,44 @@ static Status launch_moe_align_sort(void* const* bufs, const LaunchContext& ctx)
     return Status::ok();
 }}""")
 
+    # 4b. moe_page_remap (GPU-managed LRU planner + 1-way mapped H2D multi-plane copy)
+    if _has("flydsl_expert_page_plan_i32") and _has("flydsl_expert_copy_batch_i32"):
+        plan_sym = f"loom_aot_flydsl_expert_page_plan_i32_{arch}"
+        copy_sym = f"loom_aot_flydsl_expert_copy_batch_i32_{arch}"
+        parts.append(f"""
+static void init_moe_page_remap() {{
+    init_flydsl_expert_page_plan_i32();
+    init_flydsl_expert_copy_batch_i32();
+}}
+static void unload_moe_page_remap() {{
+    unload_flydsl_expert_page_plan_i32();
+    unload_flydsl_expert_copy_batch_i32();
+}}
+static size_t workspace_moe_page_remap(const KernelMatchQuery& q) {{
+    const int64_t mm = q.attrs ? q.attrs->get_i64("max_moves", 1) : 1;
+    const size_t raw = static_cast<size_t>(mm > 0 ? mm : 1) * 3u * sizeof(int32_t);
+    return (raw + 255u) & ~size_t(255u);
+}}
+static Status launch_moe_page_remap(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[0];
+    const int32_t n_req = static_cast<int32_t>(ids.dims[0] * ids.dims[1]);
+    const int32_t ne = static_cast<int32_t>(ctx.attrs->get_i64("num_experts", 1));
+    const int32_t nt = static_cast<int32_t>(ctx.attrs->get_i64("n_total", 1));
+    const int32_t mm = static_cast<int32_t>(ctx.attrs->get_i64("max_moves", 1));
+    const int32_t np = static_cast<int32_t>(ctx.attrs->get_i64("num_planes", 6));
+    const int32_t sp = static_cast<int32_t>(ctx.attrs->get_i64("splits", 4));
+    const int32_t su = static_cast<int32_t>(ctx.attrs->get_i64("src_total_u4", 0));
+    const int32_t du = static_cast<int32_t>(ctx.attrs->get_i64("dst_total_u4", 0));
+    if (!ctx.workspace || ctx.workspace_bytes < static_cast<size_t>(mm) * 3u * sizeof(int32_t)) {{
+        return Status::error(StatusCode::InvalidArg, "moe_page_remap workspace too small");
+    }}
+    int32_t rc = {plan_sym}_call(bufs[0], bufs[4], bufs[5], ctx.workspace, n_req, ne, nt, mm, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_page_remap plan failed (rc=" + std::to_string(rc) + ")");
+    rc = {copy_sym}_call(bufs[1], bufs[2], bufs[2], bufs[3], ctx.workspace, su, du, du, mm, np, sp, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_page_remap copy failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
     # 5. moe_weighted_reduce
     for dt in ("bf16", "fp32"):
         kid = f"flydsl_moe_weighted_reduce_{dt}"
@@ -1770,6 +1808,25 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_moe_align_sort;
         ke.init_module = init_moe_align_sort;
         ke.unload_module = unload_moe_align_sort;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    if _has("flydsl_expert_page_plan_i32") and _has("flydsl_expert_copy_batch_i32"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_page_remap", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_page_remap_i32";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.hip_graph_safe = true;
+        ke.input_dtypes = {{DType::INT32, DType::INT32, DType::INT32, DType::INT32, DType::INT32}};
+        ke.output_dtypes = {{DType::INT32}};
+        ke.workspace_fn = workspace_moe_page_remap;
+        ke.launch = launch_moe_page_remap;
+        ke.init_module = init_moe_page_remap;
+        ke.unload_module = unload_moe_page_remap;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
 
@@ -3994,6 +4051,8 @@ def main() -> int:
         dep_files.append(zaya_file.resolve())
     expert_copy_file = kernels_dir / "expert_copy.py"
     expert_copy_file = expert_copy_file.resolve() if expert_copy_file.is_file() else None
+    expert_page_file = kernels_dir / "expert_page.py"
+    expert_page_file = expert_page_file.resolve() if expert_page_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -4057,7 +4116,12 @@ def main() -> int:
         stamp_path = out_dir / f"{kid}.stamp.json"
 
         sig = json.dumps({"entry": e, "params": params, "arch": args.arch, "flydsl": flydsl.__version__}, sort_keys=True)
-        entry_deps = dep_files + ([expert_copy_file] if (expert_copy_file and e.get("factory") == "expert_copy_batch") else [])
+        extra_deps = []
+        if expert_copy_file and e.get("factory") == "expert_copy_batch":
+            extra_deps.append(expert_copy_file)
+        if expert_page_file and e.get("factory") == "expert_page_plan":
+            extra_deps.append(expert_page_file)
+        entry_deps = dep_files + extra_deps
         digest = _sha256_files(entry_deps, sig)
 
         if obj_path.is_file() and hdr_path.is_file() and stamp_path.is_file():

@@ -238,6 +238,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_down_i8_wmma_bf16
     flydsl_moe_down_i8_wmma_small_bf16
     flydsl_expert_copy_batch_i32
+    flydsl_expert_page_plan_i32
   )
 
   if(WIN32)
@@ -293,6 +294,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/moe_v2.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/zaya.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_copy.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_page.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM

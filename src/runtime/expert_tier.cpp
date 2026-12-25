@@ -13,6 +13,7 @@
 #if LOOM_HAS_HIP
 #include <hip/hip_runtime.h>
 #include "flydsl_expert_copy_batch_i32.h"
+#include "flydsl_expert_page_plan_i32.h"
 #endif
 
 #if defined(_WIN32)
@@ -131,6 +132,21 @@ void ExpertTier::release() {
     pending_pred_k_ = 0;
     if (stage_base_) { (void)hipFree(stage_base_); stage_base_ = nullptr; }
     stage_bytes_ = 0;
+    if (h_page_state_pin_) { (void)hipHostFree(h_page_state_pin_); h_page_state_pin_ = nullptr; }
+    if (d_page_state_) { (void)hipFree(d_page_state_); d_page_state_ = nullptr; }
+    if (d_h2p_meta_) { (void)hipFree(d_h2p_meta_); d_h2p_meta_ = nullptr; }
+    state_stride_ints_ = 0;
+    gpu_paging_ = false;
+    policy_dirty_on_cpu_ = false;
+    gpu_state_dirty_ = false;
+    prev_gpu_hits_.clear();
+    prev_gpu_misses_.clear();
+    prev_gpu_dups_.clear();
+    gpu_hits_ = 0;
+    gpu_misses_ = 0;
+    gpu_dups_ = 0;
+    gpu_bytes_h2d_ = 0;
+    host_slab_dev_ = nullptr;
     if (d_plane_meta_) { (void)hipFree(d_plane_meta_); d_plane_meta_ = nullptr; }
     if (d_op_idx_) { (void)hipFree(d_op_idx_); d_op_idx_ = nullptr; }
     if (h_op_idx_pin_) { (void)hipHostFree(h_op_idx_pin_); h_op_idx_pin_ = nullptr; }
@@ -160,6 +176,36 @@ bool ExpertTier::has_contiguous_next_moe(uint32_t moe_idx) const {
 void* ExpertTier::les_pred_dev_ptr(uint32_t target_moe_idx) const {
     if (!d_les_pred_ || target_moe_idx >= n_moe_layers_) return nullptr;
     return d_les_pred_ + static_cast<size_t>(target_moe_idx) * 32u;
+}
+
+void* ExpertTier::host_layer_dev_ptr(uint32_t moe_idx) const {
+    if (!host_slab_dev_ || moe_idx >= layers_.size()) return nullptr;
+    return static_cast<uint8_t*>(host_slab_dev_) + layers_[moe_idx].host_layer_offset;
+}
+
+void* ExpertTier::vram_layer_ptr(uint32_t moe_idx) const {
+    if (!vram_pool_ || moe_idx >= layers_.size()) return nullptr;
+    return static_cast<uint8_t*>(vram_pool_) + layers_[moe_idx].vram_layer_offset;
+}
+
+void* ExpertTier::h2p_meta_ptr(uint32_t moe_idx) const {
+    if (!d_h2p_meta_ || moe_idx >= layers_.size()) return nullptr;
+    return d_h2p_meta_ + static_cast<size_t>(moe_idx) * static_cast<size_t>(MoETensorKind::Count) * 7u;
+}
+
+void* ExpertTier::page_state_ptr(uint32_t moe_idx) const {
+    if (!d_page_state_ || moe_idx >= layers_.size()) return nullptr;
+    return d_page_state_ + static_cast<size_t>(moe_idx) * state_stride_ints_;
+}
+
+size_t ExpertTier::host_layer_u4(uint32_t moe_idx) const {
+    if (moe_idx >= layers_.size()) return 0u;
+    return (layers_[moe_idx].expert_blob_bytes * n_experts_) / 16u;
+}
+
+size_t ExpertTier::vram_layer_u4(uint32_t moe_idx) const {
+    if (moe_idx >= layers_.size()) return 0u;
+    return layers_[moe_idx].vram_layer_bytes / 16u;
 }
 
 TensorDesc ExpertTier::tensor_desc(uint32_t moe_idx, MoETensorKind kind, bool full_stage) const {
@@ -233,6 +279,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
         LayerMeta lm{};
         lm.model_layer = l;
         size_t blob = 0;
+        size_t exact = 0;
         for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
             const MoETensorKind tk = static_cast<MoETensorKind>(k);
             const LoomTensorEntry* te = find_tndx(container, prefix + plane_suffix(tk));
@@ -249,6 +296,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             pi.expert_bytes = static_cast<size_t>(te->byte_size / n_experts_);
             pi.slab_offset = blob;
             blob += align_up_256(pi.expert_bytes);
+            exact += pi.expert_bytes;
             std::vector<int64_t> dims_v(te->dims.begin(), te->dims.begin() + te->rank);
             if (te->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G) &&
                 te->layout_kind == static_cast<uint32_t>(LayoutKind::PackedI4NibbleK)) {
@@ -259,6 +307,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             }
         }
         lm.expert_blob_bytes = blob;
+        lm.expert_exact_bytes = exact;
         if (first_moe_layer_ == cfg.num_hidden_layers) first_moe_layer_ = l;
         model_to_moe_[l] = static_cast<int32_t>(layers_.size());
         layers_.push_back(lm);
@@ -316,13 +365,28 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
         }
     }
 
-    // Allocate single contiguous pinned host slab.
-    hipError_t he = hipHostMalloc(&host_slab_, total_host_bytes, hipHostMallocDefault);
+    // Allocate single contiguous pinned host slab (mapped for GPU-managed paging when enabled).
+    const unsigned int host_flags = (tier_cfg.gpu_paging != 0) ? hipHostMallocMapped : hipHostMallocDefault;
+    hipError_t he = hipHostMalloc(&host_slab_, total_host_bytes, host_flags);
     if (he != hipSuccess) {
         return Status::error(StatusCode::OutOfMemory,
                              std::string("ExpertTier hipHostMalloc failed: ") + hipGetErrorString(he));
     }
     host_slab_bytes_ = total_host_bytes;
+    host_slab_dev_ = nullptr;
+    if (tier_cfg.gpu_paging != 0) {
+        hipError_t me = hipHostGetDevicePointer(&host_slab_dev_, host_slab_, 0);
+        if (me != hipSuccess || !host_slab_dev_) {
+            if (tier_cfg.gpu_paging == 1) {
+                release();
+                return Status::error(StatusCode::Unsupported,
+                                     std::string("ExpertTier hipHostGetDevicePointer failed: ") + hipGetErrorString(me));
+            }
+            host_slab_dev_ = nullptr;
+            std::fprintf(stderr, "[expert_tier] warning: hipHostGetDevicePointer failed (%s); falling back to CPU paging\n",
+                         hipGetErrorString(me));
+        }
+    }
 
     // Stream routed experts from .loom directly into the repacked per-expert pinned host slab.
     std::ifstream in(container.path(), std::ios::binary);
@@ -360,6 +424,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             lm.planes[k].vram_offset = lo;
             lo += align_up_256(lm.planes[k].expert_bytes * n_total);
         }
+        lm.vram_layer_bytes = lo;
         vram_off += lo;
     }
     he = hipMalloc(&vram_pool_, vram_off);
@@ -432,10 +497,112 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                 hipMemcpy(d_plane_meta_, h_meta.data(), meta_ints * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess) {
                 use_fused_d2d_ = true;
             } else {
-                if (d_plane_meta_) { (void)hipFree(d_plane_meta_); d_plane_meta_ = nullptr; }
+                if (h_page_state_pin_) { (void)hipHostFree(h_page_state_pin_); h_page_state_pin_ = nullptr; }
+    if (d_page_state_) { (void)hipFree(d_page_state_); d_page_state_ = nullptr; }
+    if (d_h2p_meta_) { (void)hipFree(d_h2p_meta_); d_h2p_meta_ = nullptr; }
+    state_stride_ints_ = 0;
+    gpu_paging_ = false;
+    policy_dirty_on_cpu_ = false;
+    gpu_state_dirty_ = false;
+    prev_gpu_hits_.clear();
+    prev_gpu_misses_.clear();
+    prev_gpu_dups_.clear();
+    gpu_hits_ = 0;
+    gpu_misses_ = 0;
+    gpu_dups_ = 0;
+    gpu_bytes_h2d_ = 0;
+    host_slab_dev_ = nullptr;
+    if (d_plane_meta_) { (void)hipFree(d_plane_meta_); d_plane_meta_ = nullptr; }
                 if (d_op_idx_) { (void)hipFree(d_op_idx_); d_op_idx_ = nullptr; }
                 if (h_op_idx_pin_) { (void)hipHostFree(h_op_idx_pin_); h_op_idx_pin_ = nullptr; }
                 op_idx_stride_ = 0;
+            }
+        }
+    }
+
+    // Optional GPU-managed single-graph paging (mapped pinned RAM -> stacked VRAM planes).
+    bool aligned_16_pool = (n_experts_ <= 1024u) && (n_scratch == 0u);
+    for (const LayerMeta& lm : layers_) {
+        if ((lm.expert_blob_bytes % 16u) != 0u || (lm.vram_layer_bytes % 16u) != 0u) {
+            aligned_16_pool = false;
+        }
+        const size_t src_i32 = (lm.expert_blob_bytes * n_experts_) / 4u;
+        const size_t dst_i32 = lm.vram_layer_bytes / 4u;
+        if (src_i32 > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+            dst_i32 > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            aligned_16_pool = false;
+        }
+        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+            const PlaneInfo& pi = lm.planes[k];
+            if ((pi.expert_bytes % 16u) != 0u || (pi.slab_offset % 16u) != 0u ||
+                (pi.vram_offset % 16u) != 0u) {
+                aligned_16_pool = false;
+            }
+        }
+    }
+    if (tier_cfg.gpu_paging != 0) {
+        if (!host_slab_dev_ || !aligned_16_pool) {
+            if (tier_cfg.gpu_paging == 1) {
+                release();
+                return Status::error(StatusCode::Unsupported,
+                                     "--gpu-paging on requires mapped pinned host slab, 16B-aligned planes, and scratch_slots=0");
+            }
+        } else {
+            const bool copy_ok =
+                (loom_aot_flydsl_expert_copy_batch_i32_gfx1201__module_init() == FLYDSL_AOT_SUCCESS) &&
+                (loom_aot_flydsl_expert_copy_batch_i32_gfx1201__module_load(-1) == FLYDSL_AOT_SUCCESS);
+            const bool plan_ok =
+                (loom_aot_flydsl_expert_page_plan_i32_gfx1201__module_init() == FLYDSL_AOT_SUCCESS) &&
+                (loom_aot_flydsl_expert_page_plan_i32_gfx1201__module_load(-1) == FLYDSL_AOT_SUCCESS);
+            if (copy_ok && plan_ok) {
+                constexpr size_t kPlanes = static_cast<size_t>(MoETensorKind::Count);
+                const size_t h2p_ints = static_cast<size_t>(n_moe_layers_) * kPlanes * 7u;
+                std::vector<int32_t> h_h2p(h2p_ints, 0);
+                for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+                    const LayerMeta& lm = layers_[mi];
+                    const int32_t src_st = static_cast<int32_t>(lm.expert_blob_bytes / 16u);
+                    for (size_t k = 0; k < kPlanes; ++k) {
+                        const PlaneInfo& pi = lm.planes[k];
+                        const int32_t len_u4 = static_cast<int32_t>(pi.expert_bytes / 16u);
+                        int32_t* r = h_h2p.data() + (static_cast<size_t>(mi) * kPlanes + k) * 7u;
+                        r[0] = static_cast<int32_t>(pi.slab_offset / 16u);
+                        r[1] = static_cast<int32_t>(pi.vram_offset / 16u);
+                        r[2] = 0;
+                        r[3] = len_u4;
+                        r[4] = src_st;
+                        r[5] = len_u4;
+                        r[6] = 0;
+                    }
+                }
+                state_stride_ints_ = static_cast<size_t>(2u * n_experts_ + 2u * n_total + 5u);
+                const size_t total_state_ints = static_cast<size_t>(n_moe_layers_) * state_stride_ints_;
+                if (hipMalloc(&d_h2p_meta_, h2p_ints * sizeof(int32_t)) == hipSuccess &&
+                    hipMalloc(&d_page_state_, total_state_ints * sizeof(int32_t)) == hipSuccess &&
+                    hipHostMalloc(&h_page_state_pin_, total_state_ints * sizeof(int32_t), hipHostMallocDefault) == hipSuccess &&
+                    hipMemcpy(d_h2p_meta_, h_h2p.data(), h2p_ints * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess) {
+                    gpu_paging_ = true;
+                    gpu_page_splits_ = 4u;
+                    if (const char* sp = std::getenv("LOOM_PAGE_SPLITS"); sp && sp[0]) {
+                        const long v = std::strtol(sp, nullptr, 10);
+                        if (v >= 1 && v <= 32) gpu_page_splits_ = static_cast<uint32_t>(v);
+                    }
+                    prev_gpu_hits_.assign(n_moe_layers_, 0u);
+                    prev_gpu_misses_.assign(n_moe_layers_, 0u);
+                    prev_gpu_dups_.assign(n_moe_layers_, 0u);
+                    policy_dirty_on_cpu_ = true;
+                } else {
+                    if (d_h2p_meta_) { (void)hipFree(d_h2p_meta_); d_h2p_meta_ = nullptr; }
+                    if (d_page_state_) { (void)hipFree(d_page_state_); d_page_state_ = nullptr; }
+                    if (h_page_state_pin_) { (void)hipHostFree(h_page_state_pin_); h_page_state_pin_ = nullptr; }
+                    state_stride_ints_ = 0;
+                    if (tier_cfg.gpu_paging == 1) {
+                        release();
+                        return Status::error(StatusCode::OutOfMemory, "ExpertTier failed allocating GPU paging tables");
+                    }
+                }
+            } else if (tier_cfg.gpu_paging == 1) {
+                release();
+                return Status::error(StatusCode::BackendError, "ExpertTier failed loading GPU paging kernels");
             }
         }
     }
@@ -462,7 +629,10 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     }
 
     uint32_t resolved_les_k = 0u;
-    if (tier_cfg.les_k < 0) {
+    if (gpu_paging_) {
+        // Single-graph GPU paging executes without CPU hooks between layers.
+        resolved_les_k = 0u;
+    } else if (tier_cfg.les_k < 0) {
         // Auto mode: enable LES with top-16 candidates whenever offloading is active.
         resolved_les_k = (n_perm < n_experts_ && n_moe_layers_ > 1u)
                              ? std::min<uint32_t>(std::max<uint32_t>(top_k_, 16u), std::min<uint32_t>(n_experts_, 32u))
@@ -573,12 +743,21 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
         (void)hipStreamSynchronize(cs);
     }
 
-    (void)compute_stream;
     active_ = true;
+    if (gpu_paging_) {
+        if (Status st = prepare_gpu_paging(cs); !st) {
+            release();
+            return st;
+        }
+        gpu_state_dirty_ = false;
+        (void)hipStreamSynchronize(cs);
+    }
+    (void)compute_stream;
     std::fprintf(stderr,
                  "[expert_tier] active: layers=%u E=%u K=%u perm=%u scratch=%u total=%u "
-                 "les_k=%u les_cap=%s%u bw=%.1fGB/s fused_d2d=%d cache_vram=%.2f MiB pf_stage=%.2f MiB host_pinned=%.2f MiB\n",
+                 "gpu_paging=%d(sp=%u) les_k=%u les_cap=%s%u bw=%.1fGB/s fused_d2d=%d cache_vram=%.2f MiB pf_stage=%.2f MiB host_pinned=%.2f MiB\n",
                  n_moe_layers_, n_experts_, top_k_, policy_.n_perm(), policy_.n_scratch(), policy_.n_total(),
+                 gpu_paging_ ? 1 : 0, gpu_page_splits_,
                  les_k_, les_auto_tune_ ? "auto/" : "", les_auto_tune_ ? les_cap_ceiling_ : les_max_copy_,
                  bw_h2d_gbps_, use_fused_d2d_ ? 1 : 0,
                  static_cast<double>(vram_pool_bytes_) / (1024.0 * 1024.0),
@@ -856,12 +1035,111 @@ Status ExpertTier::stage_full_layer(uint32_t moe_idx, void* compute_stream) {
 #endif
 }
 
+Status ExpertTier::prepare_gpu_paging(void* compute_stream) {
+#if !LOOM_HAS_HIP
+    (void)compute_stream;
+    return Status::ok();
+#else
+    if (!gpu_paging_) return Status::ok();
+    if (policy_dirty_on_cpu_) {
+        const uint32_t nt = policy_.n_total();
+        for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+            int32_t* st = h_page_state_pin_ + static_cast<size_t>(mi) * state_stride_ints_;
+            int32_t* loc = st;
+            int32_t* act = st + n_experts_;
+            int32_t* own = st + 2u * n_experts_;
+            int32_t* stp = own + nt;
+            int32_t* meta = stp + nt;
+            for (uint32_t e = 0; e < n_experts_; ++e) {
+                loc[e] = policy_.slot_of(mi, static_cast<int32_t>(e));
+                act[e] = 0;
+            }
+            // Re-index stamps tightly into [1..nt] preserving relative LRU order.
+            std::vector<std::pair<uint64_t, uint32_t>> ord;
+            ord.reserve(nt);
+            for (uint32_t s = 0; s < nt; ++s) {
+                own[s] = policy_.slot_owner(mi, s);
+                ord.emplace_back(policy_.slot_stamp(mi, s), s);
+            }
+            std::sort(ord.begin(), ord.end());
+            for (uint32_t i = 0; i < nt; ++i) {
+                stp[ord[i].second] = static_cast<int32_t>(i + 1u);
+            }
+            meta[0] = static_cast<int32_t>(nt); // clock
+            meta[1] = 0;                        // gen
+            meta[2] = 0;                        // hits
+            meta[3] = 0;                        // misses
+            meta[4] = 0;                        // dup_reuses
+            prev_gpu_hits_[mi] = 0u;
+            prev_gpu_misses_[mi] = 0u;
+            prev_gpu_dups_[mi] = 0u;
+        }
+        hipStream_t hs = static_cast<hipStream_t>(compute_stream);
+        const size_t bytes = static_cast<size_t>(n_moe_layers_) * state_stride_ints_ * sizeof(int32_t);
+        hipError_t he = hipMemcpyAsync(d_page_state_, h_page_state_pin_, bytes, hipMemcpyHostToDevice, hs);
+        if (he != hipSuccess) {
+            return Status::error(StatusCode::BackendError,
+                                 std::string("ExpertTier sync_policy_to_gpu H2D failed: ") + hipGetErrorString(he));
+        }
+        policy_dirty_on_cpu_ = false;
+    }
+    gpu_state_dirty_ = true;
+    return Status::ok();
+#endif
+}
+
+Status ExpertTier::sync_gpu_to_policy(void* compute_stream) {
+#if !LOOM_HAS_HIP
+    (void)compute_stream;
+    return Status::ok();
+#else
+    if (!gpu_paging_ || !gpu_state_dirty_) return Status::ok();
+    hipStream_t hs = static_cast<hipStream_t>(compute_stream);
+    const size_t bytes = static_cast<size_t>(n_moe_layers_) * state_stride_ints_ * sizeof(int32_t);
+    hipError_t he = hipMemcpyAsync(h_page_state_pin_, d_page_state_, bytes, hipMemcpyDeviceToHost, hs);
+    if (he != hipSuccess || hipStreamSynchronize(hs) != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "ExpertTier sync_gpu_to_policy D2H failed");
+    }
+    const uint32_t nt = policy_.n_total();
+    for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+        const int32_t* st = h_page_state_pin_ + static_cast<size_t>(mi) * state_stride_ints_;
+        const int32_t* own = st + 2u * n_experts_;
+        const int32_t* stp = own + nt;
+        const int32_t* meta = stp + nt;
+        policy_.clear_layer_lru(mi);
+        for (uint32_t s = 0; s < nt; ++s) {
+            const uint64_t stamp = stp[s] > 0 ? static_cast<uint64_t>(stp[s]) : 0u;
+            policy_.restore_slot(mi, s, own[s], stamp);
+        }
+        const uint32_t ch = static_cast<uint32_t>(meta[2]);
+        const uint32_t cm = static_cast<uint32_t>(meta[3]);
+        const uint32_t cd = static_cast<uint32_t>(meta[4]);
+        const uint32_t dh = ch - prev_gpu_hits_[mi];
+        const uint32_t dm = cm - prev_gpu_misses_[mi];
+        const uint32_t dd = cd - prev_gpu_dups_[mi];
+        prev_gpu_hits_[mi] = ch;
+        prev_gpu_misses_[mi] = cm;
+        prev_gpu_dups_[mi] = cd;
+        gpu_hits_ += dh;
+        gpu_misses_ += dm;
+        gpu_dups_ += dd;
+        gpu_bytes_h2d_ += static_cast<uint64_t>(dm) * layers_[mi].expert_exact_bytes;
+    }
+    gpu_state_dirty_ = false;
+    return Status::ok();
+#endif
+}
+
 Status ExpertTier::stage_sparse_verify(uint32_t moe_idx, void* topk_ids_dev,
                                        int64_t m, int64_t top_k, void* compute_stream) {
 #if !LOOM_HAS_HIP
     (void)moe_idx; (void)topk_ids_dev; (void)m; (void)top_k; (void)compute_stream;
     return Status::error(StatusCode::Unsupported, "ExpertTier requires HIP");
 #else
+    if (gpu_paging_ && gpu_state_dirty_) {
+        if (Status st = sync_gpu_to_policy(compute_stream); !st) return st;
+    }
+    policy_dirty_on_cpu_ = true;
     if (!active_ || !stage_base_ || moe_idx >= layers_.size() || !topk_ids_dev || m <= 0 || top_k <= 0) {
         return Status::error(StatusCode::InvalidArg, "ExpertTier::stage_sparse_verify invalid state/args");
     }
@@ -1093,18 +1371,22 @@ void ExpertTier::reset_stats() {
     pref_issued_ = 0;
     pref_hits_ = 0;
     pref_h2d_bytes_ = 0;
+    gpu_hits_ = 0;
+    gpu_misses_ = 0;
+    gpu_dups_ = 0;
+    gpu_bytes_h2d_ = 0;
 }
 
 ExpertTierStats ExpertTier::stats() const {
     ExpertTierStats out{};
     const auto& ps = policy_.stats();
-    out.lookups = ps.lookups;
-    out.hits = ps.hits;
-    out.cold_misses = ps.cold_misses;
+    out.lookups = ps.lookups + gpu_hits_ + gpu_misses_;
+    out.hits = ps.hits + gpu_hits_;
+    out.cold_misses = ps.cold_misses + gpu_misses_;
     out.promotions = ps.promotions;
     out.scratch_stages = ps.scratch_stages;
     out.evictions = ps.evictions;
-    out.bytes_h2d = bytes_h2d_;
+    out.bytes_h2d = bytes_h2d_ + gpu_bytes_h2d_;
     out.stage_bytes_h2d = stage_bytes_h2d_;
     out.dma_enqueue_ms = dma_enqueue_ms_;
     out.full_stage_calls = full_stage_calls_;
@@ -1123,6 +1405,8 @@ ExpertTierStats ExpertTier::stats() const {
     out.les_active_cap = les_max_copy_;
     out.les_cap_ceiling = les_cap_ceiling_;
     out.les_auto_tune = les_auto_tune_;
+    out.gpu_paging = gpu_paging_;
+    out.gpu_dup_reuses = gpu_dups_;
     out.host_pinned_bytes = host_slab_bytes_;
     out.cache_vram_bytes = vram_pool_bytes_;
     out.stage_vram_bytes = stage_bytes_;

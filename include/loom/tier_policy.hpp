@@ -333,6 +333,37 @@ public:
         return slot_owner_[static_cast<size_t>(layer) * n_total_ + slot];
     }
 
+    uint64_t slot_stamp(uint32_t layer, uint32_t slot) const {
+        if (layer >= n_layers_ || slot >= n_total_) return 0u;
+        return slot_stamp_[static_cast<size_t>(layer) * n_total_ + slot];
+    }
+
+    void clear_layer_lru(uint32_t layer) {
+        if (layer >= n_layers_) return;
+        const size_t pair_base = static_cast<size_t>(layer) * n_experts_;
+        const size_t slot_base = static_cast<size_t>(layer) * n_total_;
+        for (uint32_t e = 0; e < n_experts_; ++e) slot_of_[pair_base + e] = kEmpty;
+        for (uint32_t s = 0; s < n_total_; ++s) {
+            slot_owner_[slot_base + s] = kEmpty;
+            slot_stamp_[slot_base + s] = 0u;
+            slot_busy_[slot_base + s] = 0u;
+        }
+        layer_tick_[layer] = 0u;
+    }
+
+    void restore_slot(uint32_t layer, uint32_t slot, int32_t expert, uint64_t stamp) {
+        if (layer >= n_layers_ || slot >= n_total_) return;
+        const size_t pair_base = static_cast<size_t>(layer) * n_experts_;
+        const size_t slot_base = static_cast<size_t>(layer) * n_total_;
+        slot_owner_[slot_base + slot] = expert;
+        slot_stamp_[slot_base + slot] = stamp;
+        slot_busy_[slot_base + slot] = 0u;
+        if (expert >= 0 && static_cast<uint32_t>(expert) < n_experts_) {
+            slot_of_[pair_base + static_cast<size_t>(expert)] = static_cast<int32_t>(slot);
+        }
+        if (stamp > layer_tick_[layer]) layer_tick_[layer] = stamp;
+    }
+
     uint32_t n_layers() const { return n_layers_; }
     uint32_t n_experts() const { return n_experts_; }
     uint32_t top_k() const { return top_k_; }

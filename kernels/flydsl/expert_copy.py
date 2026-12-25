@@ -64,39 +64,40 @@ def make_expert_copy_batch_launcher(
 
             ob = op * fx.Int32(3)
             si = OP_IDX[ob + fx.Int32(0)]
-            d1i = OP_IDX[ob + fx.Int32(1)]
-            d2i = OP_IDX[ob + fx.Int32(2)]
+            if si >= fx.Int32(0):
+                d1i = OP_IDX[ob + fx.Int32(1)]
+                d2i = OP_IDX[ob + fx.Int32(2)]
 
-            s_off = src_po + si * src_st
-            d1_off = dst1_po + d1i * dst1_st
+                s_off = src_po + si * src_st
+                d1_off = dst1_po + d1i * dst1_st
 
-            src_t = fx.rocdl.make_buffer_tensor(
-                fx.make_view(SRC, fx.make_layout(src_total_u4 * fx.Int32(4), 1))
-            )
-            dst1_t = fx.rocdl.make_buffer_tensor(
-                fx.make_view(DST1, fx.make_layout(dst1_total_u4 * fx.Int32(4), 1))
-            )
-            src_div = fx.logical_divide(src_t, fx.make_layout(4, 1))
-            dst1_div = fx.logical_divide(dst1_t, fx.make_layout(4, 1))
-
-            copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
-            start = sp * fx.Int32(block_size) + tid
-            step = splits * fx.Int32(block_size)
-
-            if d2i >= fx.Int32(0):
-                d2_off = dst2_po + d2i * dst2_st
-                dst2_t = fx.rocdl.make_buffer_tensor(
-                    fx.make_view(DST2, fx.make_layout(dst2_total_u4 * fx.Int32(4), 1))
+                src_t = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(SRC, fx.make_layout(src_total_u4 * fx.Int32(4), 1))
                 )
-                dst2_div = fx.logical_divide(dst2_t, fx.make_layout(4, 1))
-                for idx in fx.range(start, len_u4, step):
-                    val = _load_u4(copy_atom, src_div, s_off + idx)
-                    _store_u4(copy_atom, val, dst1_div, d1_off + idx)
-                    _store_u4(copy_atom, val, dst2_div, d2_off + idx)
-            else:
-                for idx in fx.range(start, len_u4, step):
-                    val = _load_u4(copy_atom, src_div, s_off + idx)
-                    _store_u4(copy_atom, val, dst1_div, d1_off + idx)
+                dst1_t = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(DST1, fx.make_layout(dst1_total_u4 * fx.Int32(4), 1))
+                )
+                src_div = fx.logical_divide(src_t, fx.make_layout(4, 1))
+                dst1_div = fx.logical_divide(dst1_t, fx.make_layout(4, 1))
+
+                copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+                start = sp * fx.Int32(block_size) + tid
+                step = splits * fx.Int32(block_size)
+
+                if d2i >= fx.Int32(0):
+                    d2_off = dst2_po + d2i * dst2_st
+                    dst2_t = fx.rocdl.make_buffer_tensor(
+                        fx.make_view(DST2, fx.make_layout(dst2_total_u4 * fx.Int32(4), 1))
+                    )
+                    dst2_div = fx.logical_divide(dst2_t, fx.make_layout(4, 1))
+                    for idx in fx.range(start, len_u4, step):
+                        val = _load_u4(copy_atom, src_div, s_off + idx)
+                        _store_u4(copy_atom, val, dst1_div, d1_off + idx)
+                        _store_u4(copy_atom, val, dst2_div, d2_off + idx)
+                else:
+                    for idx in fx.range(start, len_u4, step):
+                        val = _load_u4(copy_atom, src_div, s_off + idx)
+                        _store_u4(copy_atom, val, dst1_div, d1_off + idx)
 
     @flyc.jit
     def launch_expert_copy_batch(

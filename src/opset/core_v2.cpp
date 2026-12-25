@@ -1696,6 +1696,74 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(malign)); !st) return st;
 
+    // Additive v2 op: core.moe_page_remap@v2 resolves routed expert IDs against
+    // a per-layer device LRU table, copies misses from mapped pinned host RAM
+    // into stacked VRAM pool planes, and outputs remapped slot IDs.
+    // Intentionally non-Pure so DCE retains the side-effecting VRAM/LRU updates.
+    OpSchema mpage;
+    mpage.domain = "core";
+    mpage.name = "moe_page_remap";
+    mpage.since_version = 2;
+    mpage.min_inputs = 5;
+    mpage.max_inputs = 5;
+    mpage.min_outputs = 1;
+    mpage.max_outputs = 1;
+    mpage.inputs = {
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"host_layer", dtype_bit(DType::INT32), false, false},
+        {"vram_layer", dtype_bit(DType::INT32), false, true},
+        {"plane_meta", dtype_bit(DType::INT32), false, false},
+        {"state", dtype_bit(DType::INT32), false, true},
+    };
+    mpage.outputs = {
+        {"slot_ids", dtype_bit(DType::INT32), false, false},
+    };
+    mpage.attrs = {
+        {"num_experts", AttrKind::I64, true, false, {}},
+        {"n_total", AttrKind::I64, true, false, {}},
+        {"max_moves", AttrKind::I64, true, false, {}},
+        {"num_planes", AttrKind::I64, false, true, static_cast<int64_t>(6)},
+        {"splits", AttrKind::I64, false, true, static_cast<int64_t>(4)},
+        {"src_total_u4", AttrKind::I64, true, false, {}},
+        {"dst_total_u4", AttrKind::I64, true, false, {}},
+    };
+    mpage.flags = OpFlags::HipGraphSafe;
+    mpage.verify = [](const OpCallView& c) {
+        const TensorDesc& ids = c.inputs[0];
+        const int64_t ne = c.attrs.get_i64("num_experts", 0);
+        const int64_t nt = c.attrs.get_i64("n_total", 0);
+        const int64_t mm = c.attrs.get_i64("max_moves", 0);
+        const int64_t np = c.attrs.get_i64("num_planes", 6);
+        const int64_t sp = c.attrs.get_i64("splits", 4);
+        const int64_t su = c.attrs.get_i64("src_total_u4", 0);
+        const int64_t du = c.attrs.get_i64("dst_total_u4", 0);
+        if (ids.rank != 2 || ids.dims[0] <= 0 || ids.dims[1] <= 0 ||
+            ne <= 0 || ne > 1024 || nt <= 0 || nt > ne ||
+            mm <= 0 || mm > ne || np <= 0 || np > 16 || sp <= 0 || sp > 64 ||
+            su <= 0 || du <= 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap@v2: invalid shape or attrs");
+        }
+        if (c.inputs[3].rank != 1 || c.inputs[3].dims[0] < np * 7) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap@v2: plane_meta too small");
+        }
+        if (c.inputs[4].rank != 1 || c.inputs[4].dims[0] < (2 * ne + 2 * nt + 5)) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap@v2: state buffer too small");
+        }
+        if (!c.explicit_outputs.empty()) {
+            if (c.explicit_outputs.size() != 1 ||
+                !ids.same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap@v2: output shape/dtype mismatch");
+            }
+        }
+        return Status::ok();
+    };
+    mpage.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(c.inputs[0]);
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mpage)); !st) return st;
+
     auto verify_moe_i4_w = [](const TensorDesc& w, const TensorDesc& ws, int64_t k_dim, int64_t w_g, const char* tag) -> Status {
         if (w.rank != 3 || ws.rank != 3) {
             return Status::error(StatusCode::VerifyFailed, std::string(tag) + ": expert weights/scales must be rank 3 [E, N, K]");

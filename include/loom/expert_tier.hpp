@@ -28,6 +28,7 @@ struct ExpertTierConfig {
     uint32_t promote_window = 64u;       // Repeat-miss promotion window (tokens per layer) when scratch_slots > 0
     int32_t les_k = -1;                  // -1 = auto (default 16 when offloaded), 0 = off, >0 = explicit top-K (max 32)
     uint32_t les_max_copy = 0u;          // 0 = auto (startup BW/shadow probe + online precision guard), >0 = fixed cap
+    int32_t gpu_paging = -1;             // -1 = auto (single HIP graph via mapped pinned RAM), 0 = off, 1 = force on
     bool allocate_full_stage = false;    // Allocate one full-layer staging buffer for prefill / sparse verify
     double max_pinned_ram_frac = 0.45;   // Windows WDDM safety roof on single pinned host arena
 };
@@ -58,6 +59,8 @@ struct ExpertTierStats {
     uint32_t les_active_cap = 0;
     uint32_t les_cap_ceiling = 0;
     bool les_auto_tune = false;
+    bool gpu_paging = false;
+    uint64_t gpu_dup_reuses = 0;
     size_t host_pinned_bytes = 0;
     size_t cache_vram_bytes = 0;
     size_t stage_vram_bytes = 0;
@@ -95,6 +98,21 @@ public:
 
     bool active() const { return active_; }
     bool has_full_stage() const { return stage_base_ != nullptr; }
+    bool gpu_paging() const { return gpu_paging_; }
+    uint32_t gpu_page_splits() const { return gpu_page_splits_; }
+    void* host_layer_dev_ptr(uint32_t moe_idx) const;
+    void* vram_layer_ptr(uint32_t moe_idx) const;
+    void* h2p_meta_ptr(uint32_t moe_idx) const;
+    void* page_state_ptr(uint32_t moe_idx) const;
+    size_t page_state_ints() const { return state_stride_ints_; }
+    size_t host_layer_u4(uint32_t moe_idx) const;
+    size_t vram_layer_u4(uint32_t moe_idx) const;
+
+    // Ensures device LRU tables reflect the latest CPU policy state before
+    // launching a GPU-paged graph (`moe_page_remap`). Zero-cost when clean.
+    Status prepare_gpu_paging(void* compute_stream);
+    // Pulls device LRU tables and counters back to CPU (only runs when dirty).
+    Status sync_gpu_to_policy(void* compute_stream);
 
     // Layer index helper: maps model layer `l` -> compact MoE index [0, n_moe_layers).
     int32_t moe_index(uint32_t model_layer) const;
@@ -165,8 +183,10 @@ private:
         uint32_t model_layer = 0;
         PlaneInfo planes[static_cast<size_t>(MoETensorKind::Count)]{};
         size_t expert_blob_bytes = 0;
+        size_t expert_exact_bytes = 0;
         size_t host_layer_offset = 0;
         size_t vram_layer_offset = 0;
+        size_t vram_layer_bytes = 0;
     };
 
     bool active_ = false;
@@ -179,12 +199,28 @@ private:
     ExpertCachePolicy policy_{};
 
     void* host_slab_ = nullptr;
+    void* host_slab_dev_ = nullptr;
     size_t host_slab_bytes_ = 0;
     void* vram_pool_ = nullptr;
     size_t vram_pool_bytes_ = 0;
     void* stage_base_ = nullptr;
     size_t stage_bytes_ = 0;
     bool use_fused_d2d_ = false;
+    bool gpu_paging_ = false;
+    bool policy_dirty_on_cpu_ = false;
+    bool gpu_state_dirty_ = false;
+    uint32_t gpu_page_splits_ = 4u;
+    int32_t* d_h2p_meta_ = nullptr;
+    int32_t* d_page_state_ = nullptr;
+    int32_t* h_page_state_pin_ = nullptr;
+    size_t state_stride_ints_ = 0;
+    std::vector<uint32_t> prev_gpu_hits_;
+    std::vector<uint32_t> prev_gpu_misses_;
+    std::vector<uint32_t> prev_gpu_dups_;
+    uint64_t gpu_hits_ = 0;
+    uint64_t gpu_misses_ = 0;
+    uint64_t gpu_dups_ = 0;
+    uint64_t gpu_bytes_h2d_ = 0;
     int32_t* d_plane_meta_ = nullptr;
     int32_t* d_op_idx_ = nullptr;
     int32_t* h_op_idx_pin_ = nullptr;

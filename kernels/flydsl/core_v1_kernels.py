@@ -1665,6 +1665,7 @@ from zaya import (
     make_sdpa_kv_sf_wmma_launcher,
 )
 from expert_copy import make_expert_copy_batch_launcher
+from expert_page import make_expert_page_plan_launcher
 from moe_v2 import (
     make_argmax_launcher,
     make_moe_align_sort_launcher,
@@ -1756,4 +1757,5 @@ FACTORIES = {
     "moe_weighted_reduce": make_moe_weighted_reduce_launcher,
     "argmax": make_argmax_launcher,
     "expert_copy_batch": make_expert_copy_batch_launcher,
+    "expert_page_plan": make_expert_page_plan_launcher,
 }

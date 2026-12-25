@@ -670,8 +670,37 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             ra.set("route_scale", cfg.routed_scaling_factor);
             std::vector<uint32_t> route_out;
             if (Status st = gb.add_node("core", "moe_topk_route", route_ins, 2, ra, {}, route_out); !st) return st;
-            const uint32_t topk_ids = route_out[0];
+            uint32_t topk_ids = route_out[0];
             const uint32_t topk_w = route_out[1];
+            const bool use_gpu_page = use_tier && !full_stage_experts && expert_tier->gpu_paging();
+            if (use_gpu_page) {
+                const uint32_t mi = static_cast<uint32_t>(tier_mi);
+                const int64_t src_u4 = static_cast<int64_t>(expert_tier->host_layer_u4(mi));
+                const int64_t dst_u4 = static_cast<int64_t>(expert_tier->vram_layer_u4(mi));
+                const int64_t st_ints = static_cast<int64_t>(expert_tier->page_state_ints());
+                const int64_t max_moves = std::min<int64_t>(static_cast<int64_t>(expert_tier->n_experts()), Mi * top_k);
+                uint32_t w_hp = 0, w_vp = 0, w_pm = 0, w_ps = 0;
+                const std::string ltag = "#gp" + std::to_string(mi);
+                if (Status st = bind_in("tier_host" + ltag, TensorDesc::make_dense(DType::INT32, {src_u4 * 4}),
+                                        expert_tier->host_layer_dev_ptr(mi), w_hp); !st) return st;
+                if (Status st = bind_in("tier_vram" + ltag, TensorDesc::make_dense(DType::INT32, {dst_u4 * 4}),
+                                        expert_tier->vram_layer_ptr(mi), w_vp); !st) return st;
+                if (Status st = bind_in("tier_meta" + ltag, TensorDesc::make_dense(DType::INT32, {42}),
+                                        expert_tier->h2p_meta_ptr(mi), w_pm); !st) return st;
+                if (Status st = bind_in("tier_state" + ltag, TensorDesc::make_dense(DType::INT32, {st_ints}),
+                                        expert_tier->page_state_ptr(mi), w_ps); !st) return st;
+                AttrMap pa;
+                pa.set("num_experts", static_cast<int64_t>(expert_tier->n_experts()));
+                pa.set("n_total", static_cast<int64_t>(expert_tier->n_total()));
+                pa.set("max_moves", max_moves);
+                pa.set("num_planes", static_cast<int64_t>(6));
+                pa.set("splits", static_cast<int64_t>(expert_tier->gpu_page_splits()));
+                pa.set("src_total_u4", src_u4);
+                pa.set("dst_total_u4", dst_u4);
+                std::vector<uint32_t> page_out;
+                if (Status st = gb.add_node("core", "moe_page_remap", {topk_ids, w_hp, w_vp, w_pm, w_ps}, 1, pa, {}, page_out); !st) return st;
+                topk_ids = page_out[0];
+            }
 
             I4Meta meg, meu, med;
             uint32_t w_eg = 0, w_eu = 0, w_ed = 0, ws_eg = 0, ws_eu = 0, ws_ed = 0;
@@ -2414,6 +2443,7 @@ struct LoomEngine::Impl {
     std::unique_ptr<Bindings> vf_lm_b, ctx1_b, ctx_verify_b, ctx_chunk_b, block_b, draft_lm_b;
     std::vector<Executable> vf_execs;
     std::vector<std::unique_ptr<Bindings>> vf_bs;
+    std::vector<uint8_t> vf_gpu_paged;
     std::vector<Executable> markov_execs;
     std::vector<std::unique_ptr<Bindings>> markov_bs;
     std::vector<Executable> markov_chain_execs;
@@ -2464,7 +2494,10 @@ struct LoomEngine::Impl {
                     t->release_all_layers();
                 }
             }
-        } tg{(expert_tier && expert_tier->active()) ? expert_tier.get() : nullptr, stream, true};
+        } tg{(expert_tier && expert_tier->active() && !expert_tier->gpu_paging()) ? expert_tier.get() : nullptr, stream, true};
+        if (expert_tier && expert_tier->gpu_paging()) {
+            if (Status st = expert_tier->prepare_gpu_paging(stream); !st) { err = st.message; return false; }
+        }
         // Pinned H2D source only when this step syncs before the buffer can be reused.
         int32_t* tok_src = &tok;
         if (fetch_logits && h_tok_pinned) {
@@ -2505,7 +2538,10 @@ struct LoomEngine::Impl {
                     t->release_all_layers();
                 }
             }
-        } tg{(expert_tier && expert_tier->active()) ? expert_tier.get() : nullptr, stream, true};
+        } tg{(expert_tier && expert_tier->active() && !expert_tier->gpu_paging()) ? expert_tier.get() : nullptr, stream, true};
+        if (expert_tier && expert_tier->gpu_paging()) {
+            if (Status st = expert_tier->prepare_gpu_paging(stream); !st) { err = st.message; return false; }
+        }
         *h_tok_pinned = tok;
         hipError_t he = hipMemcpyAsync(d_tok, h_tok_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream);
         if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
@@ -2606,6 +2642,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             tcfg.cache_budget_gb = s.eng_cfg.expert_cache_gb;
             tcfg.les_k = s.eng_cfg.les_k;
             tcfg.les_max_copy = s.eng_cfg.les_max_copy;
+            tcfg.gpu_paging = s.eng_cfg.gpu_paging;
             tcfg.allocate_full_stage = (s.eng_cfg.chunk_size > 1u) || !s.eng_cfg.draft_model_path.empty();
             s.expert_tier = std::make_unique<ExpertTier>();
             if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
@@ -3161,9 +3198,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 }
             }
         }
-        if (Status st = compile_capture(g, binds, outs, s.exec, s.b, !has_tier,
-                                        has_tier ? TierHookMode::DecodeRemap : TierHookMode::None,
-                                        has_tier && s.expert_tier->les_k() > 0u); !st) return st;
+        const bool use_gpu_page_exec = has_tier && s.expert_tier->gpu_paging();
+        if (Status st = compile_capture(g, binds, outs, s.exec, s.b, !has_tier || use_gpu_page_exec,
+                                        (!has_tier || use_gpu_page_exec) ? TierHookMode::None : TierHookMode::DecodeRemap,
+                                        has_tier && !use_gpu_page_exec && s.expert_tier->les_k() > 0u); !st) return st;
         s.greedy_graph_ok = (greedy_out != nullptr);
     }
 
@@ -3212,6 +3250,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.use_draft) {
         s.vf_execs.resize(static_cast<size_t>(s.verify_M));
         s.vf_bs.resize(static_cast<size_t>(s.verify_M));
+        s.vf_gpu_paged.assign(static_cast<size_t>(s.verify_M), 0u);
+        const bool use_gpu_page_exec = has_tier && s.expert_tier->gpu_paging();
         const bool vf_direct_pool =
             has_tier && (s.expert_tier->n_total() >=
                          std::min<uint32_t>(s.expert_tier->n_experts(),
@@ -3223,6 +3263,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                     (has_tier && s.expert_tier->n_total() >=
                                                      std::min<uint32_t>(s.expert_tier->n_experts(),
                                                                         static_cast<uint32_t>(std::max<int64_t>(1, s.cfg.num_experts_per_tok) * mv)));
+            const bool vf_paged = use_gpu_page_exec && use_direct;
+            s.vf_gpu_paged[static_cast<size_t>(mv - 1)] = vf_paged ? 1u : 0u;
             if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                                 s.kv, s.kv_seq_cap, static_cast<uint32_t>(mv), false,
                                                 s.d_verify_tok, s.d_cos, s.d_sin, vg, vbinds, tap_layers_ptr, nullptr,
@@ -3230,9 +3272,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             std::vector<void*> vouts = {s.d_verify_hidden};
             for (size_t t = 0; t < n_taps; ++t) vouts.push_back(s.tap_verify[t]);
             const TierHookMode vf_mode = !has_tier ? TierHookMode::None
-                                                   : (use_direct ? TierHookMode::DecodeRemap : TierHookMode::SparseVerify);
+                                                   : (vf_paged ? TierHookMode::None
+                                                               : (use_direct ? TierHookMode::DecodeRemap : TierHookMode::SparseVerify));
             if (Status st = compile_capture(vg, vbinds, vouts, s.vf_execs[static_cast<size_t>(mv - 1)],
-                                            s.vf_bs[static_cast<size_t>(mv - 1)], !has_tier, vf_mode, false); !st) return st;
+                                            s.vf_bs[static_cast<size_t>(mv - 1)], !has_tier || vf_paged, vf_mode, false); !st) return st;
         }
         {
             Graph vlg;
@@ -4280,6 +4323,9 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return st;
                 }
+                const bool vf_paged = (s.expert_tier && s.expert_tier->gpu_paging() &&
+                                       static_cast<size_t>(proposed_count) < s.vf_gpu_paged.size() &&
+                                       s.vf_gpu_paged[static_cast<size_t>(proposed_count)] != 0u);
                 struct VerifyTierGuard {
                     ExpertTier* t = nullptr;
                     hipStream_t s = nullptr;
@@ -4290,7 +4336,13 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                             t->release_all_layers();
                         }
                     }
-                } vtg{(s.expert_tier && s.expert_tier->active()) ? s.expert_tier.get() : nullptr, s.stream, true};
+                } vtg{(s.expert_tier && s.expert_tier->active() && !vf_paged) ? s.expert_tier.get() : nullptr, s.stream, true};
+                if (vf_paged) {
+                    if (Status st = s.expert_tier->prepare_gpu_paging(s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                }
                 if (Status st = s.vf_execs[static_cast<size_t>(proposed_count)].run_async(
                         *s.vf_bs[static_cast<size_t>(proposed_count)], s.stream); !st) {
                     s.clear_prefix_cache_unlocked();
@@ -4432,6 +4484,9 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         }
     }
 
+    if (s.expert_tier && s.expert_tier->gpu_paging()) {
+        (void)s.expert_tier->sync_gpu_to_policy(s.stream);
+    }
     const auto t_dc1 = std::chrono::steady_clock::now();
     out.decode_ms = std::chrono::duration<double, std::milli>(t_dc1 - t_dc0).count();
     out.completion_tokens = out.generated_ids.size();
@@ -4628,14 +4683,15 @@ std::string LoomEngine::expert_tier_summary() const {
     const double pref_prec = st.pref_issued > 0 ? (100.0 * static_cast<double>(st.pref_hits) / static_cast<double>(st.pref_issued)) : 0.0;
     char buf[704];
     std::snprintf(buf, sizeof(buf),
-                  "[expert_tier] slots=%u/%u (perm=%u scratch=%u) hit=%.1f%% (%llu/%llu) "
+                  "[expert_tier] slots=%u/%u (perm=%u scratch=%u) gpu_page=%d hit=%.1f%% (%llu/%llu dup=%llu) "
                   "miss=%llu (promo=%llu scratch=%llu evict=%llu) h2d=%.1fMB (enq=%.1fms) "
                   "pf_stage=%llu (%.1fMB enq=%.1fms) vf_sparse=%llu (hit=%llu miss=%llu max_u=%u d2d=%.1fMB) "
                   "les=%llu/%llu (%.1f%%, %.1fMB, cap=%s%u/%u bw=%.1fGB/s sh=%.2fms) "
                   "cache=%.1fMiB stage=%.1fMiB host=%.1fMiB",
-                  st.n_total, st.n_experts, st.n_perm, st.n_scratch, hit_pct,
+                  st.n_total, st.n_experts, st.n_perm, st.n_scratch, st.gpu_paging ? 1 : 0, hit_pct,
                   static_cast<unsigned long long>(st.hits),
                   static_cast<unsigned long long>(st.lookups),
+                  static_cast<unsigned long long>(st.gpu_dup_reuses),
                   static_cast<unsigned long long>(st.cold_misses),
                   static_cast<unsigned long long>(st.promotions),
                   static_cast<unsigned long long>(st.scratch_stages),
