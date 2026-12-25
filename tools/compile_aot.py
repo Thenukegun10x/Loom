@@ -3271,9 +3271,8 @@ static int32_t loom_decode_pick_splits(int32_t kv_cap) {{
     if (kv_cap <= 32) return 1;
     if (kv_cap <= 256) return 8;
     if (kv_cap <= 1024) return 16;
-    if (kv_cap <= 4096) return 32;
-    if (kv_cap <= 16384) return 64;
-    return 128;
+    if (kv_cap <= 65536) return 32;
+    return 64;
 }}
 
 static void init_loom_decode_pair_bf16() {{

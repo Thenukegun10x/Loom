@@ -23,6 +23,28 @@ dequant helper in the global->LDS loader.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import math as fmath
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith, gpu, math as mmath
+
+_FMF_FAST = (
+    arith.FastMathFlags.afn
+    | arith.FastMathFlags.nnan
+    | arith.FastMathFlags.ninf
+    | arith.FastMathFlags.nsz
+    | arith.FastMathFlags.contract
+    | arith.FastMathFlags.reassoc
+)
+
+
+def _fast_exp2(x: fx.Float32) -> fx.Float32:
+    """Single-instruction v_exp_f32 on gfx1201 (avoids ~15-insn fmath.exp2 guard)."""
+    return fx.Float32(mmath.exp2(x.ir_value(), fastmath=_FMF_FAST))
+
+
+def _wg_barrier():
+    """Workgroup-only LDS barrier (avoids global_inv scope:SCOPE_SE on gfx1201)."""
+    attr = ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")])
+    gpu.barrier(address_spaces=attr)
 
 
 def _load_vec(copy_atom, vec_w: int, elem_ty, div_tensor, idx):
@@ -65,6 +87,9 @@ def make_loom_decode_splitk_launcher(
     cache_mod: int = 2,
     use_fdot2: int = 1,
     lds_pad: int = 8,
+    prefetch: int = 1,
+    lazy_k: int = 4,
+    double_lds: int = 0,
 ):
     """Stage 1: GQA head-group packed Split-KV online softmax (D=128).
 
@@ -75,6 +100,7 @@ def make_loom_decode_splitk_launcher(
     assert heads_per_cta in (4, 8)
     assert tile_k >= heads_per_cta and (tile_k % heads_per_cta) == 0
     assert (lds_pad % 8) == 0
+    assert lazy_k in (1, 4)
 
     elem_ty = fx.BFloat16
     ebits = 16
@@ -82,10 +108,15 @@ def make_loom_decode_splitk_launcher(
     chunks_per_row = 128 // 8  # 16 chunks of 128b (8 BF16) per D=128 row
     ld_elems = 128 + lds_pad
     ld_chunks = ld_elems // 8
-    lds_elems = tile_k * ld_elems
+    buf_elems = tile_k * ld_elems
+    buf_chunks = tile_k * ld_chunks
+    use_dbl = bool(double_lds) and bool(prefetch)
+    lds_elems = buf_elems * (2 if use_dbl else 1)
     rows_per_load = block_size // chunks_per_row  # 16 for 256T, 8 for 128T
     load_steps = tile_k // rows_per_load
     do_fdot2 = bool(use_fdot2)
+    do_prefetch = bool(prefetch)
+    use_lazy4 = (lazy_k == 4) and ((tile_k % 8) == 0)
 
     @fx.struct
     class DecodeShared:
@@ -190,58 +221,215 @@ def make_loom_decode_splitk_launcher(
 
             load_row = tid // chunks_per_row
             load_c8 = tid % chunks_per_row
+            last_valid_row = t_end - fx.Int32(1)
 
-            for t_base in fx.range(t_begin, t_end, tile_k):
-                # Collaborative 128b GMEM -> LDS: issue both K and V loads for higher MLP.
+            def _issue_loads(base_row, kr_list, vr_list):
+                """Issue all load_steps K+V global reads into distinct rmem slots (high MLP)."""
                 for st in fx.range_constexpr(load_steps):
                     tk_idx = st * rows_per_load + load_row
-                    kv_row = t_base + tk_idx
-                    if kv_row < t_end:
-                        src_vidx = (kv_row * HKV + hkv) * chunks_per_row + load_c8
-                        dst_vidx = tk_idx * ld_chunks + load_c8
-                        kv_g = _load_vec(kv_atom, 8, elem_ty, k_div, src_vidx)
-                        vv_g = _load_vec(kv_atom, 8, elem_ty, v_div, src_vidx)
-                        _store_vec(uni128, 8, elem_ty, kv_g, sk_div, dst_vidx)
-                        _store_vec(uni128, 8, elem_ty, vv_g, sv_div, dst_vidx)
-                fx.gpu.barrier()
+                    raw_row = base_row + tk_idx
+                    # Clamp OOB tail reads to last_valid_row so loads are branch-free and safe.
+                    kv_row = (raw_row < t_end).select(raw_row, last_valid_row)
+                    src_vidx = (kv_row * HKV + hkv) * chunks_per_row + load_c8
+                    fx.copy(kv_atom, fx.slice(k_div, (None, src_vidx)), kr_list[st])
+                    fx.copy(kv_atom, fx.slice(v_div, (None, src_vidx)), vr_list[st])
 
-                rem = t_end - t_base
-                tk_c = fx.Int32(tile_k)
-                k_count = (rem < tk_c).select(rem, tk_c)
+            def _commit_stores(dst_buf_off, kr_list, vr_list):
+                for st in fx.range_constexpr(load_steps):
+                    tk_idx = st * rows_per_load + load_row
+                    dst_vidx = dst_buf_off + tk_idx * ld_chunks + load_c8
+                    fx.copy(uni128, kr_list[st], fx.slice(sk_div, (None, dst_vidx)))
+                    fx.copy(uni128, vr_list[st], fx.slice(sv_div, (None, dst_vidx)))
 
-                for tk in fx.range(sub_k, k_count, 2):
-                    kv_lds_idx = tk * ld_chunks + lane_k
-                    kv_vec = _load_vec(uni128, 8, elem_ty, sk_div, kv_lds_idx)
-                    vv_vec = _load_vec(uni128, 8, elem_ty, sv_div, kv_lds_idx)
-                    if fx.const_expr(do_fdot2):
-                        dot = _dot8_bf16_fdot2(q_f32, kv_vec, zero)
+            def _dot_local(k_lds_idx):
+                kv_vec = _load_vec(uni128, 8, elem_ty, sk_div, k_lds_idx)
+                if fx.const_expr(do_fdot2):
+                    return _dot8_bf16_fdot2(q_f32, kv_vec, zero)
+                return _dot8_bf16_f32(q_f32, kv_vec)
+
+            def _dot_score(k_lds_idx):
+                return fx.coop.warp_sum(_dot_local(k_lds_idx), width=16) * scale_l2
+
+            def _compute_tile(src_buf_off, k_count, m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7):
+                if fx.const_expr(use_lazy4):
+                    if k_count == fx.Int32(tile_k):
+                        for grp_k in fx.range(0, tile_k, 8):
+                            b0 = src_buf_off + (grp_k + sub_k) * ld_chunks + lane_k
+                            # Issue all 4 K LDS loads before waiting on any ds_bpermute.
+                            k0 = _load_vec(uni128, 8, elem_ty, sk_div, b0)
+                            k1 = _load_vec(uni128, 8, elem_ty, sk_div, b0 + 2 * ld_chunks)
+                            k2 = _load_vec(uni128, 8, elem_ty, sk_div, b0 + 4 * ld_chunks)
+                            k3 = _load_vec(uni128, 8, elem_ty, sk_div, b0 + 6 * ld_chunks)
+                            if fx.const_expr(do_fdot2):
+                                d0 = _dot8_bf16_fdot2(q_f32, k0, zero)
+                                d1 = _dot8_bf16_fdot2(q_f32, k1, zero)
+                                d2 = _dot8_bf16_fdot2(q_f32, k2, zero)
+                                d3 = _dot8_bf16_fdot2(q_f32, k3, zero)
+                            else:
+                                d0 = _dot8_bf16_f32(q_f32, k0)
+                                d1 = _dot8_bf16_f32(q_f32, k1)
+                                d2 = _dot8_bf16_f32(q_f32, k2)
+                                d3 = _dot8_bf16_f32(q_f32, k3)
+                            # Interleave width-16 butterfly reductions across all 4 scores.
+                            for off in (8, 4, 2, 1):
+                                o0_s = fx.gpu.shuffle_xor(d0, off, 32)
+                                o1_s = fx.gpu.shuffle_xor(d1, off, 32)
+                                o2_s = fx.gpu.shuffle_xor(d2, off, 32)
+                                o3_s = fx.gpu.shuffle_xor(d3, off, 32)
+                                d0 = d0 + o0_s
+                                d1 = d1 + o1_s
+                                d2 = d2 + o2_s
+                                d3 = d3 + o3_s
+                            s0 = d0 * scale_l2
+                            s1 = d1 * scale_l2
+                            s2 = d2 * scale_l2
+                            s3 = d3 * scale_l2
+
+                            m01 = (s0 > s1).select(s0, s1)
+                            m23 = (s2 > s3).select(s2, s3)
+                            mc = (m01 > m23).select(m01, m23)
+                            m_new = (mc > m_prev).select(mc, m_prev)
+                            alpha = (l_prev > zero).select(_fast_exp2(m_prev - m_new), zero)
+                            p0 = _fast_exp2(s0 - m_new)
+                            p1 = _fast_exp2(s1 - m_new)
+                            p2 = _fast_exp2(s2 - m_new)
+                            p3 = _fast_exp2(s3 - m_new)
+                            l_prev = l_prev * alpha + (p0 + p1 + p2 + p3)
+                            m_prev = m_new
+
+                            # Issue V loads sequentially (BF16 in flight, 1 FP32 vector live at a time).
+                            vf = _load_vec(uni128, 8, elem_ty, sv_div, b0).to(fx.Float32)
+                            o0 = o0 * alpha + p0 * vf[0]
+                            o1 = o1 * alpha + p0 * vf[1]
+                            o2 = o2 * alpha + p0 * vf[2]
+                            o3 = o3 * alpha + p0 * vf[3]
+                            o4 = o4 * alpha + p0 * vf[4]
+                            o5 = o5 * alpha + p0 * vf[5]
+                            o6 = o6 * alpha + p0 * vf[6]
+                            o7 = o7 * alpha + p0 * vf[7]
+
+                            vf = _load_vec(uni128, 8, elem_ty, sv_div, b0 + 2 * ld_chunks).to(fx.Float32)
+                            o0 = o0 + p1 * vf[0]
+                            o1 = o1 + p1 * vf[1]
+                            o2 = o2 + p1 * vf[2]
+                            o3 = o3 + p1 * vf[3]
+                            o4 = o4 + p1 * vf[4]
+                            o5 = o5 + p1 * vf[5]
+                            o6 = o6 + p1 * vf[6]
+                            o7 = o7 + p1 * vf[7]
+
+                            vf = _load_vec(uni128, 8, elem_ty, sv_div, b0 + 4 * ld_chunks).to(fx.Float32)
+                            o0 = o0 + p2 * vf[0]
+                            o1 = o1 + p2 * vf[1]
+                            o2 = o2 + p2 * vf[2]
+                            o3 = o3 + p2 * vf[3]
+                            o4 = o4 + p2 * vf[4]
+                            o5 = o5 + p2 * vf[5]
+                            o6 = o6 + p2 * vf[6]
+                            o7 = o7 + p2 * vf[7]
+
+                            vf = _load_vec(uni128, 8, elem_ty, sv_div, b0 + 6 * ld_chunks).to(fx.Float32)
+                            o0 = o0 + p3 * vf[0]
+                            o1 = o1 + p3 * vf[1]
+                            o2 = o2 + p3 * vf[2]
+                            o3 = o3 + p3 * vf[3]
+                            o4 = o4 + p3 * vf[4]
+                            o5 = o5 + p3 * vf[5]
+                            o6 = o6 + p3 * vf[6]
+                            o7 = o7 + p3 * vf[7]
                     else:
-                        dot = _dot8_bf16_f32(q_f32, kv_vec)
-                    score = fx.coop.warp_sum(dot, width=16) * scale_l2
-                    vf = vv_vec.to(fx.Float32)
+                        for tk in fx.range(sub_k, k_count, 2):
+                            kv_lds_idx = src_buf_off + tk * ld_chunks + lane_k
+                            score = _dot_score(kv_lds_idx)
+                            vf = _load_vec(uni128, 8, elem_ty, sv_div, kv_lds_idx).to(fx.Float32)
+                            m_new = (score > m_prev).select(score, m_prev)
+                            alpha = (l_prev > zero).select(_fast_exp2(m_prev - m_new), zero)
+                            p = _fast_exp2(score - m_new)
+                            l_prev = l_prev * alpha + p
+                            m_prev = m_new
+                            o0 = o0 * alpha + p * vf[0]
+                            o1 = o1 * alpha + p * vf[1]
+                            o2 = o2 * alpha + p * vf[2]
+                            o3 = o3 * alpha + p * vf[3]
+                            o4 = o4 * alpha + p * vf[4]
+                            o5 = o5 * alpha + p * vf[5]
+                            o6 = o6 * alpha + p * vf[6]
+                            o7 = o7 * alpha + p * vf[7]
+                else:
+                    for tk in fx.range(sub_k, k_count, 2):
+                        kv_lds_idx = src_buf_off + tk * ld_chunks + lane_k
+                        score = _dot_score(kv_lds_idx)
+                        vf = _load_vec(uni128, 8, elem_ty, sv_div, kv_lds_idx).to(fx.Float32)
+                        m_new = (score > m_prev).select(score, m_prev)
+                        alpha = (l_prev > zero).select(_fast_exp2(m_prev - m_new), zero)
+                        p = _fast_exp2(score - m_new)
+                        l_prev = l_prev * alpha + p
+                        m_prev = m_new
+                        o0 = o0 * alpha + p * vf[0]
+                        o1 = o1 * alpha + p * vf[1]
+                        o2 = o2 * alpha + p * vf[2]
+                        o3 = o3 * alpha + p * vf[3]
+                        o4 = o4 * alpha + p * vf[4]
+                        o5 = o5 * alpha + p * vf[5]
+                        o6 = o6 * alpha + p * vf[6]
+                        o7 = o7 * alpha + p * vf[7]
+                return m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7
 
-                    m_new = (score > m_prev).select(score, m_prev)
-                    alpha = (l_prev > zero).select(fmath.exp2(m_prev - m_new), zero)
-                    p = fmath.exp2(score - m_new)
-                    l_prev = l_prev * alpha + p
-                    m_prev = m_new
+            if fx.const_expr(do_prefetch):
+                # Prologue: load first tile into LDS buffer 0.
+                k_regs = [fx.make_rmem_tensor(8, elem_ty) for _ in range(load_steps)]
+                v_regs = [fx.make_rmem_tensor(8, elem_ty) for _ in range(load_steps)]
+                _issue_loads(t_begin, k_regs, v_regs)
+                _commit_stores(fx.Int32(0), k_regs, v_regs)
+                _wg_barrier()
 
-                    o0 = o0 * alpha + p * vf[0]
-                    o1 = o1 * alpha + p * vf[1]
-                    o2 = o2 * alpha + p * vf[2]
-                    o3 = o3 * alpha + p * vf[3]
-                    o4 = o4 * alpha + p * vf[4]
-                    o5 = o5 * alpha + p * vf[5]
-                    o6 = o6 * alpha + p * vf[6]
-                    o7 = o7 * alpha + p * vf[7]
-                fx.gpu.barrier()
+                tk_c = fx.Int32(tile_k)
+                tile_idx = fx.Int32(0)
+                for t_base in fx.range(t_begin, t_end, tile_k):
+                    t_next = t_base + tk_c
+                    has_next = t_next < t_end
+                    # Overlap next tile global reads (into VGPRs) with current tile LDS compute.
+                    if has_next:
+                        _issue_loads(t_next, k_regs, v_regs)
+
+                    cur_off = (tile_idx & fx.Int32(1)) * fx.Int32(buf_chunks) if fx.const_expr(use_dbl) else fx.Int32(0)
+                    rem = t_end - t_base
+                    k_count = (rem < tk_c).select(rem, tk_c)
+                    m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7 = _compute_tile(
+                        cur_off, k_count, m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7
+                    )
+
+                    if has_next:
+                        if fx.const_expr(use_dbl):
+                            nxt_off = ((tile_idx + fx.Int32(1)) & fx.Int32(1)) * fx.Int32(buf_chunks)
+                            _commit_stores(nxt_off, k_regs, v_regs)
+                            _wg_barrier()
+                        else:
+                            _wg_barrier()
+                            _commit_stores(fx.Int32(0), k_regs, v_regs)
+                            _wg_barrier()
+                    tile_idx = tile_idx + fx.Int32(1)
+            else:
+                k_regs = [fx.make_rmem_tensor(8, elem_ty) for _ in range(load_steps)]
+                v_regs = [fx.make_rmem_tensor(8, elem_ty) for _ in range(load_steps)]
+                tk_c = fx.Int32(tile_k)
+                for t_base in fx.range(t_begin, t_end, tile_k):
+                    _issue_loads(t_base, k_regs, v_regs)
+                    _commit_stores(fx.Int32(0), k_regs, v_regs)
+                    _wg_barrier()
+                    rem = t_end - t_base
+                    k_count = (rem < tk_c).select(rem, tk_c)
+                    m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7 = _compute_tile(
+                        fx.Int32(0), k_count, m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7
+                    )
+                    _wg_barrier()
 
             # Single end-of-split merge between even half-wave (sub_k=0) and odd half-wave (sub_k=1).
             m_other = fx.gpu.shuffle_xor(m_prev, 16, 32)
             l_other = fx.gpu.shuffle_xor(l_prev, 16, 32)
             m_merged = (m_prev > m_other).select(m_prev, m_other)
-            w_self = (l_prev > zero).select(fmath.exp2(m_prev - m_merged), zero)
-            w_other = (l_other > zero).select(fmath.exp2(m_other - m_merged), zero)
+            w_self = (l_prev > zero).select(_fast_exp2(m_prev - m_merged), zero)
+            w_other = (l_other > zero).select(_fast_exp2(m_other - m_merged), zero)
             l_merged = l_prev * w_self + l_other * w_other
 
             m0 = o0 * w_self + fx.gpu.shuffle_xor(o0, 16, 32) * w_other
@@ -329,21 +517,23 @@ def make_loom_decode_splitk_launcher(
 
 
 def make_loom_decode_combine_launcher(dtype_str: str = "bf16", max_splits: int = 128):
-    """Stage 2: shared-LDS Split-KV reduction (one 128-thread CTA per query head).
+    """Stage 2: 8-warp vectorized Split-KV reduction (one 256-thread CTA per query head).
 
-    Computes global_max and exp2(m[s] - global_max) weights ONCE per head in LDS
-    and reuses them across all D=128 output channels.
+    Each warp processes a disjoint stride of splits with 128-bit BufferCopy128b loads
+    from PARTIAL_ACC (up to 8x more MLP and CU occupancy than 1 wave32, avoiding the
+    serial loop latency stall at 32-128 splits).
     """
     assert dtype_str == "bf16"
     elem_ty = fx.BFloat16
-    block_size = 128
-    BlockReduce = fx.coop.BlockReduce[fx.Float32, block_size]
-    RedStorage = BlockReduce.SharedStorage
+    num_warps = 8
+    block_size = num_warps * 32
 
     @fx.struct
     class CombineShared:
-        red: RedStorage
         weights: fx.Array[fx.Float32, max_splits, 16]
+        warp_m: fx.Array[fx.Float32, num_warps, 16]
+        warp_l: fx.Array[fx.Float32, num_warps, 16]
+        warp_acc: fx.Array[fx.Float32, num_warps * 128, 16]
 
     @flyc.kernel
     def _loom_decode_combine_kernel(
@@ -356,12 +546,17 @@ def make_loom_decode_combine_launcher(dtype_str: str = "bf16", max_splits: int =
     ):
         hq = fx.block_idx.x
         tid = fx.thread_idx.x
+        warp = tid // 32
+        lane = tid % 32
         smem = fx.SharedAllocator().allocate(CombineShared).peek()
-        red = smem.red
         s_w = smem.weights
+        s_wm = smem.warp_m
+        s_wl = smem.warp_l
+        s_acc = smem.warp_acc
         neg_inf = fx.Float32(-1e30)
         zero = fx.Float32(0.0)
 
+        # Stage 2a: global max across splits (single wave0 if num_splits <= 32, else all warps).
         local_m = neg_inf
         for s in fx.range(tid, num_splits, block_size):
             idx = s * HQ + hq
@@ -369,26 +564,79 @@ def make_loom_decode_combine_launcher(dtype_str: str = "bf16", max_splits: int =
             ms = PARTIAL_M[idx]
             cand = (ls > zero).select(ms, neg_inf)
             local_m = (cand > local_m).select(cand, local_m)
-        global_m = BlockReduce(local_m, fx.ReductionOp.MAX, storage=red)
+        wm = local_m
+        for off in (16, 8, 4, 2, 1):
+            other = fx.gpu.shuffle_xor(wm, off, 32)
+            wm = (other > wm).select(other, wm)
+        if lane == 0:
+            s_wm[warp] = wm
+        _wg_barrier()
+        global_m = s_wm[0]
+        for w_i in fx.range_constexpr(1, num_warps):
+            cand_m = s_wm[w_i]
+            global_m = (cand_m > global_m).select(cand_m, global_m)
 
+        # Stage 2b: weights & total_l.
         local_l = zero
         for s in fx.range(tid, num_splits, block_size):
             idx = s * HQ + hq
             ls = PARTIAL_L[idx]
             ms = PARTIAL_M[idx]
-            w = (ls > zero).select(fmath.exp2(ms - global_m), zero)
+            w = (ls > zero).select(_fast_exp2(ms - global_m), zero)
             s_w[s] = w
             local_l = local_l + ls * w
-        fx.gpu.barrier()
-        total_l = BlockReduce(local_l, fx.ReductionOp.ADD, storage=red)
-
+        wl = fx.coop.warp_sum(local_l, width=32)
+        if lane == 0:
+            s_wl[warp] = wl
+        _wg_barrier()
+        total_l = zero
+        for w_i in fx.range_constexpr(0, num_warps):
+            total_l = total_l + s_wl[w_i]
         inv_l = (total_l > zero).select(fx.Float32(1.0) / total_l, zero)
-        acc = zero
-        for s in fx.range(0, num_splits, 1):
+
+        # Stage 2c: parallel warp-strided 128-bit partial accumulation.
+        pa_t = fx.rocdl.make_buffer_tensor(
+            fx.make_view(PARTIAL_ACC, fx.make_layout(num_splits * HQ * 128, 1))
+        )
+        pa_div = fx.logical_divide(pa_t, fx.make_layout(4, 1))
+        pa_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+
+        a0 = zero
+        a1 = zero
+        a2 = zero
+        a3 = zero
+        for s in fx.range(warp, num_splits, num_warps):
             w = s_w[s]
             if w > zero:
-                acc = acc + PARTIAL_ACC[(s * HQ + hq) * 128 + tid] * w
-        Y[hq * 128 + tid] = (acc * inv_l).to(elem_ty)
+                v4 = _load_vec(pa_atom, 4, fx.Float32, pa_div, (s * HQ + hq) * 32 + lane)
+                a0 = a0 + v4[0] * w
+                a1 = a1 + v4[1] * w
+                a2 = a2 + v4[2] * w
+                a3 = a3 + v4[3] * w
+
+        base_c = lane * 4
+        s_acc[warp * 128 + base_c + 0] = a0
+        s_acc[warp * 128 + base_c + 1] = a1
+        s_acc[warp * 128 + base_c + 2] = a2
+        s_acc[warp * 128 + base_c + 3] = a3
+        _wg_barrier()
+
+        if warp == 0:
+            r0 = zero
+            r1 = zero
+            r2 = zero
+            r3 = zero
+            for w_i in fx.range_constexpr(0, num_warps):
+                off_c = w_i * 128 + base_c
+                r0 = r0 + s_acc[off_c + 0]
+                r1 = r1 + s_acc[off_c + 1]
+                r2 = r2 + s_acc[off_c + 2]
+                r3 = r3 + s_acc[off_c + 3]
+            y_t = fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(HQ * 128, 1)))
+            y_div = fx.logical_divide(y_t, fx.make_layout(4, 1))
+            y_atom = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), 16)
+            out_f = fx.Vector.from_elements([r0 * inv_l, r1 * inv_l, r2 * inv_l, r3 * inv_l], fx.Float32)
+            _store_vec(y_atom, 4, elem_ty, out_f.to(elem_ty), y_div, hq * 32 + lane)
 
     @flyc.jit
     def launch_loom_decode_combine(

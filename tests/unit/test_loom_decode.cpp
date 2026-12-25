@@ -1,6 +1,9 @@
 #include "loom/graph.hpp"
 #include "loom/opset.hpp"
 #include "loom/registry.hpp"
+#include "flydsl_loom_decode_combine_bf16.h"
+#include "flydsl_loom_decode_splitk_bf16.h"
+#include "flydsl_loom_decode_splitk_g4_bf16.h"
 #include "register_kernels_gfx1201.hpp"
 #include "test_framework.hpp"
 
@@ -172,10 +175,10 @@ int run_parity_mode(const std::string& dir, const OpsetRegistry& opset, const Ke
     TEST_MAIN_END();
 }
 
-int run_bench_mode(const OpsetRegistry& opset, const KernelRegistry& kernels, bool flush_mall) {
-    constexpr int64_t HQ = 16, HKV = 2, D = 128;
+int run_bench_mode(const OpsetRegistry& opset, const KernelRegistry& kernels, bool flush_mall, bool ring_cold, bool g4_mode) {
+    const int64_t HQ = g4_mode ? 8 : 16, HKV = 2, D = 128;
     const int64_t kv_list[] = {128, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536};
-    const size_t flush_bytes = flush_mall ? (128u * 1024u * 1024u) : 0u;
+    const size_t flush_bytes = (flush_mall && !ring_cold) ? (128u * 1024u * 1024u) : 0u;
     void* d_flush = nullptr;
     if (flush_bytes > 0) CHECK(hip_ok(hipMalloc(&d_flush, flush_bytes), "d_flush"));
 
@@ -185,7 +188,8 @@ int run_bench_mode(const OpsetRegistry& opset, const KernelRegistry& kernels, bo
     CHECK(hip_ok(hipEventCreate(&ev_s), "ev_s"));
     CHECK(hip_ok(hipEventCreate(&ev_e), "ev_e"));
 
-    std::printf("\n=== Loom Decode Bench (bf16, HQ=16, HKV=2, D=128, flush_mall=%d) ===\n", flush_mall ? 1 : 0);
+    std::printf("\n=== Loom Decode Bench (bf16, HQ=%lld, HKV=%lld, D=128, flush_mall=%d, ring_cold=%d) ===\n",
+                static_cast<long long>(HQ), static_cast<long long>(HKV), flush_mall ? 1 : 0, ring_cold ? 1 : 0);
     std::printf("  %-8s  %10s  %10s  %10s  %10s\n", "KV_LEN", "med_us", "p10_us", "GB/s", "variant");
 
     for (int64_t kv : kv_list) {
@@ -205,15 +209,28 @@ int run_bench_mode(const OpsetRegistry& opset, const KernelRegistry& kernels, bo
             return p;
         };
 
+        const size_t one_kv_pair = 2u * kv_bytes;
+        const int ring_n = ring_cold
+                               ? static_cast<int>(std::clamp<size_t>((256u * 1024u * 1024u + one_kv_pair - 1u) / one_kv_pair, 4u, 256u))
+                               : 1;
         void* d_q = alloc_rand(q_bytes, 1u);
-        void* d_k = alloc_rand(kv_bytes, 2u);
-        void* d_v = alloc_rand(kv_bytes, 3u);
+        std::vector<void*> d_ks(static_cast<size_t>(ring_n), nullptr);
+        std::vector<void*> d_vs(static_cast<size_t>(ring_n), nullptr);
+        // Allocate one source buffer and copy for fast setup when ring_n is large.
+        d_ks[0] = alloc_rand(kv_bytes, 2u);
+        d_vs[0] = alloc_rand(kv_bytes, 3u);
+        for (int ri = 1; ri < ring_n; ++ri) {
+            CHECK(hip_ok(hipMalloc(&d_ks[static_cast<size_t>(ri)], kv_bytes), "ring k"));
+            CHECK(hip_ok(hipMalloc(&d_vs[static_cast<size_t>(ri)], kv_bytes), "ring v"));
+            CHECK(hip_ok(hipMemcpy(d_ks[static_cast<size_t>(ri)], d_ks[0], kv_bytes, hipMemcpyDeviceToDevice), "ring kc"));
+            CHECK(hip_ok(hipMemcpy(d_vs[static_cast<size_t>(ri)], d_vs[0], kv_bytes, hipMemcpyDeviceToDevice), "ring vc"));
+        }
         void* d_y = nullptr;
         CHECK(hip_ok(hipMalloc(&d_y, q_bytes), "d_y"));
 
         const int batch = (kv <= 1024) ? 50 : (kv <= 8192 ? 20 : 10);
-        const int reps = 30;
-        const int eff_batch = flush_mall ? 1 : batch;
+        const int reps = ring_cold ? std::max(32, ring_n * 2) : 30;
+        const int eff_batch = (flush_mall || ring_cold) ? 1 : batch;
 
         auto bench_backend = [&](const char* label, Backend pref, const char* override_variant) {
             Graph g;
@@ -240,22 +257,25 @@ int run_bench_mode(const OpsetRegistry& opset, const KernelRegistry& kernels, bo
             opts.enable_hip_graph = true;
             Executable exec;
             CHECK(Executable::compile(g, opset, local_kr, opts, exec).is_ok());
-            Bindings b(exec);
-            CHECK(b.set_input(0, d_q).is_ok());
-            CHECK(b.set_input(1, d_k).is_ok());
-            CHECK(b.set_input(2, d_v).is_ok());
-            CHECK(b.set_output(0, d_y).is_ok());
 
-            // Capture eff_batch launches into one HIP Graph (zero per-call host wait inside window).
-            hipGraph_t hg = nullptr;
-            hipGraphExec_t hge = nullptr;
-            CHECK(hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "begin cap"));
-            for (int i = 0; i < eff_batch; ++i) {
-                CHECK(exec.run(b, stream).is_ok());
+            std::vector<hipGraph_t> hgs(static_cast<size_t>(ring_n), nullptr);
+            std::vector<hipGraphExec_t> hges(static_cast<size_t>(ring_n), nullptr);
+            for (int ri = 0; ri < ring_n; ++ri) {
+                Bindings b(exec);
+                CHECK(b.set_input(0, d_q).is_ok());
+                CHECK(b.set_input(1, d_ks[static_cast<size_t>(ri)]).is_ok());
+                CHECK(b.set_input(2, d_vs[static_cast<size_t>(ri)]).is_ok());
+                CHECK(b.set_output(0, d_y).is_ok());
+                CHECK(hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "begin cap"));
+                for (int i = 0; i < eff_batch; ++i) {
+                    CHECK(exec.run(b, stream).is_ok());
+                }
+                CHECK(hip_ok(hipStreamEndCapture(stream, &hgs[static_cast<size_t>(ri)]), "end cap"));
+                CHECK(hip_ok(hipGraphInstantiate(&hges[static_cast<size_t>(ri)], hgs[static_cast<size_t>(ri)], nullptr, nullptr, 0), "inst"));
             }
-            CHECK(hip_ok(hipStreamEndCapture(stream, &hg), "end cap"));
-            CHECK(hip_ok(hipGraphInstantiate(&hge, hg, nullptr, nullptr, 0), "inst"));
-            for (int w = 0; w < 5; ++w) CHECK(hip_ok(hipGraphLaunch(hge, stream), "warmup"));
+            for (int w = 0; w < std::max(5, ring_n); ++w) {
+                CHECK(hip_ok(hipGraphLaunch(hges[static_cast<size_t>(w % ring_n)], stream), "warmup"));
+            }
             CHECK(hip_ok(hipStreamSynchronize(stream), "warmup sync"));
 
             std::vector<double> samples;
@@ -266,7 +286,7 @@ int run_bench_mode(const OpsetRegistry& opset, const KernelRegistry& kernels, bo
                     CHECK(hip_ok(hipStreamSynchronize(stream), "flush sync"));
                 }
                 CHECK(hip_ok(hipEventRecord(ev_s, stream), "ev_s"));
-                CHECK(hip_ok(hipGraphLaunch(hge, stream), "launch"));
+                CHECK(hip_ok(hipGraphLaunch(hges[static_cast<size_t>(r % ring_n)], stream), "launch"));
                 CHECK(hip_ok(hipEventRecord(ev_e, stream), "ev_e"));
                 CHECK(hip_ok(hipEventSynchronize(ev_e), "sync"));
                 float ms = 0.0f;
@@ -281,15 +301,21 @@ int run_bench_mode(const OpsetRegistry& opset, const KernelRegistry& kernels, bo
             std::printf("  %-8lld  %10.2f  %10.2f  %10.1f  %s\n",
                         static_cast<long long>(kv), med, p10, gb_s, label);
 
-            (void)hipGraphExecDestroy(hge);
-            (void)hipGraphDestroy(hg);
+            for (int ri = 0; ri < ring_n; ++ri) {
+                (void)hipGraphExecDestroy(hges[static_cast<size_t>(ri)]);
+                (void)hipGraphDestroy(hgs[static_cast<size_t>(ri)]);
+            }
         };
 
         bench_backend("loom_decode", Backend::FlyDsl, "flydsl_loom_decode_bf16");
-        bench_backend("sdpa_gqa128", Backend::FlyDsl, "flydsl_sdpa_bf16_gqa128");
+        if (!ring_cold && !g4_mode) {
+            bench_backend("sdpa_gqa128", Backend::FlyDsl, "flydsl_sdpa_bf16_gqa128");
+        }
         (void)hipFree(d_q);
-        (void)hipFree(d_k);
-        (void)hipFree(d_v);
+        for (int ri = 0; ri < ring_n; ++ri) {
+            (void)hipFree(d_ks[static_cast<size_t>(ri)]);
+            (void)hipFree(d_vs[static_cast<size_t>(ri)]);
+        }
         (void)hipFree(d_y);
     }
 
@@ -372,7 +398,7 @@ void test_sdpa_kv_gqa4(const OpsetRegistry& opset, const KernelRegistry& kernels
     CHECK(b.set_output(0, d_y).is_ok());
     CHECK(exec.capture(b, stream).is_ok());
 
-    for (int32_t seq : {seq0, 12}) {
+    for (int32_t seq : {1, 12, 15, 16, 17, 31, 32, 33, seq0, 63, 64, 65, 127, 128, 129, 255, 256}) {
         CHECK(hip_ok(hipMemcpy(d_seq, &seq, sizeof(int32_t), hipMemcpyHostToDevice), "g4 H2D seq"));
         CHECK(exec.run(b, stream).is_ok());
         std::vector<uint16_t> hy(hq.size());
@@ -426,6 +452,108 @@ void test_sdpa_kv_gqa4(const OpsetRegistry& opset, const KernelRegistry& kernels
 
 } // namespace
 
+int run_split_sweep(bool g4_mode) {
+    const int64_t HQ = g4_mode ? 8 : 16, HKV = 2, D = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const int32_t splits_list[] = {8, 16, 32, 64, 96, 128};
+    const int64_t kv_list[] = {4096, 8192, 16384, 32768, 65536};
+    hipStream_t stream = nullptr;
+    CHECK(hip_ok(hipStreamCreate(&stream), "stream"));
+    hipEvent_t e0 = nullptr, e1 = nullptr;
+    CHECK(hip_ok(hipEventCreate(&e0), "e0"));
+    CHECK(hip_ok(hipEventCreate(&e1), "e1"));
+
+    const size_t q_bytes = static_cast<size_t>(HQ * D) * 2u;
+    void *d_q = nullptr, *d_y = nullptr, *d_pa = nullptr, *d_pm = nullptr, *d_pl = nullptr;
+    int32_t* d_seq = nullptr;
+    CHECK(hip_ok(hipMalloc(&d_q, q_bytes), "q"));
+    CHECK(hip_ok(hipMalloc(&d_y, q_bytes), "y"));
+    CHECK(hip_ok(hipMalloc(&d_pa, 128u * HQ * 128u * 4u), "pa"));
+    CHECK(hip_ok(hipMalloc(&d_pm, 128u * HQ * 4u), "pm"));
+    CHECK(hip_ok(hipMalloc(&d_pl, 128u * HQ * 4u), "pl"));
+    CHECK(hip_ok(hipMalloc(&d_seq, 4u), "seq"));
+    CHECK(hip_ok(hipMemset(d_q, 0x3C, q_bytes), "mq"));
+
+    auto call_s1 = [&](void* dk, void* dv, int32_t kv, int32_t ns) {
+        if (g4_mode) {
+            return loom_aot_flydsl_loom_decode_splitk_g4_bf16_gfx1201_call(
+                d_q, dk, dv, d_y, d_pa, d_pm, d_pl, d_seq, kv, static_cast<int32_t>(HQ), static_cast<int32_t>(HKV), scale, ns, 0, stream);
+        }
+        return loom_aot_flydsl_loom_decode_splitk_bf16_gfx1201_call(
+            d_q, dk, dv, d_y, d_pa, d_pm, d_pl, d_seq, kv, static_cast<int32_t>(HQ), static_cast<int32_t>(HKV), scale, ns, 0, stream);
+    };
+
+    std::printf("\n=== Split Sweep (bf16, HQ=%lld, HKV=%lld, D=128, ring_cold stage1-only & combine-only) ===\n",
+                static_cast<long long>(HQ), static_cast<long long>(HKV));
+    for (int64_t kv : kv_list) {
+        const size_t kv_bytes = static_cast<size_t>(kv * HKV * D) * 2u;
+        const int ring_n = static_cast<int>(std::clamp<size_t>((256u * 1024u * 1024u + 2u * kv_bytes - 1u) / (2u * kv_bytes), 4u, 64u));
+        std::vector<void*> ks(static_cast<size_t>(ring_n)), vs(static_cast<size_t>(ring_n));
+        for (int i = 0; i < ring_n; ++i) {
+            CHECK(hip_ok(hipMalloc(&ks[static_cast<size_t>(i)], kv_bytes), "rk"));
+            CHECK(hip_ok(hipMalloc(&vs[static_cast<size_t>(i)], kv_bytes), "rv"));
+            CHECK(hip_ok(hipMemset(ks[static_cast<size_t>(i)], 0x3C, kv_bytes), "mk"));
+            CHECK(hip_ok(hipMemset(vs[static_cast<size_t>(i)], 0x3C, kv_bytes), "mv"));
+        }
+        CHECK(hip_ok(hipDeviceSynchronize(), "init sync"));
+        std::printf("KV=%-6lld (%.2f MB, ring=%d):\n", static_cast<long long>(kv), (2.0 * kv_bytes) / 1e6, ring_n);
+        for (int32_t ns : splits_list) {
+            const int reps = std::max(40, ring_n * 2);
+            // Time batched 20 launches cycling ring buffers inside one HIP Graph (no host launch overhead).
+            hipGraph_t g1 = nullptr, gc = nullptr;
+            hipGraphExec_t ge1 = nullptr, gec = nullptr;
+            CHECK(hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "c1"));
+            for (int r = 0; r < ring_n; ++r) {
+                CHECK(call_s1(ks[static_cast<size_t>(r)], vs[static_cast<size_t>(r)], static_cast<int32_t>(kv), ns) == 0);
+            }
+            CHECK(hip_ok(hipStreamEndCapture(stream, &g1), "e1"));
+            CHECK(hip_ok(hipGraphInstantiate(&ge1, g1, nullptr, nullptr, 0), "i1"));
+            CHECK(hip_ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "cc"));
+            for (int r = 0; r < 20; ++r) {
+                CHECK(loom_aot_flydsl_loom_decode_combine_bf16_gfx1201_call(
+                    d_pa, d_pm, d_pl, d_y, static_cast<int32_t>(HQ), ns, stream) == 0);
+            }
+            CHECK(hip_ok(hipStreamEndCapture(stream, &gc), "ec"));
+            CHECK(hip_ok(hipGraphInstantiate(&gec, gc, nullptr, nullptr, 0), "ic"));
+            (void)reps;
+            for (int w = 0; w < 3; ++w) {
+                CHECK(hip_ok(hipGraphLaunch(ge1, stream), "w1"));
+                CHECK(hip_ok(hipGraphLaunch(gec, stream), "wc"));
+            }
+            CHECK(hip_ok(hipStreamSynchronize(stream), "ws"));
+            std::vector<double> s1_v, sc_v;
+            for (int it = 0; it < 15; ++it) {
+                float ms = 0.0f;
+                CHECK(hip_ok(hipEventRecord(e0, stream), "r0"));
+                CHECK(hip_ok(hipGraphLaunch(ge1, stream), "l1"));
+                CHECK(hip_ok(hipEventRecord(e1, stream), "r1"));
+                CHECK(hip_ok(hipEventSynchronize(e1), "s1"));
+                CHECK(hip_ok(hipEventElapsedTime(&ms, e0, e1), "t1"));
+                s1_v.push_back(ms * 1000.0 / ring_n);
+                CHECK(hip_ok(hipEventRecord(e0, stream), "c0"));
+                CHECK(hip_ok(hipGraphLaunch(gec, stream), "lc"));
+                CHECK(hip_ok(hipEventRecord(e1, stream), "c1"));
+                CHECK(hip_ok(hipEventSynchronize(e1), "sc"));
+                CHECK(hip_ok(hipEventElapsedTime(&ms, e0, e1), "tc"));
+                sc_v.push_back(ms * 1000.0 / 20.0);
+            }
+            std::sort(s1_v.begin(), s1_v.end());
+            std::sort(sc_v.begin(), sc_v.end());
+            const double s1 = s1_v[s1_v.size() / 2];
+            const double sc = sc_v[sc_v.size() / 2];
+            const double gbs = (2.0 * kv_bytes / 1e9) / (s1 / 1e6);
+            std::printf("  splits=%3d  stage1=%7.2f us (%5.1f GB/s)  combine=%5.2f us  sum=%7.2f us\n",
+                        ns, s1, gbs, sc, s1 + sc);
+            (void)hipGraphExecDestroy(ge1); (void)hipGraphDestroy(g1);
+            (void)hipGraphExecDestroy(gec); (void)hipGraphDestroy(gc);
+        }
+        for (int i = 0; i < ring_n; ++i) { (void)hipFree(ks[static_cast<size_t>(i)]); (void)hipFree(vs[static_cast<size_t>(i)]); }
+    }
+    (void)hipFree(d_seq); (void)hipFree(d_pl); (void)hipFree(d_pm); (void)hipFree(d_pa); (void)hipFree(d_y); (void)hipFree(d_q);
+    (void)hipEventDestroy(e0); (void)hipEventDestroy(e1); (void)hipStreamDestroy(stream);
+    TEST_MAIN_END();
+}
+
 int main(int argc, char** argv) {
     const int dev = select_gfx1201_device();
     if (dev < 0) {
@@ -444,9 +572,19 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--parity-dir") {
         return run_parity_mode(argv[2], opset, kernels);
     }
+    if (argc >= 2 && std::string(argv[1]) == "--split-sweep") {
+        const bool g4 = (argc >= 3 && std::string(argv[2]) == "--g4");
+        return run_split_sweep(g4);
+    }
     if (argc >= 2 && std::string(argv[1]) == "--bench") {
-        const bool flush = (argc >= 3 && std::string(argv[2]) == "--flush");
-        return run_bench_mode(opset, kernels, flush);
+        bool flush = false, ring = false, g4 = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--flush") flush = true;
+            else if (a == "--ring") ring = true;
+            else if (a == "--g4") g4 = true;
+        }
+        return run_bench_mode(opset, kernels, flush, ring, g4);
     }
 
     hipStream_t stream = nullptr;
