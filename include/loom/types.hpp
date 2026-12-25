@@ -47,7 +47,9 @@ enum class DType : uint32_t {
     INT8 = 4,
     INT32 = 5,
     // Packed/quantized codecs (>= 100, matching .loom TNDX spec; never renumbered).
+    FP8_E4M3 = 100,
     INT4_SYM_G = 102,
+    NVFP4 = 105,
 };
 
 inline constexpr uint32_t dtype_bit(DType dt) {
@@ -57,7 +59,9 @@ inline constexpr uint32_t dtype_bit(DType dt) {
     case DType::BF16:       return 1u << 3;
     case DType::INT8:       return 1u << 4;
     case DType::INT32:      return 1u << 5;
+    case DType::FP8_E4M3:   return 1u << 15;
     case DType::INT4_SYM_G: return 1u << 16;
+    case DType::NVFP4:      return 1u << 17;
     case DType::Invalid:
     default:                return 0u;
     }
@@ -81,6 +85,8 @@ enum class LayoutKind : uint32_t {
     // Two offset-8 nibbles/byte, interleaved 8-elem u32 words:
     //   lo = w & 0x0F0F0F0F -> [u0,u1,u2,u3], hi = (w>>4) & 0x0F0F0F0F -> [u4,u5,u6,u7].
     PackedI4NibbleK = 100,
+    // Two E2M1 nibbles/byte, plain row-major (low nibble = even k, high nibble = odd k).
+    PackedNVFP4K = 101,
 };
 
 enum class DeviceType : uint32_t {
@@ -112,6 +118,8 @@ struct TensorDesc {
                                      uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
     static TensorDesc make_packed_i4(const std::vector<int64_t>& logical_shape,
                                      uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
+    static TensorDesc make_packed_nvfp4(const std::vector<int64_t>& logical_shape,
+                                        uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
 
     void fill_contiguous_strides();
     bool is_valid() const;

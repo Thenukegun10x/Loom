@@ -11,11 +11,13 @@ size_t dtype_size_bytes(DType dt) {
     case DType::FP32:  return 4;
     case DType::FP16:  return 2;
     case DType::BF16:  return 2;
-    case DType::INT8:  return 1;
-    case DType::INT32: return 4;
+    case DType::INT8:     return 1;
+    case DType::FP8_E4M3: return 1;
+    case DType::INT32:    return 4;
     case DType::INT4_SYM_G: // Packed sub-byte type; use TensorDesc::byte_size().
+    case DType::NVFP4:
     case DType::Invalid:
-    default:           return 0;
+    default:              return 0;
     }
 }
 
@@ -26,7 +28,9 @@ std::string_view dtype_name(DType dt) {
     case DType::BF16:       return "bf16";
     case DType::INT8:       return "int8";
     case DType::INT32:      return "int32";
+    case DType::FP8_E4M3:   return "fp8_e4m3";
     case DType::INT4_SYM_G: return "int4_sym_g";
+    case DType::NVFP4:      return "nvfp4";
     case DType::Invalid:
     default:                return "invalid";
     }
@@ -38,7 +42,9 @@ bool dtype_from_name(std::string_view s, DType& out) {
     if (s == "bf16")                                { out = DType::BF16; return true; }
     if (s == "int8" || s == "i8")                   { out = DType::INT8; return true; }
     if (s == "int32" || s == "i32")                 { out = DType::INT32; return true; }
+    if (s == "fp8_e4m3" || s == "f8_e4m3")          { out = DType::FP8_E4M3; return true; }
     if (s == "int4_sym_g" || s == "i4_sym_g" || s == "int4") { out = DType::INT4_SYM_G; return true; }
+    if (s == "nvfp4")                               { out = DType::NVFP4; return true; }
     return false;
 }
 
@@ -93,6 +99,19 @@ TensorDesc TensorDesc::make_packed_i4(const std::vector<int64_t>& logical_shape,
     return d;
 }
 
+TensorDesc TensorDesc::make_packed_nvfp4(const std::vector<int64_t>& logical_shape, uint32_t align) {
+    TensorDesc d;
+    d.dtype = DType::NVFP4;
+    d.layout = LayoutKind::PackedNVFP4K;
+    d.align_bytes = align == 0 ? static_cast<uint32_t>(kDefaultAlignment) : align;
+    d.rank = static_cast<uint32_t>(std::min<size_t>(logical_shape.size(), kMaxRank));
+    for (uint32_t i = 0; i < d.rank; ++i) {
+        d.dims[i] = logical_shape[i];
+    }
+    d.fill_contiguous_strides();
+    return d;
+}
+
 void TensorDesc::fill_contiguous_strides() {
     strides.fill(0);
     if (rank == 0) return;
@@ -115,6 +134,14 @@ bool TensorDesc::is_valid() const {
             if (dims[i] <= 0) return false;
         }
         return (dims[rank - 1] % 8) == 0;
+    }
+    if (dtype == DType::NVFP4) {
+        if (layout != LayoutKind::PackedNVFP4K) return false;
+        if (rank == 0) return false;
+        for (uint32_t i = 0; i < rank; ++i) {
+            if (dims[i] <= 0) return false;
+        }
+        return (dims[rank - 1] % 16) == 0;
     }
     if (dtype_size_bytes(dtype) == 0) return false;
     if (layout != LayoutKind::DenseContiguous && layout != LayoutKind::Strided) return false;
@@ -155,7 +182,7 @@ Status TensorDesc::byte_size(size_t& out) const {
     size_t n = 0;
     Status st = numel(n);
     if (!st) return st;
-    if (dtype == DType::INT4_SYM_G) {
+    if (dtype == DType::INT4_SYM_G || dtype == DType::NVFP4) {
         out = (n + 1u) / 2u;
         return Status::ok();
     }

@@ -1666,6 +1666,7 @@ from zaya import (
 )
 from expert_copy import make_expert_copy_batch_launcher
 from expert_page import make_expert_page_plan_launcher
+from nvfp4 import make_nvfp4_moe_w13_silu_launcher, make_nvfp4_moe_w2_launcher
 from moe_v2 import (
     make_argmax_launcher,
     make_moe_align_sort_launcher,
@@ -1758,4 +1759,6 @@ FACTORIES = {
     "argmax": make_argmax_launcher,
     "expert_copy_batch": make_expert_copy_batch_launcher,
     "expert_page_plan": make_expert_page_plan_launcher,
+    "nvfp4_moe_w13_silu": make_nvfp4_moe_w13_silu_launcher,
+    "nvfp4_moe_w2": make_nvfp4_moe_w2_launcher,
 }

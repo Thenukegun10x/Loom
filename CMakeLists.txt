@@ -239,6 +239,8 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_down_i8_wmma_small_bf16
     flydsl_expert_copy_batch_i32
     flydsl_expert_page_plan_i32
+    flydsl_moe_nvfp4_w13_silu_bf16
+    flydsl_moe_nvfp4_w2_reduce_bf16
   )
 
   if(WIN32)
@@ -295,6 +297,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/zaya.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_copy.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_page.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -499,6 +502,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_moe_v2 PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_moe_v2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_moe_v2 COMMAND test_moe_v2)
+
+    add_executable(test_nvfp4 tests/unit/test_nvfp4.cpp)
+    target_link_libraries(test_nvfp4 PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_nvfp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_nvfp4 COMMAND test_nvfp4)
 
     add_executable(test_loom_container tests/unit/test_loom_container.cpp)
     target_link_libraries(test_loom_container PRIVATE loom_io loom_core hip::host)

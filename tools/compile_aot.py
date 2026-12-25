@@ -1541,6 +1541,57 @@ static Status launch_moe_page_remap(void* const* bufs, const LaunchContext& ctx)
     return Status::ok();
 }}""")
 
+    # 4c. Native lossless NVFP4 MoE W4A8 kernels
+    if _has("flydsl_moe_nvfp4_w13_silu_bf16"):
+        sym = f"loom_aot_flydsl_moe_nvfp4_w13_silu_bf16_{arch}"
+        parts.append(f"""
+static void init_moe_nvfp4_w13_silu() {{ init_flydsl_moe_nvfp4_w13_silu_bf16(); }}
+static void unload_moe_nvfp4_w13_silu() {{ unload_flydsl_moe_nvfp4_w13_silu_bf16(); }}
+static Status launch_moe_nvfp4_w13_silu(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xq = ctx.inputs[0];
+    const TensorDesc& ids = ctx.inputs[2];
+    const TensorDesc& w = ctx.inputs[3];
+    const int32_t M = static_cast<int32_t>(xq.dims[0]);
+    const int32_t K = static_cast<int32_t>(xq.dims[1] * 4);
+    const int32_t tk = static_cast<int32_t>(ids.dims[1]);
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t I = static_cast<int32_t>(w.dims[1] / 2);
+    const int32_t ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    if (ag != 32) {{
+        return Status::error(StatusCode::Unsupported, "moe_nvfp4_w13_silu compiled kernel only supports act_group_size=32");
+    }}
+    const float gcap = static_cast<float>(ctx.attrs->get_f64("gate_softcap", 0.0));
+    const float ucap = static_cast<float>(ctx.attrs->get_f64("up_softcap", 0.0));
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        M, tk, I, K, ag, gcap, ucap, E, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_w13_silu failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_moe_nvfp4_w2_reduce_bf16"):
+        sym = f"loom_aot_flydsl_moe_nvfp4_w2_reduce_bf16_{arch}"
+        parts.append(f"""
+static void init_moe_nvfp4_w2_reduce() {{ init_flydsl_moe_nvfp4_w2_reduce_bf16(); }}
+static void unload_moe_nvfp4_w2_reduce() {{ unload_flydsl_moe_nvfp4_w2_reduce_bf16(); }}
+static Status launch_moe_nvfp4_w2_reduce(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xq = ctx.inputs[0];
+    const TensorDesc& ids = ctx.inputs[2];
+    const TensorDesc& w = ctx.inputs[4];
+    const int32_t M = static_cast<int32_t>(ids.dims[0]);
+    const int32_t tk = static_cast<int32_t>(ids.dims[1]);
+    const int32_t K = static_cast<int32_t>(xq.dims[2] * 4);
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t H = static_cast<int32_t>(w.dims[1]);
+    const int32_t ag = static_cast<int32_t>(ctx.attrs->get_i64("act_group_size", 32));
+    if (ag != 32) {{
+        return Status::error(StatusCode::Unsupported, "moe_nvfp4_w2_reduce compiled kernel only supports act_group_size=32");
+    }}
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+        M, tk, H, K, ag, E, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_w2_reduce failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
     # 5. moe_weighted_reduce
     for dt in ("bf16", "fp32"):
         kid = f"flydsl_moe_weighted_reduce_{dt}"
@@ -1827,6 +1878,42 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_moe_page_remap;
         ke.init_module = init_moe_page_remap;
         ke.unload_module = unload_moe_page_remap;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    if _has("flydsl_moe_nvfp4_w13_silu_bf16"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_nvfp4_w13_silu", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_nvfp4_w13_silu_bf16";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.hip_graph_safe = true;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT32, DType::NVFP4, DType::FP8_E4M3, DType::FP32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.launch = launch_moe_nvfp4_w13_silu;
+        ke.init_module = init_moe_nvfp4_w13_silu;
+        ke.unload_module = unload_moe_nvfp4_w13_silu;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    if _has("flydsl_moe_nvfp4_w2_reduce_bf16"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_nvfp4_w2_reduce", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_nvfp4_w2_reduce_bf16";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.hip_graph_safe = true;
+        ke.input_dtypes = {{DType::INT32, DType::FP32, DType::INT32, DType::FP32, DType::NVFP4, DType::FP8_E4M3, DType::FP32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.launch = launch_moe_nvfp4_w2_reduce;
+        ke.init_module = init_moe_nvfp4_w2_reduce;
+        ke.unload_module = unload_moe_nvfp4_w2_reduce;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
 
@@ -4053,6 +4140,8 @@ def main() -> int:
     expert_copy_file = expert_copy_file.resolve() if expert_copy_file.is_file() else None
     expert_page_file = kernels_dir / "expert_page.py"
     expert_page_file = expert_page_file.resolve() if expert_page_file.is_file() else None
+    nvfp4_file = kernels_dir / "nvfp4.py"
+    nvfp4_file = nvfp4_file.resolve() if nvfp4_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -4121,6 +4210,8 @@ def main() -> int:
             extra_deps.append(expert_copy_file)
         if expert_page_file and e.get("factory") == "expert_page_plan":
             extra_deps.append(expert_page_file)
+        if nvfp4_file and e.get("factory") in ("nvfp4_moe_w13_silu", "nvfp4_moe_w2"):
+            extra_deps.append(nvfp4_file)
         entry_deps = dep_files + extra_deps
         digest = _sha256_files(entry_deps, sig)
 

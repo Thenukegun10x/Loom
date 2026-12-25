@@ -1764,6 +1764,116 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(mpage)); !st) return st;
 
+    // Additive v2 op: core.moe_nvfp4_w13_silu@v2 computes native lossless NVFP4
+    // (E2M1 + E4M3 g16 + per-expert outer) interleaved gate/up + optional softcapped SwiGLU.
+    OpSchema mnv13;
+    mnv13.domain = "core";
+    mnv13.name = "moe_nvfp4_w13_silu";
+    mnv13.since_version = 2;
+    mnv13.min_inputs = 6;
+    mnv13.max_inputs = 6;
+    mnv13.min_outputs = 1;
+    mnv13.max_outputs = 1;
+    mnv13.inputs = {
+        {"xq", dtype_bit(DType::INT32), false, false},
+        {"xs", dtype_bit(DType::FP32), false, false},
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"w13", dtype_bit(DType::NVFP4), false, false},
+        {"ws13", dtype_bit(DType::FP8_E4M3), false, false},
+        {"outer", dtype_bit(DType::FP32), false, false},
+    };
+    mnv13.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+    mnv13.attrs = {
+        {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+        {"gate_softcap", AttrKind::F64, false, true, 0.0},
+        {"up_softcap", AttrKind::F64, false, true, 0.0},
+    };
+    mnv13.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mnv13.verify = [](const OpCallView& c) {
+        const TensorDesc& xq = c.inputs[0];
+        const TensorDesc& xs = c.inputs[1];
+        const TensorDesc& ids = c.inputs[2];
+        const TensorDesc& w = c.inputs[3];
+        const TensorDesc& ws = c.inputs[4];
+        const TensorDesc& o = c.inputs[5];
+        if (xq.rank != 2 || xs.rank != 2 || ids.rank != 2 || w.rank != 3 || ws.rank != 3 || o.rank != 1) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_w13_silu@v2: rank mismatch");
+        }
+        const int64_t M = xq.dims[0], K = xq.dims[1] * 4, E = w.dims[0], N = w.dims[1];
+        if (M <= 0 || ids.dims[0] != M || ids.dims[1] <= 0 || (N % 2) != 0 || (K % 64) != 0 ||
+            w.dims[2] != K || ws.dims[0] != E || ws.dims[1] != N || ws.dims[2] != K / 16 || o.dims[0] != E) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_w13_silu@v2: shape mismatch");
+        }
+        const int64_t ag = c.attrs.get_i64("act_group_size", 32);
+        if (ag != 32 && ag != 128 && ag != K) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_w13_silu@v2: act_group_size must be 32, 128, or K");
+        }
+        if (xs.dims[0] != M || xs.dims[1] != K / ag) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_w13_silu@v2: xs shape mismatch");
+        }
+        return Status::ok();
+    };
+    mnv13.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[2].dims[0], c.inputs[2].dims[1], c.inputs[3].dims[1] / 2}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mnv13)); !st) return st;
+
+    // Additive v2 op: core.moe_nvfp4_w2_reduce@v2 computes native lossless NVFP4 down
+    // projection with fused weighted top-k reduction -> BF16 [M, H].
+    OpSchema mnv2;
+    mnv2.domain = "core";
+    mnv2.name = "moe_nvfp4_w2_reduce";
+    mnv2.since_version = 2;
+    mnv2.min_inputs = 7;
+    mnv2.max_inputs = 7;
+    mnv2.min_outputs = 1;
+    mnv2.max_outputs = 1;
+    mnv2.inputs = {
+        {"xq", dtype_bit(DType::INT32), false, false},
+        {"xs", dtype_bit(DType::FP32), false, false},
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"topk_weights", dtype_bit(DType::FP32), false, false},
+        {"w2", dtype_bit(DType::NVFP4), false, false},
+        {"ws2", dtype_bit(DType::FP8_E4M3), false, false},
+        {"outer", dtype_bit(DType::FP32), false, false},
+    };
+    mnv2.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+    mnv2.attrs = {{"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)}};
+    mnv2.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mnv2.verify = [](const OpCallView& c) {
+        const TensorDesc& xq = c.inputs[0];
+        const TensorDesc& xs = c.inputs[1];
+        const TensorDesc& ids = c.inputs[2];
+        const TensorDesc& wt = c.inputs[3];
+        const TensorDesc& w = c.inputs[4];
+        const TensorDesc& ws = c.inputs[5];
+        const TensorDesc& o = c.inputs[6];
+        if (xq.rank != 3 || xs.rank != 3 || ids.rank != 2 || wt.rank != 2 || w.rank != 3 || ws.rank != 3 || o.rank != 1) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_w2_reduce@v2: rank mismatch");
+        }
+        const int64_t M = ids.dims[0], tk = ids.dims[1], K = xq.dims[2] * 4, E = w.dims[0], H = w.dims[1];
+        if (xq.dims[0] != M || xq.dims[1] != tk || wt.dims[0] != M || wt.dims[1] != tk ||
+            (K % 64) != 0 || w.dims[2] != K || ws.dims[0] != E || ws.dims[1] != H || ws.dims[2] != K / 16 || o.dims[0] != E) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_w2_reduce@v2: shape mismatch");
+        }
+        const int64_t ag = c.attrs.get_i64("act_group_size", 32);
+        if (ag != 32 && ag != 128 && ag != K) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_w2_reduce@v2: act_group_size must be 32, 128, or K");
+        }
+        if (xs.dims[0] != M || xs.dims[1] != tk || xs.dims[2] != K / ag) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_w2_reduce@v2: xs shape mismatch");
+        }
+        return Status::ok();
+    };
+    mnv2.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[2].dims[0], c.inputs[4].dims[1]}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mnv2)); !st) return st;
+
     auto verify_moe_i4_w = [](const TensorDesc& w, const TensorDesc& ws, int64_t k_dim, int64_t w_g, const char* tag) -> Status {
         if (w.rank != 3 || ws.rank != 3) {
             return Status::error(StatusCode::VerifyFailed, std::string(tag) + ": expert weights/scales must be rank 3 [E, N, K]");

@@ -291,12 +291,88 @@ void test_malformed_and_security_rejections() {
     CHECK(!open_bytes(build_synthetic_loom(0u, 300u, uuid, meta, {t0}, data)));
 }
 
+void test_nvfp4_and_fp8_roundtrip() {
+    const auto dir = temp_dir();
+    const auto p = dir / "nvfp4_test.loom";
+    const auto uuid = loom_generate_uuid_v4();
+    std::vector<std::pair<std::string, LoomMetaValue>> meta = {
+        {"split.role", LoomMetaValue::make_string("text")},
+    };
+
+    // NVFP4 logical [2, 4, 32] -> 2 * 4 * 16 = 128 bytes.
+    // FP8_E4M3 scale [2, 4, 2] -> 16 bytes @ offset 256.
+    LoomTensorEntry tw;
+    tw.name = "moe.w13";
+    tw.raw_dtype = static_cast<uint32_t>(DType::NVFP4);
+    tw.layout_kind = static_cast<uint32_t>(LayoutKind::PackedNVFP4K);
+    tw.rank = 3;
+    tw.dims = {2, 4, 32};
+    tw.data_offset = 0;
+    tw.byte_size = 128;
+
+    LoomTensorEntry ts;
+    ts.name = "moe.ws13";
+    ts.raw_dtype = static_cast<uint32_t>(DType::FP8_E4M3);
+    ts.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
+    ts.rank = 3;
+    ts.dims = {2, 4, 2};
+    ts.data_offset = 256;
+    ts.byte_size = 16;
+
+    std::vector<uint8_t> data(256u + 16u, 0u);
+    for (size_t i = 0; i < 128u; ++i) data[i] = static_cast<uint8_t>(i & 0xFFu);
+    for (size_t i = 0; i < 16u; ++i) data[256u + i] = static_cast<uint8_t>(0x30u + i);
+
+    write_bytes(p, build_synthetic_loom(0u, 256u, uuid, meta, {tw, ts}, data));
+    LoomContainer c;
+    CHECK(LoomContainer::open_file(p.string(), c).is_ok());
+    CHECK(c.tensor_count() == 2u);
+    CHECK(c.tensor_entries()[0].name == "moe.w13" && c.tensor_entries()[0].dtype == DType::NVFP4);
+    CHECK(c.tensor_entries()[1].name == "moe.ws13" && c.tensor_entries()[1].dtype == DType::FP8_E4M3);
+    CHECK(c.verify_checksums().is_ok());
+
+#if LOOM_HAS_HIP
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) == hipSuccess && dev_count > 0) {
+        CHECK(c.load_weights().is_ok());
+        const WeightTensor* ww = c.find("moe.w13");
+        const WeightTensor* ws = c.find("moe.ws13");
+        CHECK(ww != nullptr && ww->desc.dtype == DType::NVFP4 &&
+              ww->desc.layout == LayoutKind::PackedNVFP4K && ww->byte_size == 128u);
+        CHECK(ws != nullptr && ws->desc.dtype == DType::FP8_E4M3 && ws->byte_size == 16u);
+        std::vector<uint8_t> got_w(128u, 0u), got_s(16u, 0u);
+        CHECK(hipMemcpy(got_w.data(), ww->device_ptr, 128u, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(got_s.data(), ws->device_ptr, 16u, hipMemcpyDeviceToHost) == hipSuccess);
+        for (size_t i = 0; i < 128u; ++i) CHECK(got_w[i] == static_cast<uint8_t>(i & 0xFFu));
+        for (size_t i = 0; i < 16u; ++i) CHECK(got_s[i] == static_cast<uint8_t>(0x30u + i));
+    }
+#endif
+
+    // Reject wrong layout_kind for NVFP4 and non-multiple-of-16 K.
+    auto bad_layout = tw;
+    bad_layout.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
+    write_bytes(p, build_synthetic_loom(0u, 256u, uuid, meta, {bad_layout}, std::vector<uint8_t>(128u, 0u)));
+    {
+        LoomContainer bc;
+        CHECK(!LoomContainer::open_file(p.string(), bc).is_ok());
+    }
+    auto bad_k = tw;
+    bad_k.dims = {2, 4, 24};
+    bad_k.byte_size = 96;
+    write_bytes(p, build_synthetic_loom(0u, 256u, uuid, meta, {bad_k}, std::vector<uint8_t>(96u, 0u)));
+    {
+        LoomContainer bc;
+        CHECK(!LoomContainer::open_file(p.string(), bc).is_ok());
+    }
+}
+
 } // namespace
 
 int main() {
     test_crc32c_and_uuid_and_basename();
     test_roundtrip_loom_and_vloom_companion();
     test_malformed_and_security_rejections();
+    test_nvfp4_and_fp8_roundtrip();
     std::filesystem::remove_all(temp_dir());
     TEST_MAIN_END();
 }

@@ -216,8 +216,8 @@ UTF-8 **JSON** (optionally zstd-compressed via section flag bit 0) — human-ins
   - `uint16_t name_len`, UTF-8 `name[name_len]`
   - `uint32_t dtype` (matches `loom::DType` for dense `1..5`; packed codec IDs `>= 100`, never renumbered):
     - Dense: `1 = FP32`, `2 = FP16`, `3 = BF16`, `4 = INT8`, `5 = INT32`
-    - Reserved packed/quantized: `100 = FP8_E4M3`, `101 = FP8_E5M2`, `102 = INT4_SYM_G`, `103 = UINT4_ASYM_G`, `104 = MXFP4_E2M1`
-  - `uint32_t layout_kind` (`0 = DenseContiguous`, `1 = Strided`, `100+ = BlockPacked / WMMA tile`)
+    - Packed/quantized codecs: `100 = FP8_E4M3`, `101 = FP8_E5M2` (reserved), `102 = INT4_SYM_G`, `103 = UINT4_ASYM_G` (reserved), `104 = MXFP4_E2M1` (reserved), `105 = NVFP4` (E2M1 + FP8 E4M3 g16 + per-expert outer scale)
+  - `uint32_t layout_kind` (`0 = DenseContiguous`, `1 = Strided`, `100 = PackedI4NibbleK`, `101 = PackedNVFP4K`)
   - `uint32_t rank` (`<= 8`), `int64_t dims[8]` (logical shape)
   - `uint32_t quant_meta_idx` (`0xFFFFFFFF` if dense / none; else index into `QMET`)
   - `uint32_t shard_index` (`0` for single-file; matches `split.index` for multi-shard)
