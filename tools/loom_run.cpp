@@ -34,7 +34,7 @@ void print_usage() {
         "  --draft-cap <n>         Max speculative drafts per step (Zaya: 1..7)\n"
         "  --conf-threshold <f>    Draft confidence threshold\n"
         "  --no-draft              Disable speculative drafting (force AR)\n"
-        "  --kv-dtype <bf16|int8>  KV cache dtype (Zaya requires bf16)\n"
+        "  --kv-dtype <bf16|int8>  KV cache dtype (default: bf16)\n"
         "  --max-seq <n>           Maximum sequence length (default: 4096)\n"
         "  --chunk-size <n>        Prefill chunk size\n"
         "  --prompt <text>         Prompt text (uses embedded chat template unless --raw-prompt)\n"
