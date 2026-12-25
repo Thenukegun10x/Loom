@@ -13,7 +13,7 @@ jobs:
 
       - name: Configure CPU-only (no HIP / no FlyDSL AOT)
         run: >
-          cmake -S . -B build/cpu -G "Visual Studio 17 2022" -A x64
+          cmake -S . -B build/cpu -A x64
           -DLOOM_ENABLE_HIP=OFF
           -DLOOM_ENABLE_FLYDSL_AOT=OFF
           -DLOOM_BUILD_TESTS=ON
