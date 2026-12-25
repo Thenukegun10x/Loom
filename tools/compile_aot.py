@@ -2631,6 +2631,68 @@ static Status launch_flydsl_sdpa_kv_bf16(void* const* bufs, const LaunchContext&
     return Status::ok();
 }}
 """)
+    if "flydsl_sdpa_kv_sf_wmma_bf16" in entry_ids and "flydsl_loom_decode_combine_bf16" in entry_ids:
+        cb_sym = sym("flydsl_loom_decode_combine_bf16")
+        parts.append(f"""
+static int32_t sdpa_kv_sf_pick_splits(int32_t kv_cap) {{
+    if (kv_cap <= 32) return 1;
+    if (kv_cap <= 256) return 16;
+    if (kv_cap <= 4096) return 32;
+    return 64;
+}}
+
+static void init_sdpa_kv_sf_wmma_pair_bf16() {{
+    init_flydsl_sdpa_kv_sf_wmma_bf16();
+    init_flydsl_loom_decode_combine_bf16();
+}}
+
+static void unload_sdpa_kv_sf_wmma_pair_bf16() {{
+    unload_flydsl_loom_decode_combine_bf16();
+    unload_flydsl_sdpa_kv_sf_wmma_bf16();
+}}
+
+static Status launch_flydsl_sdpa_kv_sf_wmma_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kcache = ctx.inputs[3];
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t HKV = static_cast<int32_t>(kcache.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kcache.dims[0]);
+    const int32_t verify_rows = static_cast<int32_t>(ctx.attrs->get_i64("verify_rows", 8));
+    const int32_t canvas_rows = static_cast<int32_t>(ctx.attrs->get_i64("canvas_rows", 16));
+    const int32_t M = verify_rows + canvas_rows;
+    if (verify_rows <= 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t num_splits = sdpa_kv_sf_pick_splits(KV_CAP);
+    const int32_t hq_total = M * HQ;
+    void* out_ptr = bufs[ctx.num_inputs];
+    float* ws = static_cast<float*>(ctx.workspace);
+    const size_t acc_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(hq_total) * 128u;
+    const size_t ml_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(hq_total);
+    const size_t need_bytes = (acc_elems + 2u * ml_elems) * sizeof(float);
+    if (num_splits > 1 && (!ws || ctx.workspace_bytes < need_bytes)) {{
+        return Status::error(StatusCode::OutOfMemory, "sdpa_kv_sf_wmma workspace too small");
+    }}
+    void* p_acc = ws ? static_cast<void*>(ws) : out_ptr;
+    void* p_m = ws ? static_cast<void*>(ws + acc_elems) : out_ptr;
+    void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
+    int32_t rc = {sym("flydsl_sdpa_kv_sf_wmma_bf16")}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+        out_ptr, p_acc, p_m, p_l,
+        HQ, HKV, KV_CAP, scale, verify_rows, canvas_rows, num_splits, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "sdpa_kv_sf_wmma failed (rc=" + std::to_string(rc) + ")");
+    }}
+    if (num_splits > 1) {{
+        rc = {cb_sym}_call(p_acc, p_m, p_l, out_ptr, hq_total, num_splits, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "sdpa_kv_sf_wmma combine failed (rc=" + std::to_string(rc) + ")");
+        }}
+    }}
+    return Status::ok();
+}}
+""")
     if "flydsl_sdpa_kv_sf_bf16" in entry_ids:
         parts.append(f"""
 static Status launch_flydsl_sdpa_kv_sf_bf16(void* const* bufs, const LaunchContext& ctx) {{
@@ -2701,14 +2763,20 @@ static Status launch_flydsl_cca_state_bf16(void* const* bufs, const LaunchContex
     if "flydsl_zaya_router_bf16" in entry_ids:
         router_has_down = "flydsl_zaya_router_down_bf16" in entry_ids
         router_has_m4 = "flydsl_zaya_router_down_m4_bf16" in entry_ids
+        router_has_m16 = "flydsl_zaya_router_down_m16_bf16" in entry_ids
+        router_has_m = "flydsl_zaya_router_m_bf16" in entry_ids
         router_init = (
             "static void init_zaya_router_pair_bf16() {\n"
             "    init_flydsl_zaya_router_down_bf16();\n"
             + ("    init_flydsl_zaya_router_down_m4_bf16();\n" if router_has_m4 else "")
+            + ("    init_flydsl_zaya_router_down_m16_bf16();\n" if router_has_m16 else "")
             + "    init_flydsl_zaya_router_bf16();\n"
-            "}\n"
+            + ("    init_flydsl_zaya_router_m_bf16();\n" if router_has_m else "")
+            + "}\n"
             "static void unload_zaya_router_pair_bf16() {\n"
-            "    unload_flydsl_zaya_router_bf16();\n"
+            + ("    unload_flydsl_zaya_router_m_bf16();\n" if router_has_m else "")
+            + "    unload_flydsl_zaya_router_bf16();\n"
+            + ("    unload_flydsl_zaya_router_down_m16_bf16();\n" if router_has_m16 else "")
             + ("    unload_flydsl_zaya_router_down_m4_bf16();\n" if router_has_m4 else "")
             + "    unload_flydsl_zaya_router_down_bf16();\n"
             "}\n"
@@ -2716,8 +2784,11 @@ static Status launch_flydsl_cca_state_bf16(void* const* bufs, const LaunchContex
         if router_has_down:
             down_sym = sym("flydsl_zaya_router_down_bf16")
             down_m4_sym = sym("flydsl_zaya_router_down_m4_bf16") if router_has_m4 else down_sym
+            down_m16_sym = sym("flydsl_zaya_router_down_m16_bf16") if router_has_m16 else down_m4_sym
             router_down_call = f"""
-    const int32_t rc_down = ((M >= 4 && (M % 4) == 0 && {1 if router_has_m4 else 0}) ? {down_m4_sym}_call(
+    const int32_t rc_down = ((M >= 64 && (M % 16) == 0 && {1 if router_has_m16 else 0}) ? {down_m16_sym}_call(
+        bufs[0], bufs[1], bufs[2], prev, rscale, bufs[ob + 2], M, K, use_eda, ctx.stream)
+        : (M >= 4 && (M % 4) == 0 && {1 if router_has_m4 else 0}) ? {down_m4_sym}_call(
         bufs[0], bufs[1], bufs[2], prev, rscale, bufs[ob + 2], M, K, use_eda, ctx.stream)
         : {down_sym}_call(
         bufs[0], bufs[1], bufs[2], prev, rscale, bufs[ob + 2], M, K, use_eda, ctx.stream));
@@ -2726,6 +2797,8 @@ static Status launch_flydsl_cca_state_bf16(void* const* bufs, const LaunchContex
     }}"""
         else:
             router_down_call = ""
+        rt_sym = sym("flydsl_zaya_router_bf16")
+        rt_m_sym = sym("flydsl_zaya_router_m_bf16") if router_has_m else rt_sym
         parts.append(f"""
 {router_init}static Status launch_flydsl_zaya_router_bf16(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& h = ctx.inputs[0];
@@ -2738,9 +2811,12 @@ static Status launch_flydsl_cca_state_bf16(void* const* bufs, const LaunchContex
     void* rscale = (ctx.num_inputs > 11) ? bufs[11] : bufs[3];
     const int32_t ob = static_cast<int32_t>(ctx.num_inputs);
     if (M == 0) return Status::ok();{router_down_call}
-    const int32_t rc = {sym("flydsl_zaya_router_bf16")}_call(
+    const int32_t rc = ((M >= 64 && {1 if router_has_m else 0}) ? {rt_m_sym}_call(
         bufs[ob + 2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9],
-        bufs[ob], bufs[ob + 1], M, skip_id, eps, ctx.stream);
+        bufs[ob], bufs[ob + 1], M, skip_id, eps, ctx.stream)
+        : {rt_sym}_call(
+        bufs[ob + 2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9],
+        bufs[ob], bufs[ob + 1], M, skip_id, eps, ctx.stream));
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "zaya_router failed");
     return Status::ok();
 }}
@@ -3072,6 +3148,41 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
             "flydsl_residual_merge_bf16out_bf16", out_pat="{DType::BF16}")
     if "flydsl_sdpa_kv_bf16" in entry_ids:
         reg("sdpa_kv", "flydsl_sdpa_kv_bf16", "launch_flydsl_sdpa_kv_bf16", "flydsl_sdpa_kv_bf16")
+    if "flydsl_sdpa_kv_sf_wmma_bf16" in entry_ids and "flydsl_loom_decode_combine_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv_sf", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_sf_wmma_bf16";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.hip_graph_safe = true;
+        ke.priority = 300;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 6 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kcache = (*q.inputs)[3];
+            return qd.rank == 3 && kcache.rank == 3 && qd.dims[2] == 128 &&
+                   kcache.dims[1] > 0 && (qd.dims[1] % kcache.dims[1]) == 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 4) return 0;
+            const int64_t m = (*q.inputs)[0].dims[0];
+            const int64_t hq = (*q.inputs)[0].dims[1];
+            const int32_t kv_cap = static_cast<int32_t>((*q.inputs)[3].dims[0]);
+            const int32_t splits = sdpa_kv_sf_pick_splits(kv_cap);
+            if (splits <= 1) return 0;
+            return static_cast<size_t>(splits) * static_cast<size_t>(m * hq) * (128u + 2u) * sizeof(float);
+        }};
+        ke.launch = launch_flydsl_sdpa_kv_sf_wmma_bf16;
+        ke.init_module = init_sdpa_kv_sf_wmma_pair_bf16;
+        ke.unload_module = unload_sdpa_kv_sf_wmma_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
     if "flydsl_sdpa_kv_sf_bf16" in entry_ids:
         reg("sdpa_kv_sf", "flydsl_sdpa_kv_sf_bf16", "launch_flydsl_sdpa_kv_sf_bf16", "flydsl_sdpa_kv_sf_bf16",
             in_pat="{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}",

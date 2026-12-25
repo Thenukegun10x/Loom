@@ -14,7 +14,26 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import arith, rocdl, scf
+from flydsl._mlir.dialects import arith, gpu, math as mmath, rocdl, scf
+
+_FMF_FAST = (
+    arith.FastMathFlags.afn
+    | arith.FastMathFlags.nnan
+    | arith.FastMathFlags.ninf
+    | arith.FastMathFlags.nsz
+    | arith.FastMathFlags.contract
+    | arith.FastMathFlags.reassoc
+)
+
+
+def _wg_barrier():
+    """Workgroup-only LDS barrier (avoids global_inv scope:SCOPE_SE on gfx1201)."""
+    attr = ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")])
+    gpu.barrier(address_spaces=attr)
+
+
+def _fast_exp2(x: fx.Float32) -> fx.Float32:
+    return fx.Float32(mmath.exp2(x.ir_value(), fastmath=_FMF_FAST))
 
 from linear_i4_w4a8 import (
     _fmix32_sign_flip,
@@ -187,6 +206,7 @@ def make_rmsnorm_mixed_launcher(dtype_str: str = "bf16"):
     return launch, sample_args
 
 
+
 def make_rmsnorm_mixed_quant_a8_launcher(dtype_str: str = "bf16", write_bf16: bool = False):
     """Fused FP32-stream RMSNorm-mixed + optional RWHT-128 + per-token INT8 quant.
 
@@ -305,6 +325,7 @@ def make_rmsnorm_mixed_quant_a8_launcher(dtype_str: str = "bf16", write_bf16: bo
         )
 
     return launch, sample_args
+
 
 
 def make_residual_rmsnorm_quant_a8_launcher(dtype_str: str = "bf16", write_bf16: bool = False):
@@ -449,6 +470,7 @@ def make_residual_rmsnorm_quant_a8_launcher(dtype_str: str = "bf16", write_bf16:
     return launch, sample_args
 
 
+
 def make_affine_scale_launcher(dtype_str: str = "bf16"):
     """y = (x + bias) * scale with BF16 input/params and FP32 output."""
     assert dtype_str == "bf16"
@@ -490,6 +512,7 @@ def make_affine_scale_launcher(dtype_str: str = "bf16"):
         )
 
     return launch, sample_args
+
 
 
 def make_residual_merge_launcher(dtype_str: str = "bf16", out_bf16: bool = False):
@@ -546,6 +569,7 @@ def make_residual_merge_launcher(dtype_str: str = "bf16", out_bf16: bool = False
         )
 
     return launch, sample_args
+
 
 
 # ---------------------------------------------------------------------------
@@ -646,6 +670,7 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         )
 
     return launch, sample_args
+
 
 
 def make_sdpa_kv_sf_launcher(dtype_str: str = "bf16"):
@@ -782,6 +807,377 @@ def make_sdpa_kv_sf_launcher(dtype_str: str = "bf16"):
 
     return launch, sample_args
 
+
+
+def make_sdpa_kv_sf_wmma_launcher(
+    dtype_str: str = "bf16",
+    blk: int = 16,
+    warps_per_cta: int = 6,
+    block_size: int = 256,
+    cache_mod: int = 1,
+    prefetch: int = 1,
+    double_lds: int = 1,
+):
+    """RDNA4 gfx1201 BF16 WMMA Split-K mixed attention for Zaya single-forward (D=128).
+
+    Uses S^T = K @ Q^T and O^T += V^T @ P so P stays in registers with zero LDS transpose
+    and a single shuffle_xor(16) per block for online softmax. With warps_per_cta=6 (96
+    query vectors = M=24 x GQA=4), each CTA handles all 24 rows for 1 KV head (1.0x HBM
+    read). Double-buffered LDS overlaps next tile DRAM reads with current WMMA compute.
+    When num_splits > 1, FP32 partials use layout [num_splits, M * HQ, 128] so
+    loom_decode_combine_bf16 is reused directly.
+    """
+    assert dtype_str == "bf16"
+    assert blk in (16, 32)
+    assert block_size == 256
+    assert warps_per_cta in (6, 8)
+    n_k16 = blk // 16
+    q_per_cta = warps_per_cta * 16
+    D = 128
+    k_stride = D + 8
+    k_stride_v8 = k_stride // 8
+    k_buf = blk * k_stride
+    v_buf = (n_k16 * 2) * D * 8
+    n_stages = 2 if (double_lds and prefetch) else 1
+    k_lds_elems = k_buf * n_stages
+    v_lds_elems = v_buf * n_stages
+    k_buf_v8 = k_buf // 8
+    v_buf_v8 = v_buf // 8
+    n_vecs = blk * 16
+    load_steps = (n_vecs + block_size - 1) // block_size
+    elem_ty = fx.BFloat16
+    ebits = 16
+
+    def _lv(copy_atom, div_tensor, idx):
+        r = fx.make_rmem_tensor(8, elem_ty)
+        fx.copy(copy_atom, fx.slice(div_tensor, (None, idx)), r)
+        return fx.memref_load_vec(r)
+
+    def _sv(copy_atom, val, div_tensor, idx):
+        r = fx.make_rmem_tensor(8, elem_ty)
+        fx.memref_store_vec(val, r)
+        fx.copy(copy_atom, r, fx.slice(div_tensor, (None, idx)))
+
+    def _wmma_bf16(a, b, acc):
+        c = acc.ir_value()
+        v8i16 = ir.VectorType.get([8], ir.IntegerType.get_signless(16))
+        return fx.Vector(
+            rocdl.wmma_f32_16x16x16_bf16_(
+                c.type,
+                arith.bitcast(v8i16, a.ir_value()),
+                arith.bitcast(v8i16, b.ir_value()),
+                c,
+            )
+        )
+
+    @fx.struct
+    class SfWmmaShared:
+        k_lds: fx.Array[elem_ty, k_lds_elems, 16]
+        v_lds: fx.Array[elem_ty, v_lds_elems, 16]
+
+    @flyc.kernel
+    def _sdpa_kv_sf_wmma_kernel(
+        Q: fx.Pointer, K_CUR: fx.Pointer, V_CUR: fx.Pointer,
+        K_CACHE: fx.Pointer, V_CACHE: fx.Pointer, SEQ_LEN: fx.Pointer,
+        Y: fx.Pointer, PARTIAL_ACC: fx.Pointer, PARTIAL_M: fx.Pointer, PARTIAL_L: fx.Pointer,
+        HQ: fx.Int32, HKV: fx.Int32, KV_CAP: fx.Int32,
+        scale: fx.Float32, VERIFY_ROWS: fx.Int32, CANVAS_ROWS: fx.Int32,
+        num_splits: fx.Int32,
+    ):
+        blk_x = fx.block_idx.x
+        split_id = fx.block_idx.y
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        lg = lane // fx.Int32(16)
+        lw = lane % fx.Int32(16)
+
+        M = VERIFY_ROWS + CANVAS_ROWS
+        G = HQ // HKV
+        total_qg = M * G
+        q_blks = (total_qg + fx.Int32(q_per_cta - 1)) // fx.Int32(q_per_cta)
+        q_blk = blk_x % q_blks
+        hkv = blk_x // q_blks
+
+        w_active = warp < fx.Int32(warps_per_cta)
+        w_safe = w_active.select(warp, fx.Int32(0))
+        row_base = q_blk * fx.Int32(q_per_cta)
+        row_idx = row_base + w_safe * fx.Int32(16) + lw
+        q_valid = w_active & (row_idx < total_qg)
+        row_safe = q_valid.select(row_idx, fx.Int32(0))
+        q_m = row_safe // G
+        q_h = hkv * G + (row_safe - q_m * G)
+
+        seq_len = SEQ_LEN[0]
+        anchor = seq_len - VERIFY_ROWS
+        canvas_len = fx.min(fx.max(anchor + fx.Int32(1), fx.Int32(0)), KV_CAP)
+        verify_len_q = fx.min(fx.max(anchor + q_m + fx.Int32(1), fx.Int32(0)), KV_CAP)
+        is_canvas_q = q_m >= VERIFY_ROWS
+        q_n_cache = is_canvas_q.select(canvas_len, verify_len_q)
+
+        last_row_idx = fx.min(row_base + fx.Int32(q_per_cta - 1), total_qg - fx.Int32(1))
+        first_m = row_base // G
+        last_m = last_row_idx // G
+        has_v = first_m < VERIFY_ROWS
+        max_vm = fx.min(last_m, VERIFY_ROWS - fx.Int32(1))
+        max_v_len = fx.min(fx.max(anchor + max_vm + fx.Int32(1), fx.Int32(0)), KV_CAP)
+        cta_has_canvas = last_m >= VERIFY_ROWS
+        cta_n_cache = has_v.select(
+            fx.max(max_v_len, cta_has_canvas.select(canvas_len, fx.Int32(0))), canvas_len
+        )
+
+        total_tiles = (cta_n_cache + fx.Int32(blk - 1)) // fx.Int32(blk)
+        tiles_per_split = (total_tiles + num_splits - fx.Int32(1)) // num_splits
+        t_begin = split_id * tiles_per_split * fx.Int32(blk)
+        t_end = fx.min((split_id + fx.Int32(1)) * tiles_per_split * fx.Int32(blk), cta_n_cache)
+
+        neg = fx.Float32(-1e30)
+        zero_f = fx.Float32(0.0)
+        zero_i = fx.Int32(0)
+        HQ_TOTAL = M * HQ
+        do_cache = t_begin < t_end
+        do_self = cta_has_canvas & (split_id == zero_i) & (CANVAS_ROWS > zero_i)
+
+        if (~do_cache) & (~do_self):
+            if w_active:
+                if num_splits > fx.Int32(1):
+                    if (lane < fx.Int32(16)) & (row_idx < total_qg):
+                        pidx = split_id * HQ_TOTAL + q_m * HQ + q_h
+                        PARTIAL_M[pidx] = neg
+                        PARTIAL_L[pidx] = zero_f
+                elif q_valid:
+                    z8 = fx.Vector.from_elements([zero_f] * 8, fx.Float32).to(elem_ty)
+                    y_div = fx.logical_divide(
+                        fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * HQ * D, 1))),
+                        fx.make_layout(8, 1),
+                    )
+                    oa = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
+                    for d16 in range_constexpr(8):
+                        _sv(oa, z8, y_div, (q_m * HQ + q_h) * fx.Int32(16) + d16 * 2 + lg)
+        else:
+            smem = fx.SharedAllocator().allocate(SfWmmaShared).peek()
+            sk_div = fx.logical_divide(fx.make_view(smem.k_lds.ptr, fx.make_layout(k_lds_elems, 1)), fx.make_layout(8, 1))
+            sv_div = fx.logical_divide(fx.make_view(smem.v_lds.ptr, fx.make_layout(v_lds_elems, 1)), fx.make_layout(8, 1))
+            q_div = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(M * HQ * D, 1))), fx.make_layout(8, 1))
+            kc_div = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(K_CACHE, fx.make_layout(KV_CAP * HKV * D, 1))), fx.make_layout(8, 1))
+            vc_div = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(V_CACHE, fx.make_layout(KV_CAP * HKV * D, 1))), fx.make_layout(8, 1))
+            kcur_div = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(K_CUR, fx.make_layout(M * HKV * D, 1))), fx.make_layout(8, 1))
+            vcur_div = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(V_CUR, fx.make_layout(M * HKV * D, 1))), fx.make_layout(8, 1))
+            q_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
+            kv_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), ebits)
+            uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), elem_ty)
+
+            z_bf = fx.Vector.from_elements([fx.BFloat16(0.0)] * 8, fx.BFloat16)
+            q_regs = []
+            q_vbase = (q_m * HQ + q_h) * fx.Int32(16) + lg
+            for d16 in range_constexpr(8):
+                qv = z_bf
+                if q_valid:
+                    qv = _lv(q_atom, q_div, q_vbase + fx.Int32(d16 * 2))
+                q_regs.append(qv)
+
+            z_f = fx.Vector.from_elements([zero_f] * 8, fx.Float32)
+            o_cur = [z_f for _ in range_constexpr(8)]
+            m_old = neg
+            l_old = zero_f
+            scale_l2 = scale * fx.Float32(_LOG2E)
+            last_vc = fx.max(t_end - fx.Int32(1), zero_i)
+            last_vs = fx.max(VERIFY_ROWS + CANVAS_ROWS - fx.Int32(1), zero_i)
+
+            k_regs = [fx.make_rmem_tensor(8, elem_ty) for _ in range(load_steps)]
+            v_regs = [fx.make_rmem_tensor(8, elem_ty) for _ in range(load_steps)]
+
+            def _issue_kv(base_row, kr, vr):
+                for st in range_constexpr(load_steps):
+                    vid = fx.Int32(st * block_size) + tid
+                    if vid < fx.Int32(n_vecs):
+                        tk = vid // fx.Int32(16)
+                        c8 = vid % fx.Int32(16)
+                        raw = base_row + tk
+                        kv_r = (raw < t_end).select(raw, last_vc)
+                        src = (kv_r * HKV + hkv) * fx.Int32(16) + c8
+                        fx.copy(kv_atom, fx.slice(kc_div, (None, src)), kr[st])
+                        fx.copy(kv_atom, fx.slice(vc_div, (None, src)), vr[st])
+
+            def _store_kv(kr, vr, stage):
+                k_off = stage * fx.Int32(k_buf_v8) if const_expr(n_stages == 2) else zero_i
+                v_off = stage * fx.Int32(v_buf) if const_expr(n_stages == 2) else zero_i
+                for st in range_constexpr(load_steps):
+                    vid = fx.Int32(st * block_size) + tid
+                    if vid < fx.Int32(n_vecs):
+                        tk = vid // fx.Int32(16)
+                        c8 = vid % fx.Int32(16)
+                        fx.copy(uni128, kr[st], fx.slice(sk_div, (None, k_off + tk * fx.Int32(k_stride_v8) + c8)))
+                        tk_grp = tk // fx.Int32(8)
+                        k_in_8 = tk % fx.Int32(8)
+                        vv = fx.memref_load_vec(vr[st])
+                        bp = smem.v_lds.ptr + v_off + (tk_grp * fx.Int32(D) + c8 * fx.Int32(8)) * fx.Int32(8) + k_in_8
+                        for e in range_constexpr(8):
+                            bp[fx.Int32(e * 8)] = vv[e]
+
+            def _run_blk(blk_base, blk_lim, m_in, l_in, o_in, stage):
+                oc = [o_in[i] for i in range_constexpr(8)]
+                m_out = m_in
+                l_out = l_in
+                if w_active:
+                    k_off = stage * fx.Int32(k_buf_v8) if const_expr(n_stages == 2) else zero_i
+                    v_off_v8 = stage * fx.Int32(v_buf_v8) if const_expr(n_stages == 2) else zero_i
+                    fx.rocdl.sched_barrier(0)
+                    sacc = [z_f for _ in range_constexpr(n_k16)]
+                    for d16 in range_constexpr(8):
+                        qv = q_regs[d16]
+                        c_off = fx.Int32(d16 * 2) + lg
+                        for t in range_constexpr(n_k16):
+                            kv = _lv(uni128, sk_div, k_off + (fx.Int32(t * 16) + lw) * fx.Int32(k_stride_v8) + c_off)
+                            sacc[t] = _wmma_bf16(kv, qv, sacc[t])
+                    fx.rocdl.sched_barrier(0)
+
+                    lmax = neg
+                    for t in range_constexpr(n_k16):
+                        vs = []
+                        for e in range_constexpr(8):
+                            kp = blk_base + fx.Int32(t * 16) + lg * fx.Int32(8) + fx.Int32(e)
+                            v = (q_valid & (kp < blk_lim)).select(sacc[t][e] * scale_l2, neg)
+                            vs.append(v)
+                            lmax = fx.max(lmax, v)
+                        sacc[t] = fx.Vector.from_elements(vs, fx.Float32)
+
+                    m_blk = fx.max(lmax, fx.shuffle_xor(lmax, 16, width=32))
+                    blk_valid = m_blk > fx.Float32(-1e20)
+                    m_eff = blk_valid.select(fx.max(m_in, m_blk), m_in)
+                    alpha = (l_in > zero_f).select(_fast_exp2(m_in - m_eff), zero_f)
+                    alpha = blk_valid.select(alpha, fx.Float32(1.0))
+                    alpha_v = [fx.shuffle_idx(alpha, lg * fx.Int32(8) + fx.Int32(e), width=32) for e in range_constexpr(8)]
+                    for d16 in range_constexpr(8):
+                        oc[d16] = fx.Vector.from_elements([oc[d16][e] * alpha_v[e] for e in range_constexpr(8)], fx.Float32)
+
+                    p_arr = []
+                    p_sum = zero_f
+                    for t in range_constexpr(n_k16):
+                        pvs = [blk_valid.select(_fast_exp2(sacc[t][e] - m_eff), zero_f) for e in range_constexpr(8)]
+                        p_sum = p_sum + ((pvs[0] + pvs[1]) + (pvs[2] + pvs[3])) + ((pvs[4] + pvs[5]) + (pvs[6] + pvs[7]))
+                        p_arr.append(fx.Vector.from_elements(pvs, fx.Float32).to(elem_ty))
+
+                    fx.rocdl.sched_barrier(0)
+                    for d16 in range_constexpr(8):
+                        d_ch = fx.Int32(d16 * 16) + lw
+                        acc_d = oc[d16]
+                        for t in range_constexpr(n_k16):
+                            v_grp = fx.Int32(t * 2) + lg
+                            vv = _lv(uni128, sv_div, v_off_v8 + v_grp * fx.Int32(D) + d_ch)
+                            acc_d = _wmma_bf16(p_arr[t], vv, acc_d)
+                        oc[d16] = acc_d
+                    fx.rocdl.sched_barrier(0)
+
+                    p_sum_tot = p_sum + fx.shuffle_xor(p_sum, 16, width=32)
+                    l_out = blk_valid.select(l_in * alpha + p_sum_tot, l_in)
+                    m_out = m_eff
+                return m_out, l_out, oc
+
+            if do_cache:
+                tk_c = fx.Int32(blk)
+                _issue_kv(t_begin, k_regs, v_regs)
+                _store_kv(k_regs, v_regs, zero_i)
+                _wg_barrier()
+                st_idx = zero_i
+                for t_base in fx.range(t_begin, t_end, blk):
+                    t_next = t_base + tk_c
+                    has_next = t_next < t_end
+                    if const_expr(prefetch != 0):
+                        if has_next:
+                            _issue_kv(t_next, k_regs, v_regs)
+                    cur_s = (st_idx & fx.Int32(1)) if const_expr(n_stages == 2) else zero_i
+                    m_old, l_old, o_cur = _run_blk(t_base, fx.min(t_end, q_n_cache), m_old, l_old, o_cur, cur_s)
+                    if has_next:
+                        if const_expr(n_stages == 2):
+                            _store_kv(k_regs, v_regs, (st_idx + fx.Int32(1)) & fx.Int32(1))
+                            _wg_barrier()
+                        else:
+                            _wg_barrier()
+                            if const_expr(prefetch == 0):
+                                _issue_kv(t_next, k_regs, v_regs)
+                            _store_kv(k_regs, v_regs, zero_i)
+                            _wg_barrier()
+                    st_idx = st_idx + fx.Int32(1)
+
+            if do_self:
+                if do_cache:
+                    _wg_barrier()
+                for s_base in fx.range(0, CANVAS_ROWS, blk):
+                    for st in range_constexpr(load_steps):
+                        vid = fx.Int32(st * block_size) + tid
+                        if vid < fx.Int32(n_vecs):
+                            tk = vid // fx.Int32(16)
+                            c8 = vid % fx.Int32(16)
+                            raw_r = VERIFY_ROWS + s_base + tk
+                            cur_r = (raw_r < (VERIFY_ROWS + CANVAS_ROWS)).select(raw_r, last_vs)
+                            src = (cur_r * HKV + hkv) * fx.Int32(16) + c8
+                            fx.copy(q_atom, fx.slice(kcur_div, (None, src)), k_regs[st])
+                            fx.copy(q_atom, fx.slice(vcur_div, (None, src)), v_regs[st])
+                    _store_kv(k_regs, v_regs, zero_i)
+                    _wg_barrier()
+                    self_lim = is_canvas_q.select(CANVAS_ROWS, zero_i)
+                    m_old, l_old, o_cur = _run_blk(s_base, self_lim, m_old, l_old, o_cur, zero_i)
+                    _wg_barrier()
+
+            if w_active:
+                inv_l = (l_old > zero_f).select(fx.Float32(1.0) / l_old, zero_f)
+                if num_splits > fx.Int32(1):
+                    if (lane < fx.Int32(16)) & (row_idx < total_qg):
+                        pidx = split_id * HQ_TOTAL + q_m * HQ + q_h
+                        PARTIAL_M[pidx] = m_old
+                        PARTIAL_L[pidx] = l_old
+                    for e in range_constexpr(8):
+                        r_e = row_base + w_safe * fx.Int32(16) + lg * fx.Int32(8) + fx.Int32(e)
+                        if r_e < total_qg:
+                            m_e = r_e // G
+                            h_e = hkv * G + (r_e - m_e * G)
+                            bp = PARTIAL_ACC + (split_id * HQ_TOTAL + m_e * HQ + h_e) * fx.Int32(D) + lw
+                            for d16 in range_constexpr(8):
+                                bp[fx.Int32(d16 * 16)] = o_cur[d16][e]
+                else:
+                    ilv = [fx.shuffle_idx(inv_l, lg * fx.Int32(8) + fx.Int32(e), width=32) for e in range_constexpr(8)]
+                    for e in range_constexpr(8):
+                        r_e = row_base + w_safe * fx.Int32(16) + lg * fx.Int32(8) + fx.Int32(e)
+                        if r_e < total_qg:
+                            m_e = r_e // G
+                            h_e = hkv * G + (r_e - m_e * G)
+                            by = Y + (m_e * HQ + h_e) * fx.Int32(D) + lw
+                            il = ilv[e]
+                            for d16 in range_constexpr(8):
+                                by[fx.Int32(d16 * 16)] = (o_cur[d16][e] * il).to(elem_ty)
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer, K_CUR: fx.Pointer, V_CUR: fx.Pointer,
+        K_CACHE: fx.Pointer, V_CACHE: fx.Pointer, SEQ_LEN: fx.Pointer,
+        Y: fx.Pointer, PARTIAL_ACC: fx.Pointer, PARTIAL_M: fx.Pointer, PARTIAL_L: fx.Pointer,
+        HQ: fx.Int32, HKV: fx.Int32, KV_CAP: fx.Int32,
+        scale: fx.Float32, VERIFY_ROWS: fx.Int32, CANVAS_ROWS: fx.Int32,
+        num_splits: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        M = VERIFY_ROWS + CANVAS_ROWS
+        G = HQ // HKV
+        q_blks = (M * G + fx.Int32(q_per_cta - 1)) // fx.Int32(q_per_cta)
+        _sdpa_kv_sf_wmma_kernel(
+            Q, K_CUR, V_CUR, K_CACHE, V_CACHE, SEQ_LEN, Y,
+            PARTIAL_ACC, PARTIAL_M, PARTIAL_L,
+            HQ, HKV, KV_CAP, scale, VERIFY_ROWS, CANVAS_ROWS, num_splits,
+        ).launch(grid=(q_blks * HKV, num_splits, 1), block=(block_size, 1, 1), stream=stream)
+
+    def sample_args():
+        p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+        return (
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16),
+            p(fx.BFloat16), p(fx.BFloat16), p(fx.Int32),
+            p(fx.BFloat16), p(fx.Float32), p(fx.Float32), p(fx.Float32),
+            fx.Int32(8), fx.Int32(2), fx.Int32(4096),
+            fx.Float32(0.0883883476), fx.Int32(8), fx.Int32(16), fx.Int32(16),
+            fx.Stream(None),
+        )
+
+    return launch, sample_args
 
 # ---------------------------------------------------------------------------
 # Fused CCA mix + state update
@@ -981,6 +1377,7 @@ def make_cca_launcher(dtype_str: str = "bf16"):
     return launch, sample_args
 
 
+
 def make_cca_state_launcher(dtype_str: str = "bf16"):
     assert dtype_str == "bf16"
     block_size = 128
@@ -1079,12 +1476,14 @@ def make_cca_state_launcher(dtype_str: str = "bf16"):
     return launch, sample_args
 
 
+
 # ---------------------------------------------------------------------------
 # Fused router MLP
 # ---------------------------------------------------------------------------
 
 def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4,
-                              rows_per_warp: int = 4, tile_m: int = 1):
+                              rows_per_warp: int = 4, tile_m: int = 1,
+                              cache_mod: int = 0, k_unroll: int = 1):
     """Down projection [M,K] x [256,K]^T + bias (+ EDA carry) -> RH_OUT [M,256].
 
     Splits the 256 output rows across CTAs so M=1 decode uses many SMs instead of
@@ -1093,7 +1492,7 @@ def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4,
     Per-row fdot2 accumulation order matches the old fused router.
     """
     assert dtype_str == "bf16"
-    assert tile_m >= 1 and rows_per_warp >= 1
+    assert tile_m >= 1 and rows_per_warp >= 1 and k_unroll in (1, 2)
     R = 256
     block_size = warps_per_block * 32
     rows_per_cta = warps_per_block * rows_per_warp
@@ -1108,8 +1507,6 @@ def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4,
         return fx.memref_load_vec(r)
 
     def _dot8(av, bv, acc):
-        bf16_ir = _ir.BF16Type.get()
-        v2_ty = _ir.VectorType.get([2], bf16_ir)
         f32_ir = _ir.F32Type.get()
         cur = acc.ir_value() if hasattr(acc, "ir_value") else acc
         for pair in fx.range_constexpr(4):
@@ -1136,26 +1533,50 @@ def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4,
             hidden_div = fx.logical_divide(hidden_t, fx.make_layout(vec_w, 1))
             dw_div = fx.logical_divide(dw_t, fx.make_layout(vec_w, 1))
             x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
-            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 16)
 
             r0 = row0 + warp * fx.Int32(rows_per_warp)
             z = fx.Float32(0.0)
             n_acc = rows_per_warp * tile_m
 
-            def _body(kv, state):
-                na = list(state)
-                wv = [_load_vec(w_atom, dw_div, (r0 + fx.Int32(r)) * k_vec + kv)
-                      for r in range_constexpr(rows_per_warp)]
-                for t in range_constexpr(tile_m):
-                    mt = m_base + fx.Int32(t)
-                    xv = _load_vec(x_atom, hidden_div, mt * k_vec + kv)
-                    bi = t * rows_per_warp
-                    for r in range_constexpr(rows_per_warp):
-                        na[bi + r] = _dot8(xv, wv[r], na[bi + r])
-                return na
+            if fx.const_expr(k_unroll == 2):
+                def _body2(kv, state):
+                    na = list(state)
+                    kv2 = kv + fx.Int32(32)
+                    has2 = kv2 < k_vec
+                    wv0 = [_load_vec(w_atom, dw_div, (r0 + fx.Int32(r)) * k_vec + kv)
+                           for r in range_constexpr(rows_per_warp)]
+                    wv1 = [_load_vec(w_atom, dw_div, (r0 + fx.Int32(r)) * k_vec + has2.select(kv2, kv))
+                           for r in range_constexpr(rows_per_warp)]
+                    for t in range_constexpr(tile_m):
+                        mt = m_base + fx.Int32(t)
+                        xv0 = _load_vec(x_atom, hidden_div, mt * k_vec + kv)
+                        xv1 = _load_vec(x_atom, hidden_div, mt * k_vec + has2.select(kv2, kv))
+                        bi = t * rows_per_warp
+                        for r in range_constexpr(rows_per_warp):
+                            v = _dot8(xv0, wv0[r], na[bi + r])
+                            v2 = _dot8(xv1, wv1[r], v)
+                            na[bi + r] = has2.select(v2, v)
+                    return na
 
-            accs = _scf_for_f32(lane, k_vec, fx.Int32(32),
-                                [z for _ in range_constexpr(n_acc)], _body)
+                accs = _scf_for_f32(lane, k_vec, fx.Int32(64),
+                                    [z for _ in range_constexpr(n_acc)], _body2)
+            else:
+                def _body(kv, state):
+                    na = list(state)
+                    wv = [_load_vec(w_atom, dw_div, (r0 + fx.Int32(r)) * k_vec + kv)
+                          for r in range_constexpr(rows_per_warp)]
+                    for t in range_constexpr(tile_m):
+                        mt = m_base + fx.Int32(t)
+                        xv = _load_vec(x_atom, hidden_div, mt * k_vec + kv)
+                        bi = t * rows_per_warp
+                        for r in range_constexpr(rows_per_warp):
+                            na[bi + r] = _dot8(xv, wv[r], na[bi + r])
+                    return na
+
+                accs = _scf_for_f32(lane, k_vec, fx.Int32(32),
+                                    [z for _ in range_constexpr(n_acc)], _body)
+
             for t in range_constexpr(tile_m):
                 mt = m_base + fx.Int32(t)
                 for r in range_constexpr(rows_per_warp):
@@ -1192,7 +1613,9 @@ def make_router_down_launcher(dtype_str: str = "bf16", warps_per_block: int = 4,
     return launch, sample_args
 
 
-def make_router_launcher(dtype_str: str = "bf16", num_warps: int = 16):
+
+def make_router_launcher(dtype_str: str = "bf16", num_warps: int = 16,
+                         cache_mod: int = 0, par_gelu: int = 0):
     assert dtype_str == "bf16"
     R = 256
     NUM_WARPS = num_warps
@@ -1212,8 +1635,6 @@ def make_router_launcher(dtype_str: str = "bf16", num_warps: int = 16):
         return fx.memref_load_vec(r)
 
     def _dot8(av, bv, acc):
-        bf16_ir = _ir.BF16Type.get()
-        v2_ty = _ir.VectorType.get([2], bf16_ir)
         f32_ir = _ir.F32Type.get()
         cur = acc.ir_value() if hasattr(acc, "ir_value") else acc
         for pair in fx.range_constexpr(4):
@@ -1222,18 +1643,25 @@ def make_router_launcher(dtype_str: str = "bf16", num_warps: int = 16):
             cur = fx.rocdl.fdot2_f32_bf16(f32_ir, a2.ir_value(), b2.ir_value(), cur, clamp=False).result
         return fx.Float32(cur)
 
-    def _load_shared8(arr, base):
-        return fx.Vector.from_elements([
-            arr[base], arr[base + 1], arr[base + 2], arr[base + 3],
-            arr[base + 4], arr[base + 5], arr[base + 6], arr[base + 7],
-        ], fx.BFloat16)
+    def _load_shared8(uni128, arr, vidx):
+        s_v = fx.make_view(arr.ptr, fx.make_layout(256, 1))
+        s_div = fx.logical_divide(s_v, fx.make_layout(8, 1))
+        r = fx.make_rmem_tensor(8, fx.BFloat16)
+        fx.copy(uni128, fx.slice(s_div, (None, vidx)), r)
+        return fx.memref_load_vec(r)
+
+    def _store_shared8(uni128, val, arr, vidx):
+        s_v = fx.make_view(arr.ptr, fx.make_layout(256, 1))
+        s_div = fx.logical_divide(s_v, fx.make_layout(8, 1))
+        r = fx.make_rmem_tensor(8, fx.BFloat16)
+        fx.memref_store_vec(val, r)
+        fx.copy(uni128, r, fx.slice(s_div, (None, vidx)))
 
     @fx.struct
     class RouterShared:
         rh: fx.Array[fx.BFloat16, 256, 16]
         x: fx.Array[fx.BFloat16, 256, 16]
         tmp: fx.Array[fx.BFloat16, 256, 16]
-        red: fx.Array[fx.Float32, 128, 16]
         aux: fx.Array[fx.Float32, 2, 16]
         logits: fx.Array[fx.Float32, 32, 16]
 
@@ -1253,135 +1681,151 @@ def make_router_launcher(dtype_str: str = "bf16", num_warps: int = 16):
         lane = tid % fx.Int32(32)
         if m < M:
             smem = fx.SharedAllocator().allocate(RouterShared).peek()
-            if tid < fx.Int32(256):
-                smem.rh[tid] = RH_IN[m * fx.Int32(256) + tid]
-
+            rh_t = fx.rocdl.make_buffer_tensor(fx.make_view(RH_IN, fx.make_layout(M * R, 1)))
+            nw_t = fx.rocdl.make_buffer_tensor(fx.make_view(NW, fx.make_layout(R, 1)))
+            rh_div = fx.logical_divide(rh_t, fx.make_layout(vec_w, 1))
+            nw_div = fx.logical_divide(nw_t, fx.make_layout(vec_w, 1))
             fc1_t = fx.rocdl.make_buffer_tensor(fx.make_view(FC1W, fx.make_layout(R * R, 1)))
             fc2_t = fx.rocdl.make_buffer_tensor(fx.make_view(FC2W, fx.make_layout(R * R, 1)))
             out_t = fx.rocdl.make_buffer_tensor(fx.make_view(OUTW, fx.make_layout(17 * R, 1)))
             fc1_div = fx.logical_divide(fc1_t, fx.make_layout(vec_w, 1))
             fc2_div = fx.logical_divide(fc2_t, fx.make_layout(vec_w, 1))
             out_div = fx.logical_divide(out_t, fx.make_layout(vec_w, 1))
-            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
-            fx.gpu.barrier()
+            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), ebits)
+            x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
+            uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.BFloat16)
 
-            # ---- RMSNorm(256) ----
-            if tid < fx.Int32(128):
-                j0 = tid
-                j1 = tid + fx.Int32(128)
-                v0 = smem.rh[j0].to(fx.Float32)
-                v1 = smem.rh[j1].to(fx.Float32)
-                smem.red[tid] = v0 * v0 + v1 * v1
-            fx.gpu.barrier()
-            if tid == 0:
-                total = fx.Float32(0.0)
-                for i in fx.range(0, 128, 1):
-                    total = total + smem.red[i]
-                smem.aux[0] = fmath.rsqrt(total / fx.Float32(256.0) + eps)
-            fx.gpu.barrier()
-            inv = smem.aux[0]
-            if tid < fx.Int32(128):
-                j0 = tid
-                j1 = tid + fx.Int32(128)
-                n0 = (smem.rh[j0].to(fx.Float32) * inv).to(fx.BFloat16).to(fx.Float32) * NW[j0].to(fx.Float32)
-                n1 = (smem.rh[j1].to(fx.Float32) * inv).to(fx.BFloat16).to(fx.Float32) * NW[j1].to(fx.Float32)
-                smem.x[j0] = n0.to(fx.BFloat16)
-                smem.x[j1] = n1.to(fx.BFloat16)
-            fx.gpu.barrier()
+            # ---- Fused parallel RMSNorm(256) in warp 0 (128b load/store, 1 barrier total) ----
+            if warp == 0:
+                rh8 = _load_vec(x_atom, rh_div, m * fx.Int32(32) + lane)
+                nw8 = _load_vec(x_atom, nw_div, lane)
+                rf = rh8.to(fx.Float32)
+                ss = fx.Float32(0.0)
+                for j in fx.range_constexpr(8):
+                    ss = ss + rf[j] * rf[j]
+                total = fx.coop.warp_sum(ss, width=32)
+                inv = fmath.rsqrt(total / fx.Float32(256.0) + eps)
+                nwf = nw8.to(fx.Float32)
+                normed = fx.Vector.from_elements(
+                    [(rf[j] * inv).to(fx.BFloat16).to(fx.Float32) * nwf[j] for j in range(8)],
+                    fx.Float32,
+                ).to(fx.BFloat16)
+                _store_shared8(uni128, normed, smem.x, lane)
+            _wg_barrier()
 
-            # ---- fc1 + GELU (K=256, one 8-wide chunk per lane) ----
-            xv1 = _load_shared8(smem.x, lane * fx.Int32(8))
+            # ---- fc1 + GELU (K=256, one 128b LDS load per lane) ----
+            xv1 = _load_shared8(uni128, smem.x, lane)
             for g in fx.range(0, g_passes, 1):
                 row0 = g * fx.Int32(rows_per_pass) + warp * fx.Int32(4)
-                a0 = fx.Float32(0.0)
-                a1 = fx.Float32(0.0)
-                a2 = fx.Float32(0.0)
-                a3 = fx.Float32(0.0)
                 w0 = _load_vec(w_atom, fc1_div, (row0 + fx.Int32(0)) * fx.Int32(32) + lane)
                 w1 = _load_vec(w_atom, fc1_div, (row0 + fx.Int32(1)) * fx.Int32(32) + lane)
                 w2 = _load_vec(w_atom, fc1_div, (row0 + fx.Int32(2)) * fx.Int32(32) + lane)
                 w3 = _load_vec(w_atom, fc1_div, (row0 + fx.Int32(3)) * fx.Int32(32) + lane)
-                a0 = _dot8(xv1, w0, a0)
-                a1 = _dot8(xv1, w1, a1)
-                a2 = _dot8(xv1, w2, a2)
-                a3 = _dot8(xv1, w3, a3)
-                s0 = fx.coop.warp_sum(a0, width=32)
-                s1 = fx.coop.warp_sum(a1, width=32)
-                s2 = fx.coop.warp_sum(a2, width=32)
-                s3 = fx.coop.warp_sum(a3, width=32)
-                if lane == 0:
-                    for r in fx.range_constexpr(4):
-                        row = row0 + fx.Int32(r)
-                        sval = (s0 if r == 0 else (s1 if r == 1 else (s2 if r == 2 else s3)))
-                        val = sval + FC1B[row].to(fx.Float32)
-                        vb = val.to(fx.BFloat16).to(fx.Float32)
-                        gv = _gelu(vb)
-                        smem.tmp[row] = gv.to(fx.BFloat16)
-            fx.gpu.barrier()
+                a0 = _dot8(xv1, w0, fx.Float32(0.0))
+                a1 = _dot8(xv1, w1, fx.Float32(0.0))
+                a2 = _dot8(xv1, w2, fx.Float32(0.0))
+                a3 = _dot8(xv1, w3, fx.Float32(0.0))
+                for off in (16, 8, 4, 2, 1):
+                    s0_o = fx.gpu.shuffle_xor(a0, off, 32)
+                    s1_o = fx.gpu.shuffle_xor(a1, off, 32)
+                    s2_o = fx.gpu.shuffle_xor(a2, off, 32)
+                    s3_o = fx.gpu.shuffle_xor(a3, off, 32)
+                    a0 = a0 + s0_o
+                    a1 = a1 + s1_o
+                    a2 = a2 + s2_o
+                    a3 = a3 + s3_o
+                if fx.const_expr(par_gelu != 0):
+                    svp1 = (lane == 0).select(a0, (lane == 1).select(a1, (lane == 2).select(a2, a3)))
+                    if lane < 4:
+                        row = row0 + lane
+                        val = svp1 + FC1B[row].to(fx.Float32)
+                        smem.tmp[row] = _gelu(val.to(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+                else:
+                    if lane == 0:
+                        for r in fx.range_constexpr(4):
+                            row = row0 + fx.Int32(r)
+                            sval = (a0 if r == 0 else (a1 if r == 1 else (a2 if r == 2 else a3)))
+                            val = sval + FC1B[row].to(fx.Float32)
+                            vb = val.to(fx.BFloat16).to(fx.Float32)
+                            smem.tmp[row] = _gelu(vb).to(fx.BFloat16)
+            _wg_barrier()
 
             # ---- fc2 + GELU ----
-            xv2 = _load_shared8(smem.tmp, lane * fx.Int32(8))
+            xv2 = _load_shared8(uni128, smem.tmp, lane)
             for g in fx.range(0, g_passes, 1):
                 row0 = g * fx.Int32(rows_per_pass) + warp * fx.Int32(4)
-                a0 = fx.Float32(0.0)
-                a1 = fx.Float32(0.0)
-                a2 = fx.Float32(0.0)
-                a3 = fx.Float32(0.0)
                 w0 = _load_vec(w_atom, fc2_div, (row0 + fx.Int32(0)) * fx.Int32(32) + lane)
                 w1 = _load_vec(w_atom, fc2_div, (row0 + fx.Int32(1)) * fx.Int32(32) + lane)
                 w2 = _load_vec(w_atom, fc2_div, (row0 + fx.Int32(2)) * fx.Int32(32) + lane)
                 w3 = _load_vec(w_atom, fc2_div, (row0 + fx.Int32(3)) * fx.Int32(32) + lane)
-                a0 = _dot8(xv2, w0, a0)
-                a1 = _dot8(xv2, w1, a1)
-                a2 = _dot8(xv2, w2, a2)
-                a3 = _dot8(xv2, w3, a3)
-                s0 = fx.coop.warp_sum(a0, width=32)
-                s1 = fx.coop.warp_sum(a1, width=32)
-                s2 = fx.coop.warp_sum(a2, width=32)
-                s3 = fx.coop.warp_sum(a3, width=32)
-                if lane == 0:
-                    for r in fx.range_constexpr(4):
-                        row = row0 + fx.Int32(r)
-                        sval = (s0 if r == 0 else (s1 if r == 1 else (s2 if r == 2 else s3)))
-                        val = sval + FC2B[row].to(fx.Float32)
-                        gv = _gelu(val.to(fx.BFloat16).to(fx.Float32))
-                        smem.rh[row] = gv.to(fx.BFloat16)
-            fx.gpu.barrier()
+                a0 = _dot8(xv2, w0, fx.Float32(0.0))
+                a1 = _dot8(xv2, w1, fx.Float32(0.0))
+                a2 = _dot8(xv2, w2, fx.Float32(0.0))
+                a3 = _dot8(xv2, w3, fx.Float32(0.0))
+                for off in (16, 8, 4, 2, 1):
+                    s0_o = fx.gpu.shuffle_xor(a0, off, 32)
+                    s1_o = fx.gpu.shuffle_xor(a1, off, 32)
+                    s2_o = fx.gpu.shuffle_xor(a2, off, 32)
+                    s3_o = fx.gpu.shuffle_xor(a3, off, 32)
+                    a0 = a0 + s0_o
+                    a1 = a1 + s1_o
+                    a2 = a2 + s2_o
+                    a3 = a3 + s3_o
+                if fx.const_expr(par_gelu != 0):
+                    svp2 = (lane == 0).select(a0, (lane == 1).select(a1, (lane == 2).select(a2, a3)))
+                    if lane < 4:
+                        row = row0 + lane
+                        val = svp2 + FC2B[row].to(fx.Float32)
+                        smem.rh[row] = _gelu(val.to(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+                else:
+                    if lane == 0:
+                        for r in fx.range_constexpr(4):
+                            row = row0 + fx.Int32(r)
+                            sval = (a0 if r == 0 else (a1 if r == 1 else (a2 if r == 2 else a3)))
+                            val = sval + FC2B[row].to(fx.Float32)
+                            smem.rh[row] = _gelu(val.to(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+            _wg_barrier()
 
             # ---- out_proj -> 17 BF16 logits ----
-            xv3 = _load_shared8(smem.rh, lane * fx.Int32(8))
+            xv3 = _load_shared8(uni128, smem.rh, lane)
             for row in fx.range(warp, fx.Int32(17), fx.Int32(NUM_WARPS)):
                 wv = _load_vec(w_atom, out_div, row * fx.Int32(32) + lane)
                 acc = _dot8(xv3, wv, fx.Float32(0.0))
                 sval = fx.coop.warp_sum(acc, width=32)
                 if lane == 0:
                     smem.logits[row] = sval.to(fx.BFloat16).to(fx.Float32)
-            fx.gpu.barrier()
+            _wg_barrier()
 
-            if tid == 0:
-                n_cls = fx.Int32(17)
-                mx = fx.Float32(-1e30)
-                for c in fx.range(0, n_cls, 1):
-                    mx = fx.max(mx, smem.logits[c])
-                denom = fx.Float32(0.0)
-                for c in fx.range(0, n_cls, 1):
-                    denom = denom + fmath.exp(smem.logits[c] - mx)
-                best_i = fx.Int32(0)
-                best_s = fx.Float32(-1e30)
-                best_w = fx.Float32(0.0)
-                for c in fx.range(0, n_cls, 1):
-                    p = fmath.exp(smem.logits[c] - mx) / denom
-                    p_bf = p.to(fx.BFloat16).to(fx.Float32)
-                    s = p_bf + BAL[c]
-                    take = s > best_s
-                    best_s = take.select(s, best_s)
-                    best_i = take.select(c, best_i)
-                    best_w = take.select(p_bf, best_w)
-                is_skip = best_i == skip_id
-                out_idx = is_skip.select(fx.Int32(0), best_i)
-                out_w = is_skip.select(fx.Float32(0.0), best_w)
-                IDX_OUT[m] = out_idx
-                WEIGHT_OUT[m] = out_w
+            # ---- Parallel single-pass softmax(17) + exact lowest-index argmax in warp 0 ----
+            if warp == 0:
+                is_valid = lane < fx.Int32(17)
+                neg_inf = fx.Float32(-1e30)
+                zero = fx.Float32(0.0)
+                lc = is_valid.select(smem.logits[lane], neg_inf)
+                mx = lc
+                for off in (16, 8, 4, 2, 1):
+                    om = fx.gpu.shuffle_xor(mx, off, 32)
+                    mx = (om > mx).select(om, mx)
+                ev = is_valid.select(_fast_exp2((lc - mx) * fx.Float32(_LOG2E)), zero)
+                denom = fx.coop.warp_sum(ev, width=32)
+                p_bf = (ev / denom).to(fx.BFloat16).to(fx.Float32)
+                bal_c = is_valid.select(BAL[is_valid.select(lane, fx.Int32(0))], zero)
+                sc = is_valid.select(p_bf + bal_c, neg_inf)
+                bi = lane
+                bs = sc
+                bw = is_valid.select(p_bf, zero)
+                for off in (16, 8, 4, 2, 1):
+                    os_v = fx.gpu.shuffle_xor(bs, off, 32)
+                    oi_v = fx.gpu.shuffle_xor(bi, off, 32)
+                    ow_v = fx.gpu.shuffle_xor(bw, off, 32)
+                    take = (os_v > bs) | ((os_v == bs) & (oi_v < bi))
+                    bs = take.select(os_v, bs)
+                    bi = take.select(oi_v, bi)
+                    bw = take.select(ow_v, bw)
+                if lane == 0:
+                    is_skip = bi == skip_id
+                    IDX_OUT[m] = is_skip.select(fx.Int32(0), bi)
+                    WEIGHT_OUT[m] = is_skip.select(zero, bw)
 
     @flyc.jit
     def launch(
@@ -1409,6 +1853,7 @@ def make_router_launcher(dtype_str: str = "bf16", num_warps: int = 16):
         )
 
     return launch, sample_args
+
 
 
 # ---------------------------------------------------------------------------
@@ -1551,6 +1996,7 @@ def make_moe_gu_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16",
     return launch, sample_args
 
 
+
 def make_moe_down_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16",
                            warps_per_block: int = 8, rows_per_warp: int = 4,
                            cache_mod: int = 3):
@@ -1676,6 +2122,7 @@ def make_moe_down_launcher(dtype_str: str = "bf16", weight_dtype: str = "bf16",
     return launch, sample_args
 
 
+
 def make_moe_down_i8_fused_launcher(dtype_str: str = "bf16", warps_per_block: int = 8,
                                     rows_per_warp: int = 4, cache_mod: int = 3):
     """Fused BF16 activation -> in-CTA A8 quant -> INT8 top-1 expert down projection.
@@ -1783,6 +2230,7 @@ def make_moe_down_i8_fused_launcher(dtype_str: str = "bf16", warps_per_block: in
         )
 
     return launch, sample_args
+
 # ---------------------------------------------------------------------------
 # Prefill / small-batch grouped INT8 top-1 expert WMMA kernels (Zaya stacked
 # [E, N, K] weights).  The small variant uses BM=16 to avoid 64-row padding
@@ -2076,6 +2524,7 @@ def make_moe_gu_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False,
     return launch, sample_args
 
 
+
 def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False,
                                    **cfg_overrides):
     """Grouped top-1 INT8 down-projection WMMA kernel."""
@@ -2186,4 +2635,5 @@ def make_moe_down_i8_wmma_launcher(dtype_str: str = "bf16", small: bool = False,
         )
 
     return launch, sample_args
+
 

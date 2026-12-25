@@ -1661,6 +1661,7 @@ from zaya import (
     make_router_launcher,
     make_sdpa_kv_launcher,
     make_sdpa_kv_sf_launcher,
+    make_sdpa_kv_sf_wmma_launcher,
 )
 from moe_v2 import (
     make_argmax_launcher,
@@ -1731,6 +1732,7 @@ FACTORIES = {
     "residual_rmsnorm_quant_a8": make_residual_rmsnorm_quant_a8_launcher,
     "sdpa_kv": make_sdpa_kv_launcher,
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
+    "sdpa_kv_sf_wmma": make_sdpa_kv_sf_wmma_launcher,
     "cca": make_cca_launcher,
     "cca_state": make_cca_state_launcher,
     "zaya_router": make_router_launcher,

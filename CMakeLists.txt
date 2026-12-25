@@ -216,11 +216,14 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_residual_rmsnorm_quant_a8_out_bf16
     flydsl_sdpa_kv_bf16
     flydsl_sdpa_kv_sf_bf16
+    flydsl_sdpa_kv_sf_wmma_bf16
     flydsl_cca_bf16
     flydsl_cca_state_bf16
     flydsl_zaya_router_down_bf16
     flydsl_zaya_router_down_m4_bf16
+    flydsl_zaya_router_down_m16_bf16
     flydsl_zaya_router_bf16
+    flydsl_zaya_router_m_bf16
     flydsl_moe_gu_bf16
     flydsl_moe_down_bf16
     flydsl_moe_gu_i8_bf16
