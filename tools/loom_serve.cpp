@@ -1495,6 +1495,10 @@ int main(int argc, char** argv) {
         else if (a == "--max-stored" && i + 1 < argc) state.max_stored = static_cast<size_t>(std::max(1, std::atoi(argv[++i])));
         else if (a == "--enable-thinking") state.default_enable_thinking = 1;
         else if (a == "--no-thinking") state.default_enable_thinking = 0;
+        else if (a == "--version") {
+            std::printf("loom_serve %s\n", LOOM_VERSION_STRING);
+            return 0;
+        }
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: loom_serve --model <path> [--draft <path>] [--host 127.0.0.1] [--port 8000] "
                         "[--model-id name] [--kv-dtype bf16|int8] [--max-seq 4096] [--chunk-size 1024] "

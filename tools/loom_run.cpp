@@ -24,11 +24,44 @@ std::vector<int32_t> parse_csv_ids(const std::string& s) {
     return out;
 }
 
+void print_usage() {
+    std::printf(
+        "Usage: loom_run --model <path> [options]\n"
+        "Options:\n"
+        "  --model <path>          Model .loom container or safetensors directory (required)\n"
+        "  --draft <path>          Companion DSpark draft .loom (MiniCPM5)\n"
+        "  --draft-window <n>      Drafter context window\n"
+        "  --draft-cap <n>         Max speculative drafts per step (Zaya: 1..7)\n"
+        "  --conf-threshold <f>    Draft confidence threshold\n"
+        "  --no-draft              Disable speculative drafting (force AR)\n"
+        "  --kv-dtype <bf16|int8>  KV cache dtype (Zaya requires bf16)\n"
+        "  --max-seq <n>           Maximum sequence length (default: 4096)\n"
+        "  --chunk-size <n>        Prefill chunk size\n"
+        "  --prompt <text>         Prompt text (uses embedded chat template unless --raw-prompt)\n"
+        "  --prompt-ids <csv>      Comma-separated token IDs\n"
+        "  --raw-prompt            Bypass chat templating\n"
+        "  --enable-thinking       Enable thinking/reasoning mode\n"
+        "  --no-thinking           Disable thinking/reasoning mode\n"
+        "  --max-new <n>           Maximum new tokens to generate (default: 32)\n"
+        "  --temperature <f>       Sampling temperature (0 = greedy)\n"
+        "  --top-k <n>             Top-k sampling\n"
+        "  --top-p <f>             Top-p nucleus sampling\n"
+        "  --min-p <f>             Min-p sampling\n"
+        "  --repeat-penalty <f>    Repetition penalty\n"
+        "  --seed <n>              RNG seed\n"
+        "  --ignore-eos            Continue past EOS tokens\n"
+        "  --prefix-cache <path>   Prefix cache file path\n"
+        "  --vision <path>         Companion .vloom vision encoder\n"
+        "  --dump-logits <path>    Dump final logits to file\n"
+        "  --profile               Print per-node GPU profile\n"
+        "  --version               Print version and exit\n"
+        "  --help, -h              Show this help and exit\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     EngineConfig ecfg;
-    ecfg.model_path = "MiniCPM5-Raw";
     std::string prompt_csv = "0";
     std::string prompt_text;
     bool prompt_text_set = false;
@@ -80,6 +113,19 @@ int main(int argc, char** argv) {
         else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--no-draft") no_draft = true;
         else if (a == "--profile") do_profile = true;
+        else if (a == "--version") {
+            std::printf("loom_run %s\n", LOOM_VERSION_STRING);
+            return 0;
+        }
+        else if (a == "--help" || a == "-h") {
+            print_usage();
+            return 0;
+        }
+    }
+
+    if (ecfg.model_path.empty()) {
+        std::fprintf(stderr, "[loom_run] --model <path> is required (use --help for usage)\n");
+        return 2;
     }
 
     if ((top_k_set || top_p_set || min_p_set) && !temperature_set) temperature_cli = 1.0;

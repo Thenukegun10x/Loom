@@ -2,19 +2,33 @@
 
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-> **Status: alpha.** Current focus is Zaya-1.5-8B autoregressive and single-forward diffusion decoding on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+> **Status: 0.0.1-alpha.** Current focus is Zaya-1.5-8B (AR + single-forward diffusion), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+>
+> *Note: Loom is an independent project and is not affiliated with AMD's HRX ("Loom") compiler/IR stack.*
 
 ---
 
 ## Highlights
 
-- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO. The 124 current kernel objects total only ~2.4 MB.
-- **Zero-runtime-Python execution:** `loom_run` and `loom_serve` are standalone binaries (~3.3 MB excluding system HIP/runtime DLLs).
+- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`153` kernel objects).
+- **Zero-runtime-Python execution:** `loom_run` and `loom_serve` are standalone statically-linked (`/MT`) binaries (~4.4–4.6 MB). No Python, FlyDSL, or VC++ Redistributable required at runtime — only `amdhip64_7.dll` (bundled in the release ZIP or from ROCm 7.2) and the AMD GPU driver.
 - **Single-file `.loom` models:** Metadata, tensor index, quant descriptors, tokenizer, chat template, and aligned tensor data in one file.
 - **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation) and grouped INT4 W4A8 kernels, plus vectorized INT8 MoE and quantized LM head paths.
 - **HIP Graph decode:** Static graph capture/replay for decode; chunked prefill with padded-tail graph reuse.
 - **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with chat templates, streaming, stop sequences, and reasoning/answer splitting.
 - **Zaya support (AR + single-forward diffusion):** CCA projection/ring state, fused router with cross-layer EDA state, top-1 MoE experts, partial RoPE, custom chat template, INT8 experts/attention/LM head, plus Zaya single-forward self-speculative decoding (16-row mask canvas, 8 causal verify rows, INT8 diffusion head + rank-256 Markov chain).
+
+---
+
+## Supported models
+
+| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.1-alpha`) |
+|---|---|---|---|---|
+| **Zaya-1.5-8B** | Zaya decoder (CCA + router EDA + top-1 MoE) | `zaya-1.5-8b-mtp-i8.loom` (~10.0 GiB) or `zaya-1.5-8b-ar-i8.loom` (~9.3 GiB) | Built-in single-forward diffusion (16-row canvas, 8 verify rows) | Tested (AR + MTP) |
+| **MiniCPM5-15B-A2.5B** | Generic Llama-style MoE decoder (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-15b-a2.5b-i4.loom` (~8.7 GiB) + `minicpm5-15b-a2.5b-dspark-i8.loom` (~441 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
+| **MiniCPM5-2B** | Generic Llama-style dense transformer (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-2b-i8.loom` (~2.6 GiB) + `minicpm5-2b-dspark-i8.loom` (~341 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
+
+Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the three models above are validated for `0.0.1-alpha`.
 
 ---
 
@@ -36,11 +50,27 @@ CMakeLists.txt         Build and AOT kernel codegen
 
 ## Requirements
 
-### Prebuilt binaries
+### Prebuilt binaries (`0.0.1-alpha`)
 
-- Windows x64
-- AMD GPU with ROCm 7.2 runtime DLLs installed (tested on RX 9070 XT / `gfx1201`)
-- No Python/FlyDSL required
+- Windows x64, AMD RDNA 4 (`gfx1201`, tested on RX 9070 XT; Radeon AI PRO R9700 32 GB uses the same `gfx1201` silicon and should be binary-compatible, no VRAM hard caps, untested on hardware)
+- AMD GPU driver installed; `amdhip64_7.dll` (from ROCm 7.2) bundled next to the `.exe`s or available on `PATH`
+- No Python, PyTorch, FlyDSL, or VC++ Redistributable required
+
+To package a release ZIP locally:
+
+```powershell
+# Self-contained ZIP including amdhip64_7.dll + SHA256SUMS.txt
+.\tools\package_release.ps1 -IncludeHipRuntime
+
+# Optional: also emit MODEL_SHA256SUMS.txt for .loom files uploaded to Hugging Face
+.\tools\package_release.ps1 -IncludeHipRuntime -HashFiles @(
+  "zaya-1.5-8b-mtp-i8.loom",
+  "minicpm5-15b-a2.5b-i4.loom",
+  "minicpm5-15b-a2.5b-dspark-i8.loom"
+)
+```
+
+Verify AMD ROCm redistribution terms before publicly redistributing `amdhip64_7.dll`.
 
 ### Building from source
 
@@ -78,7 +108,7 @@ ctest --preset windows-cpu --output-on-failure
 ```powershell
 .\build\windows-release\loom_pack.exe `
   --model-dir "G:\Models Hip Inference\Zaya-1.5-8b" `
-  --out "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-mtp-int8.loom" `
+  --out "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-mtp-i8.loom" `
   --embed-tokenizer --no-checksums
 ```
 
@@ -97,7 +127,7 @@ Useful packer flags: `--lm-head-dtype bf16|int8|int4|auto`, `--attn-dtype`, `--d
 
 ```powershell
 .\build\windows-release\loom_run.exe `
-  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-mtp-int8.loom" `
+  --model "zaya-1.5-8b-mtp-i8.loom" `
   --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
   --prompt "What is 2+2? Answer briefly." `
   --no-thinking --max-new 16 --temperature 0
@@ -122,11 +152,11 @@ GENERATED_TEXT:4
 
 ```powershell
 .\build\windows-release\loom_serve.exe `
-  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-mtp-int8.loom" `
+  --model "zaya-1.5-8b-mtp-i8.loom" `
   --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 --port 8000
 ```
 
-Endpoint: `POST http://127.0.0.1:8000/v1/responses`
+Endpoints: `POST http://127.0.0.1:8000/v1/responses`, `GET /v1/responses/<id>`, `GET /v1/models`, `GET /v1/stats`, `GET /health` (`/v1/chat/completions` is not implemented yet).
 
 ```powershell
 curl.exe http://127.0.0.1:8000/v1/responses `
@@ -138,31 +168,96 @@ Set `"reasoning":{"effort":"none"}` to skip reasoning, or start the server with 
 
 ---
 
-## Zaya measured performance
+## Quick start: MiniCPM5-15B-A2.5B (+ DSpark)
 
-RX 9070 XT (`gfx1201`), packed INT8 model, `--chunk-size 1024`, BF16 KV, sequential run with no competing GPU processes:
+With pre-packed `.loom` files (`minicpm5-15b-a2.5b-i4.loom` = INT4-g32 experts + INT8 RWHT-128 attn/dense/LM head; optional draft `minicpm5-15b-a2.5b-dspark-i8.loom` = INT8 DSpark):
+
+```powershell
+# Run with DSpark speculative decoding
+.\loom_run.exe `
+  --model minicpm5-15b-a2.5b-i4.loom `
+  --draft minicpm5-15b-a2.5b-dspark-i8.loom `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
+  --prompt "Write a Python function to check if a number is prime. Return only the code." `
+  --max-new 80 --temperature 0
+
+# Serve over HTTP
+.\loom_serve.exe `
+  --model minicpm5-15b-a2.5b-i4.loom `
+  --draft minicpm5-15b-a2.5b-dspark-i8.loom `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 --port 8000
+```
+
+---
+
+## Quick start: MiniCPM5-2B (Llama-style dense)
+
+MiniCPM5-2B runs on Loom's generic Llama-style dense decoder (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`). Full INT8 with RWHT-128 and an INT8 `lm_head` (`minicpm5-2b-i8.loom`, ~2.6 GiB) unlocks fast DSpark decoding:
+
+```powershell
+# Pack base model to INT8 (with INT8 lm_head)
+.\loom_pack.exe `
+  --model-dir "MiniCPM5-Raw" `
+  --out "minicpm5-2b-i8.loom" `
+  --quant int8 --attn-dtype int8 --dense-dtype int8 --lm-head-dtype int8 --quant-lm-head `
+  --rot-block 128 --embed-tokenizer --no-checksums --name "MiniCPM5-2B"
+
+# Pack companion DSpark draft (UUID-bound to minicpm5-2b-i8.loom)
+.\loom_pack.exe `
+  --model-dir "MiniCPM5-2B-DSpark" `
+  --out "minicpm5-2b-dspark-i8.loom" `
+  --role draft --companion-of "minicpm5-2b-i8.loom" --quant int8 --name "MiniCPM5-2B-DSpark"
+
+# Run with DSpark speculative decoding
+.\loom_run.exe `
+  --model minicpm5-2b-i8.loom `
+  --draft minicpm5-2b-dspark-i8.loom `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
+  --prompt "Write a Python function to check if a number is prime. Return only the code." `
+  --max-new 200 --temperature 0
+```
+
+---
+
+## Measured performance (`0.0.1-alpha`)
+
+RX 9070 XT (`gfx1201`), `--kv-dtype bf16`, `--chunk-size 1024`, greedy (`--temperature 0`), sequential runs with no competing GPU processes:
+
+### Zaya-1.5-8B (`zaya-1.5-8b-mtp-i8.loom` / optional `zaya-1.5-8b-ar-i8.loom`)
 
 | Workload | Result |
 |---|---:|
-| Prefill 62 tok (64-token tail bucket) | 19.8 ms (~3,137 tok/s) |
-| Prefill 202 tok (256-token tail bucket) | 30.1 ms (~6,709 tok/s) |
-| Prefill 1,002 tok (1024-token chunk) | 88.2 ms (~11,362 tok/s) |
-| Decode, short context | ~5.1 ms/tok (~196 tok/s) |
-| Decode, ~207–270 context | ~5.2 ms/tok (~193 tok/s) |
-| INT8 LM head node (1x2048→262272) | 0.894 ms |
+| Prefill `M=1024` chunk (ABBA graph median) | 48.6 ms |
+| Prefill 3,126 tok (`--max-seq 8192`) | 519–528 ms (~5,920–6,023 tok/s) |
+| AR decode, short context (`prime_py` / `list_primes` / `fib_raw` / `prose`) | ~221–226 tok/s (4.42–4.52 ms/tok) |
+| AR decode, 3,126 ctx (`--max-seq 8192`, 255 tok) | 239.3 tok/s (4.18 ms/tok) |
+| Single-forward MTP (`prime_py`, natural EOS, 58 tok, 89.3% accept) | **379.7 tok/s** (2.63 ms/tok, 5.56 tok/round) |
+| Single-forward MTP (`list_primes`, 80 tok, 71.4% accept) | **337.5 tok/s** (2.96 ms/tok, 4.67 tok/round) |
+| Single-forward MTP (3,126 ctx, `--max-seq 8192`, verify phase) | 14.45 ms/round (flat vs 14.72 ms short ctx) |
 
-Single-forward diffusion (`zaya-1.5-8b-mtp-int8.loom`, greedy, same GPU):
+### MiniCPM5-15B-A2.5B (INT4-g32 experts, INT8 attn/dense/LM head)
 
-| Prompt | AR | Single-forward | Acceptance |
-|---|---:|---:|---:|
-| Python prime checker, 120 tok | 5.11 ms/tok | 3.03 ms/tok (1.7x) | 4.55 drafts/round |
-| List first 20 primes, 70 tok | 5.10 ms/tok | 2.05 ms/tok (2.5x) | 6.10 drafts/round |
-| `def fibonacci(n):`, 100 tok | 5.05 ms/tok | 3.63 ms/tok (1.4x) | 3.55 drafts/round |
-| Short prose paragraph | 5.1 ms/tok | ~6.1–6.9 ms/tok (slower) | ~1.3 drafts/round |
+| Workload | Result |
+|---|---:|
+| AR decode, short context (31 tok) | 197.4 tok/s (5.07 ms/tok) |
+| DSpark (`prime_py`, 79 tok, 61.9% accept, verify 11.21 ms) | **310.6 tok/s** (3.22 ms/tok, 3.16 tok/round) |
 
-Single-forward is bandwidth-bound on the 16 mask canvas rows through all 40 layers: the MoE expert subset needed for ~22 rows dominates each pass (~12.7 ms main graph vs ~4.7 ms AR), so high-entropy prose with ~2 tokens committed per pass is slower than AR on RX 9070 XT while code/list/repeated-agent text wins clearly.
+### MiniCPM5-2B (Llama-style dense, 42 layers)
 
-Prefill profile at `M=1024`: 91.3 ms total (sum of events), led by `sdpa_kv` (29.2 ms), `cca_mix` (18.8 ms), grouped WMMA `moe_gu_i8_preq` (15.5 ms), and `moe_down_i8` (8.6 ms).
+| Workload | Result |
+|---|---:|
+| INT8 RWHT-128 + INT8 `lm_head` (2.59 GiB), prefill `M=1024` chunk | **31.4 ms** (~32,660 tok/s) |
+| INT8 AR, `2+2` (31 tok, cold) | 190.7 tok/s (5.24 ms/tok) |
+| INT8 AR, `prime_py` (199 tok) | 202.4 tok/s (4.94 ms/tok) |
+| INT8 + DSpark (`2+2`, 31 tok, 72.2% accept, draft 1.39 / verify 6.31 ms) | **532.2 tok/s** (1.88 ms/tok, 3.71 tok/round) |
+| INT8 + DSpark (`prime_py`, 199 tok, 61.3% accept, draft 1.36 / verify 6.14 ms) | **514.9 tok/s** (1.94 ms/tok, 3.17 tok/round) |
+| INT4-g32 RWHT-128, BF16 `lm_head` (2.03 GiB), AR `prime_py` (79 tok) | 244.0 tok/s (4.10 ms/tok) |
+| INT4-g32 RWHT-128, BF16 `lm_head` + DSpark (`prime_py`, 149 tok, 76.4% accept) | 202.7 tok/s (4.93 ms/tok, 4.14 tok/round) |
+| BF16 (4.69 GiB), AR `prime_py` (79 tok) | 117.3 tok/s (8.52 ms/tok) |
+
+Quantizing `lm_head.weight` and layers to INT8 cut DSpark round latency from `~25.3 ms` (legacy `loom_pack_i4` pack with BF16 `lm_head`: `draft=7.62 ms`, `verify=17.09 ms`) down to `~8.0–8.3 ms` (`draft=1.36–1.39 ms`, `markov=0.27–0.30 ms`, `verify=6.14–6.31 ms`, `ctx=0.27–0.28 ms`) — over **2.5× faster than INT8 AR**. (On `prime_py`, INT8 AR and INT8+DSpark diverged slightly inside `<think>` on a near tie while remaining coherent; `2+2` matched token-for-token.)
+
+Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify rows through all 40 layers (~14–15 ms/round verify vs ~4.4 ms AR), so high-entropy prose with low acceptance can be slower than AR while code/list/structured outputs see strong speedups. On `sdpa_kv_sf`, the BF16 WMMA Split-K kernel keeps long-context verify flat (~12.5 us/layer at `anchor=3072`, ~14.7 us at `4096`, ~73.4 us at `32700` / 456 GB/s).
 
 ---
 
@@ -172,7 +267,8 @@ Prefill profile at `M=1024`: 91.3 ms total (sum of events), led by `sdpa_kv` (29
 - **Diffusion scope:** single-forward self-speculative decoding (8 verify rows + 16 mask canvas rows + INT8 draft output layer + rank-256 Markov chain) is supported; double-forward / AR-seeded 15-draft mode and confidence truncation are not.
 - **Draft precision / sampling:** draft heads are INT8 (BF16 w1); sampled requests verify one-hot greedy drafts through host rejection sampling, which is correct but slower than greedy decode (host vocab scan per draft).
 - **Numerical parity:** the 22–24-row mixed forward uses different WMMA accumulation/activation-quant kernels than AR `M=1`, so greedy sequences can diverge from AR on near ties; both remain coherent.
-- **Long context:** `sdpa_kv_sf` is a simple warp-per-(row,head) online-softmax kernel; attention grows linearly with context and becomes significant above ~1k tokens.
+- **Long context:** `sdpa_kv_sf` now uses a BF16 WMMA Split-K kernel (1.0× HBM KV read across all 24 rows, reusing `loom_decode_combine_bf16`); verify latency stays flat through ~3k+ context (~73 us/layer at 32k ctx).
+- **Serving API:** OpenAI Responses-compatible (`POST /v1/responses`) only; `/v1/chat/completions` is not implemented yet.
 - **BF16 KV only:** `kv_dtype=int8` is rejected for Zaya.
 - **Short prompts:** prompt tails use padded Zaya tail buckets (64/256/512 tokens) rather than variable-M prefill, so very short prompts still pay some padding.
 - **Validation:** matches Hugging Face on a synthetic Zaya reference model; the real checkpoint has coherent-output checks, not a full logit-parity/eval suite yet.

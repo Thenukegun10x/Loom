@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(loom
-  VERSION 0.1.0
+  VERSION 0.0.1
   LANGUAGES C CXX
 )
 
@@ -65,6 +65,7 @@ else()
   target_compile_options(loom_core PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+target_compile_definitions(loom_core PUBLIC LOOM_VERSION_STRING="${PROJECT_VERSION}-alpha")
 if(LOOM_HAS_HIP)
   target_compile_definitions(loom_core PUBLIC LOOM_HAS_HIP=1)
   target_link_libraries(loom_core PUBLIC hip::host)

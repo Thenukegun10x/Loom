@@ -10,6 +10,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_C_COMPILER": "C:/Program Files/AMD/ROCm/7.2/bin/clang-cl.exe",
         "CMAKE_CXX_COMPILER": "C:/Program Files/AMD/ROCm/7.2/bin/clang-cl.exe",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded",
         "LOOM_ENABLE_HIP": "ON",
         "LOOM_BUILD_TESTS": "ON"
       }
@@ -36,6 +37,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_C_COMPILER": "C:/Program Files/AMD/ROCm/7.2/bin/clang-cl.exe",
         "CMAKE_CXX_COMPILER": "C:/Program Files/AMD/ROCm/7.2/bin/clang-cl.exe",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded",
         "LOOM_ENABLE_HIP": "OFF",
         "LOOM_ENABLE_FLYDSL_AOT": "OFF",
         "LOOM_BUILD_TESTS": "ON"
