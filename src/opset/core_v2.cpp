@@ -1874,6 +1874,356 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(mnv2)); !st) return st;
 
+    // -----------------------------------------------------------------------
+    // Inkling-2-Mini (inkling2_loop) additive v2 ops
+    // -----------------------------------------------------------------------
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_attn_res"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 4;
+        s.inputs = {
+            {"s0", dtype_bit(DType::FP32), false, false},
+            {"s1", dtype_bit(DType::FP32), false, false},
+            {"s2", dtype_bit(DType::FP32), false, false},
+            {"s3", dtype_bit(DType::FP32), false, false},
+            {"s4", dtype_bit(DType::FP32), false, false},
+            {"q",  dtype_bit(DType::FP32), false, false},
+        };
+        s.outputs = {
+            {"o0", dtype_bit(DType::FP32), false, false},
+            {"o1", dtype_bit(DType::FP32), true, false},
+            {"o2", dtype_bit(DType::FP32), true, false},
+            {"o3", dtype_bit(DType::FP32), true, false},
+        };
+        s.attrs = {
+            {"num_sources", AttrKind::I64, true, false, {}},
+            {"nq", AttrKind::I64, false, true, static_cast<int64_t>(1)},
+            {"eps", AttrKind::F64, false, true, 1e-6},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const int64_t ns = c.attrs.get_i64("num_sources", 0);
+            const int64_t nq = c.attrs.get_i64("nq", 1);
+            if (ns < 1 || ns > 5 || nq < 1 || nq > 4) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_attn_res@v2: num_sources in 1..5, nq in 1..4");
+            }
+            const TensorDesc& s0 = c.inputs[0];
+            if (s0.rank != 2 || s0.dims[0] <= 0 || s0.dims[1] <= 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_attn_res@v2: sources must be FP32 [M, H]");
+            }
+            for (int i = 1; i < 5; ++i) {
+                if (!c.inputs[i].same_shape_and_dtype(s0)) {
+                    return Status::error(StatusCode::VerifyFailed, "core.inkling_attn_res@v2: source shape mismatch");
+                }
+            }
+            const TensorDesc& q = c.inputs[5];
+            if (q.rank != 2 || q.dims[0] != nq || q.dims[1] != s0.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_attn_res@v2: q must be FP32 [nq, H]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const int64_t nq = c.attrs.get_i64("nq", 1);
+            out.clear();
+            for (int64_t i = 0; i < nq; ++i) {
+                out.push_back(TensorDesc::make_dense(DType::FP32, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            }
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_msg_gate"; s.since_version = 2;
+        s.min_inputs = 5; s.max_inputs = 5; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"hs", dtype_bit(DType::FP32), false, false},
+            {"msg", dtype_bit(DType::FP32), false, false},
+            {"down_w", dtype_bit(DType::BF16), false, false},
+            {"forget_w", dtype_bit(DType::FP32), false, false},
+            {"gain_w", dtype_bit(DType::FP32), false, false},
+        };
+        s.outputs = {{"out", dtype_bit(DType::FP32), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& h = c.inputs[0], &msg = c.inputs[1], &dw = c.inputs[2], &fw = c.inputs[3], &gw = c.inputs[4];
+            if (h.rank != 2 || !msg.same_shape_and_dtype(h) || h.dims[1] > 2304) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_msg_gate@v2: hs/msg must be FP32 [M, H<=2304]");
+            }
+            const int64_t H = h.dims[1], R = dw.dims[0];
+            if (dw.rank != 2 || dw.dims[1] != 2 * H || R <= 0 || R > 64 ||
+                fw.rank != 2 || fw.dims[0] != H || fw.dims[1] != R || !gw.same_shape_and_dtype(fw)) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_msg_gate@v2: weight shape mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.assign({TensorDesc::make_dense(DType::FP32, {c.inputs[0].dims[0], c.inputs[0].dims[1]})});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_shortconv"; s.since_version = 2;
+        s.min_inputs = 4; s.max_inputs = 5; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"w_stat", dtype_bit(DType::FP32), false, false},
+            {"state", dtype_bit(DType::FP32), false, true},
+            {"pos", dtype_bit(DType::INT32), false, false},
+            {"dyn_w", dtype_bit(DType::BF16), true, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"dynamic", AttrKind::Bool, false, true, false},
+            {"head_dim", AttrKind::I64, false, true, static_cast<int64_t>(128)},
+            {"n_heads", AttrKind::I64, false, true, static_cast<int64_t>(8)},
+        };
+        s.flags = OpFlags::HipGraphSafe; // mutates state in-place
+        s.verify = [](const OpCallView& c) {
+            const bool dyn = c.attrs.get_bool("dynamic", false);
+            const TensorDesc& x = c.inputs[0], &ws = c.inputs[1], &st = c.inputs[2], &pos = c.inputs[3];
+            if (x.rank != 2 || st.rank != 2 || pos.rank != 1 || pos.dims[0] != x.dims[0] || st.dims[1] != x.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_shortconv@v2: shape mismatch");
+            }
+            if ((st.dims[0] & (st.dims[0] - 1)) != 0 || st.dims[0] < 4) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_shortconv@v2: state_w must be pow2 >= 4");
+            }
+            if (!dyn) {
+                if (ws.rank != 2 || ws.dims[0] != x.dims[1] || ws.dims[1] != 4) {
+                    return Status::error(StatusCode::VerifyFailed, "core.inkling_shortconv@v2: static w_stat must be [C, 4]");
+                }
+            } else {
+                if (c.inputs.size() != 5 || ws.rank != 2 || ws.dims[0] != 4 || ws.dims[1] != x.dims[1]) {
+                    return Status::error(StatusCode::VerifyFailed, "core.inkling_shortconv@v2: dynamic needs w_stat [4, C] + dyn_w");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.assign({TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]})});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_norm_clip"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"scale", dtype_bit(DType::BF16), false, false},
+            {"pos", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"mode", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+            {"use_scale", AttrKind::Bool, false, true, false},
+            {"use_log", AttrKind::Bool, false, true, false},
+            {"thresh", AttrKind::F64, false, true, 22.627416997969522},
+            {"alpha", AttrKind::F64, false, true, 0.1},
+            {"n_floor", AttrKind::F64, false, true, 8192.0},
+            {"eps", AttrKind::F64, false, true, 1e-6},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            if (c.inputs[0].rank != 3 || c.inputs[2].rank != 1 || c.inputs[2].dims[0] != c.inputs[0].dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_norm_clip@v2: x [M,NH,D] and pos [M] required");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.assign({c.inputs[0]});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_kv_append"; s.since_version = 2;
+        s.min_inputs = 5; s.max_inputs = 5; s.min_outputs = 0; s.max_outputs = 0;
+        s.inputs = {
+            {"k", dtype_bit(DType::BF16), false, false},
+            {"v", dtype_bit(DType::BF16), false, false},
+            {"k_cache", dtype_bit(DType::BF16), false, true},
+            {"v_cache", dtype_bit(DType::BF16), false, true},
+            {"pos", dtype_bit(DType::INT32), false, false},
+        };
+        s.flags = OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            if (c.inputs[0].rank != 3 || !c.inputs[0].same_shape_and_dtype(c.inputs[1]) ||
+                c.inputs[2].rank != 3 || !c.inputs[2].same_shape_and_dtype(c.inputs[3]) ||
+                c.inputs[4].rank != 1 || c.inputs[4].dims[0] != c.inputs[0].dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_kv_append@v2: shape mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView&, std::vector<TensorDesc>& out) {
+            out.clear();
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_sdpa"; s.since_version = 2;
+        s.min_inputs = 8; s.max_inputs = 8; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"q", dtype_bit(DType::BF16), false, false},
+            {"k_cache", dtype_bit(DType::BF16), false, false},
+            {"v_cache", dtype_bit(DType::BF16), false, false},
+            {"rel", dtype_bit(DType::BF16), false, false},
+            {"rel_proj", dtype_bit(DType::BF16), false, false},
+            {"sinks", dtype_bit(DType::BF16), false, false},
+            {"gate", dtype_bit(DType::BF16), false, false},
+            {"pos", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"sliding_window", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+            {"rel_extent", AttrKind::I64, false, true, static_cast<int64_t>(1024)},
+            {"scaling", AttrKind::F64, false, true, 0.08838834764831845},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& q = c.inputs[0], &kc = c.inputs[1], &rel = c.inputs[3], &rp = c.inputs[4];
+            if (q.rank != 3 || q.dims[2] != 128 || kc.rank != 3 || kc.dims[2] != 128 ||
+                rel.rank != 3 || rp.rank != 2 || rel.dims[2] != rp.dims[0] ||
+                c.inputs[5].rank != 2 || c.inputs[6].rank != 2 || c.inputs[7].rank != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_sdpa@v2: shape mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& q = c.inputs[0];
+            out.assign({TensorDesc::make_dense(DType::BF16, {q.dims[0], q.dims[1] * q.dims[2]})});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_moe_i8_w13_silu"; s.since_version = 2;
+        s.min_inputs = 5; s.max_inputs = 5; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"xq", dtype_bit(DType::INT32), false, false},
+            {"xs", dtype_bit(DType::FP32), false, false},
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"w13", dtype_bit(DType::INT8), false, false},
+            {"ws13", dtype_bit(DType::FP16), false, false},
+        };
+        s.outputs = {{"mid", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"gate_softcap", AttrKind::F64, false, true, 4.0},
+            {"up_softcap", AttrKind::F64, false, true, 25.0},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& xq = c.inputs[0], &ids = c.inputs[2], &w = c.inputs[3], &ws = c.inputs[4];
+            if (xq.rank != 2 || ids.rank != 2 || w.rank != 3 || ws.rank != 2 || (w.dims[1] % 2) != 0 ||
+                w.dims[2] != xq.dims[1] * 4 || ws.dims[0] != w.dims[0] || ws.dims[1] != w.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_moe_i8_w13_silu@v2: shape mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.assign({TensorDesc::make_dense(DType::BF16, {c.inputs[2].dims[0], c.inputs[2].dims[1], c.inputs[3].dims[1] / 2})});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_moe_i8_w2_reduce"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"xq", dtype_bit(DType::INT32), false, false},
+            {"xs", dtype_bit(DType::FP32), false, false},
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"topk_weights", dtype_bit(DType::FP32), false, false},
+            {"w2", dtype_bit(DType::INT8), false, false},
+            {"ws2", dtype_bit(DType::FP16), false, false},
+        };
+        s.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& xq = c.inputs[0], &ids = c.inputs[2], &wt = c.inputs[3], &w = c.inputs[4], &ws = c.inputs[5];
+            if (xq.rank != 3 || ids.rank != 2 || wt.rank != 2 || w.rank != 3 || ws.rank != 2 ||
+                w.dims[2] != xq.dims[2] * 4 || ws.dims[0] != w.dims[0] || ws.dims[1] != w.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_moe_i8_w2_reduce@v2: shape mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.assign({TensorDesc::make_dense(DType::BF16, {c.inputs[2].dims[0], c.inputs[4].dims[1]})});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "softcap"; s.since_version = 2;
+        s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"x", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"cap", AttrKind::F64, false, true, 30.0}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            return c.inputs[0].is_valid() ? Status::ok() : Status::error(StatusCode::VerifyFailed, "core.softcap@v2: invalid input");
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.assign({c.inputs[0]});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "cast"; s.since_version = 2;
+        s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"x", dtype_bit(DType::FP32) | dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::FP32) | dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"dst_dtype", AttrKind::String, true, false, {}}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const std::string_view d = c.attrs.get_string("dst_dtype", "");
+            return (d == "bf16" || d == "fp32") ? Status::ok()
+                : Status::error(StatusCode::VerifyFailed, "core.cast@v2: dst_dtype must be bf16 or fp32");
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const DType dt = (c.attrs.get_string("dst_dtype", "bf16") == "fp32") ? DType::FP32 : DType::BF16;
+            std::vector<int64_t> sh(c.inputs[0].dims.begin(), c.inputs[0].dims.begin() + c.inputs[0].rank);
+            out.assign({TensorDesc::make_dense_vec(dt, sh)});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_rmsnorm_f32"; s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::FP32), false, false},
+            {"w", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            if (c.inputs[0].rank != 2 || c.inputs[1].rank != 1 || c.inputs[1].dims[0] != c.inputs[0].dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_rmsnorm_f32@v2: shape mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.assign({TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]})});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
     auto verify_moe_i4_w = [](const TensorDesc& w, const TensorDesc& ws, int64_t k_dim, int64_t w_g, const char* tag) -> Status {
         if (w.rank != 3 || ws.rank != 3) {
             return Status::error(StatusCode::VerifyFailed, std::string(tag) + ": expert weights/scales must be rank 3 [E, N, K]");

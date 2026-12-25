@@ -241,6 +241,19 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_expert_page_plan_i32
     flydsl_moe_nvfp4_w13_silu_bf16
     flydsl_moe_nvfp4_w2_reduce_bf16
+    flydsl_inkling_attn_res_fp32
+    flydsl_inkling_msg_gate_fp32
+    flydsl_inkling_shortconv_static_bf16
+    flydsl_inkling_shortconv_dyn_bf16
+    flydsl_inkling_norm_clip_bf16
+    flydsl_inkling_kv_append_bf16
+    flydsl_inkling_sdpa_bf16
+    flydsl_inkling_moe_i8_w13_silu_bf16
+    flydsl_inkling_moe_i8_w2_reduce_bf16
+    flydsl_inkling_softcap_bf16
+    flydsl_inkling_cast_f32_bf16
+    flydsl_inkling_cast_bf16_f32
+    flydsl_inkling_rmsnorm_f32_bf16
   )
 
   if(WIN32)
@@ -298,6 +311,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_copy.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_page.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -359,6 +373,14 @@ if(MSVC)
   target_compile_options(loom_pack PRIVATE /W4 /EHsc)
 else()
   target_compile_options(loom_pack PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(loom_pack_inkling tools/loom_pack_inkling.cpp)
+target_link_libraries(loom_pack_inkling PRIVATE loom_io loom_core)
+if(MSVC)
+  target_compile_options(loom_pack_inkling PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(loom_pack_inkling PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(loom_tokenize tools/loom_tokenize.cpp)

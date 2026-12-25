@@ -171,6 +171,7 @@ enum class SplitKind {
     Llama3Regex,  // \p{N}{1,3} numeric alternative
     LlamaPlusRegex, // \p{N}+ (MiniCPM5)
     Qwen2Regex,   // single \p{N}
+    O200kRegex,   // OpenAI o200k / Inkling-2-Mini (upper/lower split + \p{N}{1,3})
 };
 
 enum class DelimBehavior {
@@ -188,6 +189,7 @@ struct RegexSpec {
     bool num_optional_space = false;
     bool punct_trailing_newlines = true;
     bool newline_alt = true; // \s*[\r\n]+ alternative
+    bool o200k = false;
 };
 
 RegexSpec spec_for(SplitKind kind) {
@@ -209,6 +211,10 @@ RegexSpec spec_for(SplitKind kind) {
         break;
     case SplitKind::Qwen2Regex:
         s.num_mode = RegexSpec::NumMode::Single;
+        break;
+    case SplitKind::O200kRegex:
+        s.num_mode = RegexSpec::NumMode::OneToThree;
+        s.o200k = true;
         break;
     case SplitKind::Digits1to3:
         break;
@@ -261,9 +267,35 @@ size_t match_at(const std::vector<CpSpan>& v, size_t i, const RegexSpec& spec) {
         if (m != 0) return m;
     }
 
-    // 2. Letter word: [^\r\n\p{L}\p{N}]?\p{L}+  (Llama family)
-    //    or " ?\p{L}+"                          (GPT-2)
-    {
+    // 2. Letter word: o200k upper/lower split, [^\r\n\p{L}\p{N}]?\p{L}+ (Llama), or " ?\p{L}+" (GPT-2)
+    if (spec.o200k) {
+        auto is_upper = [](uint32_t c) { return c >= 'A' && c <= 'Z'; };
+        auto is_lower = [](uint32_t c) { return (c >= 'a' && c <= 'z') || (is_letter(c) && !(c >= 'A' && c <= 'Z')); };
+        auto is_mark = [](uint32_t c) { return text_internal::is_unicode_mark(c); };
+        auto is_opt_pre = [](uint32_t c) { return !is_crlf(c) && !is_letter(c) && !is_number(c); };
+        // Try both alternatives (lower-ended first, then upper-ended), with optional contraction suffix.
+        for (int alt = 0; alt < 2; ++alt) {
+            size_t j = i;
+            if (j < n && is_opt_pre(v[j].cp)) ++j;
+            if (alt == 0) {
+                while (j < n && (is_upper(v[j].cp) || is_mark(v[j].cp))) ++j;
+                const size_t body_start = j;
+                while (j < n && (is_lower(v[j].cp) || is_mark(v[j].cp))) ++j;
+                if (j > body_start) {
+                    if (j < n) j += contraction_len(v, j, true);
+                    return j - i;
+                }
+            } else {
+                const size_t body_start = j;
+                while (j < n && (is_upper(v[j].cp) || is_mark(v[j].cp))) ++j;
+                if (j > body_start) {
+                    while (j < n && (is_lower(v[j].cp) || is_mark(v[j].cp))) ++j;
+                    if (j < n) j += contraction_len(v, j, true);
+                    return j - i;
+                }
+            }
+        }
+    } else {
         size_t j = i;
         if (!is_letter(v[j].cp)) {
             if (spec.letter_optional_class) {
@@ -741,6 +773,9 @@ struct Tokenizer::Impl {
         } else if (pattern ==
                    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)") {
             kind = SplitKind::Qwen2Regex;
+        } else if (pattern ==
+                   R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)") {
+            kind = SplitKind::O200kRegex;
         } else {
             return Status::error(StatusCode::Unsupported,
                                  "unsupported Split regex pattern: " + json_snippet(pattern));

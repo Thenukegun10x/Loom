@@ -97,9 +97,11 @@ def _tanh_f32(x: fx.Float32) -> fx.Float32:
 
 
 def _softcap_swiglu(g: fx.Float32, u: fx.Float32, gcap: fx.Float32, ucap: fx.Float32) -> fx.Float32:
+    # Inkling2LoopSoftcappedSwiGLU: sigmoid sees the RAW gate; softcaps bound only linear gate & up.
     gc = (gcap > fx.Float32(0.0)).select(gcap * _tanh_f32(g / gcap), g)
     uc = (ucap > fx.Float32(0.0)).select(ucap * _tanh_f32(u / ucap), u)
-    return _silu(gc) * uc
+    sig_g = fx.Float32(1.0) / (fx.Float32(1.0) + fmath.exp2(fx.max(fx.min(g, fx.Float32(40.0)), fx.Float32(-40.0)) * fx.Float32(-_LOG2E)))
+    return gc * sig_g * uc
 
 
 def _group_sum_f32(val: fx.Float32, lane_group: int) -> fx.Float32:

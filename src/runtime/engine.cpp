@@ -1438,6 +1438,565 @@ Status build_zaya_sf_head_graph(const OpsetRegistry& opset,
     return gb.finalize(out_graph);
 }
 
+Status build_inkling_decoder_graph(const OpsetRegistry& opset,
+                                   const ModelConfig& cfg,
+                                   const WeightStore& weights,
+                                   const LoomContainer* loom_c,
+                                   const KvCache& pos_kv,
+                                   const std::vector<void*>& kv_k,
+                                   const std::vector<void*>& kv_v,
+                                   const std::vector<int64_t>& kv_caps,
+                                   const std::vector<void*>& conv_states,
+                                   uint32_t M,
+                                   void* d_tok,
+                                   Graph& out_graph,
+                                   std::vector<InputBind>& out_binds,
+                                   void* d_greedy_out = nullptr,
+                                   ExpertTier* expert_tier = nullptr) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    auto bind_w = [&](const std::string& name, uint32_t& tid) -> Status {
+        const WeightTensor* wt = weights.find(name);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing inkling weight: " + name);
+        return bind_in(name, wt->desc, wt->device_ptr, tid);
+    };
+    auto reshape = [&](uint32_t in_tid, std::initializer_list<int64_t> sh, uint32_t& out_tid) -> Status {
+        AttrMap ra;
+        std::vector<int64_t> dv(sh);
+        ra.set("shape", dv);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "reshape", {in_tid}, 1, ra, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+    auto cast_dt = [&](uint32_t in_tid, const char* dst, uint32_t& out_tid) -> Status {
+        AttrMap ca;
+        ca.set("dst_dtype", std::string(dst));
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "cast", {in_tid}, 1, ca, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+    auto add_f32 = [&](uint32_t a, uint32_t b, uint32_t& out_tid) -> Status {
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "add", {a, b}, 1, AttrMap{}, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+    auto rmsnorm_f32_to_bf16 = [&](uint32_t x_f32, const std::string& wn, uint32_t& out_tid) -> Status {
+        uint32_t wt = 0;
+        if (Status st = bind_w(wn, wt); !st) return st;
+        AttrMap na;
+        na.set("eps", cfg.rms_norm_eps);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "inkling_rmsnorm_f32", {x_f32, wt}, 1, na, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+    auto linear_i8 = [&](uint32_t x_bf16, const std::string& wn, uint32_t& out_tid) -> Status {
+        if (!loom_c) return Status::error(StatusCode::VerifyFailed, "inkling INT8 linear requires LoomContainer");
+        const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+        const std::string sn = (qe && !qe->scale_tensor.empty()) ? qe->scale_tensor : (wn + ".scales");
+        uint32_t wt = 0, ws = 0;
+        if (Status st = bind_w(wn, wt); !st) return st;
+        if (Status st = bind_w(sn, ws); !st) return st;
+        AttrMap qa;
+        qa.set("trans_b", true);
+        qa.set("rot_block", static_cast<int64_t>(0));
+        qa.set("rot_seed", static_cast<int64_t>(0));
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "linear_i8_w8a8", {x_bf16, wt, ws}, 1, qa, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+    auto linear_dense = [&](uint32_t x, const std::string& wn, uint32_t& out_tid) -> Status {
+        uint32_t wt = 0;
+        if (Status st = bind_w(wn, wt); !st) return st;
+        AttrMap la;
+        la.set("trans_b", true);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "linear", {x, wt}, 1, la, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+    auto attn_res = [&](const std::vector<uint32_t>& sources, uint32_t q_tid, int64_t nq,
+                        std::vector<uint32_t>& outs) -> Status {
+        if (sources.empty() || sources.size() > 5) {
+            return Status::error(StatusCode::VerifyFailed, "inkling attn_res source count out of range 1..5");
+        }
+        std::vector<uint32_t> ins;
+        ins.reserve(6);
+        for (size_t i = 0; i < 5; ++i) {
+            ins.push_back(i < sources.size() ? sources[i] : sources[0]);
+        }
+        ins.push_back(q_tid);
+        AttrMap aa;
+        aa.set("num_sources", static_cast<int64_t>(sources.size()));
+        aa.set("nq", nq);
+        aa.set("eps", cfg.rms_norm_eps);
+        return gb.add_node("core", "inkling_attn_res", ins, static_cast<uint32_t>(nq), aa, {}, outs);
+    };
+    auto msg_gate = [&](uint32_t hs_f32, uint32_t msg_f32, const std::string& pfx, uint32_t& out_tid) -> Status {
+        uint32_t wd = 0, wf = 0, wg = 0;
+        if (Status st = bind_w(pfx + ".down_weight", wd); !st) return st;
+        if (Status st = bind_w(pfx + ".forget_weight", wf); !st) return st;
+        if (Status st = bind_w(pfx + ".gain_weight", wg); !st) return st;
+        AttrMap ma;
+        ma.set("eps", cfg.rms_norm_eps);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "inkling_msg_gate", {hs_f32, msg_f32, wd, wf, wg}, 1, ma, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+    auto shortconv = [&](uint32_t x_bf16, const std::string& wn, void* state_ptr, int64_t c_dim,
+                         uint32_t pos_tid, bool dyn, uint32_t dyn_w_tid, const std::string& tag,
+                         uint32_t& out_tid) -> Status {
+        uint32_t ww = 0, wst = 0;
+        if (Status st = bind_w(wn, ww); !st) return st;
+        if (Status st = bind_in(tag, TensorDesc::make_dense(DType::FP32, {16, c_dim}), state_ptr, wst); !st) return st;
+        AttrMap sa;
+        sa.set("dynamic", dyn);
+        sa.set("head_dim", static_cast<int64_t>(cfg.head_dim));
+        sa.set("n_heads", static_cast<int64_t>(cfg.num_key_value_heads));
+        std::vector<uint32_t> ins = {x_bf16, ww, wst, pos_tid};
+        if (dyn) ins.push_back(dyn_w_tid);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "inkling_shortconv", ins, 1, sa, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+
+    const int64_t Mi = static_cast<int64_t>(M);
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    const int64_t NH = static_cast<int64_t>(cfg.num_attention_heads);
+    const int64_t KVH = static_cast<int64_t>(cfg.num_key_value_heads);
+    const int64_t D = static_cast<int64_t>(cfg.head_dim);
+    const int64_t DR = static_cast<int64_t>(cfg.d_rel);
+    const int64_t E = static_cast<int64_t>(cfg.num_experts);
+    const int64_t TK = static_cast<int64_t>(cfg.num_experts_per_tok);
+    const int64_t I = static_cast<int64_t>(cfg.moe_intermediate_size);
+    const uint32_t n_blk = cfg.n_layers_per_attn_res_block > 0 ? cfg.n_layers_per_attn_res_block : 6u;
+    const double attn_scale = 1.0 / std::sqrt(static_cast<double>(D));
+
+    const WeightTensor* w_msg_all = weights.find("model.llm.message_input.query");
+    if (!w_msg_all || w_msg_all->desc.dtype != DType::FP32) {
+        return Status::error(StatusCode::NotFound, "missing FP32 model.llm.message_input.query");
+    }
+
+    uint32_t tok_id = 0, pos_ids = 0, w_emb = 0, w_en = 0;
+    if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok, tok_id); !st) return st;
+    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), pos_kv.pos_ids_ptr(), pos_ids); !st) return st;
+    if (Status st = bind_w("model.llm.embed.weight", w_emb); !st) return st;
+    if (Status st = bind_w("model.llm.embed_norm.weight", w_en); !st) return st;
+
+    std::vector<uint32_t> tmp;
+    if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
+    AttrMap en_attrs;
+    en_attrs.set("eps", cfg.rms_norm_eps);
+    if (Status st = gb.add_node("core", "rmsnorm", {tmp[0], w_en}, 1, en_attrs, {}, tmp); !st) return st;
+    uint32_t h_f32 = 0;
+    if (Status st = cast_dt(tmp[0], "fp32", h_f32); !st) return st;
+
+    auto run_layer = [&](uint32_t li, uint32_t slot, int32_t loop_layer_idx,
+                         uint32_t h_in, const std::vector<uint32_t>& bs_in,
+                         uint32_t prev_bs12, uint32_t prev_h,
+                         uint32_t& h_out) -> Status {
+        const bool is_bnd = (li % n_blk) == 0u;
+        const bool is_sliding = cfg.is_inkling_local_layer(li);
+        const bool has_msg = (loop_layer_idx >= 0);
+        const std::string lp = "model.llm.layers." + std::to_string(li) + ".";
+        const std::string stag = "#s" + std::to_string(slot);
+        const uint32_t block_res = h_in;
+
+        uint32_t qh_f = h_in, kh_f = h_in, vh_f = h_in;
+        if (li > 0u) {
+            uint32_t aq = 0;
+            if (Status st = bind_w("model.llm.attn_res.attn_queries." + std::to_string(li - 1u), aq); !st) return st;
+            const int64_t nq = is_sliding ? 1 : 3;
+            uint32_t aq2 = aq;
+            if (is_sliding) {
+                if (Status st = reshape(aq, {1, H}, aq2); !st) return st;
+            }
+            std::vector<uint32_t> src = bs_in;
+            src.push_back(h_in);
+            std::vector<uint32_t> ao;
+            if (Status st = attn_res(src, aq2, nq, ao); !st) return st;
+            if (is_sliding) {
+                qh_f = kh_f = vh_f = ao[0];
+            } else {
+                qh_f = ao[0];
+                kh_f = ao[1];
+                vh_f = ao[2];
+            }
+        }
+
+        uint32_t m_mlp = 0;
+        if (has_msg) {
+            uint8_t* mq_ptr = static_cast<uint8_t*>(w_msg_all->device_ptr) +
+                              static_cast<size_t>(loop_layer_idx) * 4u * static_cast<size_t>(H) * sizeof(float);
+            uint32_t mq = 0;
+            if (Status st = bind_in("msg_q" + stag, TensorDesc::make_dense(DType::FP32, {4, H}), mq_ptr, mq); !st) return st;
+            std::vector<uint32_t> mo;
+            if (Status st = attn_res({prev_bs12, prev_h}, mq, 4, mo); !st) return st;
+            if (Status st = msg_gate(qh_f, mo[0], lp + "controllers.attn", qh_f); !st) return st;
+            if (Status st = msg_gate(kh_f, mo[1], lp + "controllers.k", kh_f); !st) return st;
+            if (Status st = msg_gate(vh_f, mo[2], lp + "controllers.v", vh_f); !st) return st;
+            m_mlp = mo[3];
+        }
+
+        uint32_t qh = 0, kh = 0, vh = 0;
+        if (is_sliding) {
+            if (Status st = rmsnorm_f32_to_bf16(qh_f, lp + "attn_norm.weight", qh); !st) return st;
+            if (has_msg) {
+                if (Status st = rmsnorm_f32_to_bf16(kh_f, lp + "attn_norm.weight", kh); !st) return st;
+                if (Status st = rmsnorm_f32_to_bf16(vh_f, lp + "attn_norm.weight", vh); !st) return st;
+            } else {
+                kh = qh;
+                vh = qh;
+            }
+        } else {
+            if (Status st = rmsnorm_f32_to_bf16(qh_f, lp + "q_input_norm.weight", qh); !st) return st;
+            if (Status st = rmsnorm_f32_to_bf16(kh_f, lp + "k_input_norm.weight", kh); !st) return st;
+            if (Status st = rmsnorm_f32_to_bf16(vh_f, lp + "v_input_norm.weight", vh); !st) return st;
+        }
+
+        uint32_t w_qsc = 0, w_rsc = 0, w_rp = 0;
+        if (Status st = bind_w(lp + "attn.q_l2_clip.scale", w_qsc); !st) return st;
+        if (Status st = bind_w(lp + "attn.rel_l2_clip.scale", w_rsc); !st) return st;
+        if (Status st = bind_w(lp + "attn.rel_logits_proj.proj", w_rp); !st) return st;
+
+        uint32_t q_lin = 0, q_3d = 0, q_n = 0;
+        if (Status st = linear_i8(qh, lp + "attn.wq_du.weight", q_lin); !st) return st;
+        if (Status st = reshape(q_lin, {Mi, NH, D}, q_3d); !st) return st;
+        {
+            AttrMap ca;
+            ca.set("mode", static_cast<int64_t>(0));
+            ca.set("use_scale", true);
+            ca.set("use_log", !is_sliding);
+            ca.set("thresh", cfg.qk_l2_clip_threshold);
+            ca.set("alpha", cfg.log_scaling_alpha);
+            ca.set("n_floor", static_cast<double>(cfg.log_scaling_n_floor));
+            ca.set("eps", cfg.rms_norm_eps);
+            if (Status st = gb.add_node("core", "inkling_norm_clip", {q_3d, w_qsc, pos_ids}, 1, ca, {}, tmp); !st) return st;
+            q_n = tmp[0];
+        }
+
+        uint32_t k_lin = 0, k_dyn = 0, k_sc = 0, k_3d = 0, k_n = 0;
+        if (Status st = linear_i8(kh, lp + "attn.wk_dv.weight", k_lin); !st) return st;
+        if (!is_sliding) {
+            if (Status st = linear_dense(kh, lp + "attn.k_sconv.weight_proj", k_dyn); !st) return st;
+        }
+        if (Status st = shortconv(k_lin, lp + (is_sliding ? "attn.k_sconv.weight" : "attn.k_sconv.static_w"),
+                                  conv_states[slot * 4u + 0u], KVH * D, pos_ids, !is_sliding, k_dyn,
+                                  "ck" + stag, k_sc); !st) return st;
+        if (Status st = reshape(k_sc, {Mi, KVH, D}, k_3d); !st) return st;
+        {
+            AttrMap ca;
+            ca.set("mode", static_cast<int64_t>(1));
+            ca.set("use_scale", false);
+            ca.set("use_log", false);
+            ca.set("thresh", cfg.qk_l2_clip_threshold);
+            ca.set("eps", cfg.rms_norm_eps);
+            if (Status st = gb.add_node("core", "inkling_norm_clip", {k_3d, w_qsc, pos_ids}, 1, ca, {}, tmp); !st) return st;
+            k_n = tmp[0];
+        }
+
+        uint32_t v_lin = 0, v_dyn = 0, v_sc = 0, v_3d = 0, v_n = 0;
+        if (Status st = linear_i8(vh, lp + "attn.wv_dv.weight", v_lin); !st) return st;
+        if (!is_sliding) {
+            if (Status st = linear_dense(vh, lp + "attn.v_sconv.weight_proj", v_dyn); !st) return st;
+        }
+        if (Status st = shortconv(v_lin, lp + (is_sliding ? "attn.v_sconv.weight" : "attn.v_sconv.static_w"),
+                                  conv_states[slot * 4u + 1u], KVH * D, pos_ids, !is_sliding, v_dyn,
+                                  "cv" + stag, v_sc); !st) return st;
+        if (Status st = reshape(v_sc, {Mi, KVH, D}, v_3d); !st) return st;
+        {
+            AttrMap ca;
+            ca.set("mode", static_cast<int64_t>(2));
+            ca.set("use_scale", false);
+            ca.set("use_log", false);
+            ca.set("eps", cfg.rms_norm_eps);
+            if (Status st = gb.add_node("core", "inkling_norm_clip", {v_3d, w_qsc, pos_ids}, 1, ca, {}, tmp); !st) return st;
+            v_n = tmp[0];
+        }
+
+        uint32_t kc_tid = 0, vc_tid = 0;
+        const TensorDesc kvd = TensorDesc::make_dense(DType::BF16, {kv_caps[slot], KVH, D});
+        if (Status st = bind_in("kk" + stag, kvd, kv_k[slot], kc_tid); !st) return st;
+        if (Status st = bind_in("kv" + stag, kvd, kv_v[slot], vc_tid); !st) return st;
+        if (Status st = gb.add_node("core", "inkling_kv_append", {k_n, v_n, kc_tid, vc_tid, pos_ids}, 0, AttrMap{}, {}, tmp); !st) return st;
+
+        uint32_t r_lin = 0, r_3d = 0, r_n = 0, sinks = 0, gate = 0, sdpa_o = 0, o_lin = 0, ac_b = 0, ac_f = 0;
+        if (Status st = linear_i8(qh, lp + "attn.wr_du.weight", r_lin); !st) return st;
+        if (Status st = reshape(r_lin, {Mi, NH, DR}, r_3d); !st) return st;
+        {
+            AttrMap ca;
+            ca.set("mode", static_cast<int64_t>(0));
+            ca.set("use_scale", true);
+            ca.set("use_log", !is_sliding);
+            ca.set("thresh", cfg.rel_l2_clip_threshold);
+            ca.set("alpha", cfg.log_scaling_alpha);
+            ca.set("n_floor", static_cast<double>(cfg.log_scaling_n_floor));
+            ca.set("eps", cfg.rms_norm_eps);
+            if (Status st = gb.add_node("core", "inkling_norm_clip", {r_3d, w_rsc, pos_ids}, 1, ca, {}, tmp); !st) return st;
+            r_n = tmp[0];
+        }
+        if (Status st = linear_dense(qh, lp + "attn.attn_sink_proj.weight", sinks); !st) return st;
+        if (Status st = linear_i8(qh, lp + "attn.gate_attn.weight", gate); !st) return st;
+        {
+            AttrMap sa;
+            sa.set("sliding_window", is_sliding ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
+            sa.set("rel_extent", static_cast<int64_t>(is_sliding ? cfg.sliding_window_size : cfg.rel_extent));
+            sa.set("scaling", attn_scale);
+            if (Status st = gb.add_node("core", "inkling_sdpa", {q_n, kc_tid, vc_tid, r_n, w_rp, sinks, gate, pos_ids}, 1, sa, {}, tmp); !st) return st;
+            sdpa_o = tmp[0];
+        }
+        if (Status st = linear_i8(sdpa_o, lp + "attn.wo_ud.weight", o_lin); !st) return st;
+        if (Status st = shortconv(o_lin, lp + "attn_sconv.weight", conv_states[slot * 4u + 2u],
+                                  H, pos_ids, false, 0u, "ca" + stag, ac_b); !st) return st;
+        if (Status st = cast_dt(ac_b, "fp32", ac_f); !st) return st;
+
+        std::vector<uint32_t> mlp_bs = bs_in;
+        uint32_t res_f = ac_f;
+        if (is_bnd) {
+            mlp_bs.push_back(block_res);
+        } else {
+            if (Status st = add_f32(block_res, ac_f, res_f); !st) return st;
+        }
+        mlp_bs.push_back(res_f);
+
+        uint32_t mq_mlp = 0, mq_mlp2 = 0, mlp_h_f = 0, mlp_in_bf16 = 0, mlp_in_f32 = 0;
+        if (Status st = bind_w("model.llm.attn_res.mlp_queries." + std::to_string(li), mq_mlp); !st) return st;
+        if (Status st = reshape(mq_mlp, {1, H}, mq_mlp2); !st) return st;
+        {
+            std::vector<uint32_t> mo;
+            if (Status st = attn_res(mlp_bs, mq_mlp2, 1, mo); !st) return st;
+            mlp_h_f = mo[0];
+        }
+        if (has_msg) {
+            if (Status st = msg_gate(mlp_h_f, m_mlp, lp + "controllers.mlp", mlp_h_f); !st) return st;
+        }
+        if (Status st = rmsnorm_f32_to_bf16(mlp_h_f, lp + "mlp_norm.weight", mlp_in_bf16); !st) return st;
+        if (Status st = cast_dt(mlp_in_bf16, "fp32", mlp_in_f32); !st) return st;
+
+        uint32_t r_logits = 0, w_rb = 0;
+        if (Status st = linear_dense(mlp_in_f32, lp + "mlp.gate.weight", r_logits); !st) return st;
+        if (Status st = bind_w(lp + "mlp.gate.bias", w_rb); !st) return st;
+        AttrMap ra;
+        ra.set("top_k", TK);
+        ra.set("score_fn", std::string("sigmoid"));
+        ra.set("norm_topk_prob", cfg.norm_topk_prob);
+        ra.set("route_scale", cfg.routed_scaling_factor);
+        std::vector<uint32_t> rout;
+        if (Status st = gb.add_node("core", "moe_topk_route", {r_logits, w_rb}, 2, ra, {}, rout); !st) return st;
+        uint32_t topk_ids = rout[0], topk_w = rout[1];
+
+        uint32_t mlp_out = 0;
+        if (li < cfg.nvfp4_layer_end) {
+            // Resident lossless NVFP4 experts (L0-19).
+            uint32_t w13 = 0, ws13 = 0, wo13 = 0, w2 = 0, ws2 = 0, wo2 = 0;
+            if (Status st = bind_w(lp + "mlp.experts.w13_weight", w13); !st) return st;
+            if (Status st = bind_w(lp + "mlp.experts.w13_weight_scale", ws13); !st) return st;
+            if (Status st = bind_w(lp + "mlp.experts.w13_weight_outer", wo13); !st) return st;
+            if (Status st = bind_w(lp + "mlp.experts.w2_weight", w2); !st) return st;
+            if (Status st = bind_w(lp + "mlp.experts.w2_weight_scale", ws2); !st) return st;
+            if (Status st = bind_w(lp + "mlp.experts.w2_weight_outer", wo2); !st) return st;
+
+            AttrMap aq;
+            aq.set("group_size", static_cast<int64_t>(32));
+            aq.set("act_group_size", static_cast<int64_t>(32));
+            aq.set("rot_block", static_cast<int64_t>(0));
+            aq.set("rot_seed", static_cast<int64_t>(0));
+            std::vector<uint32_t> xq3;
+            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mlp_in_bf16}, 3, aq, {}, xq3); !st) return st;
+            AttrMap g13;
+            g13.set("act_group_size", static_cast<int64_t>(32));
+            g13.set("gate_softcap", cfg.mlp_gate_softcap);
+            g13.set("up_softcap", cfg.mlp_up_softcap);
+            std::vector<uint32_t> mid_o;
+            if (Status st = gb.add_node("core", "moe_nvfp4_w13_silu", {xq3[0], xq3[1], topk_ids, w13, ws13, wo13}, 1, g13, {}, mid_o); !st) return st;
+            std::vector<uint32_t> mq3;
+            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mid_o[0]}, 3, aq, {}, mq3); !st) return st;
+            uint32_t mq_3d = 0, ms_3d = 0;
+            if (Status st = reshape(mq3[0], {Mi, TK, I / 4}, mq_3d); !st) return st;
+            if (Status st = reshape(mq3[1], {Mi, TK, I / 32}, ms_3d); !st) return st;
+            AttrMap g2;
+            g2.set("act_group_size", static_cast<int64_t>(32));
+            if (Status st = gb.add_node("core", "moe_nvfp4_w2_reduce", {mq_3d, ms_3d, topk_ids, topk_w, w2, ws2, wo2}, 1, g2, {}, tmp); !st) return st;
+            mlp_out = tmp[0];
+        } else {
+            // Interleaved per-row INT8 experts (L20-23, optionally offloaded via 4-plane GPU paging).
+            const int32_t tier_mi = (expert_tier && expert_tier->active()) ? expert_tier->moe_index(li) : -1;
+            const bool use_tier = (tier_mi >= 0);
+            uint32_t w13 = 0, ws13 = 0, w2 = 0, ws2 = 0;
+            if (use_tier) {
+                const uint32_t mi = static_cast<uint32_t>(tier_mi);
+                if (expert_tier->gpu_paging()) {
+                    const int64_t src_u4 = static_cast<int64_t>(expert_tier->host_layer_u4(mi));
+                    const int64_t dst_u4 = static_cast<int64_t>(expert_tier->vram_layer_u4(mi));
+                    const int64_t st_ints = static_cast<int64_t>(expert_tier->page_state_ints());
+                    const int64_t max_moves = std::min<int64_t>(E, Mi * TK);
+                    uint32_t w_hp = 0, w_vp = 0, w_pm = 0, w_ps = 0;
+                    const std::string ltag = "#igp" + std::to_string(mi);
+                    if (Status st = bind_in("tier_host" + ltag, TensorDesc::make_dense(DType::INT32, {src_u4 * 4}),
+                                            expert_tier->host_layer_dev_ptr(mi), w_hp); !st) return st;
+                    if (Status st = bind_in("tier_vram" + ltag, TensorDesc::make_dense(DType::INT32, {dst_u4 * 4}),
+                                            expert_tier->vram_layer_ptr(mi), w_vp); !st) return st;
+                    if (Status st = bind_in("tier_meta" + ltag, TensorDesc::make_dense(DType::INT32, {42}),
+                                            expert_tier->h2p_meta_ptr(mi), w_pm); !st) return st;
+                    if (Status st = bind_in("tier_state" + ltag, TensorDesc::make_dense(DType::INT32, {st_ints}),
+                                            expert_tier->page_state_ptr(mi), w_ps); !st) return st;
+                    AttrMap pa;
+                    pa.set("num_experts", static_cast<int64_t>(expert_tier->n_experts()));
+                    pa.set("n_total", static_cast<int64_t>(expert_tier->n_total()));
+                    pa.set("max_moves", max_moves);
+                    pa.set("num_planes", static_cast<int64_t>(expert_tier->n_planes()));
+                    pa.set("splits", static_cast<int64_t>(expert_tier->gpu_page_splits()));
+                    pa.set("src_total_u4", src_u4);
+                    pa.set("dst_total_u4", dst_u4);
+                    std::vector<uint32_t> page_out;
+                    if (Status st = gb.add_node("core", "moe_page_remap", {topk_ids, w_hp, w_vp, w_pm, w_ps}, 1, pa, {}, page_out); !st) return st;
+                    topk_ids = page_out[0];
+                }
+                if (Status st = bind_in("t_w13" + stag, expert_tier->tensor_desc(mi, MoETensorKind::GateW, false),
+                                        expert_tier->device_ptr(mi, MoETensorKind::GateW, false), w13); !st) return st;
+                if (Status st = bind_in("t_ws13" + stag, expert_tier->tensor_desc(mi, MoETensorKind::GateS, false),
+                                        expert_tier->device_ptr(mi, MoETensorKind::GateS, false), ws13); !st) return st;
+                if (Status st = bind_in("t_w2" + stag, expert_tier->tensor_desc(mi, MoETensorKind::UpW, false),
+                                        expert_tier->device_ptr(mi, MoETensorKind::UpW, false), w2); !st) return st;
+                if (Status st = bind_in("t_ws2" + stag, expert_tier->tensor_desc(mi, MoETensorKind::UpS, false),
+                                        expert_tier->device_ptr(mi, MoETensorKind::UpS, false), ws2); !st) return st;
+            } else {
+                if (Status st = bind_w(lp + "mlp.experts.w13_weight", w13); !st) return st;
+                if (Status st = bind_w(lp + "mlp.experts.w13_weight_scale", ws13); !st) return st;
+                if (Status st = bind_w(lp + "mlp.experts.w2_weight", w2); !st) return st;
+                if (Status st = bind_w(lp + "mlp.experts.w2_weight_scale", ws2); !st) return st;
+            }
+            AttrMap aq1;
+            aq1.set("group_size", H);
+            aq1.set("act_group_size", static_cast<int64_t>(0));
+            aq1.set("rot_block", static_cast<int64_t>(0));
+            aq1.set("rot_seed", static_cast<int64_t>(0));
+            std::vector<uint32_t> xq3;
+            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mlp_in_bf16}, 3, aq1, {}, xq3); !st) return st;
+            AttrMap g13;
+            g13.set("gate_softcap", cfg.mlp_gate_softcap);
+            g13.set("up_softcap", cfg.mlp_up_softcap);
+            std::vector<uint32_t> mid_o;
+            if (Status st = gb.add_node("core", "inkling_moe_i8_w13_silu", {xq3[0], xq3[1], topk_ids, w13, ws13}, 1, g13, {}, mid_o); !st) return st;
+            AttrMap aq2;
+            aq2.set("group_size", I);
+            aq2.set("act_group_size", static_cast<int64_t>(0));
+            aq2.set("rot_block", static_cast<int64_t>(0));
+            aq2.set("rot_seed", static_cast<int64_t>(0));
+            std::vector<uint32_t> mq3;
+            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mid_o[0]}, 3, aq2, {}, mq3); !st) return st;
+            uint32_t mq_3d = 0, ms_3d = 0;
+            if (Status st = reshape(mq3[0], {Mi, TK, I / 4}, mq_3d); !st) return st;
+            if (Status st = reshape(mq3[1], {Mi, TK, 1}, ms_3d); !st) return st;
+            if (Status st = gb.add_node("core", "inkling_moe_i8_w2_reduce", {mq_3d, ms_3d, topk_ids, topk_w, w2, ws2}, 1, AttrMap{}, {}, tmp); !st) return st;
+            mlp_out = tmp[0];
+        }
+
+        uint32_t mc_b = 0, mc_f = 0, sum_f = 0, out_b = 0;
+        if (Status st = shortconv(mlp_out, lp + "mlp_sconv.weight", conv_states[slot * 4u + 3u],
+                                  H, pos_ids, false, 0u, "cm" + stag, mc_b); !st) return st;
+        if (Status st = cast_dt(mc_b, "fp32", mc_f); !st) return st;
+        if (Status st = add_f32(res_f, mc_f, sum_f); !st) return st;
+        // Match HF layer return dtype (BF16) before next layer input.
+        if (Status st = cast_dt(sum_f, "bf16", out_b); !st) return st;
+        return cast_dt(out_b, "fp32", h_out);
+    };
+
+    std::vector<uint32_t> bs;
+    const uint32_t loop_start = cfg.loop_core_start;
+    const uint32_t loop_end = cfg.loop_core_end;
+    const uint32_t n_loop = loop_end > loop_start ? (loop_end - loop_start) : 0u;
+    const uint32_t n_passes = (n_loop > 0u && cfg.loop_num_passes > 1u) ? cfg.loop_num_passes : 1u;
+
+    // 1. Prologue (L0..loop_start-1).
+    for (uint32_t li = 0; li < loop_start; ++li) {
+        const uint32_t h_in = h_f32;
+        if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
+        if ((li % n_blk) == 0u) bs.push_back(h_in);
+    }
+    const uint32_t pre_loop_h = h_f32;
+    const std::vector<uint32_t> pre_loop_bs = bs;
+
+    // 2. First pass over loop layers (no messages).
+    uint32_t prev_bs12 = 0u;
+    for (uint32_t li = loop_start; li < loop_end; ++li) {
+        const uint32_t h_in = h_f32;
+        if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
+        if ((li % n_blk) == 0u) {
+            bs.push_back(h_in);
+            if (li > loop_start) prev_bs12 = h_in;
+        }
+    }
+    uint32_t prev_h = h_f32;
+
+    // 3. Remaining passes over loop layers (cross-pass messages from previous pass).
+    for (uint32_t pass = 1; pass < n_passes; ++pass) {
+        const uint32_t p_bs12 = prev_bs12;
+        const uint32_t p_h = prev_h;
+        h_f32 = pre_loop_h;
+        bs = pre_loop_bs;
+        uint32_t next_bs12 = 0u;
+        for (uint32_t li = loop_start; li < loop_end; ++li) {
+            const uint32_t slot = cfg.num_hidden_layers + (pass - 1u) * n_loop + (li - loop_start);
+            const uint32_t h_in = h_f32;
+            if (Status st = run_layer(li, slot, static_cast<int32_t>(li - loop_start),
+                                      h_in, bs, p_bs12, p_h, h_f32); !st) return st;
+            if ((li % n_blk) == 0u) {
+                bs.push_back(h_in);
+                if (li > loop_start) next_bs12 = h_in;
+            }
+        }
+        prev_bs12 = next_bs12;
+        prev_h = h_f32;
+    }
+
+    // 4. Epilogue (loop_end..num_hidden_layers-1).
+    for (uint32_t li = loop_end; li < cfg.num_hidden_layers; ++li) {
+        const uint32_t h_in = h_f32;
+        if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
+        if ((li % n_blk) == 0u) bs.push_back(h_in);
+    }
+
+    // 5. Final BlockAttentionResidual -> RMSNorm -> cropped unembed -> softcap.
+    uint32_t fq = 0, fq2 = 0, final_f32 = 0, final_bf16 = 0, raw_logits = 0, logits_tid = 0;
+    if (Status st = bind_w("model.llm.attn_res.output_query", fq); !st) return st;
+    if (Status st = reshape(fq, {1, H}, fq2); !st) return st;
+    {
+        std::vector<uint32_t> src = bs;
+        src.push_back(h_f32);
+        std::vector<uint32_t> fo;
+        if (Status st = attn_res(src, fq2, 1, fo); !st) return st;
+        final_f32 = fo[0];
+    }
+    if (Status st = rmsnorm_f32_to_bf16(final_f32, "model.llm.norm.weight", final_bf16); !st) return st;
+    if (Status st = linear_i8(final_bf16, "model.llm.unembed.weight", raw_logits); !st) return st;
+    {
+        AttrMap sca;
+        sca.set("cap", cfg.final_logit_softcapping);
+        if (Status st = gb.add_node("core", "softcap", {raw_logits}, 1, sca, {}, tmp); !st) return st;
+        logits_tid = tmp[0];
+    }
+    if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
+    if (d_greedy_out) {
+        std::vector<uint32_t> ao;
+        if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, ao); !st) return st;
+        if (Status st = gb.mark_output(ao[0], "argmax"); !st) return st;
+    }
+    return gb.finalize(out_graph);
+}
+
 Status build_lm_head_graph(const OpsetRegistry& opset,
                            const ModelConfig& cfg,
                            const WeightStore& weights,
@@ -2395,6 +2954,13 @@ struct LoomEngine::Impl {
     size_t zaya_state_conv_bytes = 0;
     size_t zaya_state_v_bytes = 0;
     bool use_zaya = false;
+    bool use_inkling = false;
+    std::vector<void*> inkling_kv_k;
+    std::vector<void*> inkling_kv_v;
+    std::vector<int64_t> inkling_kv_caps;
+    size_t inkling_kv_bytes = 0;
+    std::vector<void*> inkling_conv;
+    size_t inkling_conv_bytes = 0;
 
     SingleForwardConfig sfcfg;
     bool use_sf = false;
@@ -2477,6 +3043,9 @@ struct LoomEngine::Impl {
         if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
         if (d_zaya_state_conv) (void)hipFree(d_zaya_state_conv);
         if (d_zaya_state_v) (void)hipFree(d_zaya_state_v);
+        for (void* p : inkling_kv_k) { if (p) (void)hipFree(p); }
+        for (void* p : inkling_kv_v) { if (p) (void)hipFree(p); }
+        for (void* p : inkling_conv) { if (p) (void)hipFree(p); }
         for (void* p : draft_allocs) {
             if (p) (void)hipFree(p);
         }
@@ -2633,17 +3202,25 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (std::filesystem::is_regular_file(s.eng_cfg.model_path)) {
         s.loom_weights = std::make_unique<LoomContainer>();
         if (s.eng_cfg.expert_cache_gb > 0.0) {
+            LoomContainer peek;
+            if (Status st = LoomContainer::open_file(s.eng_cfg.model_path, peek); !st) return st;
+            const bool is_ink = (peek.meta_string("model.arch", "") == "inkling2_loop");
+            const uint32_t nvfp4_end = static_cast<uint32_t>(peek.meta_u64("model.nvfp4_layer_end", 0));
+            auto skip_fn = [is_ink, nvfp4_end](std::string_view n) {
+                return is_ink ? ExpertTier::is_inkling_offload_tensor(n, nvfp4_end)
+                              : ExpertTier::is_routed_expert_tensor(n);
+            };
             if (Status st = LoomContainer::open_and_load_file_if(
-                    s.eng_cfg.model_path, *s.loom_weights, ExpertTier::is_routed_expert_tensor); !st) {
+                    s.eng_cfg.model_path, *s.loom_weights, skip_fn); !st) {
                 return st;
             }
             if (Status st = s.loom_weights->to_model_config(s.cfg); !st) return st;
             ExpertTierConfig tcfg;
             tcfg.cache_budget_gb = s.eng_cfg.expert_cache_gb;
-            tcfg.les_k = s.eng_cfg.les_k;
+            tcfg.les_k = is_ink ? 0 : s.eng_cfg.les_k;
             tcfg.les_max_copy = s.eng_cfg.les_max_copy;
-            tcfg.gpu_paging = s.eng_cfg.gpu_paging;
-            tcfg.allocate_full_stage = (s.eng_cfg.chunk_size > 1u) || !s.eng_cfg.draft_model_path.empty();
+            tcfg.gpu_paging = is_ink ? (s.eng_cfg.gpu_paging == 0 ? 0 : 1) : s.eng_cfg.gpu_paging;
+            tcfg.allocate_full_stage = !is_ink && ((s.eng_cfg.chunk_size > 1u) || !s.eng_cfg.draft_model_path.empty());
             s.expert_tier = std::make_unique<ExpertTier>();
             if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
         } else {
@@ -2671,6 +3248,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         return Status::error(StatusCode::Unsupported, "LoomEngine currently expects BF16 model dtype");
     }
     s.use_zaya = s.cfg.is_zaya();
+    s.use_inkling = s.cfg.is_inkling2_loop();
     const auto t_load1 = std::chrono::steady_clock::now();
     s.load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
@@ -2768,8 +3346,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
 
     // Optional DSpark draft companion.
     if (!s.eng_cfg.draft_model_path.empty()) {
-        if (s.use_zaya) {
-            return Status::error(StatusCode::Unsupported, "Zaya AR does not support DSpark companion draft yet");
+        if (s.use_zaya || s.use_inkling) {
+            return Status::error(StatusCode::Unsupported, "Zaya/Inkling does not support DSpark companion draft yet");
         }
         s.draft_loom = std::make_unique<LoomContainer>();
         if (Status st = LoomContainer::open_and_load_file(s.eng_cfg.draft_model_path, *s.draft_loom); !st) return st;
@@ -2840,37 +3418,51 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     }
 
     KvCacheConfig kv_cfg;
-    kv_cfg.num_layers = s.cfg.num_hidden_layers;
-    kv_cfg.max_seq_len = s.kv_seq_cap;
-    kv_cfg.num_kv_heads = s.cfg.num_key_value_heads;
-    kv_cfg.head_dim = s.cfg.head_dim;
-    if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
-        kv_cfg.dtype = DType::INT8;
-    } else if (s.eng_cfg.kv_dtype == "bf16") {
+    if (s.use_inkling) {
+        // Minimal 1-layer cache solely to own pos_ids_ptr() updated by kv.prepare_step().
+        kv_cfg.num_layers = 1u;
+        kv_cfg.max_seq_len = 64u;
+        kv_cfg.num_kv_heads = 1u;
+        kv_cfg.head_dim = s.cfg.head_dim;
         kv_cfg.dtype = s.cfg.dtype;
+        kv_cfg.max_batch_tokens = 16u;
     } else {
-        return Status::error(StatusCode::InvalidArg, "unsupported kv_dtype: " + s.eng_cfg.kv_dtype);
-    }
-    kv_cfg.max_batch_tokens = std::max<uint32_t>(16u, s.chunk_size);
-    if (s.use_draft) {
-        kv_cfg.max_batch_tokens = std::max<uint32_t>(kv_cfg.max_batch_tokens, static_cast<uint32_t>(s.dcfg.block_size + 1));
-    }
-    if (s.use_sf) {
-        kv_cfg.max_batch_tokens = std::max<uint32_t>(
-            kv_cfg.max_batch_tokens, static_cast<uint32_t>(s.sfcfg.block_size + s.sfcfg.draft_steps + 2));
+        kv_cfg.num_layers = s.cfg.num_hidden_layers;
+        kv_cfg.max_seq_len = s.kv_seq_cap;
+        kv_cfg.num_kv_heads = s.cfg.num_key_value_heads;
+        kv_cfg.head_dim = s.cfg.head_dim;
+        if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
+            kv_cfg.dtype = DType::INT8;
+        } else if (s.eng_cfg.kv_dtype == "bf16") {
+            kv_cfg.dtype = s.cfg.dtype;
+        } else {
+            return Status::error(StatusCode::InvalidArg, "unsupported kv_dtype: " + s.eng_cfg.kv_dtype);
+        }
+        kv_cfg.max_batch_tokens = std::max<uint32_t>(16u, s.chunk_size);
+        if (s.use_draft) {
+            kv_cfg.max_batch_tokens = std::max<uint32_t>(kv_cfg.max_batch_tokens, static_cast<uint32_t>(s.dcfg.block_size + 1));
+        }
+        if (s.use_sf) {
+            kv_cfg.max_batch_tokens = std::max<uint32_t>(
+                kv_cfg.max_batch_tokens, static_cast<uint32_t>(s.sfcfg.block_size + s.sfcfg.draft_steps + 2));
+        }
     }
     if (Status st = KvCache::create(kv_cfg, s.kv); !st) return st;
 
     std::vector<uint16_t> h_cos, h_sin;
     if (s.use_zaya) {
         build_rope_tables_bf16_partial(s.kv_seq_cap, s.cfg.effective_rotary_dim(), s.cfg.rope_theta, h_cos, h_sin);
+    } else if (s.use_inkling) {
+        h_cos.assign(64u, 0u);
+        h_sin.assign(64u, 0u);
     } else {
         build_rope_tables_bf16(s.kv_seq_cap, s.cfg.head_dim, s.cfg.rope_theta, h_cos, h_sin);
     }
     const size_t cs_bytes = h_cos.size() * sizeof(uint16_t);
-    s.logits_bytes = static_cast<size_t>(s.cfg.vocab_size) * sizeof(uint16_t);
+    const uint32_t eff_vocab = s.cfg.effective_vocab_size();
+    s.logits_bytes = static_cast<size_t>(eff_vocab) * sizeof(uint16_t);
     s.h_row_bytes = static_cast<size_t>(s.cfg.hidden_size) * sizeof(uint16_t);
-    s.h_logits.resize(s.cfg.vocab_size);
+    s.h_logits.resize(eff_vocab);
     // Pinned host staging for the per-step token H2D / logits D2H transfers.
     if (hipHostMalloc(&s.h_logits_pinned, s.logits_bytes, 0) != hipSuccess) {
         s.h_logits_pinned = nullptr;
@@ -2893,7 +3485,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         if (s.h_greedy_tok) { (void)hipHostFree(s.h_greedy_tok); s.h_greedy_tok = nullptr; }
         if (s.d_greedy_tok) { (void)hipFree(s.d_greedy_tok); s.d_greedy_tok = nullptr; }
     }
-    s.use_chunked = (s.chunk_size >= 16u && s.eng_cfg.max_seq >= s.chunk_size);
+    s.use_chunked = !s.use_inkling && (s.chunk_size >= 16u && s.eng_cfg.max_seq >= s.chunk_size);
 
     if (hipMalloc(&s.d_tok, sizeof(int32_t)) != hipSuccess ||
         hipMalloc(&s.d_cos, cs_bytes) != hipSuccess ||
@@ -2913,6 +3505,44 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             hipMemset(s.d_zaya_state_conv, 0, s.zaya_state_conv_bytes) != hipSuccess ||
             hipMemset(s.d_zaya_state_v, 0, s.zaya_state_v_bytes) != hipSuccess) {
             return Status::error(StatusCode::OutOfMemory, "failed allocating Zaya CCA state buffers");
+        }
+    }
+    if (s.use_inkling) {
+        const uint32_t n_loop = s.cfg.loop_core_end > s.cfg.loop_core_start
+                                    ? (s.cfg.loop_core_end - s.cfg.loop_core_start) : 0u;
+        const uint32_t n_extra = (s.cfg.loop_num_passes > 1u) ? (s.cfg.loop_num_passes - 1u) * n_loop : 0u;
+        const uint32_t n_slots = s.cfg.num_hidden_layers + n_extra;
+        const int64_t kv_row = static_cast<int64_t>(s.cfg.num_key_value_heads) * s.cfg.head_dim;
+        s.inkling_kv_k.assign(n_slots, nullptr);
+        s.inkling_kv_v.assign(n_slots, nullptr);
+        s.inkling_kv_caps.assign(n_slots, 0);
+        s.inkling_conv.assign(static_cast<size_t>(n_slots) * 4u, nullptr);
+        for (uint32_t slot = 0; slot < n_slots; ++slot) {
+            const uint32_t li = (slot < s.cfg.num_hidden_layers)
+                                    ? slot
+                                    : (s.cfg.loop_core_start + ((slot - s.cfg.num_hidden_layers) % n_loop));
+            const bool is_sl = s.cfg.is_inkling_local_layer(li);
+            const int64_t cap = is_sl ? static_cast<int64_t>(s.cfg.sliding_window_size)
+                                      : static_cast<int64_t>(s.kv_seq_cap);
+            const size_t kv_bytes = static_cast<size_t>(cap) * static_cast<size_t>(kv_row) * sizeof(uint16_t);
+            s.inkling_kv_caps[slot] = cap;
+            if (hipMalloc(&s.inkling_kv_k[slot], kv_bytes) != hipSuccess ||
+                hipMalloc(&s.inkling_kv_v[slot], kv_bytes) != hipSuccess ||
+                hipMemset(s.inkling_kv_k[slot], 0, kv_bytes) != hipSuccess ||
+                hipMemset(s.inkling_kv_v[slot], 0, kv_bytes) != hipSuccess) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating Inkling KV cache");
+            }
+            s.inkling_kv_bytes += 2u * kv_bytes;
+            const int64_t cdims[4] = {kv_row, kv_row, static_cast<int64_t>(s.cfg.hidden_size), static_cast<int64_t>(s.cfg.hidden_size)};
+            for (size_t ci = 0; ci < 4u; ++ci) {
+                const size_t cb = 16u * static_cast<size_t>(cdims[ci]) * sizeof(float);
+                void* cp = nullptr;
+                if (hipMalloc(&cp, cb) != hipSuccess || hipMemset(cp, 0, cb) != hipSuccess) {
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating Inkling conv state");
+                }
+                s.inkling_conv[static_cast<size_t>(slot) * 4u + ci] = cp;
+                s.inkling_conv_bytes += cb;
+            }
         }
     }
     if (s.use_chunked) {
@@ -3180,6 +3810,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                            s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
                                            s.d_zaya_state_conv, s.d_zaya_state_v, g, binds,
                                            0u, 0u, nullptr, nullptr, greedy_out);
+        } else if (s.use_inkling) {
+            bst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                              s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                              s.inkling_conv, 1u, s.d_tok, g, binds, greedy_out,
+                                              has_tier ? s.expert_tier.get() : nullptr);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
@@ -3526,7 +4161,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     std::string err;
 
     // 1. Optional disk prefix cache load.
-    if (!req.prefix_cache_path.empty() && !s.use_zaya) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling) {
         int64_t loaded_draft_ctx = 0;
         if (prefix_cache_load(req.prefix_cache_path, s.kv, s.cfg,
                               run_companion ? &s.draft_kv : nullptr,
@@ -3551,7 +4186,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         : 0;
 
     // 2. In-VRAM longest-common-prefix reuse (when disk cache didn't hit).
-    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya) {
+    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya && !s.use_inkling) {
         size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
         // Always execute at least the last prompt token so h_logits is freshly computed.
         if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
@@ -3606,6 +4241,17 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             !hip_ok(hipMemsetAsync(s.d_zaya_state_v, 0, s.zaya_state_v_bytes, s.stream), "zaya state_v reset")) {
             s.clear_prefix_cache_unlocked();
             return Status::error(StatusCode::BackendError, "failed resetting Zaya CCA state");
+        }
+    }
+    if (s.use_inkling) {
+        const int64_t kv_row = static_cast<int64_t>(s.cfg.num_key_value_heads) * s.cfg.head_dim;
+        const int64_t cdims[4] = {kv_row, kv_row, static_cast<int64_t>(s.cfg.hidden_size), static_cast<int64_t>(s.cfg.hidden_size)};
+        for (size_t i = 0; i < s.inkling_conv.size(); ++i) {
+            const size_t cb = 16u * static_cast<size_t>(cdims[i % 4u]) * sizeof(float);
+            if (!hip_ok(hipMemsetAsync(s.inkling_conv[i], 0, cb, s.stream), "inkling conv reset")) {
+                s.clear_prefix_cache_unlocked();
+                return Status::error(StatusCode::BackendError, "failed resetting Inkling conv state");
+            }
         }
     }
 
@@ -3858,7 +4504,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     const auto t_pf1 = std::chrono::steady_clock::now();
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-    if (!req.prefix_cache_path.empty() && !s.use_zaya) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling) {
         out.prefix_cache_disk_saved = prefix_cache_save(
             req.prefix_cache_path, s.kv, s.cfg,
             run_companion ? &s.draft_kv : nullptr,
@@ -3895,12 +4541,12 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     if (!cancelled) {
         if (!run_draft || sampling_req) {
             SampleResult sr;
-            if (Status st = sampler.sample_bf16(s.h_logits.data(), s.cfg.vocab_size,
+            if (Status st = sampler.sample_bf16(s.h_logits.data(), s.cfg.effective_vocab_size(),
                                                 penalty_history.data(), penalty_history.size(), sr); !st) return st;
             next_tok = sr.token;
             first_lp = sr.logprob;
         } else {
-            next_tok = argmax_bf16_row(s.h_logits.data(), s.cfg.vocab_size);
+            next_tok = argmax_bf16_row(s.h_logits.data(), s.cfg.effective_vocab_size());
         }
         penalty_history.push_back(next_tok);
         emit_tok(next_tok, first_lp, stop_hit, cancelled);
@@ -3935,7 +4581,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.cached_kv_tokens.push_back(next_tok);
                     s.draft_kv_valid = false;
                     SampleResult sr;
-                    if (Status st = sampler.sample_bf16(s.h_logits.data(), s.cfg.vocab_size,
+                    if (Status st = sampler.sample_bf16(s.h_logits.data(), s.cfg.effective_vocab_size(),
                                                         penalty_history.data(), penalty_history.size(), sr); !st) return st;
                     next_tok = sr.token;
                     penalty_history.push_back(next_tok);
@@ -4559,7 +5205,7 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
     }
     if (section_enabled("decode M=1")) {
         std::vector<int32_t> dtok = make_profile_tokens(
-            1, s.cfg.vocab_size, 0xdec0deu, s.last_prompt_ids.empty() ? nullptr : &s.last_prompt_ids);
+            1, s.cfg.effective_vocab_size(), 0xdec0deu, s.last_prompt_ids.empty() ? nullptr : &s.last_prompt_ids);
         int32_t dval = dtok[0];
         if (!s.last_prompt_ids.empty()) dval = s.last_prompt_ids.back();
         if (hipMemcpyAsync(s.d_tok, &dval, sizeof(int32_t), hipMemcpyHostToDevice, s.stream) != hipSuccess) {
@@ -4653,7 +5299,7 @@ const DraftInfo& LoomEngine::draft_info() const { return impl_->draft_info; }
 bool LoomEngine::is_loom_container() const { return impl_->loom_weights != nullptr; }
 size_t LoomEngine::tensor_count() const { return impl_->weights ? impl_->weights->tensor_count() : 0u; }
 size_t LoomEngine::weight_vram_bytes() const { return impl_->weights ? impl_->weights->vram_bytes() : 0u; }
-size_t LoomEngine::kv_vram_bytes() const { return impl_->kv.memory_bytes(); }
+size_t LoomEngine::kv_vram_bytes() const { return impl_->kv.memory_bytes() + impl_->inkling_kv_bytes + impl_->inkling_conv_bytes; }
 double LoomEngine::load_ms() const { return impl_->load_ms; }
 uint32_t LoomEngine::max_seq() const { return impl_->eng_cfg.max_seq; }
 uint32_t LoomEngine::chunk_size() const { return impl_->chunk_size; }

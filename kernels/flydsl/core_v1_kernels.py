@@ -1667,6 +1667,19 @@ from zaya import (
 from expert_copy import make_expert_copy_batch_launcher
 from expert_page import make_expert_page_plan_launcher
 from nvfp4 import make_nvfp4_moe_w13_silu_launcher, make_nvfp4_moe_w2_launcher
+from inkling import (
+    make_inkling_attn_res_launcher,
+    make_inkling_cast_launcher,
+    make_inkling_kv_append_launcher,
+    make_inkling_moe_i8_w13_silu_launcher,
+    make_inkling_moe_i8_w2_reduce_launcher,
+    make_inkling_msg_gate_launcher,
+    make_inkling_norm_clip_launcher,
+    make_inkling_rmsnorm_f32_launcher,
+    make_inkling_sdpa_launcher,
+    make_inkling_shortconv_launcher,
+    make_inkling_softcap_launcher,
+)
 from moe_v2 import (
     make_argmax_launcher,
     make_moe_align_sort_launcher,
@@ -1761,4 +1774,15 @@ FACTORIES = {
     "expert_page_plan": make_expert_page_plan_launcher,
     "nvfp4_moe_w13_silu": make_nvfp4_moe_w13_silu_launcher,
     "nvfp4_moe_w2": make_nvfp4_moe_w2_launcher,
+    "inkling_attn_res": make_inkling_attn_res_launcher,
+    "inkling_msg_gate": make_inkling_msg_gate_launcher,
+    "inkling_shortconv": make_inkling_shortconv_launcher,
+    "inkling_norm_clip": make_inkling_norm_clip_launcher,
+    "inkling_kv_append": make_inkling_kv_append_launcher,
+    "inkling_sdpa": make_inkling_sdpa_launcher,
+    "inkling_moe_i8_w13_silu": make_inkling_moe_i8_w13_silu_launcher,
+    "inkling_moe_i8_w2_reduce": make_inkling_moe_i8_w2_reduce_launcher,
+    "inkling_softcap": make_inkling_softcap_launcher,
+    "inkling_cast": make_inkling_cast_launcher,
+    "inkling_rmsnorm_f32": make_inkling_rmsnorm_f32_launcher,
 }

@@ -55,6 +55,16 @@ const char* plane_suffix(MoETensorKind k) {
     }
 }
 
+const char* inkling_plane_suffix(MoETensorKind k) {
+    switch (k) {
+        case MoETensorKind::GateW: return "mlp.experts.w13_weight";
+        case MoETensorKind::GateS: return "mlp.experts.w13_weight_scale";
+        case MoETensorKind::UpW:   return "mlp.experts.w2_weight";
+        case MoETensorKind::UpS:   return "mlp.experts.w2_weight_scale";
+        default: return "";
+    }
+}
+
 const LoomTensorEntry* find_tndx(const LoomContainer& c, std::string_view name) {
     for (const LoomTensorEntry& te : c.tensor_entries()) {
         if (te.name == name) return &te;
@@ -81,6 +91,24 @@ bool ExpertTier::is_routed_expert_tensor(std::string_view name) {
            name.ends_with(".up_proj.weight.scales") ||
            name.ends_with(".down_proj.weight") ||
            name.ends_with(".down_proj.weight.scales");
+}
+
+bool ExpertTier::is_inkling_offload_tensor(std::string_view name, uint32_t nvfp4_layer_end) {
+    constexpr std::string_view kPrefix = "model.llm.layers.";
+    if (name.rfind(kPrefix, 0) != 0) return false;
+    size_t pos = kPrefix.size();
+    uint32_t li = 0;
+    bool any = false;
+    while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+        li = li * 10u + static_cast<uint32_t>(name[pos] - '0');
+        ++pos;
+        any = true;
+    }
+    if (!any || li < nvfp4_layer_end) return false;
+    return name.ends_with(".mlp.experts.w13_weight") ||
+           name.ends_with(".mlp.experts.w13_weight_scale") ||
+           name.ends_with(".mlp.experts.w2_weight") ||
+           name.ends_with(".mlp.experts.w2_weight_scale");
 }
 
 ExpertTier::~ExpertTier() {
@@ -266,26 +294,31 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     n_experts_ = cfg.num_experts;
     top_k_ = cfg.num_experts_per_tok;
     first_moe_layer_ = cfg.num_hidden_layers;
+    const bool inkling_i8 = cfg.is_inkling2_loop();
+    n_planes_ = inkling_i8 ? 4u : static_cast<uint32_t>(MoETensorKind::Count);
 
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
-        const std::string prefix = "model.layers." + std::to_string(l) + ".";
-        const LoomTensorEntry* g = find_tndx(container, prefix + plane_suffix(MoETensorKind::GateW));
+        if (inkling_i8 && l < cfg.nvfp4_layer_end) continue;
+        const std::string prefix = (inkling_i8 ? "model.llm.layers." : "model.layers.") + std::to_string(l) + ".";
+        const char* p0 = inkling_i8 ? inkling_plane_suffix(MoETensorKind::GateW) : plane_suffix(MoETensorKind::GateW);
+        const LoomTensorEntry* g = find_tndx(container, prefix + p0);
         if (!g) continue;
-        if (g->rank != 3 || g->dims[0] != static_cast<int64_t>(n_experts_) ||
-            g->dtype != DType::INT4_SYM_G) {
+        const DType expect_dt = inkling_i8 ? DType::INT8 : DType::INT4_SYM_G;
+        if (g->rank != 3 || g->dims[0] != static_cast<int64_t>(n_experts_) || g->dtype != expect_dt) {
             return Status::error(StatusCode::Unsupported,
-                                 "--expert-cache-gb currently requires stacked 3D INT4 experts at layer " + std::to_string(l));
+                                 "--expert-cache-gb unexpected expert dtype/shape at layer " + std::to_string(l));
         }
         LayerMeta lm{};
         lm.model_layer = l;
         size_t blob = 0;
         size_t exact = 0;
-        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+        for (size_t k = 0; k < n_planes_; ++k) {
             const MoETensorKind tk = static_cast<MoETensorKind>(k);
-            const LoomTensorEntry* te = find_tndx(container, prefix + plane_suffix(tk));
+            const char* suf = inkling_i8 ? inkling_plane_suffix(tk) : plane_suffix(tk);
+            const LoomTensorEntry* te = find_tndx(container, prefix + suf);
             if (!te) {
                 return Status::error(StatusCode::NotFound,
-                                     "missing MoE tensor for offloading: " + prefix + plane_suffix(tk));
+                                     "missing MoE tensor for offloading: " + prefix + suf);
             }
             if (te->dims[0] != static_cast<int64_t>(n_experts_) || (te->byte_size % n_experts_) != 0) {
                 return Status::error(StatusCode::VerifyFailed,
@@ -325,7 +358,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     size_t total_host_bytes = 0;
     for (LayerMeta& lm : layers_) {
         size_t per_slot_aligned = 0;
-        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+        for (size_t k = 0; k < n_planes_; ++k) {
             per_slot_aligned += align_up_256(lm.planes[k].expert_bytes);
         }
         one_slot_all_layers += per_slot_aligned;
@@ -397,7 +430,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     std::vector<uint8_t> tmp;
     for (const LayerMeta& lm : layers_) {
         uint8_t* layer_host = static_cast<uint8_t*>(host_slab_) + lm.host_layer_offset;
-        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+        for (size_t k = 0; k < n_planes_; ++k) {
             const PlaneInfo& pi = lm.planes[k];
             const size_t plane_total = pi.expert_bytes * n_experts_;
             tmp.resize(plane_total);
@@ -420,7 +453,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     for (LayerMeta& lm : layers_) {
         lm.vram_layer_offset = vram_off;
         size_t lo = 0;
-        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+        for (size_t k = 0; k < n_planes_; ++k) {
             lm.planes[k].vram_offset = lo;
             lo += align_up_256(lm.planes[k].expert_bytes * n_total);
         }
@@ -439,7 +472,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     if (tier_cfg.allocate_full_stage) {
         for (LayerMeta& lm : layers_) {
             size_t so = 0;
-            for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+            for (size_t k = 0; k < n_planes_; ++k) {
                 lm.planes[k].stage_offset = so;
                 so += align_up_256(lm.planes[k].expert_bytes * n_experts_);
             }
@@ -459,7 +492,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     // GDDR6 traffic on AR/prefill, where direct 6-plane H2D measured 4-10% faster).
     bool aligned_16 = tier_cfg.allocate_full_stage;
     for (const LayerMeta& lm : layers_) {
-        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+        for (size_t k = 0; k < n_planes_; ++k) {
             const PlaneInfo& pi = lm.planes[k];
             if ((pi.expert_bytes % 16u) != 0u || (pi.vram_offset % 16u) != 0u ||
                 (pi.stage_offset % 16u) != 0u) {
@@ -532,7 +565,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             dst_i32 > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             aligned_16_pool = false;
         }
-        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+        for (size_t k = 0; k < n_planes_; ++k) {
             const PlaneInfo& pi = lm.planes[k];
             if ((pi.expert_bytes % 16u) != 0u || (pi.slab_offset % 16u) != 0u ||
                 (pi.vram_offset % 16u) != 0u) {
@@ -561,7 +594,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                 for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
                     const LayerMeta& lm = layers_[mi];
                     const int32_t src_st = static_cast<int32_t>(lm.expert_blob_bytes / 16u);
-                    for (size_t k = 0; k < kPlanes; ++k) {
+                    for (size_t k = 0; k < n_planes_; ++k) {
                         const PlaneInfo& pi = lm.planes[k];
                         const int32_t len_u4 = static_cast<int32_t>(pi.expert_bytes / 16u);
                         int32_t* r = h_h2p.data() + (static_cast<size_t>(mi) * kPlanes + k) * 7u;
@@ -727,7 +760,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             uint8_t* layer_vram = static_cast<uint8_t*>(vram_pool_) + lm.vram_layer_offset;
             for (uint32_t s = 0; s < policy_.n_perm(); ++s) {
                 const uint8_t* src_e = layer_host + static_cast<size_t>(s) * lm.expert_blob_bytes;
-                for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+                for (size_t k = 0; k < n_planes_; ++k) {
                     const PlaneInfo& pi = lm.planes[k];
                     uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(s) * pi.expert_bytes;
                     he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
@@ -897,7 +930,7 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
 
         for (const ExpertCachePolicy::CopyOp& op : copies_) {
             const uint8_t* src_e = layer_host + static_cast<size_t>(op.expert) * lm.expert_blob_bytes;
-            for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+            for (size_t k = 0; k < n_planes_; ++k) {
                 const PlaneInfo& pi = lm.planes[k];
                 uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(op.slot) * pi.expert_bytes;
                 he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
@@ -963,7 +996,7 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
             pref_issued_ids_[next_mi].clear();
             for (const ExpertCachePolicy::CopyOp& op : pref_copies_) {
                 const uint8_t* src_e = n_host + static_cast<size_t>(op.expert) * nlm.expert_blob_bytes;
-                for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+                for (size_t k = 0; k < n_planes_; ++k) {
                     const PlaneInfo& pi = nlm.planes[k];
                     uint8_t* dst = n_vram + pi.vram_offset + static_cast<size_t>(op.slot) * pi.expert_bytes;
                     he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
@@ -1013,7 +1046,7 @@ Status ExpertTier::stage_full_layer(uint32_t moe_idx, void* compute_stream) {
     uint8_t* stage = static_cast<uint8_t*>(stage_base_);
     uint64_t layer_bytes = 0;
 
-    for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+    for (size_t k = 0; k < n_planes_; ++k) {
         const PlaneInfo& pi = lm.planes[k];
         uint8_t* dst_plane = stage + pi.stage_offset;
         for (uint32_t e = 0; e < n_experts_; ++e) {
@@ -1199,7 +1232,7 @@ Status ExpertTier::stage_sparse_verify(uint32_t moe_idx, void* topk_ids_dev,
     // 4. Direct 6-plane H2D misses onto copy_stream_ (no blob_stage_ roundtrip).
     for (int32_t e : verify_miss_experts_) {
         const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
-        for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+        for (size_t k = 0; k < n_planes_; ++k) {
             const PlaneInfo& pi = lm.planes[k];
             uint8_t* dst = stage + pi.stage_offset + static_cast<size_t>(e) * pi.expert_bytes;
             he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);

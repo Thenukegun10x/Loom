@@ -56,8 +56,8 @@ float e4m3fn_to_f32(uint8_t b) {
 float softcap_swiglu_ref(float g, float u, float gcap, float ucap) {
     const float gc = (gcap > 0.0f) ? (gcap * std::tanh(g / gcap)) : g;
     const float uc = (ucap > 0.0f) ? (ucap * std::tanh(u / ucap)) : u;
-    const float s = gc / (1.0f + std::exp(-gc));
-    return s * uc;
+    const float s = 1.0f / (1.0f + std::exp(-g)); // raw gate inside sigmoid (matches Inkling2Loop)
+    return gc * s * uc;
 }
 
 void compute_err(const std::vector<float>& ref, const std::vector<float>& got, float& rel_l2, float& cos_sim) {

@@ -41,11 +41,39 @@ struct ModelConfig {
     uint32_t router_hidden_size = 256;
     double partial_rotary_factor = 1.0;
     uint32_t rotary_dim = 0; // 0 = head_dim (derived when partial factor is set)
+    // Inkling-2-Mini (inkling2_loop) extensions
+    uint32_t unpadded_vocab_size = 0;
+    uint32_t d_rel = 0;
+    uint32_t rel_extent = 1024;
+    uint32_t sliding_window_size = 0;
+    std::vector<uint32_t> local_layer_ids;
+    uint32_t sconv_kernel_size = 4;
+    uint32_t n_layers_per_attn_res_block = 6;
+    uint32_t log_scaling_n_floor = 8192;
+    double log_scaling_alpha = 0.1;
+    double qk_l2_clip_threshold = 22.627416997969522;
+    double rel_l2_clip_threshold = 8.0;
+    double mlp_gate_softcap = 4.0;
+    double mlp_up_softcap = 25.0;
+    double final_logit_softcapping = 30.0;
+    uint32_t loop_core_start = 0;
+    uint32_t loop_core_end = 0;
+    uint32_t loop_num_passes = 1;
+    uint32_t loop_gate_rank = 64;
+    uint32_t nvfp4_layer_end = 0;
     int32_t bos_token_id = 0;
     std::vector<int32_t> eos_token_ids;
     DType dtype = DType::BF16;
 
     bool is_zaya() const { return model_type == "zaya"; }
+    bool is_inkling2_loop() const { return model_type == "inkling2_loop"; }
+    bool is_inkling_local_layer(uint32_t l) const {
+        for (uint32_t id : local_layer_ids) {
+            if (id == l) return true;
+        }
+        return false;
+    }
+    uint32_t effective_vocab_size() const { return unpadded_vocab_size > 0 ? unpadded_vocab_size : vocab_size; }
     uint32_t effective_rotary_dim() const { return rotary_dim > 0 ? rotary_dim : head_dim; }
 
     static Status load_json(const std::string& path, ModelConfig& out);

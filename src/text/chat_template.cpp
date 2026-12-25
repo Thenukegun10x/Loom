@@ -637,6 +637,10 @@ std::string extract_eq_tag_name(std::string_view after_tag_eq) {
 } // namespace
 
 ChatTemplateKind detect_chat_template_kind(std::string_view template_hint) {
+    if (template_hint.find("<|message_user|>") != std::string_view::npos &&
+        template_hint.find("<|content_text|>") != std::string_view::npos) {
+        return ChatTemplateKind::Inkling2;
+    }
     if (template_hint.find("<zyphra_tool_call>") != std::string_view::npos ||
         template_hint.find("enable_thinking == 'hybrid'") != std::string_view::npos) {
         return ChatTemplateKind::Zaya;
@@ -665,6 +669,42 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
             out.push_back('\n');
         }
         if (opts.add_generation_prompt) out.append("assistant: ");
+        return out;
+    }
+
+    if (kind == ChatTemplateKind::Inkling2) {
+        std::string out;
+        auto emit_effort = [&]() {
+            out.append("<|message_system|><|content_text|>Thinking effort level: ");
+            out.append(opts.enable_thinking == 0 ? "0" : "0.9");
+            out.append("<|end_message|>");
+        };
+        bool effort_emitted = false;
+        for (const ChatMessage& m : messages) {
+            const std::string role = normalize_role(m.role);
+            if (!effort_emitted && role != "system") {
+                emit_effort();
+                effort_emitted = true;
+            }
+            const char* rtok = "<|message_user|>";
+            if (role == "system") rtok = "<|message_system|>";
+            else if (role == "assistant") rtok = "<|message_model|>";
+            else if (role == "tool") rtok = "<|message_tool|>";
+            if (role == "assistant" && !m.reasoning_content.empty()) {
+                out.append(rtok);
+                out.append("<|content_thinking|>");
+                out.append(m.reasoning_content);
+                out.append("<|end_message|>");
+            }
+            out.append(rtok);
+            out.append("<|content_text|>");
+            out.append(m.content);
+            out.append("<|end_message|>");
+            if (role == "assistant") {
+                out.append("<|content_model_end_sampling|>");
+            }
+        }
+        if (!effort_emitted) emit_effort();
         return out;
     }
 

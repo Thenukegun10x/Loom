@@ -84,8 +84,11 @@ public:
     ExpertTier& operator=(const ExpertTier&) = delete;
 
     // Returns true if `name` is one of the offloaded routed-expert tensors for
-    // an INT4 stacked MoE layer (model.layers.L.mlp.experts.{gate,up,down}_proj.weight{.scales}).
+    // an INT4 stacked MoE layer (model.layers.L.mlp.experts.{gate,up,down}_proj.weight{.scales})
+    // or Inkling-2-Mini L20+ INT8 experts (model.llm.layers.L.mlp.experts.{w13,w2}_weight{_scale}).
     static bool is_routed_expert_tensor(std::string_view name);
+    static bool is_inkling_offload_tensor(std::string_view name, uint32_t nvfp4_layer_end);
+    uint32_t n_planes() const { return n_planes_; }
 
     // Initializes the pinned host slab directly from `container`'s .loom file
     // (repacking each expert's 6 planes contiguously), allocates the per-layer
@@ -192,6 +195,7 @@ private:
     bool active_ = false;
     uint32_t first_moe_layer_ = 0;
     uint32_t n_moe_layers_ = 0;
+    uint32_t n_planes_ = static_cast<uint32_t>(MoETensorKind::Count);
     uint32_t n_experts_ = 0;
     uint32_t top_k_ = 0;
     std::vector<int32_t> model_to_moe_;

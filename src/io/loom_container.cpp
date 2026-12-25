@@ -1563,6 +1563,30 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     cfg.cca_time1 = static_cast<uint32_t>(meta_u64("model.cca_time1", 2));
     cfg.router_hidden_size = static_cast<uint32_t>(meta_u64("model.router_hidden_size", 256));
     cfg.partial_rotary_factor = meta_f64("model.partial_rotary_factor", 1.0);
+    cfg.unpadded_vocab_size = static_cast<uint32_t>(meta_u64("model.unpadded_vocab_size", 0));
+    cfg.d_rel = static_cast<uint32_t>(meta_u64("model.d_rel", 0));
+    cfg.rel_extent = static_cast<uint32_t>(meta_u64("model.rel_extent", 1024));
+    cfg.sliding_window_size = static_cast<uint32_t>(meta_u64("model.sliding_window_size", 0));
+    if (const LoomMetaValue* lli = find_meta("model.local_layer_ids");
+        lli && lli->type == LoomMetaType::Array && lli->array_elem_type == LoomMetaType::U64) {
+        for (const LoomMetaValue& lv : lli->array) {
+            cfg.local_layer_ids.push_back(static_cast<uint32_t>(std::get<uint64_t>(lv.scalar)));
+        }
+    }
+    cfg.sconv_kernel_size = static_cast<uint32_t>(meta_u64("model.sconv_kernel_size", 4));
+    cfg.n_layers_per_attn_res_block = static_cast<uint32_t>(meta_u64("model.n_layers_per_attn_res_block", 6));
+    cfg.log_scaling_n_floor = static_cast<uint32_t>(meta_u64("model.log_scaling_n_floor", 8192));
+    cfg.log_scaling_alpha = meta_f64("model.log_scaling_alpha", 0.1);
+    cfg.qk_l2_clip_threshold = meta_f64("model.qk_l2_clip_threshold", 22.627416997969522);
+    cfg.rel_l2_clip_threshold = meta_f64("model.rel_l2_clip_threshold", 8.0);
+    cfg.mlp_gate_softcap = meta_f64("model.mlp_gate_softcap", 4.0);
+    cfg.mlp_up_softcap = meta_f64("model.mlp_up_softcap", 25.0);
+    cfg.final_logit_softcapping = meta_f64("model.final_logit_softcapping", 30.0);
+    cfg.loop_core_start = static_cast<uint32_t>(meta_u64("model.loop_core_start", 0));
+    cfg.loop_core_end = static_cast<uint32_t>(meta_u64("model.loop_core_end", 0));
+    cfg.loop_num_passes = static_cast<uint32_t>(meta_u64("model.loop_num_passes", 1));
+    cfg.loop_gate_rank = static_cast<uint32_t>(meta_u64("model.loop_gate_rank", 64));
+    cfg.nvfp4_layer_end = static_cast<uint32_t>(meta_u64("model.nvfp4_layer_end", 0));
     if (meta_u64("model.rotary_dim", 0) > 0) {
         cfg.rotary_dim = static_cast<uint32_t>(meta_u64("model.rotary_dim", 0));
     } else if (cfg.partial_rotary_factor > 0.0 && cfg.partial_rotary_factor < 1.0 && cfg.head_dim > 0) {

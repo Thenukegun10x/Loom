@@ -1592,6 +1592,216 @@ static Status launch_moe_nvfp4_w2_reduce(void* const* bufs, const LaunchContext&
     return Status::ok();
 }}""")
 
+    # 4d. Inkling-2-Mini kernels
+    if _has("flydsl_inkling_attn_res_fp32"):
+        sym = f"loom_aot_flydsl_inkling_attn_res_fp32_{arch}"
+        parts.append(f"""
+static void init_inkling_attn_res() {{ init_flydsl_inkling_attn_res_fp32(); }}
+static void unload_inkling_attn_res() {{ unload_flydsl_inkling_attn_res_fp32(); }}
+static Status launch_inkling_attn_res(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& s0 = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(s0.dims[0]);
+    const int32_t H = static_cast<int32_t>(s0.dims[1]);
+    const int32_t ns = static_cast<int32_t>(ctx.attrs->get_i64("num_sources", 1));
+    const int32_t nq = static_cast<int32_t>(ctx.attrs->get_i64("nq", 1));
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    void* o0 = bufs[6];
+    void* o1 = (nq >= 2) ? bufs[7] : o0;
+    void* o2 = (nq >= 3) ? bufs[8] : o0;
+    void* o3 = (nq >= 4) ? bufs[9] : o0;
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], o0, o1, o2, o3, M, H, ns, nq, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_attn_res failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_msg_gate_fp32"):
+        sym = f"loom_aot_flydsl_inkling_msg_gate_fp32_{arch}"
+        parts.append(f"""
+static void init_inkling_msg_gate() {{ init_flydsl_inkling_msg_gate_fp32(); }}
+static void unload_inkling_msg_gate() {{ unload_flydsl_inkling_msg_gate_fp32(); }}
+static Status launch_inkling_msg_gate(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& hs = ctx.inputs[0];
+    const TensorDesc& dw = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(hs.dims[0]);
+    const int32_t H = static_cast<int32_t>(hs.dims[1]);
+    const int32_t R = static_cast<int32_t>(dw.dims[0]);
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, H, R, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_shortconv_static_bf16") and _has("flydsl_inkling_shortconv_dyn_bf16"):
+        syms = f"loom_aot_flydsl_inkling_shortconv_static_bf16_{arch}"
+        symd = f"loom_aot_flydsl_inkling_shortconv_dyn_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_shortconv() {{ init_flydsl_inkling_shortconv_static_bf16(); init_flydsl_inkling_shortconv_dyn_bf16(); }}
+static void unload_inkling_shortconv() {{ unload_flydsl_inkling_shortconv_static_bf16(); unload_flydsl_inkling_shortconv_dyn_bf16(); }}
+static Status launch_inkling_shortconv(void* const* bufs, const LaunchContext& ctx) {{
+    const bool dyn = ctx.attrs->get_bool("dynamic", false);
+    const TensorDesc& x = ctx.inputs[0];
+    const TensorDesc& st = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t C = static_cast<int32_t>(x.dims[1]);
+    const int32_t sw = static_cast<int32_t>(st.dims[0]);
+    const int32_t hd = static_cast<int32_t>(ctx.attrs->get_i64("head_dim", 128));
+    const int32_t nh = static_cast<int32_t>(ctx.attrs->get_i64("n_heads", 8));
+    int32_t rc = 0;
+    if (!dyn) {{
+        rc = {syms}_call(bufs[0], bufs[1], bufs[0], bufs[2], bufs[3], bufs[4], M, C, hd, nh, sw, ctx.stream);
+    }} else {{
+        rc = {symd}_call(bufs[0], bufs[1], bufs[4], bufs[2], bufs[3], bufs[5], M, C, hd, nh, sw, ctx.stream);
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_shortconv failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_norm_clip_bf16"):
+        sym = f"loom_aot_flydsl_inkling_norm_clip_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_norm_clip() {{ init_flydsl_inkling_norm_clip_bf16(); }}
+static void unload_inkling_norm_clip() {{ unload_flydsl_inkling_norm_clip_bf16(); }}
+static Status launch_inkling_norm_clip(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t NH = static_cast<int32_t>(x.dims[1]);
+    const int32_t D = static_cast<int32_t>(x.dims[2]);
+    const int32_t mode = static_cast<int32_t>(ctx.attrs->get_i64("mode", 0));
+    const int32_t usc = ctx.attrs->get_bool("use_scale", false) ? 1 : 0;
+    const int32_t ulg = ctx.attrs->get_bool("use_log", false) ? 1 : 0;
+    const float th = static_cast<float>(ctx.attrs->get_f64("thresh", 22.627416997969522));
+    const float al = static_cast<float>(ctx.attrs->get_f64("alpha", 0.1));
+    const float nf = static_cast<float>(ctx.attrs->get_f64("n_floor", 8192.0));
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], M, NH, D, mode, usc, ulg, th, al, nf, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_norm_clip failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_kv_append_bf16"):
+        sym = f"loom_aot_flydsl_inkling_kv_append_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_kv_append() {{ init_flydsl_inkling_kv_append_bf16(); }}
+static void unload_inkling_kv_append() {{ unload_flydsl_inkling_kv_append_bf16(); }}
+static Status launch_inkling_kv_append(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& k = ctx.inputs[0];
+    const TensorDesc& kc = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(k.dims[0]);
+    const int32_t KVH = static_cast<int32_t>(k.dims[1]);
+    const int32_t D = static_cast<int32_t>(k.dims[2]);
+    const int32_t cap = static_cast<int32_t>(kc.dims[0]);
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], M, KVH, D, cap, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_kv_append failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_sdpa_bf16"):
+        sym = f"loom_aot_flydsl_inkling_sdpa_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_sdpa() {{ init_flydsl_inkling_sdpa_bf16(); }}
+static void unload_inkling_sdpa() {{ unload_flydsl_inkling_sdpa_bf16(); }}
+static Status launch_inkling_sdpa(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& q = ctx.inputs[0];
+    const TensorDesc& kc = ctx.inputs[1];
+    const TensorDesc& rp = ctx.inputs[4];
+    const int32_t M = static_cast<int32_t>(q.dims[0]);
+    const int32_t NH = static_cast<int32_t>(q.dims[1]);
+    const int32_t D = static_cast<int32_t>(q.dims[2]);
+    const int32_t KVH = static_cast<int32_t>(kc.dims[1]);
+    const int32_t cap = static_cast<int32_t>(kc.dims[0]);
+    const int32_t dr = static_cast<int32_t>(rp.dims[0]);
+    const int32_t sw = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t re = static_cast<int32_t>(ctx.attrs->get_i64("rel_extent", 1024));
+    const float sc = static_cast<float>(ctx.attrs->get_f64("scaling", 0.08838834764831845));
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+        M, NH, KVH, D, cap, sw, re, dr, sc, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_moe_i8_w13_silu_bf16"):
+        sym = f"loom_aot_flydsl_inkling_moe_i8_w13_silu_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_moe_i8_w13_silu() {{ init_flydsl_inkling_moe_i8_w13_silu_bf16(); }}
+static void unload_inkling_moe_i8_w13_silu() {{ unload_flydsl_inkling_moe_i8_w13_silu_bf16(); }}
+static Status launch_inkling_moe_i8_w13_silu(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xq = ctx.inputs[0];
+    const TensorDesc& ids = ctx.inputs[2];
+    const TensorDesc& w = ctx.inputs[3];
+    const int32_t M = static_cast<int32_t>(xq.dims[0]);
+    const int32_t K = static_cast<int32_t>(xq.dims[1] * 4);
+    const int32_t tk = static_cast<int32_t>(ids.dims[1]);
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t I = static_cast<int32_t>(w.dims[1] / 2);
+    const float gcap = static_cast<float>(ctx.attrs->get_f64("gate_softcap", 4.0));
+    const float ucap = static_cast<float>(ctx.attrs->get_f64("up_softcap", 25.0));
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, tk, I, K, gcap, ucap, E, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_moe_i8_w13_silu failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_moe_i8_w2_reduce_bf16"):
+        sym = f"loom_aot_flydsl_inkling_moe_i8_w2_reduce_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_moe_i8_w2_reduce() {{ init_flydsl_inkling_moe_i8_w2_reduce_bf16(); }}
+static void unload_inkling_moe_i8_w2_reduce() {{ unload_flydsl_inkling_moe_i8_w2_reduce_bf16(); }}
+static Status launch_inkling_moe_i8_w2_reduce(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xq = ctx.inputs[0];
+    const TensorDesc& ids = ctx.inputs[2];
+    const TensorDesc& w = ctx.inputs[4];
+    const int32_t M = static_cast<int32_t>(ids.dims[0]);
+    const int32_t tk = static_cast<int32_t>(ids.dims[1]);
+    const int32_t K = static_cast<int32_t>(xq.dims[2] * 4);
+    const int32_t E = static_cast<int32_t>(w.dims[0]);
+    const int32_t H = static_cast<int32_t>(w.dims[1]);
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], M, tk, H, K, E, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_moe_i8_w2_reduce failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_softcap_bf16"):
+        sym = f"loom_aot_flydsl_inkling_softcap_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_softcap() {{ init_flydsl_inkling_softcap_bf16(); }}
+static void unload_inkling_softcap() {{ unload_flydsl_inkling_softcap_bf16(); }}
+static Status launch_inkling_softcap(void* const* bufs, const LaunchContext& ctx) {{
+    int64_t n = 1;
+    for (uint32_t i = 0; i < ctx.inputs[0].rank; ++i) n *= ctx.inputs[0].dims[i];
+    const float cap = static_cast<float>(ctx.attrs->get_f64("cap", 30.0));
+    int32_t rc = {sym}_call(bufs[0], bufs[1], static_cast<int32_t>(n), cap, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "softcap failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    for kid, nm, out_dt in (("flydsl_inkling_cast_f32_bf16", "f32_bf16", "bf16"),
+                            ("flydsl_inkling_cast_bf16_f32", "bf16_f32", "fp32")):
+        if _has(kid):
+            sym = f"loom_aot_{kid}_{arch}"
+            parts.append(f"""
+static void init_inkling_cast_{nm}() {{ init_{kid}(); }}
+static void unload_inkling_cast_{nm}() {{ unload_{kid}(); }}
+static Status launch_inkling_cast_{nm}(void* const* bufs, const LaunchContext& ctx) {{
+    int64_t n = 1;
+    for (uint32_t i = 0; i < ctx.inputs[0].rank; ++i) n *= ctx.inputs[0].dims[i];
+    int32_t rc = {sym}_call(bufs[0], bufs[1], static_cast<int32_t>(n), ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "cast failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_rmsnorm_f32_bf16"):
+        sym = f"loom_aot_flydsl_inkling_rmsnorm_f32_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_rmsnorm_f32() {{ init_flydsl_inkling_rmsnorm_f32_bf16(); }}
+static void unload_inkling_rmsnorm_f32() {{ unload_flydsl_inkling_rmsnorm_f32_bf16(); }}
+static Status launch_inkling_rmsnorm_f32(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t M = static_cast<int32_t>(ctx.inputs[0].dims[0]);
+    const int32_t H = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], M, H, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_rmsnorm_f32 failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
     # 5. moe_weighted_reduce
     for dt in ("bf16", "fp32"):
         kid = f"flydsl_moe_weighted_reduce_{dt}"
@@ -1914,6 +2124,47 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_moe_nvfp4_w2_reduce;
         ke.init_module = init_moe_nvfp4_w2_reduce;
         ke.unload_module = unload_moe_nvfp4_w2_reduce;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    for op_n, vid, fn_n, ins, outs in (
+        ("inkling_attn_res", "flydsl_inkling_attn_res_fp32", "inkling_attn_res", "{}", "{}"),
+        ("inkling_msg_gate", "flydsl_inkling_msg_gate_fp32", "inkling_msg_gate",
+         "{DType::FP32, DType::FP32, DType::BF16, DType::FP32, DType::FP32}", "{DType::FP32}"),
+        ("inkling_shortconv", "flydsl_inkling_shortconv_bf16", "inkling_shortconv", "{}", "{DType::BF16}"),
+        ("inkling_norm_clip", "flydsl_inkling_norm_clip_bf16", "inkling_norm_clip",
+         "{DType::BF16, DType::BF16, DType::INT32}", "{DType::BF16}"),
+        ("inkling_kv_append", "flydsl_inkling_kv_append_bf16", "inkling_kv_append",
+         "{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}", "{}"),
+        ("inkling_sdpa", "flydsl_inkling_sdpa_bf16", "inkling_sdpa",
+         "{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}",
+         "{DType::BF16}"),
+        ("inkling_moe_i8_w13_silu", "flydsl_inkling_moe_i8_w13_silu_bf16", "inkling_moe_i8_w13_silu",
+         "{DType::INT32, DType::FP32, DType::INT32, DType::INT8, DType::FP16}", "{DType::BF16}"),
+        ("inkling_moe_i8_w2_reduce", "flydsl_inkling_moe_i8_w2_reduce_bf16", "inkling_moe_i8_w2_reduce",
+         "{DType::INT32, DType::FP32, DType::INT32, DType::FP32, DType::INT8, DType::FP16}", "{DType::BF16}"),
+        ("softcap", "flydsl_inkling_softcap_bf16", "inkling_softcap", "{DType::BF16}", "{DType::BF16}"),
+        ("cast", "flydsl_inkling_cast_f32_bf16", "inkling_cast_f32_bf16", "{DType::FP32}", "{DType::BF16}"),
+        ("cast", "flydsl_inkling_cast_bf16_f32", "inkling_cast_bf16_f32", "{DType::BF16}", "{DType::FP32}"),
+        ("inkling_rmsnorm_f32", "flydsl_inkling_rmsnorm_f32_bf16", "inkling_rmsnorm_f32",
+         "{DType::FP32, DType::BF16}", "{DType::BF16}"),
+    ):
+        chk_id = "flydsl_inkling_shortconv_static_bf16" if op_n == "inkling_shortconv" else vid
+        if _has(chk_id):
+            parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "{op_n}", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "{vid}";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.hip_graph_safe = true;
+        ke.input_dtypes = {ins};
+        ke.output_dtypes = {outs};
+        ke.launch = launch_{fn_n};
+        ke.init_module = init_{fn_n};
+        ke.unload_module = unload_{fn_n};
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
 
@@ -4142,6 +4393,8 @@ def main() -> int:
     expert_page_file = expert_page_file.resolve() if expert_page_file.is_file() else None
     nvfp4_file = kernels_dir / "nvfp4.py"
     nvfp4_file = nvfp4_file.resolve() if nvfp4_file.is_file() else None
+    inkling_file = kernels_dir / "inkling.py"
+    inkling_file = inkling_file.resolve() if inkling_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -4212,6 +4465,10 @@ def main() -> int:
             extra_deps.append(expert_page_file)
         if nvfp4_file and e.get("factory") in ("nvfp4_moe_w13_silu", "nvfp4_moe_w2"):
             extra_deps.append(nvfp4_file)
+        if inkling_file and str(e.get("factory", "")).startswith("inkling_"):
+            extra_deps.append(inkling_file)
+            if nvfp4_file:
+                extra_deps.append(nvfp4_file)
         entry_deps = dep_files + extra_deps
         digest = _sha256_files(entry_deps, sig)
 
