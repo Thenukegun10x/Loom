@@ -81,7 +81,7 @@ Status decode_fp8_chunk(const uint8_t* raw, int64_t rows, int64_t k, int64_t row
     }
     const size_t scale_elem = dtype_size_bytes(scale_dtype);
     if (scale_elem != 2u && scale_elem != 4u) {
-        return Status::error(StatusCode::Unsupported, "FP8 scale tensor must be FP16 or FP32");
+        return Status::error(StatusCode::Unsupported, "FP8 scale tensor must be BF16, FP16, or FP32");
     }
     const float* lut = fp8_e4m3_lut();
     auto scale_at = [&](int64_t br, int64_t bc) -> float {
@@ -90,6 +90,13 @@ Status decode_fp8_chunk(const uint8_t* raw, int64_t rows, int64_t k, int64_t row
         if (scale_dtype == DType::FP16) {
             const uint16_t bits = static_cast<uint16_t>(scales[off] | (scales[off + 1] << 8));
             return f16_bits_to_float(bits);
+        }
+        if (scale_dtype == DType::BF16) {
+            const uint16_t bits = static_cast<uint16_t>(scales[off] | (scales[off + 1] << 8));
+            const uint32_t widened = static_cast<uint32_t>(bits) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &widened, 4);
+            return f;
         }
         uint32_t bits = static_cast<uint32_t>(scales[off]) |
                         (static_cast<uint32_t>(scales[off + 1]) << 8) |
@@ -785,10 +792,11 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
                                      "FP8 tensor missing " + scale_name);
             }
             const SafetensorsFileEntry& sc = entries[sit->second];
-            if ((sc.desc.dtype != DType::FP16 && sc.desc.dtype != DType::FP32) ||
+            if ((sc.desc.dtype != DType::FP16 && sc.desc.dtype != DType::FP32 &&
+                 sc.desc.dtype != DType::BF16) ||
                 sc.desc.rank != 2u) {
                 return Status::error(StatusCode::Unsupported,
-                                     "FP8 scale tensor must be FP16/FP32 [blocks_n, blocks_k]: " + scale_name);
+                                     "FP8 scale tensor must be BF16/FP16/FP32 [blocks_n, blocks_k]: " + scale_name);
             }
             const int64_t exp_rows = (fp8_shape[0] + qa.fp8_block_n - 1) / qa.fp8_block_n;
             const int64_t exp_cols = (fp8_shape[1] + qa.fp8_block_k - 1) / qa.fp8_block_k;
