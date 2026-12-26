@@ -1804,6 +1804,11 @@ from inkling_sdpa import (
     make_inkling_sdpa_decode_splitk_launcher,
     make_inkling_sdpa_wmma_launcher,
 )
+from inkling_kv_i8 import (
+    make_inkling_kv_append_i8_launcher,
+    make_inkling_sdpa_decode_splitk_i8_launcher,
+    make_inkling_sdpa_wmma_i8_launcher,
+)
 from inkling_msg_gate import (
     make_inkling_msg_gate_apply_gemv_launcher,
     make_inkling_msg_gate_apply_tiled_launcher,
@@ -1927,9 +1932,12 @@ FACTORIES = {
     "inkling_shortconv": make_inkling_shortconv_launcher,
     "inkling_norm_clip": make_inkling_norm_clip_launcher,
     "inkling_kv_append": make_inkling_kv_append_launcher,
+    "inkling_kv_append_i8": make_inkling_kv_append_i8_launcher,
     "inkling_sdpa": make_inkling_sdpa_launcher,
     "inkling_sdpa_decode_splitk": make_inkling_sdpa_decode_splitk_launcher,
+    "inkling_sdpa_decode_splitk_i8": make_inkling_sdpa_decode_splitk_i8_launcher,
     "inkling_sdpa_wmma": make_inkling_sdpa_wmma_launcher,
+    "inkling_sdpa_wmma_i8": make_inkling_sdpa_wmma_i8_launcher,
     "inkling_sdpa_combine": make_inkling_sdpa_combine_launcher,
     "inkling_moe_i8_w13_silu": make_inkling_moe_i8_w13_silu_launcher,
     "inkling_moe_i8_w2_reduce": make_inkling_moe_i8_w2_reduce_launcher,

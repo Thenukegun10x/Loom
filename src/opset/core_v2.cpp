@@ -2229,6 +2229,91 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     }
     {
         OpSchema s;
+        s.domain = "core"; s.name = "inkling_kv_append_i8"; s.since_version = 2;
+        s.min_inputs = 7; s.max_inputs = 7; s.min_outputs = 0; s.max_outputs = 0;
+        s.inputs = {
+            {"k", dtype_bit(DType::BF16), false, false},
+            {"v", dtype_bit(DType::BF16), false, false},
+            {"k_cache", dtype_bit(DType::INT8), false, true},
+            {"v_cache", dtype_bit(DType::INT8), false, true},
+            {"k_scale", dtype_bit(DType::FP16), false, true},
+            {"v_scale", dtype_bit(DType::FP16), false, true},
+            {"pos", dtype_bit(DType::INT32), false, false},
+        };
+        s.flags = OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& k = c.inputs[0], &kc = c.inputs[2], &ks = c.inputs[4];
+            if (k.rank != 3 || k.dims[2] != 128 || !k.same_shape_and_dtype(c.inputs[1]) ||
+                kc.rank != 3 || kc.dims[1] != k.dims[1] || kc.dims[2] != 128 || !kc.same_shape_and_dtype(c.inputs[3]) ||
+                ks.rank != 3 || ks.dims[0] != kc.dims[0] || ks.dims[1] != kc.dims[1] || ks.dims[2] != 4 ||
+                !ks.same_shape_and_dtype(c.inputs[5]) ||
+                c.inputs[6].rank != 1 || c.inputs[6].dims[0] != k.dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_kv_append_i8@v2: shape mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView&, std::vector<TensorDesc>& out) {
+            out.clear();
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "inkling_sdpa_i8"; s.since_version = 2;
+        s.min_inputs = 10; s.max_inputs = 12; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"q", dtype_bit(DType::BF16), false, false},
+            {"k_cache", dtype_bit(DType::INT8), false, false},
+            {"v_cache", dtype_bit(DType::INT8), false, false},
+            {"k_scale", dtype_bit(DType::FP16), false, false},
+            {"v_scale", dtype_bit(DType::FP16), false, false},
+            {"rel", dtype_bit(DType::BF16), false, false},
+            {"rel_proj", dtype_bit(DType::BF16), false, false},
+            {"sinks", dtype_bit(DType::BF16), false, false},
+            {"gate", dtype_bit(DType::BF16), false, false},
+            {"pos", dtype_bit(DType::INT32), false, false},
+            {"k_in", dtype_bit(DType::BF16), true, false},
+            {"v_in", dtype_bit(DType::BF16), true, false},
+        };
+        s.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"sliding_window", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+            {"rel_extent", AttrKind::I64, false, true, static_cast<int64_t>(1024)},
+            {"scaling", AttrKind::F64, false, true, 0.08838834764831845},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& q = c.inputs[0], &kc = c.inputs[1], &ks = c.inputs[3];
+            const TensorDesc& rel = c.inputs[5], &rp = c.inputs[6];
+            if (q.rank != 3 || q.dims[2] != 128 || kc.rank != 3 || kc.dims[2] != 128 ||
+                !kc.same_shape_and_dtype(c.inputs[2]) ||
+                ks.rank != 3 || ks.dims[0] != kc.dims[0] || ks.dims[1] != kc.dims[1] || ks.dims[2] != 4 ||
+                !ks.same_shape_and_dtype(c.inputs[4]) ||
+                rel.rank != 3 || rp.rank != 2 || rel.dims[2] != rp.dims[0] ||
+                c.inputs[7].rank != 2 || c.inputs[8].rank != 2 || c.inputs[9].rank != 1 ||
+                c.inputs.size() == 11u) {
+                return Status::error(StatusCode::VerifyFailed, "core.inkling_sdpa_i8@v2: shape mismatch");
+            }
+            if (c.inputs.size() >= 12u) {
+                const TensorDesc& ki = c.inputs[10], &vi = c.inputs[11];
+                if (ki.rank != 3 || vi.rank != 3 ||
+                    ki.dims[0] != q.dims[0] || ki.dims[1] != kc.dims[1] || ki.dims[2] != 128 ||
+                    vi.dims[0] != ki.dims[0] || vi.dims[1] != ki.dims[1] || vi.dims[2] != ki.dims[2]) {
+                    return Status::error(StatusCode::VerifyFailed, "core.inkling_sdpa_i8@v2: k_in/v_in shape mismatch");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& q = c.inputs[0];
+            out.assign({TensorDesc::make_dense(DType::BF16, {q.dims[0], q.dims[1] * q.dims[2]})});
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
         s.domain = "core"; s.name = "inkling_moe_i8_w13_silu"; s.since_version = 2;
         s.min_inputs = 5; s.max_inputs = 5; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {

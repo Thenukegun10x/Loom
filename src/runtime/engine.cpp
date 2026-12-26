@@ -1496,7 +1496,10 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                                    void* d_stage_h_in = nullptr,
                                    const std::vector<void*>* d_stage_bs = nullptr,
                                    void* d_emb_in = nullptr,
-                                   void* d_stage_res_f = nullptr) {
+                                   void* d_stage_res_f = nullptr,
+                                   bool kv_int8 = false,
+                                   const std::vector<void*>* kv_ks = nullptr,
+                                   const std::vector<void*>* kv_vs = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -1817,16 +1820,31 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             v_n = tmp[0];
         }
 
-        uint32_t kc_tid = 0, vc_tid = 0;
-        const TensorDesc kvd = TensorDesc::make_dense(DType::BF16, {kv_caps[slot], KVH, D});
+        uint32_t kc_tid = 0, vc_tid = 0, ks_tid = 0, vs_tid = 0;
+        const bool slot_i8 = kv_int8 && kv_ks && kv_vs;
+        if (kv_int8 && (!slot_i8 || slot >= kv_ks->size() || slot >= kv_vs->size())) {
+            return Status::error(StatusCode::InvalidArg, "inkling INT8 KV scale buffers missing for slot");
+        }
+        const TensorDesc kvd = TensorDesc::make_dense(slot_i8 ? DType::INT8 : DType::BF16, {kv_caps[slot], KVH, D});
+        const TensorDesc kvsd = TensorDesc::make_dense(DType::FP16, {kv_caps[slot], KVH, 4});
         if (Status st = bind_in("kk" + stag, kvd, kv_k[slot], kc_tid); !st) return st;
         if (Status st = bind_in("kv" + stag, kvd, kv_v[slot], vc_tid); !st) return st;
+        if (slot_i8) {
+            if (Status st = bind_in("kks" + stag, kvsd, (*kv_ks)[slot], ks_tid); !st) return st;
+            if (Status st = bind_in("kvs" + stag, kvsd, (*kv_vs)[slot], vs_tid); !st) return st;
+        }
         // For M >= 16 prefill, read in-chunk K/V directly inside inkling_sdpa and commit
         // to the sliding ring cache *after* SDPA so kv_cap == sliding_window_size never
         // overwrites previous-chunk keys before attention reads them.
         const bool defer_kv_append = (M >= 16u);
+        auto emit_kv_append = [&]() -> Status {
+            if (slot_i8) {
+                return gb.add_node("core", "inkling_kv_append_i8", {k_n, v_n, kc_tid, vc_tid, ks_tid, vs_tid, pos_ids}, 0, AttrMap{}, {}, tmp);
+            }
+            return gb.add_node("core", "inkling_kv_append", {k_n, v_n, kc_tid, vc_tid, pos_ids}, 0, AttrMap{}, {}, tmp);
+        };
         if (!defer_kv_append) {
-            if (Status st = gb.add_node("core", "inkling_kv_append", {k_n, v_n, kc_tid, vc_tid, pos_ids}, 0, AttrMap{}, {}, tmp); !st) return st;
+            if (Status st = emit_kv_append(); !st) return st;
         }
 
         uint32_t r_lin = 0, r_3d = 0, r_n = 0, sinks = 0, gate = 0, sdpa_o = 0, o_lin = 0, ac_b = 0, ac_f = 0;
@@ -1851,16 +1869,21 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             sa.set("sliding_window", is_sliding ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
             sa.set("rel_extent", static_cast<int64_t>(is_sliding ? cfg.sliding_window_size : cfg.rel_extent));
             sa.set("scaling", attn_scale);
-            std::vector<uint32_t> sdpa_ins = {q_n, kc_tid, vc_tid, r_n, w_rp, sinks, gate, pos_ids};
+            std::vector<uint32_t> sdpa_ins;
+            if (slot_i8) {
+                sdpa_ins = {q_n, kc_tid, vc_tid, ks_tid, vs_tid, r_n, w_rp, sinks, gate, pos_ids};
+            } else {
+                sdpa_ins = {q_n, kc_tid, vc_tid, r_n, w_rp, sinks, gate, pos_ids};
+            }
             if (defer_kv_append) {
                 sdpa_ins.push_back(k_n);
                 sdpa_ins.push_back(v_n);
             }
-            if (Status st = gb.add_node("core", "inkling_sdpa", sdpa_ins, 1, sa, {}, tmp); !st) return st;
+            if (Status st = gb.add_node("core", slot_i8 ? "inkling_sdpa_i8" : "inkling_sdpa", sdpa_ins, 1, sa, {}, tmp); !st) return st;
             sdpa_o = tmp[0];
         }
         if (defer_kv_append) {
-            if (Status st = gb.add_node("core", "inkling_kv_append", {k_n, v_n, kc_tid, vc_tid, pos_ids}, 0, AttrMap{}, {}, tmp); !st) return st;
+            if (Status st = emit_kv_append(); !st) return st;
         }
         if (Status st = linear_i8(sdpa_o, lp + "attn.wo_ud.weight", o_lin); !st) return st;
         if (Status st = shortconv(o_lin, lp + "attn_sconv.weight", conv_states[slot * 4u + 2u],
@@ -3169,8 +3192,11 @@ struct LoomEngine::Impl {
     size_t zaya_state_v_bytes = 0;
     bool use_zaya = false;
     bool use_inkling = false;
+    bool use_inkling_kv_i8 = false;
     std::vector<void*> inkling_kv_k;
     std::vector<void*> inkling_kv_v;
+    std::vector<void*> inkling_kv_ks;
+    std::vector<void*> inkling_kv_vs;
     std::vector<int64_t> inkling_kv_caps;
     size_t inkling_kv_bytes = 0;
     std::vector<void*> inkling_conv;
@@ -3352,6 +3378,8 @@ struct LoomEngine::Impl {
         if (d_zaya_state_v) (void)hipFree(d_zaya_state_v);
         for (void* p : inkling_kv_k) { if (p) (void)hipFree(p); }
         for (void* p : inkling_kv_v) { if (p) (void)hipFree(p); }
+        for (void* p : inkling_kv_ks) { if (p) (void)hipFree(p); }
+        for (void* p : inkling_kv_vs) { if (p) (void)hipFree(p); }
         for (void* p : inkling_conv) { if (p) (void)hipFree(p); }
         for (void* p : draft_allocs) {
             if (p) (void)hipFree(p);
@@ -3825,6 +3853,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
 
     KvCacheConfig kv_cfg;
     if (s.use_inkling) {
+        if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
+            s.use_inkling_kv_i8 = true;
+        } else if (s.eng_cfg.kv_dtype == "bf16") {
+            s.use_inkling_kv_i8 = false;
+        } else {
+            return Status::error(StatusCode::InvalidArg, "unsupported kv_dtype: " + s.eng_cfg.kv_dtype);
+        }
         // Minimal 1-layer cache solely to own pos_ids_ptr() updated by kv.prepare_step().
         kv_cfg.num_layers = 1u;
         kv_cfg.max_seq_len = std::max<uint32_t>(64u, s.kv_seq_cap);
@@ -3921,6 +3956,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         const int64_t kv_row = static_cast<int64_t>(s.cfg.num_key_value_heads) * s.cfg.head_dim;
         s.inkling_kv_k.assign(n_slots, nullptr);
         s.inkling_kv_v.assign(n_slots, nullptr);
+        if (s.use_inkling_kv_i8) {
+            s.inkling_kv_ks.assign(n_slots, nullptr);
+            s.inkling_kv_vs.assign(n_slots, nullptr);
+        }
         s.inkling_kv_caps.assign(n_slots, 0);
         s.inkling_conv.assign(static_cast<size_t>(n_slots) * 4u, nullptr);
         for (uint32_t slot = 0; slot < n_slots; ++slot) {
@@ -3930,7 +3969,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             const bool is_sl = s.cfg.is_inkling_local_layer(li);
             const int64_t cap = is_sl ? static_cast<int64_t>(s.cfg.sliding_window_size)
                                       : static_cast<int64_t>(s.kv_seq_cap);
-            const size_t kv_bytes = static_cast<size_t>(cap) * static_cast<size_t>(kv_row) * sizeof(uint16_t);
+            const size_t elem_sz = s.use_inkling_kv_i8 ? sizeof(int8_t) : sizeof(uint16_t);
+            const size_t kv_bytes = static_cast<size_t>(cap) * static_cast<size_t>(kv_row) * elem_sz;
             s.inkling_kv_caps[slot] = cap;
             if (hipMalloc(&s.inkling_kv_k[slot], kv_bytes) != hipSuccess ||
                 hipMalloc(&s.inkling_kv_v[slot], kv_bytes) != hipSuccess ||
@@ -3939,6 +3979,16 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 return Status::error(StatusCode::OutOfMemory, "failed allocating Inkling KV cache");
             }
             s.inkling_kv_bytes += 2u * kv_bytes;
+            if (s.use_inkling_kv_i8) {
+                const size_t ks_bytes = static_cast<size_t>(cap) * static_cast<size_t>(s.cfg.num_key_value_heads) * 4u * sizeof(uint16_t);
+                if (hipMalloc(&s.inkling_kv_ks[slot], ks_bytes) != hipSuccess ||
+                    hipMalloc(&s.inkling_kv_vs[slot], ks_bytes) != hipSuccess ||
+                    hipMemset(s.inkling_kv_ks[slot], 0, ks_bytes) != hipSuccess ||
+                    hipMemset(s.inkling_kv_vs[slot], 0, ks_bytes) != hipSuccess) {
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating Inkling INT8 KV scales");
+                }
+                s.inkling_kv_bytes += 2u * ks_bytes;
+            }
             const int64_t cdims[4] = {kv_row, kv_row, static_cast<int64_t>(s.cfg.hidden_size), static_cast<int64_t>(s.cfg.hidden_size)};
             for (size_t ci = 0; ci < 4u; ++ci) {
                 const size_t cb = 16u * static_cast<size_t>(cdims[ci]) * sizeof(float);
@@ -4280,7 +4330,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                               s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
                                               s.inkling_conv, 1u, s.d_tok, g, binds, greedy_out,
                                               has_tier ? s.expert_tier.get() : nullptr,
-                                              false, true, InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_1);
+                                              false, true, InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_1, nullptr,
+                                              s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
@@ -4389,7 +4440,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                             s.inkling_conv, 1u, nullptr, ng, nbinds,
                                                             nullptr, nullptr, false, false,
                                                             InklingStage::FinalNorm, lm_split, 0u,
-                                                            s.d_lm_h_1, &s.d_lm_bs_1); !st) return st;
+                                                            s.d_lm_h_1, &s.d_lm_bs_1, nullptr, nullptr,
+                                                            s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
                 if (Status st = compile_capture(ng, nbinds, {s.d_h_last}, s.lm_norm_exec, s.lm_norm_bind, true); !st) return st;
             }
             // Build body + 1-layer epilogue graphs for {64, 256, 512, chunk_size}.
@@ -4410,7 +4462,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                 s.inkling_conv, bm, s.d_chunk_tok, bg, bbinds,
                                                                 nullptr, tier_ptr, true, false,
                                                                 InklingStage::Body, lm_split, 0u,
-                                                                nullptr, nullptr, s.d_emb_chunk); !st) return st;
+                                                                nullptr, nullptr, s.d_emb_chunk, nullptr,
+                                                                s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
                     std::vector<void*> bouts = {s.d_h_chunk};
                     for (uint32_t k = 0; k < lm_n_bs; ++k) bouts.push_back(s.d_lm_bs[k]);
                     if (Status st = compile_capture(bg, bbinds, bouts, bk.body_exec, bk.body_bind, false,
@@ -4444,7 +4497,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                         s.inkling_conv, bm, nullptr, preg, prebinds,
                                                                         nullptr, tier_ptr, true, false,
                                                                         InklingStage::EpiPre, lm_split, li,
-                                                                        h_in_ptr, &s.d_lm_bs); !st) return st;
+                                                                        h_in_ptr, &s.d_lm_bs, nullptr, nullptr,
+                                                                        s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
                             if (Status st = compile_capture(preg, prebinds,
                                                             {s.d_ep_mlp_in, s.d_ep_res_f, s.d_ep_ids, s.d_ep_w},
                                                             bk.epi_pre_exec[mi], bk.epi_pre_bind[mi], false,
@@ -4458,7 +4512,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                         s.inkling_conv, bm, nullptr, postg, postbinds,
                                                                         nullptr, tier_ptr, true, false,
                                                                         InklingStage::EpiPost, lm_split, li,
-                                                                        s.d_ep_mlp_out, nullptr, nullptr, s.d_ep_res_f); !st) return st;
+                                                                        s.d_ep_mlp_out, nullptr, nullptr, s.d_ep_res_f,
+                                                                        s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
                             if (Status st = compile_capture(postg, postbinds, {h_out_ptr},
                                                             bk.epi_post_exec[mi], bk.epi_post_bind[mi], false,
                                                             TierHookMode::None, false, true); !st) return st;
@@ -4478,7 +4533,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                     s.inkling_conv, bm, nullptr, eg, ebinds,
                                                                     nullptr, tier_ptr, true, false,
                                                                     InklingStage::EpiLayer, lm_split, li,
-                                                                    h_in_ptr, &s.d_lm_bs); !st) return st;
+                                                                    h_in_ptr, &s.d_lm_bs, nullptr, nullptr,
+                                                                    s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
                         if (Status st = compile_capture(eg, ebinds, {h_out_ptr}, bk.epi_exec[mi], bk.epi_bind[mi], false,
                                                         TierHookMode::None, false, true); !st) return st;
                         const auto& enodes = bk.epi_exec[mi].nodes();
@@ -4571,7 +4627,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                    s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
                                                    s.inkling_conv, s.chunk_size, s.d_chunk_tok, pg, pbinds,
                                                    nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
-                                                   InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk);
+                                                   InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
+                                                   s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
             } else {
                 pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                            s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
@@ -4605,7 +4662,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                            s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
                                                            s.inkling_conv, tm, s.d_chunk_tok, tg, tbinds,
                                                            nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
-                                                           InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk);
+                                                           InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
+                                                           s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
                     } else {
                         tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                         s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
