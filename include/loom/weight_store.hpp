@@ -116,6 +116,8 @@ public:
 
     // CPU-only validated header scan (no GPU allocation).
     static Status scan_dir(const std::string& model_dir, std::vector<SafetensorsFileEntry>& out);
+    // CPU-only validated header scan of one safetensors file.
+    static Status scan_file(const std::string& path, std::vector<SafetensorsFileEntry>& out);
 
     // Validates header safely (checked 64-bit offsets, bounded JSON depth/size)
     // and streams all tensors into one 256B-aligned VRAM slab.

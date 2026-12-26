@@ -73,6 +73,31 @@ else()
   target_compile_definitions(loom_core PUBLIC LOOM_HAS_HIP=0)
 endif()
 
+add_library(loom_cpu STATIC
+  src/cpu/cpu_thread_pool.cpp
+  src/cpu/linear_i4_w4a8_avx512.cpp
+)
+target_include_directories(loom_cpu
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(loom_cpu PUBLIC loom_core)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(loom_cpu PRIVATE
+      -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni)
+  else()
+    message(WARNING "loom_cpu AVX-512 VNNI kernel requires Clang; other compilers will fail to build it.")
+  endif()
+endif()
+if(MSVC)
+  target_compile_options(loom_cpu PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(loom_cpu PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 set(LOOM_HAS_FLYDSL_AOT FALSE)
 if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
   set(LOOM_AOT_DIR "${CMAKE_CURRENT_BINARY_DIR}/aot/${LOOM_TARGET_ARCH}")
@@ -435,6 +460,14 @@ else()
   target_compile_options(loom_inspect PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_executable(bench_cpu_w4a8 tools/bench_cpu_w4a8.cpp)
+target_link_libraries(bench_cpu_w4a8 PRIVATE loom_cpu)
+if(MSVC)
+  target_compile_options(bench_cpu_w4a8 PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(bench_cpu_w4a8 PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(LOOM_HAS_HIP)
   add_library(loom_kv STATIC
     src/kv/kv_cache.cpp
@@ -515,6 +548,11 @@ if(LOOM_BUILD_TESTS)
   target_include_directories(test_tier_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
   add_test(NAME test_tier_policy COMMAND test_tier_policy)
 
+  add_executable(test_cpu_w4a8 tests/unit/test_cpu_w4a8.cpp)
+  target_link_libraries(test_cpu_w4a8 PRIVATE loom_cpu)
+  target_include_directories(test_cpu_w4a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_cpu_w4a8 COMMAND test_cpu_w4a8)
+
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
     target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
@@ -560,6 +598,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_moe_v2 PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_moe_v2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_moe_v2 COMMAND test_moe_v2)
+
+    add_executable(test_dflash_gpu tests/unit/test_dflash_gpu.cpp)
+    target_link_libraries(test_dflash_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_dflash_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_dflash_gpu COMMAND test_dflash_gpu)
 
     add_executable(test_nvfp4 tests/unit/test_nvfp4.cpp)
     target_link_libraries(test_nvfp4 PRIVATE loom_flydsl_kernels loom_core hip::host)

@@ -45,6 +45,83 @@ namespace {
 constexpr size_t kStreamBufBytes = 16u * 1024u * 1024u;
 constexpr uint64_t kQuantChunkElements = 4ull * 1024ull * 1024ull;
 
+const float* fp8_e4m3_lut() {
+    static const std::array<float, 256> kLut = [] {
+        std::array<float, 256> t{};
+        for (uint32_t b = 0; b < 256u; ++b) {
+            const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+            const uint32_t exp = (b >> 3) & 0x0Fu;
+            const uint32_t man = b & 0x07u;
+            if (exp == 15u && man == 7u) {
+                t[b] = std::numeric_limits<float>::quiet_NaN();
+            } else if (exp == 0u) {
+                t[b] = sign * (1.0f / 64.0f) * (static_cast<float>(man) / 8.0f);
+            } else {
+                t[b] = sign * std::ldexp(1.0f + static_cast<float>(man) / 8.0f,
+                                         static_cast<int>(exp) - 7);
+            }
+        }
+        return t;
+    }();
+    return kLut.data();
+}
+
+inline uint16_t f32_to_bf16_bits_rn(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+Status decode_fp8_chunk(const uint8_t* raw, int64_t rows, int64_t k, int64_t row_base,
+                        const uint8_t* scales, DType scale_dtype, int64_t scale_rows,
+                        int64_t scale_cols, int64_t block_n, int64_t block_k, float* out) {
+    if (rows <= 0 || k <= 0 || scale_cols <= 0 || block_n <= 0 || block_k <= 0) {
+        return Status::error(StatusCode::InvalidArg, "invalid FP8 decode dimensions");
+    }
+    const size_t scale_elem = dtype_size_bytes(scale_dtype);
+    if (scale_elem != 2u && scale_elem != 4u) {
+        return Status::error(StatusCode::Unsupported, "FP8 scale tensor must be FP16 or FP32");
+    }
+    const float* lut = fp8_e4m3_lut();
+    auto scale_at = [&](int64_t br, int64_t bc) -> float {
+        const size_t off = (static_cast<size_t>(br) * static_cast<size_t>(scale_cols) +
+                            static_cast<size_t>(bc)) * scale_elem;
+        if (scale_dtype == DType::FP16) {
+            const uint16_t bits = static_cast<uint16_t>(scales[off] | (scales[off + 1] << 8));
+            return f16_bits_to_float(bits);
+        }
+        uint32_t bits = static_cast<uint32_t>(scales[off]) |
+                        (static_cast<uint32_t>(scales[off + 1]) << 8) |
+                        (static_cast<uint32_t>(scales[off + 2]) << 16) |
+                        (static_cast<uint32_t>(scales[off + 3]) << 24);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+    for (int64_t rr = 0; rr < rows; ++rr) {
+        const int64_t r_glob = row_base + rr;
+        const int64_t br = r_glob / block_n;
+        if (br < 0 || br >= scale_rows) {
+            return Status::error(StatusCode::VerifyFailed, "FP8 scale row out of bounds");
+        }
+        const uint8_t* src_row = raw + static_cast<size_t>(rr) * static_cast<size_t>(k);
+        float* dst_row = out + static_cast<size_t>(rr) * static_cast<size_t>(k);
+        for (int64_t col = 0; col < k; col += block_k) {
+            const int64_t bc = col / block_k;
+            if (bc >= scale_cols) {
+                return Status::error(StatusCode::VerifyFailed, "FP8 scale col out of bounds");
+            }
+            const float sc = scale_at(br, bc);
+            const int64_t width = std::min<int64_t>(block_k, k - col);
+            for (int64_t j = 0; j < width; ++j) {
+                dst_row[col + j] = lut[src_row[col + j]] * sc;
+            }
+        }
+    }
+    return Status::ok();
+}
+
 struct PackQuantArgs {
     uint32_t group_size = 32;
     uint32_t rot_block = 128;
@@ -71,6 +148,11 @@ struct PackQuantArgs {
     bool draft_mode = false;
     std::string fc_tensor; // original fc tensor name to split per target tap (empty = none)
     uint32_t fc_split = 0; // number of target taps
+    std::string draft_markov_head_type; // e.g. "vanilla" (DSpark) or "rnn_hidden" (DFlash)
+    // FP8 checkpoint source support (e.g. Qwen FP8 block-scaled weights).
+    uint32_t fp8_block_n = 128;
+    uint32_t fp8_block_k = 128;
+    bool convert_dense_to_bf16 = false;
 };
 
 struct DraftInfo {
@@ -111,6 +193,16 @@ struct PlanJob {
     bool int8_job = false;
     bool int8_transpose = false;
     bool stacked = false;
+    // Source is FP8 E4M3 with block scales (e.g. Qwen FP8 checkpoints).
+    bool src_fp8 = false;
+    SourceSlice fp8_scale{};
+    DType fp8_scale_dtype = DType::FP16;
+    int64_t fp8_scale_rows = 0;
+    int64_t fp8_scale_cols = 0;
+    int64_t fp8_block_n = 128;
+    int64_t fp8_block_k = 128;
+    // Dense passthrough conversion target (Invalid = copy source bytes verbatim).
+    DType dense_out_dtype = DType::Invalid;
     std::vector<SourceSlice> sources;
     DType src_dtype = DType::Invalid;
     std::vector<int64_t> shape; // [n, k] for quantized jobs (transpose: source [R, V])
@@ -353,6 +445,12 @@ std::vector<int64_t> tensor_shape(const TensorDesc& d) {
     return std::vector<int64_t>(d.dims.begin(), d.dims.begin() + d.rank);
 }
 
+bool is_dflash_markov_w1(const std::string& name, const PackQuantArgs& qa) {
+    if (!qa.draft_mode || qa.draft_markov_head_type != "rnn_hidden") return false;
+    return name == "markov_head.markov_w1.weight" ||
+           ends_with(name, ".markov_head.markov_w1.weight");
+}
+
 bool should_quantize(const std::string& name, const std::vector<int64_t>& shape, const PackQuantArgs& qa) {
     if (shape.size() != 2u) return false;
     if (qa.draft_mode) {
@@ -419,11 +517,26 @@ void append_draft_meta(std::vector<std::pair<std::string, LoomMetaValue>>& meta,
 }
 
 bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
+    const io_internal::JsonObject* dflash_cfg = nullptr;
+    {
+        auto dit = obj.find("dflash_config");
+        if (dit != obj.end() && dit->second.is_object()) {
+            dflash_cfg = &std::get<io_internal::JsonObject>(dit->second.v);
+        }
+    }
     auto find = [&](const char* key) -> const io_internal::JsonValue* {
+        if (dflash_cfg) {
+            auto dit = dflash_cfg->find(key);
+            if (dit != dflash_cfg->end()) return &dit->second;
+        }
         auto it = obj.find(key);
         return it == obj.end() ? nullptr : &it->second;
     };
-    if (const io_internal::JsonValue* a = find("architectures"); a && a->is_array()) {
+    auto find_top = [&](const char* key) -> const io_internal::JsonValue* {
+        auto it = obj.find(key);
+        return it == obj.end() ? nullptr : &it->second;
+    };
+    if (const io_internal::JsonValue* a = find_top("architectures"); a && a->is_array()) {
         for (const io_internal::JsonValue& elem : std::get<io_internal::JsonArray>(a->v)) {
             if (elem.is_string()) {
                 d.arch = std::get<std::string>(elem.v);
@@ -432,14 +545,18 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
         }
     }
     if (d.arch.empty()) {
-        if (const io_internal::JsonValue* mt = find("model_type"); mt && mt->is_string()) {
+        if (const io_internal::JsonValue* mt = find_top("model_type"); mt && mt->is_string()) {
             d.arch = std::get<std::string>(mt->v);
         }
     }
     const bool has_targets = find("target_layer_ids") != nullptr;
-    const bool has_block = find("block_size") != nullptr;
+    const bool has_block = find_top("block_size") != nullptr;
     const bool named_dspark = d.arch.find("DSpark") != std::string::npos;
-    d.is_dspark = named_dspark || has_targets || (has_block && find("markov_rank") != nullptr);
+    const bool named_dflash = d.arch.find("DFlash") != std::string::npos ||
+                              d.arch.find("Dflash") != std::string::npos ||
+                              d.arch.find("dflash") != std::string::npos;
+    d.is_dspark = named_dspark || named_dflash || has_targets ||
+                  (has_block && find("markov_rank") != nullptr);
     if (!d.is_dspark) return false;
 
     (void)io_internal::get_u32(obj, "hidden_size", d.hidden_size);
@@ -454,9 +571,17 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
     d.draft_vocab_size = d.vocab_size;
     (void)io_internal::get_u32(obj, "draft_vocab_size", d.draft_vocab_size);
     if (!io_internal::get_u32(obj, "block_size", d.block_size)) d.block_size = 7;
-    if (!io_internal::get_u32(obj, "mask_token_id", d.mask_token_id)) d.mask_token_id = 5;
+    if (const io_internal::JsonValue* mv = find("mask_token_id"); mv && mv->is_number()) {
+        d.mask_token_id = static_cast<uint32_t>(std::get<double>(mv->v));
+    } else {
+        d.mask_token_id = 5;
+    }
     (void)io_internal::get_u32(obj, "markov_rank", d.markov_rank);
-    for (const char* wk : {"context_window", "draft_window", "sliding_window", "dspark_window"}) {
+    const bool has_markov_keys = find("markov_rank") != nullptr || find("markov_head_type") != nullptr;
+    static const char* const kDraftWindowKeys[] = {
+        "context_window", "draft_window", "sliding_window", "sliding_window_size", "dspark_window",
+    };
+    for (const char* wk : kDraftWindowKeys) {
         const io_internal::JsonValue* wv = find(wk);
         if (wv && wv->is_number()) {
             const double wd = std::get<double>(wv->v);
@@ -477,6 +602,8 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
     }
     if (const io_internal::JsonValue* v = find("markov_head_type"); v && v->is_string()) {
         d.markov_head_type = std::get<std::string>(v->v);
+    } else if (!has_markov_keys) {
+        d.markov_head_type = "none";
     }
     if (const io_internal::JsonValue* v = find("enable_confidence_head"); v && v->is_bool()) {
         d.enable_confidence_head = std::get<bool>(v->v);
@@ -636,10 +763,49 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
     plan.tndx.reserve(entries.size() + 16u);
     plan.jobs.reserve(entries.size());
 
+    // Block-scaled FP8 source tensors carry a companion `<weight>_scale_inv` entry.
+    // Map each FP8 weight to its scale tensor and keep scale tensors out of the output.
+    std::map<size_t, size_t> fp8_scale_of;
+    std::set<size_t> fp8_scale_indices;
+    {
+        std::unordered_map<std::string, size_t> by_name;
+        by_name.reserve(entries.size());
+        for (size_t i = 0; i < entries.size(); ++i) by_name[entries[i].name] = i;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].desc.dtype != DType::FP8_E4M3) continue;
+            const std::vector<int64_t> fp8_shape = tensor_shape(entries[i].desc);
+            if (fp8_shape.size() != 2u) {
+                return Status::error(StatusCode::Unsupported,
+                                     "FP8 quantized tensor must be 2D: " + entries[i].name);
+            }
+            const std::string scale_name = entries[i].name + "_scale_inv";
+            auto sit = by_name.find(scale_name);
+            if (sit == by_name.end()) {
+                return Status::error(StatusCode::Unsupported,
+                                     "FP8 tensor missing " + scale_name);
+            }
+            const SafetensorsFileEntry& sc = entries[sit->second];
+            if ((sc.desc.dtype != DType::FP16 && sc.desc.dtype != DType::FP32) ||
+                sc.desc.rank != 2u) {
+                return Status::error(StatusCode::Unsupported,
+                                     "FP8 scale tensor must be FP16/FP32 [blocks_n, blocks_k]: " + scale_name);
+            }
+            const int64_t exp_rows = (fp8_shape[0] + qa.fp8_block_n - 1) / qa.fp8_block_n;
+            const int64_t exp_cols = (fp8_shape[1] + qa.fp8_block_k - 1) / qa.fp8_block_k;
+            if (sc.desc.dims[0] != exp_rows || sc.desc.dims[1] != exp_cols) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "FP8 scale shape mismatch for " + entries[i].name);
+            }
+            fp8_scale_of[i] = sit->second;
+            fp8_scale_indices.insert(sit->second);
+        }
+    }
+
     std::vector<size_t> regular_indices;
     regular_indices.reserve(entries.size());
     std::map<std::pair<std::string, std::string>, std::vector<std::pair<int64_t, size_t>>> expert_groups;
     for (size_t i = 0; i < entries.size(); ++i) {
+        if (fp8_scale_indices.count(i)) continue;
         std::string prefix, suffix;
         int64_t id = 0;
         if (!qa.stack_experts || !parse_expert_name(entries[i].name, prefix, id, suffix)) {
@@ -682,6 +848,31 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
     const uint32_t stack_total = static_cast<uint32_t>(stacked_groups.size());
     uint64_t cursor = 0;
 
+    auto attach_fp8_scale = [&](PlanJob& job, const std::vector<size_t>& members,
+                                bool transpose = false) -> Status {
+        if (members.empty()) return Status::ok();
+        const size_t idx = members[0];
+        if (entries[idx].desc.dtype != DType::FP8_E4M3) return Status::ok();
+        if (members.size() != 1u || transpose) {
+            return Status::error(StatusCode::Unsupported,
+                                 "FP8 source only supported for non-transposed 2D units: " + job.name);
+        }
+        auto it = fp8_scale_of.find(idx);
+        if (it == fp8_scale_of.end()) {
+            return Status::error(StatusCode::Unsupported,
+                                 "FP8 weight missing block scale: " + entries[idx].name);
+        }
+        const SafetensorsFileEntry& sc = entries[it->second];
+        job.src_fp8 = true;
+        job.fp8_scale = SourceSlice{sc.shard_path, sc.file_offset, sc.byte_size};
+        job.fp8_scale_dtype = sc.desc.dtype;
+        job.fp8_scale_rows = sc.desc.dims[0];
+        job.fp8_scale_cols = sc.desc.dims[1];
+        job.fp8_block_n = static_cast<int64_t>(qa.fp8_block_n);
+        job.fp8_block_k = static_cast<int64_t>(qa.fp8_block_k);
+        return Status::ok();
+    };
+
     auto append_dense_unit = [&](const std::string& unit_name,
                                  const std::vector<size_t>& members, bool is_stacked,
                                  uint32_t stack_index) -> Status {
@@ -689,10 +880,33 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         const SafetensorsFileEntry& first = entries[members[0]];
         const std::vector<int64_t> base_shape = tensor_shape(first.desc);
         const uint64_t e_cnt = static_cast<uint64_t>(members.size());
+        const bool src_is_fp8 = first.desc.dtype == DType::FP8_E4M3;
+        const bool convert_dense =
+            src_is_fp8 ||
+            (qa.convert_dense_to_bf16 &&
+             (first.desc.dtype == DType::FP16 || first.desc.dtype == DType::FP32));
+        const DType out_dtype = convert_dense ? DType::BF16 : first.desc.dtype;
+        uint64_t elems_per_member = 1;
+        for (int64_t d : base_shape) {
+            if (d < 0 || !safe_mul_u64(elems_per_member, static_cast<uint64_t>(d), elems_per_member)) {
+                return Status::error(StatusCode::InvalidArg, "tensor element count overflow: " + unit_name);
+            }
+        }
+        const uint64_t out_elem_size = dtype_size_bytes(out_dtype);
+        uint64_t member_out_bytes = 0;
+        if (out_elem_size == 0u || !safe_mul_u64(elems_per_member, out_elem_size, member_out_bytes)) {
+            return Status::error(StatusCode::InvalidArg, "tensor output size overflow: " + unit_name);
+        }
         uint64_t total = 0;
-        for (size_t mi : members) {
-            if (!safe_add_u64(total, entries[mi].byte_size, total)) {
+        if (convert_dense) {
+            if (!safe_mul_u64(member_out_bytes, e_cnt, total)) {
                 return Status::error(StatusCode::InvalidArg, "tensor byte size overflow: " + unit_name);
+            }
+        } else {
+            for (size_t mi : members) {
+                if (!safe_add_u64(total, entries[mi].byte_size, total)) {
+                    return Status::error(StatusCode::InvalidArg, "tensor byte size overflow: " + unit_name);
+                }
             }
         }
         uint64_t off = 0;
@@ -701,8 +915,8 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         }
         LoomTensorEntry te{};
         te.name = unit_name;
-        te.raw_dtype = static_cast<uint32_t>(first.desc.dtype);
-        te.dtype = first.desc.dtype;
+        te.raw_dtype = static_cast<uint32_t>(out_dtype);
+        te.dtype = out_dtype;
         te.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
         const uint32_t base_rank = first.desc.rank;
         const uint32_t out_rank = is_stacked ? (base_rank + 1u) : base_rank;
@@ -724,6 +938,7 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.quantized = false;
         job.stacked = is_stacked;
         job.name = unit_name;
+        job.dense_out_dtype = convert_dense ? out_dtype : DType::Invalid;
         for (size_t mi : members) {
             const SafetensorsFileEntry& fe = entries[mi];
             job.sources.push_back(SourceSlice{fe.shard_path, fe.file_offset, fe.byte_size});
@@ -733,6 +948,7 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.tndx_index = t_idx;
         job.stack_index = stack_index;
         job.stack_total = stack_total;
+        if (Status st = attach_fp8_scale(job, members); !st) return st;
         plan.jobs.push_back(std::move(job));
         return Status::ok();
     };
@@ -747,8 +963,8 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
             return Status::error(StatusCode::InvalidArg, "INT4 quantization requires 2D weights: " + unit_name);
         }
         if (first.desc.dtype != DType::BF16 && first.desc.dtype != DType::FP16 &&
-            first.desc.dtype != DType::FP32) {
-            return Status::error(StatusCode::Unsupported, "INT4 quantization requires BF16/FP16/FP32 source: " + unit_name);
+            first.desc.dtype != DType::FP32 && first.desc.dtype != DType::FP8_E4M3) {
+            return Status::error(StatusCode::Unsupported, "INT4 quantization requires BF16/FP16/FP32/FP8 source: " + unit_name);
         }
         const int64_t n = shape[0], k = shape[1];
         if (n <= 0 || k <= 0) return Status::error(StatusCode::InvalidArg, "INT4 requires positive shape: " + unit_name);
@@ -850,6 +1066,7 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.eff_g = static_cast<uint32_t>(eff_g);
         job.stack_index = stack_index;
         job.stack_total = stack_total;
+        if (Status st = attach_fp8_scale(job, members); !st) return st;
         plan.jobs.push_back(std::move(job));
 
         uint64_t all_elems = 0, all_bytes = 0;
@@ -872,8 +1089,8 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
                                 bool transpose) -> Status {
         const SafetensorsFileEntry& first = entries[members[0]];
         if (first.desc.dtype != DType::BF16 && first.desc.dtype != DType::FP16 &&
-            first.desc.dtype != DType::FP32) {
-            return Status::error(StatusCode::Unsupported, "INT8 quantization requires BF16/FP16/FP32 source: " + unit_name);
+            first.desc.dtype != DType::FP32 && first.desc.dtype != DType::FP8_E4M3) {
+            return Status::error(StatusCode::Unsupported, "INT8 quantization requires BF16/FP16/FP32/FP8 source: " + unit_name);
         }
         if (!transpose && (src_cols % 128u) != 0u) {
             return Status::error(StatusCode::InvalidArg,
@@ -944,6 +1161,7 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.eff_g = static_cast<uint32_t>(qmet_group);
         job.job_rot_block = rot_block;
         job.job_rot_seed = rot_seed;
+        if (Status st = attach_fp8_scale(job, members, transpose); !st) return st;
         plan.jobs.push_back(std::move(job));
         plan.q_count += 1u;
         plan.total_w_elems += elems;
@@ -1088,21 +1306,23 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
     auto append_quant_unit = [&](const std::string& unit_name, int64_t n, int64_t k,
                                  const std::vector<SourceSlice>& sources, DType src_dtype,
                                  bool is_stacked, uint32_t stack_index,
-                                 uint64_t src_row_stride) -> Status {
+                                 uint64_t src_row_stride, bool force_int8 = false) -> Status {
         if (n <= 0 || k <= 0) {
-            return Status::error(StatusCode::InvalidArg, "INT4 quantization requires positive shape: " + unit_name);
+            return Status::error(StatusCode::InvalidArg, "quantization requires positive shape: " + unit_name);
         }
         if (src_dtype != DType::BF16 && src_dtype != DType::FP16 && src_dtype != DType::FP32) {
             return Status::error(StatusCode::Unsupported,
-                                 "INT4 quantization requires BF16/FP16/FP32 source: " + unit_name);
+                                 "quantization requires BF16/FP16/FP32 source: " + unit_name);
         }
-        const int64_t k_req = qa.int8_mode ? 128 : (qa.rot_block == 128u ? 128 : 32);
+        const bool i8 = qa.int8_mode || force_int8;
+        const uint32_t i8_rot_block = force_int8 ? qa.rot_block : 0u;
+        const int64_t k_req = i8 ? 128 : (qa.rot_block == 128u ? 128 : 32);
         if ((k % k_req) != 0) {
             return Status::error(StatusCode::InvalidArg,
                                  unit_name + ": K=" + std::to_string(k) + " must be divisible by " +
                                      std::to_string(k_req));
         }
-        const int64_t eff_g = qa.int8_mode
+        const int64_t eff_g = i8
                                   ? k
                                   : (qa.group_size == 0u ? k : static_cast<int64_t>(qa.group_size));
         if (eff_g <= 0 || (k % eff_g) != 0) {
@@ -1115,7 +1335,7 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
         if (!safe_mul_u64(static_cast<uint64_t>(n), static_cast<uint64_t>(k), elems)) {
             return Status::error(StatusCode::InvalidArg, "tensor element count overflow: " + unit_name);
         }
-        w_per = qa.int8_mode ? elems : (elems / 2u);
+        w_per = i8 ? elems : (elems / 2u);
         groups_k = static_cast<uint64_t>(k / eff_g);
         if (!safe_mul_u64(static_cast<uint64_t>(n), groups_k, s_per) ||
             !safe_mul_u64(s_per, 2u, s_per) ||
@@ -1135,10 +1355,10 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
         const uint32_t q_idx = static_cast<uint32_t>(plan.qmet_entries.size());
         LoomTensorEntry wte;
         wte.name = unit_name;
-        wte.raw_dtype = static_cast<uint32_t>(qa.int8_mode ? DType::INT8 : DType::INT4_SYM_G);
-        wte.dtype = qa.int8_mode ? DType::INT8 : DType::INT4_SYM_G;
+        wte.raw_dtype = static_cast<uint32_t>(i8 ? DType::INT8 : DType::INT4_SYM_G);
+        wte.dtype = i8 ? DType::INT8 : DType::INT4_SYM_G;
         wte.layout_kind = static_cast<uint32_t>(
-            qa.int8_mode ? LayoutKind::DenseContiguous : LayoutKind::PackedI4NibbleK);
+            i8 ? LayoutKind::DenseContiguous : LayoutKind::PackedI4NibbleK);
         wte.rank = is_stacked ? 3u : 2u;
         if (is_stacked) {
             wte.dims[0] = static_cast<int64_t>(e_cnt);
@@ -1161,7 +1381,7 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
         ste.raw_dtype = static_cast<uint32_t>(DType::FP16);
         ste.dtype = DType::FP16;
         ste.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
-        if (qa.int8_mode) {
+        if (i8) {
             ste.rank = is_stacked ? 2u : 1u;
             if (is_stacked) {
                 ste.dims[0] = static_cast<int64_t>(e_cnt);
@@ -1187,8 +1407,9 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
         const uint32_t s_idx = static_cast<uint32_t>(plan.tndx.size());
         plan.tndx.push_back(std::move(ste));
 
-        if (qa.int8_mode) {
-            plan.qmet_entries.push_back(qmet_entry_json_i8(s_name, static_cast<uint32_t>(eff_g)));
+        if (i8) {
+            plan.qmet_entries.push_back(qmet_entry_json_i8(
+                s_name, static_cast<uint32_t>(eff_g), i8_rot_block, qa.rot_seed));
         } else {
             const std::string codec = (eff_g == k)
                                           ? "int4_sym_pc_fp16"
@@ -1199,7 +1420,7 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
 
         PlanJob job;
         job.quantized = true;
-        job.int8_job = qa.int8_mode;
+        job.int8_job = i8;
         job.stacked = is_stacked;
         job.name = unit_name;
         job.sources = sources;
@@ -1210,7 +1431,7 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.eff_g = static_cast<uint32_t>(eff_g);
         job.stack_index = stack_index;
         job.stack_total = stack_total;
-        job.job_rot_block = 0u;
+        job.job_rot_block = i8 ? i8_rot_block : 0u;
         job.job_rot_seed = qa.rot_seed;
         job.src_row_stride = src_row_stride;
         plan.jobs.push_back(std::move(job));
@@ -1266,9 +1487,10 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
         const std::vector<int64_t> base_shape = tensor_shape(first.desc);
         const uint64_t e_cnt = static_cast<uint64_t>(members.size());
 
-        if (should_quantize(first.name, base_shape, qa)) {
+        const bool markov_w1_i8 = is_dflash_markov_w1(first.name, qa);
+        if (markov_w1_i8 || should_quantize(first.name, base_shape, qa)) {
             if (base_shape.size() != 2u) {
-                return Status::error(StatusCode::InvalidArg, "INT4 quantization requires 2D weights: " + unit_name);
+                return Status::error(StatusCode::InvalidArg, "quantization requires 2D weights: " + unit_name);
             }
             std::vector<SourceSlice> sources;
             sources.reserve(members.size());
@@ -1277,7 +1499,7 @@ Status build_quant_plan(const std::vector<SafetensorsFileEntry>& entries,
                 sources.push_back(SourceSlice{fe.shard_path, fe.file_offset, fe.byte_size});
             }
             return append_quant_unit(unit_name, base_shape[0], base_shape[1], sources, first.desc.dtype,
-                                     is_stacked, stack_index, 0);
+                                     is_stacked, stack_index, 0, markov_w1_i8);
         }
 
         uint64_t total = 0;
@@ -1710,8 +1932,33 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
     std::vector<uint32_t> packed_words;
     std::vector<int8_t> q8;
     std::vector<uint16_t> scales_f16;
+    std::vector<float> fp8_decoded;
+    std::vector<uint16_t> dense_bf16;
+    std::vector<uint8_t> fp8_scales;
     uint64_t written = 0;
     uint32_t crc = 0;
+
+    auto load_fp8_scales = [&](const PlanJob& job, std::vector<uint8_t>& out) -> Status {
+        out.clear();
+        if (!job.src_fp8) return Status::ok();
+        const uint64_t sbytes = job.fp8_scale.byte_size;
+        if (sbytes == 0 || sbytes > 64ull * 1024ull * 1024ull) {
+            return Status::error(StatusCode::VerifyFailed, "invalid FP8 scale byte size: " + job.name);
+        }
+        SourceReader* sin = nullptr;
+        if (Status st = get_source_reader(readers, job.fp8_scale.shard_path, sin); !st) return st;
+        AlignedBuffer sbuf;
+        size_t spad = 0;
+        std::string err;
+        if (!sin->read_at(job.fp8_scale.file_offset, sbytes, sbuf, spad, err)) {
+            return Status::error(StatusCode::VerifyFailed,
+                                 "failed reading FP8 scales: " + job.name +
+                                     (err.empty() ? "" : " (" + err + ")"));
+        }
+        out.resize(static_cast<size_t>(sbytes));
+        std::memcpy(out.data(), sbuf.ptr + spad, out.size());
+        return Status::ok();
+    };
 
     std::vector<PrefetchTask> prefetch_tasks;
     std::vector<size_t> job_task_begin(plan.jobs.size(), SIZE_MAX);
@@ -1765,6 +2012,116 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
         if (Status st = pad_to(te.data_offset); !st) return st;
 
         if (!job.quantized) {
+            if (job.dense_out_dtype != DType::Invalid) {
+                const size_t src_elem = dtype_size_bytes(job.src_dtype);
+                const size_t out_elem = dtype_size_bytes(job.dense_out_dtype);
+                if (src_elem == 0u || out_elem != 2u || job.dense_out_dtype != DType::BF16) {
+                    return Status::error(StatusCode::Unsupported, "unsupported dense conversion: " + job.name);
+                }
+                if (job.stacked && job.shape.size() != 1u && !job.shape.empty()) {
+                    // Stacked conversion is handled source-by-source below when shapes match.
+                }
+                uint64_t elems_per_member = 1;
+                for (int64_t d : job.shape) {
+                    if (d < 0 || !safe_mul_u64(elems_per_member, static_cast<uint64_t>(d), elems_per_member)) {
+                        return Status::error(StatusCode::InvalidArg, "dense element count overflow: " + job.name);
+                    }
+                }
+                const bool fp8_dense = job.src_fp8;
+                int64_t fp8_n = 0, fp8_k = 0;
+                if (fp8_dense) {
+                    if (job.shape.size() != 2u || job.sources.size() != 1u) {
+                        return Status::error(StatusCode::Unsupported, "FP8 dense tensor must be single 2D: " + job.name);
+                    }
+                    fp8_n = job.shape[0];
+                    fp8_k = job.shape[1];
+                }
+                if (Status st = load_fp8_scales(job, fp8_scales); !st) return st;
+                AlignedBuffer in_buf;
+                for (const SourceSlice& src : job.sources) {
+                    SourceReader* in = nullptr;
+                    if (Status st = get_source_reader(readers, src.shard_path, in); !st) return st;
+                    if (fp8_dense) {
+                        const int64_t rows_per_chunk = std::max<int64_t>(
+                            1, static_cast<int64_t>(kQuantChunkElements / static_cast<uint64_t>(fp8_k)));
+                        for (int64_t r0 = 0; r0 < fp8_n; r0 += rows_per_chunk) {
+                            const int64_t rows = std::min<int64_t>(rows_per_chunk, fp8_n - r0);
+                            const uint64_t bytes = static_cast<uint64_t>(rows) *
+                                                   static_cast<uint64_t>(fp8_k);
+                            size_t pad = 0;
+                            std::string err;
+                            if (!in->read_at(src.file_offset + static_cast<uint64_t>(r0) *
+                                                                   static_cast<uint64_t>(fp8_k),
+                                             bytes, in_buf, pad, err)) {
+                                return Status::error(StatusCode::VerifyFailed,
+                                                     "short read while dequantizing FP8 dense: " + job.name);
+                            }
+                            fp8_decoded.resize(static_cast<size_t>(rows) * static_cast<size_t>(fp8_k));
+                            if (Status st = decode_fp8_chunk(
+                                    in_buf.ptr + pad, rows, fp8_k, r0, fp8_scales.data(),
+                                    job.fp8_scale_dtype, job.fp8_scale_rows, job.fp8_scale_cols,
+                                    job.fp8_block_n, job.fp8_block_k, fp8_decoded.data());
+                                !st) return st;
+                            dense_bf16.resize(fp8_decoded.size());
+                            for (size_t i = 0; i < fp8_decoded.size(); ++i) {
+                                dense_bf16[i] = f32_to_bf16_bits_rn(fp8_decoded[i]);
+                            }
+                            const size_t wbytes = dense_bf16.size() * sizeof(uint16_t);
+                            if (!out.write(reinterpret_cast<const char*>(dense_bf16.data()),
+                                           static_cast<std::streamsize>(wbytes))) {
+                                return Status::error(StatusCode::BackendError,
+                                                     "failed writing dense BF16 tensor: " + job.name);
+                            }
+                            if (do_crc) crc = loom_crc32c_update(crc, dense_bf16.data(), wbytes);
+                            written += wbytes;
+                        }
+                    } else {
+                        const uint64_t src_bytes = static_cast<uint64_t>(elems_per_member) * src_elem;
+                        uint64_t rem = src_bytes;
+                        uint64_t consumed = 0;
+                        const uint64_t chunk_elems = std::max<uint64_t>(1u, kQuantChunkElements);
+                        dense_bf16.resize(static_cast<size_t>(std::min<uint64_t>(chunk_elems, elems_per_member)));
+                        while (rem > 0) {
+                            const uint64_t ce = std::min<uint64_t>(chunk_elems, rem / src_elem);
+                            const size_t n = static_cast<size_t>(ce * src_elem);
+                            size_t pad = 0;
+                            std::string err;
+                            if (!in->read_at(src.file_offset + consumed, n, in_buf, pad, err)) {
+                                return Status::error(StatusCode::VerifyFailed,
+                                                     "short read while converting dense: " + job.name);
+                            }
+                            const uint8_t* p = in_buf.ptr + pad;
+                            for (uint64_t i = 0; i < ce; ++i) {
+                                float f = 0.0f;
+                                if (job.src_dtype == DType::FP16) {
+                                    f = f16_bits_to_float(static_cast<uint16_t>(p[i * 2] | (p[i * 2 + 1] << 8)));
+                                } else {
+                                    uint32_t bits = static_cast<uint32_t>(p[i * 4]) |
+                                                    (static_cast<uint32_t>(p[i * 4 + 1]) << 8) |
+                                                    (static_cast<uint32_t>(p[i * 4 + 2]) << 16) |
+                                                    (static_cast<uint32_t>(p[i * 4 + 3]) << 24);
+                                    std::memcpy(&f, &bits, 4);
+                                }
+                                dense_bf16[static_cast<size_t>(i)] = f32_to_bf16_bits_rn(f);
+                            }
+                            const size_t wbytes = static_cast<size_t>(ce) * sizeof(uint16_t);
+                            if (!out.write(reinterpret_cast<const char*>(dense_bf16.data()),
+                                           static_cast<std::streamsize>(wbytes))) {
+                                return Status::error(StatusCode::BackendError,
+                                                     "failed writing converted dense tensor: " + job.name);
+                            }
+                            if (do_crc) crc = loom_crc32c_update(crc, dense_bf16.data(), wbytes);
+                            written += wbytes;
+                            consumed += n;
+                            rem -= n;
+                        }
+                    }
+                }
+                if (written != te.data_offset + te.byte_size) {
+                    return Status::error(StatusCode::Internal, "dense converted tensor byte size mismatch: " + job.name);
+                }
+                continue;
+            }
             for (const SourceSlice& src : job.sources) {
                 SourceReader* in = nullptr;
                 if (Status st = get_source_reader(readers, src.shard_path, in); !st) return st;
@@ -1894,6 +2251,12 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
         pending_scales.reserve(static_cast<size_t>(ste.byte_size / 2u));
         const bool streamed = job_task_begin[job_index] != SIZE_MAX;
         size_t next_stream_task = streamed ? job_task_begin[job_index] : 0u;
+        if (job.src_fp8) {
+            if (job.sources.size() != 1u || src_stride != row_out_bytes) {
+                return Status::error(StatusCode::Unsupported, "FP8 quantized job requires contiguous single source: " + job.name);
+            }
+            if (Status st = load_fp8_scales(job, fp8_scales); !st) return st;
+        }
 
         for (const SourceSlice& src : job.sources) {
             SourceReader* in = nullptr;
@@ -1942,8 +2305,25 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
                         raw_ptr = raw_chunk.data();
                     }
                 }
+                const uint8_t* quant_ptr = raw_ptr;
+                DType quant_dtype = job.src_dtype;
+                if (job.src_fp8) {
+                    const size_t dec_elems = static_cast<size_t>(rows) * static_cast<size_t>(k);
+                    if (fp8_decoded.size() < dec_elems) fp8_decoded.resize(dec_elems);
+                    Status dst = decode_fp8_chunk(raw_ptr, rows, k, r, fp8_scales.data(),
+                                                  job.fp8_scale_dtype, job.fp8_scale_rows,
+                                                  job.fp8_scale_cols, job.fp8_block_n,
+                                                  job.fp8_block_k, fp8_decoded.data());
+                    if (acquired) {
+                        prefetcher.release(slot_idx);
+                        acquired = false;
+                    }
+                    if (!dst) return Status::error(dst.code, job.name + ": " + dst.message);
+                    quant_ptr = reinterpret_cast<const uint8_t*>(fp8_decoded.data());
+                    quant_dtype = DType::FP32;
+                }
                 if (job.int8_job) {
-                    if (Status st = int8_quantize_chunk(raw_ptr, job.src_dtype, rows, k,
+                    if (Status st = int8_quantize_chunk(quant_ptr, quant_dtype, rows, k,
                                                         q8, scales_f16,
                                                         job.job_rot_block, job.job_rot_seed);
                         !st) {
@@ -1965,7 +2345,7 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
                     r += rows;
                     continue;
                 }
-                if (Status st = int4_quantize_chunk(raw_ptr, job.src_dtype, rows, k, qopt,
+                if (Status st = int4_quantize_chunk(quant_ptr, quant_dtype, rows, k, qopt,
                                                     packed_words, scales_f16);
                     !st) {
                     if (acquired) prefetcher.release(slot_idx);
@@ -2164,6 +2544,7 @@ void add_json_meta(const io_internal::JsonObject& obj, const std::string& prefix
 void print_usage() {
     std::fprintf(stderr,
         "Usage: loom_pack --model-dir <dir> --out <file.loom|file.vloom> [options]\n"
+        "  --input <file.safetensors>    Pack only this safetensors file instead of model*.safetensors\n"
         "  --name <model_name>\n"
         "  --role <all|text|vision|projector|audio|draft|adapter>\n"
         "  --align <pow2>=256 (default 256)\n"
@@ -2226,6 +2607,7 @@ bool rename_output(const std::string& tmp_path, const std::string& out_path) {
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     std::string model_dir;
+    std::string input_file;
     std::string out_path;
     std::string model_name;
     std::string role;
@@ -2252,6 +2634,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
+            else if (a == "--input" && i + 1 < argc) input_file = argv[++i];
             else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
             else if (a == "--name" && i + 1 < argc) model_name = argv[++i];
             else if (a == "--role" && i + 1 < argc) role = argv[++i];
@@ -2349,9 +2732,19 @@ int main(int argc, char** argv) {
 
     // 1. Scan safetensors headers (CPU-only, zero GPU).
     std::vector<SafetensorsFileEntry> st_entries;
-    if (Status st = SafetensorsLoader::scan_dir(model_dir, st_entries); !st) {
-        std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
-        return 1;
+    {
+        Status st = Status::ok();
+        if (!input_file.empty()) {
+            fs::path in_path = fs::path(input_file);
+            if (!in_path.is_absolute()) in_path = fs::path(model_dir) / in_path;
+            st = SafetensorsLoader::scan_file(in_path.string(), st_entries);
+        } else {
+            st = SafetensorsLoader::scan_dir(model_dir, st_entries);
+        }
+        if (!st) {
+            std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+            return 1;
+        }
     }
     std::sort(st_entries.begin(), st_entries.end(),
               [](const SafetensorsFileEntry& a, const SafetensorsFileEntry& b) {
@@ -2377,7 +2770,7 @@ int main(int argc, char** argv) {
     // Parse the raw config JSON for optional architecture fields + generic DSpark draft metadata.
     io_internal::JsonValue cfg_root;
     bool have_cfg_root = false;
-    if (has_cfg) {
+    if (fs::exists(cfg_path)) {
         std::string ctext;
         if (io_internal::read_file_text(cfg_path.string(), ctext, 4u * 1024u * 1024u)) {
             if (Status st = io_internal::JsonParser(ctext).parse(cfg_root); st && cfg_root.is_object()) {
@@ -2428,9 +2821,77 @@ int main(int argc, char** argv) {
         if (v->is_null()) return false;
         return true;
     };
+    // Detect block-scaled FP8 source checkpoints (e.g. Qwen3-4B-Thinking-2507-FP8).
+    if (raw_cfg) {
+        auto qcit = raw_cfg->find("quantization_config");
+        if (qcit != raw_cfg->end() && qcit->second.is_object()) {
+            const auto& qobj = std::get<io_internal::JsonObject>(qcit->second.v);
+            bool is_fp8 = false;
+            auto qit = qobj.find("quant_method");
+            if (qit != qobj.end() && qit->second.is_string()) {
+                const auto& qm = std::get<std::string>(qit->second.v);
+                is_fp8 = (qm == "fp8" || qm == "block-fp8");
+            }
+            auto fit = qobj.find("fmt");
+            if (fit != qobj.end() && fit->second.is_string()) {
+                const auto& fmt = std::get<std::string>(fit->second.v);
+                if (fmt.rfind("e4m3", 0) == 0) is_fp8 = true;
+            }
+            if (is_fp8) {
+                qa.convert_dense_to_bf16 = true;
+                auto bsz = qobj.find("weight_block_size");
+                if (bsz != qobj.end() && bsz->second.is_array()) {
+                    const auto& arr = std::get<io_internal::JsonArray>(bsz->second.v);
+                    if (arr.size() >= 2u && arr[0].is_number() && arr[1].is_number()) {
+                        const int64_t bn = static_cast<int64_t>(std::get<double>(arr[0].v));
+                        const int64_t bk = static_cast<int64_t>(std::get<double>(arr[1].v));
+                        if (bn > 0 && bk > 0) {
+                            qa.fp8_block_n = static_cast<uint32_t>(bn);
+                            qa.fp8_block_k = static_cast<uint32_t>(bk);
+                        }
+                    }
+                }
+            }
+        }
+    }
     DraftInfo draft_info;
     if (have_cfg_root) {
-        (void)parse_draft_info(std::get<io_internal::JsonObject>(cfg_root.v), draft_info);
+        const auto& root_obj = std::get<io_internal::JsonObject>(cfg_root.v);
+        const io_internal::JsonObject* draft_obj = &root_obj;
+        if (role == "draft") {
+            auto mit = root_obj.find("mtp_config");
+            if (mit != root_obj.end() && mit->second.is_object()) {
+                draft_obj = &std::get<io_internal::JsonObject>(mit->second.v);
+            }
+        }
+        (void)parse_draft_info(*draft_obj, draft_info);
+        if (draft_info.is_dspark) {
+            if (draft_info.vocab_size == 0) {
+                auto tit = root_obj.find("text_config");
+                if (tit != root_obj.end() && tit->second.is_object()) {
+                    const auto& tc = std::get<io_internal::JsonObject>(tit->second.v);
+                    auto vit = tc.find("vocab_size");
+                    if (vit != tc.end() && vit->second.is_number()) {
+                        draft_info.vocab_size = static_cast<uint32_t>(std::get<double>(vit->second.v));
+                    }
+                }
+            }
+            if (draft_info.vocab_size == 0) {
+                auto vit = root_obj.find("vocab_size");
+                if (vit != root_obj.end() && vit->second.is_number()) {
+                    draft_info.vocab_size = static_cast<uint32_t>(std::get<double>(vit->second.v));
+                }
+            }
+            if (draft_info.draft_vocab_size == 0) draft_info.draft_vocab_size = draft_info.vocab_size;
+            if (draft_info.arch.empty()) {
+                auto mtit = root_obj.find("model_type");
+                if (mtit != root_obj.end() && mtit->second.is_string()) {
+                    draft_info.arch = std::get<std::string>(mtit->second.v) + "_mtp";
+                } else {
+                    draft_info.arch = "mtp";
+                }
+            }
+        }
     }
     if (draft_info.is_dspark && !draft_info.target_layer_ids.empty()) {
         static const char* const kFcCandidates[] = {
@@ -2456,6 +2917,7 @@ int main(int argc, char** argv) {
         quant_mode = "none";
     }
     qa.draft_mode = draft_mode;
+    qa.draft_markov_head_type = draft_mode ? draft_info.markov_head_type : std::string();
     qa.fc_tensor = draft_info.fc_tensor;
     qa.fc_split = draft_info.fc_split;
     bool python_mode = false;
@@ -3040,6 +3502,10 @@ int main(int argc, char** argv) {
         const double bpw = plan.total_w_elems ? (8.0 * static_cast<double>(plan.total_w_bytes) /
                                                  static_cast<double>(plan.total_w_elems))
                                               : 0.0;
+        size_t n_i8_units = 0;
+        for (const auto& qe : plan.qmet_entries) {
+            if (qe.find("\"codec\": \"int8_sym_pc_fp16\"") != std::string::npos) ++n_i8_units;
+        }
         if (python_mode) {
             std::printf("[loom_pack] mixed auto: attn=%s dense=%s lm_head=%s rot=%u g=%u q=[%d,7] clip=%d (%llu quantized)\n",
                         qa.attn_dtype.c_str(), qa.dense_dtype.c_str(), qa.lm_head_dtype.c_str(),
@@ -3048,6 +3514,10 @@ int main(int argc, char** argv) {
         } else if (quant_i8) {
             std::printf("[loom_pack] INT8 %llu matrices @ %.3f bpw, per-channel\n",
                         static_cast<unsigned long long>(plan.q_count), bpw);
+        } else if (n_i8_units > 0u && n_i8_units < plan.q_count) {
+            std::printf("[loom_pack] mixed INT4/INT8: %zu INT8 (markov head) + %llu INT4 matrices @ %.3f bpw, rot=%u, g=%u\n",
+                        n_i8_units, static_cast<unsigned long long>(plan.q_count - n_i8_units), bpw,
+                        qa.rot_block, qa.group_size);
         } else {
             std::printf("[loom_pack] INT4 %llu matrices @ %.3f bpw, rot=%u, g=%u, q=[%d,7], clip=%d\n",
                         static_cast<unsigned long long>(plan.q_count), bpw, qa.rot_block, qa.group_size,

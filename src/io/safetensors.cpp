@@ -43,6 +43,10 @@ bool st_dtype_to_loom(std::string_view dt, DType& out) {
     if (dt == "BF16") { out = DType::BF16; return true; }
     if (dt == "I8") { out = DType::INT8; return true; }
     if (dt == "I32") { out = DType::INT32; return true; }
+    if (dt == "F8_E4M3" || dt == "F8_E4M3FN") {
+        out = DType::FP8_E4M3;
+        return true;
+    }
     return false;
 }
 
@@ -460,6 +464,24 @@ void SafetensorsLoader::release() {
 const WeightTensor* SafetensorsLoader::find(std::string_view name) const {
     auto it = tensors_.find(std::string(name));
     return it == tensors_.end() ? nullptr : &it->second;
+}
+
+Status SafetensorsLoader::scan_file(const std::string& path, std::vector<SafetensorsFileEntry>& out) {
+    ParsedShard sh;
+    if (Status st = parse_shard_header(path, sh); !st) return st;
+    std::vector<SafetensorsFileEntry> result;
+    result.reserve(sh.entries.size());
+    for (const ParsedTensorEntry& e : sh.entries) {
+        SafetensorsFileEntry fe;
+        fe.name = e.name;
+        fe.shard_path = sh.path;
+        fe.desc = e.desc;
+        fe.file_offset = e.file_offset;
+        fe.byte_size = e.byte_size;
+        result.push_back(std::move(fe));
+    }
+    out = std::move(result);
+    return Status::ok();
 }
 
 Status SafetensorsLoader::scan_dir(const std::string& model_dir, std::vector<SafetensorsFileEntry>& out) {

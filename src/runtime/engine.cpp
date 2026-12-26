@@ -573,16 +573,30 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             q3 = tmp[0];
         }
         if (Status st = gb.add_node("core", "reshape", {k_lin}, 1, r_kv_attrs, {}, tmp); !st) return st;
-        const uint32_t k3 = tmp[0];
+        uint32_t q_in = q3;
+        uint32_t k3 = tmp[0];
         if (Status st = gb.add_node("core", "reshape", {v_lin}, 1, r_kv_attrs, {}, tmp); !st) return st;
         const uint32_t v3 = tmp[0];
+        // Qwen3-style per-head Q/K RMSNorm before RoPE (optional: present only on some models).
+        const std::string qn_w = p + "self_attn.q_norm.weight";
+        const std::string kn_w = p + "self_attn.k_norm.weight";
+        if (weights.find(qn_w) != nullptr && weights.find(kn_w) != nullptr) {
+            uint32_t w_qn = 0, w_kn = 0;
+            if (Status st = bind_w(qn_w, w_qn); !st) return st;
+            if (Status st = bind_w(kn_w, w_kn); !st) return st;
+            std::vector<uint32_t> qno, kno;
+            if (Status st = gb.add_node("core", "rmsnorm", {q_in, w_qn}, 1, norm_attrs, {}, qno); !st) return st;
+            if (Status st = gb.add_node("core", "rmsnorm", {k3, w_kn}, 1, norm_attrs, {}, kno); !st) return st;
+            q_in = qno[0];
+            k3 = kno[0];
+        }
 
         std::vector<uint32_t> q_rot;
         if (kv.is_int8()) {
-            if (Status st = gb.add_node("core", "rope_kv_append_i8", {q3, k3, v3, cos_t, sin_t, pos_ids, kc, vc, ks, vs}, 1, rope_attrs, {}, q_rot); !st) return st;
+            if (Status st = gb.add_node("core", "rope_kv_append_i8", {q_in, k3, v3, cos_t, sin_t, pos_ids, kc, vc, ks, vs}, 1, rope_attrs, {}, q_rot); !st) return st;
             if (Status st = gb.add_node("core", "sdpa_kv_i8", {q_rot[0], kc, vc, ks, vs, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
         } else {
-            if (Status st = gb.add_node("core", "rope_kv_append", {q3, k3, v3, cos_t, sin_t, pos_ids, kc, vc}, 1, rope_attrs, {}, q_rot); !st) return st;
+            if (Status st = gb.add_node("core", "rope_kv_append", {q_in, k3, v3, cos_t, sin_t, pos_ids, kc, vc}, 1, rope_attrs, {}, q_rot); !st) return st;
             if (Status st = gb.add_node("core", "sdpa", {q_rot[0], kc, vc, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
         }
         uint32_t attn_out = tmp[0];
@@ -2547,14 +2561,20 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
     if (d.fc_split != static_cast<int64_t>(d.target_layer_ids.size())) {
         return Status::error(StatusCode::VerifyFailed, "draft.fc_split must equal len(draft.target_layer_ids)");
     }
-    if (d.markov_head_type != "vanilla") {
+    if (d.markov_rank > 0) {
+        if (d.markov_head_type != "vanilla") {
+            return Status::error(StatusCode::Unsupported,
+                                 "DSpark markov_head_type '" + d.markov_head_type + "' not supported yet (vanilla only)");
+        }
+    } else if (!d.markov_head_type.empty() && d.markov_head_type != "none" &&
+               d.markov_head_type != "vanilla") {
         return Status::error(StatusCode::Unsupported,
-                             "DSpark markov_head_type '" + d.markov_head_type + "' not supported yet (vanilla only)");
+                             "DSpark markov_head_type '" + d.markov_head_type + "' not supported");
     }
     if (!d.sample_from_anchor) {
         return Status::error(StatusCode::Unsupported, "DSpark sample_from_anchor=false not supported yet");
     }
-    const int64_t needed_pad = std::max<int64_t>(d.block_size, d.block_size + 1);
+    const int64_t needed_pad = d.block_size + (d.markov_rank > 0 ? 1 : 0);
     d.lm_head_pad_m = std::max<int64_t>(8, ((needed_pad + 7) / 8) * 8);
     return Status::ok();
 }
@@ -4019,10 +4039,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         if (s.draft_window_eff > static_cast<int64_t>(s.kv_seq_cap)) s.draft_window_eff = static_cast<int64_t>(s.kv_seq_cap);
         s.draft_kv_cap = static_cast<uint32_t>(std::min<int64_t>(s.kv_seq_cap, s.draft_window_eff + s.dcfg.block_size + 2));
         s.pad_lm_m = static_cast<uint32_t>(s.dcfg.lm_head_pad_m);
-        s.draft_cap_limit = s.dcfg.block_size;
+        const int64_t max_draft_tokens = s.dcfg.markov_rank > 0 ? s.dcfg.block_size : (s.dcfg.block_size - 1);
+        s.draft_cap_limit = max_draft_tokens;
         if (s.eng_cfg.draft_cap >= 0) {
-            if (s.eng_cfg.draft_cap < 1 || static_cast<int64_t>(s.eng_cfg.draft_cap) > s.dcfg.block_size) {
-                return Status::error(StatusCode::InvalidArg, "draft_cap must be in [1, block_size]");
+            if (s.eng_cfg.draft_cap < 1 || static_cast<int64_t>(s.eng_cfg.draft_cap) > max_draft_tokens) {
+                return Status::error(StatusCode::InvalidArg, "draft_cap must be in [1, block_size-1]");
             }
             s.draft_cap_limit = s.eng_cfg.draft_cap;
         }
@@ -4263,7 +4284,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
 
     if (s.use_draft) {
         s.draft_B = s.dcfg.block_size;
-        s.verify_M = s.draft_B + 1;
+        s.verify_M = s.dcfg.markov_rank > 0 ? (s.draft_B + 1) : s.draft_B;
         // Pinned staging for DSpark per-round H2D (block params, prev id, verify tokens,
         // draft-context slots) and D2H (proposed tokens).
         const size_t spec_ints = 4u * static_cast<size_t>(s.draft_B) + 2u + 3u * static_cast<size_t>(s.verify_M);
@@ -6589,10 +6610,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         s.clear_prefix_cache_unlocked();
                         return Status::error(StatusCode::BackendError, "D2H/sync base logits failed");
                     }
-                    proposed_count = std::min<int64_t>(B, s.draft_cap_limit);
+                    proposed_count = std::min<int64_t>(B - 1, s.draft_cap_limit);
                     for (int64_t i = 0; i < proposed_count; ++i) {
                         draft_tokens[static_cast<size_t>(i)] =
-                            argmax_bf16_row(h_base_logits.data() + static_cast<size_t>(i) * static_cast<size_t>(V), V);
+                            argmax_bf16_row(h_base_logits.data() +
+                                            static_cast<size_t>(i + 1) * static_cast<size_t>(V), V);
                     }
                 }
                 out.spec_rounds += 1;
