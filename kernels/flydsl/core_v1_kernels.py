@@ -1667,6 +1667,10 @@ from zaya import (
 from expert_copy import make_expert_copy_batch_launcher
 from expert_page import make_expert_page_plan_launcher
 from nvfp4 import make_nvfp4_moe_w13_silu_launcher, make_nvfp4_moe_w2_launcher
+from nvfp4_wmma import (
+    make_nvfp4_moe_w13_silu_bf16_wmma_launcher,
+    make_nvfp4_moe_w2_bf16_wmma_launcher,
+)
 from inkling import (
     make_inkling_attn_res_launcher,
     make_inkling_cast_launcher,
@@ -1774,6 +1778,8 @@ FACTORIES = {
     "expert_page_plan": make_expert_page_plan_launcher,
     "nvfp4_moe_w13_silu": make_nvfp4_moe_w13_silu_launcher,
     "nvfp4_moe_w2": make_nvfp4_moe_w2_launcher,
+    "nvfp4_moe_w13_silu_bf16_wmma": make_nvfp4_moe_w13_silu_bf16_wmma_launcher,
+    "nvfp4_moe_w2_bf16_wmma": make_nvfp4_moe_w2_bf16_wmma_launcher,
     "inkling_attn_res": make_inkling_attn_res_launcher,
     "inkling_msg_gate": make_inkling_msg_gate_launcher,
     "inkling_shortconv": make_inkling_shortconv_launcher,

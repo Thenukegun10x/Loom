@@ -437,6 +437,138 @@ void run_nvfp4_case(OpsetRegistry& opset, KernelRegistry& kernels, hipStream_t s
     (void)hipFree(d_mid); (void)hipFree(d_mq); (void)hipFree(d_ms); (void)hipFree(d_out);
 }
 
+void run_nvfp4_bf16_wmma_case(OpsetRegistry& opset, KernelRegistry& kernels, hipStream_t stream,
+                              const char* label, int E, int H, int I, int M, int top_k,
+                              double gcap, double ucap) {
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    opts.enable_hip_graph = true;
+
+    std::mt19937 rng(777 + M * 31 + H);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint8_t> w13_p, ws13, w2_p, ws2;
+    std::vector<float> o13, w13_f, o2, w2_f;
+    build_random_nvfp4(rng, E, 2 * I, H, true, w13_p, ws13, o13, w13_f);
+    build_random_nvfp4(rng, E, H, I, true, w2_p, ws2, o2, w2_f);
+
+    std::vector<uint16_t> hx_bf16(static_cast<size_t>(M) * H);
+    std::vector<float> hx_f(static_cast<size_t>(M) * H);
+    for (size_t i = 0; i < hx_bf16.size(); ++i) {
+        hx_bf16[i] = f32_to_bf16_rn(nd(rng));
+        hx_f[i] = bf16_to_f32(hx_bf16[i]);
+    }
+    std::vector<int32_t> hids(static_cast<size_t>(M) * top_k);
+    std::vector<float> hwts(static_cast<size_t>(M) * top_k);
+    std::uniform_int_distribution<int> ed(0, E - 1);
+    for (int m = 0; m < M; ++m) {
+        float sum = 0.0f;
+        for (int s = 0; s < top_k; ++s) {
+            hids[static_cast<size_t>(m) * top_k + s] = ed(rng);
+            const float v = 0.2f + 0.1f * static_cast<float>(s);
+            hwts[static_cast<size_t>(m) * top_k + s] = v;
+            sum += v;
+        }
+        for (int s = 0; s < top_k; ++s) hwts[static_cast<size_t>(m) * top_k + s] /= sum;
+    }
+
+    auto* d_x = upload(hx_bf16);
+    auto* d_ids = upload(hids);
+    auto* d_wts = upload(hwts);
+    auto* d_w13 = upload(w13_p);
+    auto* d_ws13 = upload(ws13);
+    auto* d_o13 = upload(o13);
+    auto* d_w2 = upload(w2_p);
+    auto* d_ws2 = upload(ws2);
+    auto* d_o2 = upload(o2);
+    std::vector<uint16_t> hout(static_cast<size_t>(M) * H, 0);
+    auto* d_out = upload(hout);
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t ix = 0, iids = 0, iwts = 0, iw13 = 0, iws13 = 0, io13 = 0, iw2 = 0, iws2 = 0, io2 = 0;
+    CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, H}), ix).is_ok());
+    CHECK(gb.add_input("ids", TensorDesc::make_dense(DType::INT32, {M, top_k}), iids).is_ok());
+    CHECK(gb.add_input("wts", TensorDesc::make_dense(DType::FP32, {M, top_k}), iwts).is_ok());
+    CHECK(gb.add_input("w13", TensorDesc::make_packed_nvfp4({E, 2 * I, H}), iw13).is_ok());
+    CHECK(gb.add_input("ws13", TensorDesc::make_dense(DType::FP8_E4M3, {E, 2 * I, H / 16}), iws13).is_ok());
+    CHECK(gb.add_input("o13", TensorDesc::make_dense(DType::FP32, {E}), io13).is_ok());
+    CHECK(gb.add_input("w2", TensorDesc::make_packed_nvfp4({E, H, I}), iw2).is_ok());
+    CHECK(gb.add_input("ws2", TensorDesc::make_dense(DType::FP8_E4M3, {E, H, I / 16}), iws2).is_ok());
+    CHECK(gb.add_input("o2", TensorDesc::make_dense(DType::FP32, {E}), io2).is_ok());
+    AttrMap a;
+    a.set("gate_softcap", gcap);
+    a.set("up_softcap", ucap);
+    std::vector<uint32_t> o;
+    CHECK(gb.add_node("core", "moe_nvfp4_bf16_wmma",
+                      {ix, iids, iwts, iw13, iws13, io13, iw2, iws2, io2}, 1, a, {}, o).is_ok());
+    CHECK(gb.mark_output(o[0], "out").is_ok());
+
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+    Executable exec;
+    auto st_c = Executable::compile(g, opset, kernels, opts, exec);
+    if (!st_c.is_ok()) std::fprintf(stderr, "wmma compile err: %s\n", st_c.message.c_str());
+    CHECK(st_c.is_ok());
+
+    Bindings b(exec);
+    CHECK(b.set_input(0, d_x).is_ok());
+    CHECK(b.set_input(1, d_ids).is_ok());
+    CHECK(b.set_input(2, d_wts).is_ok());
+    CHECK(b.set_input(3, d_w13).is_ok());
+    CHECK(b.set_input(4, d_ws13).is_ok());
+    CHECK(b.set_input(5, d_o13).is_ok());
+    CHECK(b.set_input(6, d_w2).is_ok());
+    CHECK(b.set_input(7, d_ws2).is_ok());
+    CHECK(b.set_input(8, d_o2).is_ok());
+    CHECK(b.set_output(0, d_out).is_ok());
+    CHECK(exec.capture(b, stream).is_ok());
+    CHECK(exec.run(b, stream).is_ok());
+    CHECK(hipMemcpyAsync(hout.data(), d_out, hout.size() * 2, hipMemcpyDeviceToHost, stream) == hipSuccess);
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    // Check subset of rows for M=400 / large shape to keep CPU ref fast (<0.5 s).
+    const int check_m = std::min(M, 32);
+    std::vector<float> ref(static_cast<size_t>(check_m) * H, 0.0f);
+    std::vector<float> got(static_cast<size_t>(check_m) * H, 0.0f);
+    std::vector<float> mid_f(static_cast<size_t>(I), 0.0f);
+    for (int m = 0; m < check_m; ++m) {
+        for (int s = 0; s < top_k; ++s) {
+            const int e = hids[static_cast<size_t>(m) * top_k + s];
+            const float rw = hwts[static_cast<size_t>(m) * top_k + s];
+            for (int i = 0; i < I; ++i) {
+                float ga = 0.0f, ua = 0.0f;
+                const size_t gr = (static_cast<size_t>(e) * (2 * I) + (2 * i)) * H;
+                const size_t ur = (static_cast<size_t>(e) * (2 * I) + (2 * i + 1)) * H;
+                const size_t xr = static_cast<size_t>(m) * H;
+                for (int k = 0; k < H; ++k) {
+                    ga += hx_f[xr + k] * w13_f[gr + k];
+                    ua += hx_f[xr + k] * w13_f[ur + k];
+                }
+                mid_f[i] = bf16_to_f32(f32_to_bf16_rn(
+                    softcap_swiglu_ref(ga, ua, static_cast<float>(gcap), static_cast<float>(ucap))));
+            }
+            for (int h = 0; h < H; ++h) {
+                float da = 0.0f;
+                const size_t dr = (static_cast<size_t>(e) * H + h) * I;
+                for (int i = 0; i < I; ++i) da += mid_f[i] * w2_f[dr + i];
+                ref[static_cast<size_t>(m) * H + h] += rw * da;
+            }
+        }
+        for (int h = 0; h < H; ++h) {
+            got[static_cast<size_t>(m) * H + h] = bf16_to_f32(hout[static_cast<size_t>(m) * H + h]);
+        }
+    }
+    float rel_l2 = 0.0f, cos_sim = 0.0f;
+    compute_err(ref, got, rel_l2, cos_sim);
+    std::printf("[PASS] nvfp4_bf16_wmma[%s] M=%d: relL2=%.6f cos=%.7f\n", label, M, rel_l2, cos_sim);
+    CHECK(rel_l2 < 0.006f && cos_sim > 0.9999f);
+
+    (void)hipFree(d_x); (void)hipFree(d_ids); (void)hipFree(d_wts);
+    (void)hipFree(d_w13); (void)hipFree(d_ws13); (void)hipFree(d_o13);
+    (void)hipFree(d_w2); (void)hipFree(d_ws2); (void)hipFree(d_o2);
+    (void)hipFree(d_out);
+}
+
 } // namespace
 
 int main() {
@@ -469,6 +601,11 @@ int main() {
     run_nvfp4_case(opset, kernels, stream, "tail_uncapped", 16, 256, 128, 3, 4, 0.0, 0.0, false);
     // Inkling-2-Mini exact tensor dimensions (exercises ILP=2 main loop + tail chunk).
     run_nvfp4_case(opset, kernels, stream, "inkling_shape", 12, 2304, 1152, 1, 8, 4.0, 25.0, false);
+
+    // Grouped lossless BF16 WMMA prefill (small & large tiles + exact Inkling shape).
+    run_nvfp4_bf16_wmma_case(opset, kernels, stream, "small_m73", 16, 256, 128, 73, 4, 4.0, 25.0);
+    run_nvfp4_bf16_wmma_case(opset, kernels, stream, "large_m400", 16, 256, 128, 400, 4, 4.0, 25.0);
+    run_nvfp4_bf16_wmma_case(opset, kernels, stream, "inkling_m64", 12, 2304, 1152, 64, 8, 4.0, 25.0);
 
     (void)hipStreamDestroy(stream);
     TEST_MAIN_END();

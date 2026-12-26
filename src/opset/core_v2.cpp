@@ -1874,6 +1874,65 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(mnv2)); !st) return st;
 
+    // Additive v2 op: core.moe_nvfp4_bf16_wmma@v2 runs fused grouped lossless
+    // NVFP4 -> BF16 WMMA prefill (align_sort + W13 SoftcappedSwiGLU + W2 + reduce).
+    OpSchema mnv_wmma;
+    mnv_wmma.domain = "core";
+    mnv_wmma.name = "moe_nvfp4_bf16_wmma";
+    mnv_wmma.since_version = 2;
+    mnv_wmma.min_inputs = 9;
+    mnv_wmma.max_inputs = 9;
+    mnv_wmma.min_outputs = 1;
+    mnv_wmma.max_outputs = 1;
+    mnv_wmma.inputs = {
+        {"x", dtype_bit(DType::BF16), false, false},
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"topk_weights", dtype_bit(DType::FP32), false, false},
+        {"w13", dtype_bit(DType::NVFP4), false, false},
+        {"ws13", dtype_bit(DType::FP8_E4M3), false, false},
+        {"wo13", dtype_bit(DType::FP32), false, false},
+        {"w2", dtype_bit(DType::NVFP4), false, false},
+        {"ws2", dtype_bit(DType::FP8_E4M3), false, false},
+        {"wo2", dtype_bit(DType::FP32), false, false},
+    };
+    mnv_wmma.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+    mnv_wmma.attrs = {
+        {"gate_softcap", AttrKind::F64, false, true, 0.0},
+        {"up_softcap", AttrKind::F64, false, true, 0.0},
+    };
+    mnv_wmma.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mnv_wmma.verify = [](const OpCallView& c) {
+        const TensorDesc& x = c.inputs[0];
+        const TensorDesc& ids = c.inputs[1];
+        const TensorDesc& wt = c.inputs[2];
+        const TensorDesc& w13 = c.inputs[3];
+        const TensorDesc& ws13 = c.inputs[4];
+        const TensorDesc& wo13 = c.inputs[5];
+        const TensorDesc& w2 = c.inputs[6];
+        const TensorDesc& ws2 = c.inputs[7];
+        const TensorDesc& wo2 = c.inputs[8];
+        if (x.rank != 2 || ids.rank != 2 || wt.rank != 2 ||
+            w13.rank != 3 || ws13.rank != 3 || wo13.rank != 1 ||
+            w2.rank != 3 || ws2.rank != 3 || wo2.rank != 1) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_bf16_wmma@v2: rank mismatch");
+        }
+        const int64_t M = x.dims[0], K = x.dims[1], tk = ids.dims[1];
+        const int64_t E = w13.dims[0], N13 = w13.dims[1], I = N13 / 2, H = w2.dims[1];
+        if (M <= 0 || tk <= 0 || E <= 0 || ids.dims[0] != M || wt.dims[0] != M || wt.dims[1] != tk ||
+            (N13 % 2) != 0 || (K % 64) != 0 || (I % 64) != 0 ||
+            w13.dims[2] != K || ws13.dims[0] != E || ws13.dims[1] != N13 || ws13.dims[2] != K / 16 || wo13.dims[0] != E ||
+            w2.dims[0] != E || w2.dims[2] != I || ws2.dims[0] != E || ws2.dims[1] != H || ws2.dims[2] != I / 16 || wo2.dims[0] != E) {
+            return Status::error(StatusCode::VerifyFailed, "core.moe_nvfp4_bf16_wmma@v2: shape mismatch");
+        }
+        return Status::ok();
+    };
+    mnv_wmma.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[6].dims[1]}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mnv_wmma)); !st) return st;
+
     // -----------------------------------------------------------------------
     // Inkling-2-Mini (inkling2_loop) additive v2 ops
     // -----------------------------------------------------------------------

@@ -338,8 +338,10 @@ def make_inkling_shortconv_launcher(dtype_str: str = "bf16", dynamic: int = 0):
                 dyn_stride = n_heads * fx.Int32(4)
 
             def _step(m, st):
-                st1, st2, st3 = st[0], st[1], st[2]
-                xv = X[m * C + c].to(fx.Float32)
+                st1, st2, st3, last_p = st[0], st[1], st[2], st[3]
+                pm = POS[m]
+                valid = pm >= fx.Int32(0)
+                xv = valid.select(X[m * C + c].to(fx.Float32), fx.Float32(0.0))
                 if const_expr(dynamic == 0):
                     conv = xv * w0 + st1 * w1 + st2 * w2 + st3 * w3
                 else:
@@ -349,9 +351,14 @@ def make_inkling_shortconv_launcher(dtype_str: str = "bf16", dynamic: int = 0):
                     d2 = sw2 + DYN_W[db + fx.Int32(2)].to(fx.Float32)
                     d3 = sw3 + DYN_W[db + fx.Int32(3)].to(fx.Float32)
                     conv = xv * d0 + st1 * d1 + st2 * d2 + st3 * d3
-                out_v = (conv + xv) * fx.Float32(inv_scale)
+                out_v = valid.select((conv + xv) * fx.Float32(inv_scale), fx.Float32(0.0))
                 Y[m * C + c] = out_v.to(elem_ty)
-                return [xv, st1, st2]
+                return [
+                    valid.select(xv, st1),
+                    valid.select(st1, st2),
+                    valid.select(st2, st3),
+                    valid.select(pm, last_p),
+                ]
 
             idx_ty = ir.IndexType.get()
             i32_ty = ir.IntegerType.get_signless(32)
@@ -359,20 +366,23 @@ def make_inkling_shortconv_launcher(dtype_str: str = "bf16", dynamic: int = 0):
                 arith.index_cast(idx_ty, fx.Int32(0).ir_value()),
                 arith.index_cast(idx_ty, M.ir_value()),
                 arith.index_cast(idx_ty, fx.Int32(1).ir_value()),
-                [s1.ir_value(), s2.ir_value(), s3.ir_value()],
+                [s1.ir_value(), s2.ir_value(), s3.ir_value(), fx.Int32(-1).ir_value()],
             )
             with ir.InsertionPoint(for_op.body):
                 iv = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
-                ia = [fx.Float32(a) for a in for_op.inner_iter_args]
+                ia = [fx.Float32(for_op.inner_iter_args[0]), fx.Float32(for_op.inner_iter_args[1]),
+                      fx.Float32(for_op.inner_iter_args[2]), fx.Int32(for_op.inner_iter_args[3])]
                 nxt = _step(iv, ia)
                 scf.yield_([v.ir_value() for v in nxt])
 
-            # Write up to the last 3 tokens into the ring state (safe for any M >= 1).
-            start_w = fx.max(fx.Int32(0), M - fx.Int32(3))
-            for m in fx.range(start_w, M, 1):
-                pm = POS[m]
-                if pm >= fx.Int32(0):
-                    STATE[(pm & mask) * C + c] = X[m * C + c].to(fx.Float32)
+            # Persist the last 3 valid tokens into the ring state (safe for trailing -1 pads).
+            lp = fx.Int32(for_op.results[3])
+            if lp >= fx.Int32(0):
+                STATE[(lp & mask) * C + c] = fx.Float32(for_op.results[0])
+            if lp >= fx.Int32(1):
+                STATE[((lp - fx.Int32(1)) & mask) * C + c] = fx.Float32(for_op.results[1])
+            if lp >= fx.Int32(2):
+                STATE[((lp - fx.Int32(2)) & mask) * C + c] = fx.Float32(for_op.results[2])
 
     @flyc.jit
     def launch(

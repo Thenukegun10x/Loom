@@ -241,6 +241,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_expert_page_plan_i32
     flydsl_moe_nvfp4_w13_silu_bf16
     flydsl_moe_nvfp4_w2_reduce_bf16
+    flydsl_moe_nvfp4_w13_silu_wmma_bf16
+    flydsl_moe_nvfp4_w13_silu_wmma_small_bf16
+    flydsl_moe_nvfp4_w2_wmma_bf16
+    flydsl_moe_nvfp4_w2_wmma_small_bf16
     flydsl_inkling_attn_res_fp32
     flydsl_inkling_msg_gate_fp32
     flydsl_inkling_shortconv_static_bf16
@@ -311,6 +315,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_copy.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_page.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4_wmma.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"

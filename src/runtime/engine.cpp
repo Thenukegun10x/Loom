@@ -1452,7 +1452,9 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                                    Graph& out_graph,
                                    std::vector<InputBind>& out_binds,
                                    void* d_greedy_out = nullptr,
-                                   ExpertTier* expert_tier = nullptr) {
+                                   ExpertTier* expert_tier = nullptr,
+                                   bool full_stage_experts = false,
+                                   bool emit_logits = true) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -1808,36 +1810,46 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             if (Status st = bind_w(lp + "mlp.experts.w2_weight_scale", ws2); !st) return st;
             if (Status st = bind_w(lp + "mlp.experts.w2_weight_outer", wo2); !st) return st;
 
-            AttrMap aq;
-            aq.set("group_size", static_cast<int64_t>(32));
-            aq.set("act_group_size", static_cast<int64_t>(32));
-            aq.set("rot_block", static_cast<int64_t>(0));
-            aq.set("rot_seed", static_cast<int64_t>(0));
-            std::vector<uint32_t> xq3;
-            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mlp_in_bf16}, 3, aq, {}, xq3); !st) return st;
-            AttrMap g13;
-            g13.set("act_group_size", static_cast<int64_t>(32));
-            g13.set("gate_softcap", cfg.mlp_gate_softcap);
-            g13.set("up_softcap", cfg.mlp_up_softcap);
-            std::vector<uint32_t> mid_o;
-            if (Status st = gb.add_node("core", "moe_nvfp4_w13_silu", {xq3[0], xq3[1], topk_ids, w13, ws13, wo13}, 1, g13, {}, mid_o); !st) return st;
-            std::vector<uint32_t> mq3;
-            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mid_o[0]}, 3, aq, {}, mq3); !st) return st;
-            uint32_t mq_3d = 0, ms_3d = 0;
-            if (Status st = reshape(mq3[0], {Mi, TK, I / 4}, mq_3d); !st) return st;
-            if (Status st = reshape(mq3[1], {Mi, TK, I / 32}, ms_3d); !st) return st;
-            AttrMap g2;
-            g2.set("act_group_size", static_cast<int64_t>(32));
-            if (Status st = gb.add_node("core", "moe_nvfp4_w2_reduce", {mq_3d, ms_3d, topk_ids, topk_w, w2, ws2, wo2}, 1, g2, {}, tmp); !st) return st;
-            mlp_out = tmp[0];
+            if (M >= 16u) {
+                AttrMap ga;
+                ga.set("gate_softcap", cfg.mlp_gate_softcap);
+                ga.set("up_softcap", cfg.mlp_up_softcap);
+                if (Status st = gb.add_node("core", "moe_nvfp4_bf16_wmma",
+                                            {mlp_in_bf16, topk_ids, topk_w, w13, ws13, wo13, w2, ws2, wo2},
+                                            1, ga, {}, tmp); !st) return st;
+                mlp_out = tmp[0];
+            } else {
+                AttrMap aq;
+                aq.set("group_size", static_cast<int64_t>(32));
+                aq.set("act_group_size", static_cast<int64_t>(32));
+                aq.set("rot_block", static_cast<int64_t>(0));
+                aq.set("rot_seed", static_cast<int64_t>(0));
+                std::vector<uint32_t> xq3;
+                if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mlp_in_bf16}, 3, aq, {}, xq3); !st) return st;
+                AttrMap g13;
+                g13.set("act_group_size", static_cast<int64_t>(32));
+                g13.set("gate_softcap", cfg.mlp_gate_softcap);
+                g13.set("up_softcap", cfg.mlp_up_softcap);
+                std::vector<uint32_t> mid_o;
+                if (Status st = gb.add_node("core", "moe_nvfp4_w13_silu", {xq3[0], xq3[1], topk_ids, w13, ws13, wo13}, 1, g13, {}, mid_o); !st) return st;
+                std::vector<uint32_t> mq3;
+                if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mid_o[0]}, 3, aq, {}, mq3); !st) return st;
+                uint32_t mq_3d = 0, ms_3d = 0;
+                if (Status st = reshape(mq3[0], {Mi, TK, I / 4}, mq_3d); !st) return st;
+                if (Status st = reshape(mq3[1], {Mi, TK, I / 32}, ms_3d); !st) return st;
+                AttrMap g2;
+                g2.set("act_group_size", static_cast<int64_t>(32));
+                if (Status st = gb.add_node("core", "moe_nvfp4_w2_reduce", {mq_3d, ms_3d, topk_ids, topk_w, w2, ws2, wo2}, 1, g2, {}, tmp); !st) return st;
+                mlp_out = tmp[0];
+            }
         } else {
-            // Interleaved per-row INT8 experts (L20-23, optionally offloaded via 4-plane GPU paging).
+            // Interleaved per-row INT8 experts (L20-23, optionally offloaded via 4-plane GPU paging or prefill full_stage).
             const int32_t tier_mi = (expert_tier && expert_tier->active()) ? expert_tier->moe_index(li) : -1;
             const bool use_tier = (tier_mi >= 0);
             uint32_t w13 = 0, ws13 = 0, w2 = 0, ws2 = 0;
             if (use_tier) {
                 const uint32_t mi = static_cast<uint32_t>(tier_mi);
-                if (expert_tier->gpu_paging()) {
+                if (!full_stage_experts && expert_tier->gpu_paging()) {
                     const int64_t src_u4 = static_cast<int64_t>(expert_tier->host_layer_u4(mi));
                     const int64_t dst_u4 = static_cast<int64_t>(expert_tier->vram_layer_u4(mi));
                     const int64_t st_ints = static_cast<int64_t>(expert_tier->page_state_ints());
@@ -1864,14 +1876,14 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                     if (Status st = gb.add_node("core", "moe_page_remap", {topk_ids, w_hp, w_vp, w_pm, w_ps}, 1, pa, {}, page_out); !st) return st;
                     topk_ids = page_out[0];
                 }
-                if (Status st = bind_in("t_w13" + stag, expert_tier->tensor_desc(mi, MoETensorKind::GateW, false),
-                                        expert_tier->device_ptr(mi, MoETensorKind::GateW, false), w13); !st) return st;
-                if (Status st = bind_in("t_ws13" + stag, expert_tier->tensor_desc(mi, MoETensorKind::GateS, false),
-                                        expert_tier->device_ptr(mi, MoETensorKind::GateS, false), ws13); !st) return st;
-                if (Status st = bind_in("t_w2" + stag, expert_tier->tensor_desc(mi, MoETensorKind::UpW, false),
-                                        expert_tier->device_ptr(mi, MoETensorKind::UpW, false), w2); !st) return st;
-                if (Status st = bind_in("t_ws2" + stag, expert_tier->tensor_desc(mi, MoETensorKind::UpS, false),
-                                        expert_tier->device_ptr(mi, MoETensorKind::UpS, false), ws2); !st) return st;
+                if (Status st = bind_in("t_w13" + stag, expert_tier->tensor_desc(mi, MoETensorKind::GateW, full_stage_experts),
+                                        expert_tier->device_ptr(mi, MoETensorKind::GateW, full_stage_experts), w13); !st) return st;
+                if (Status st = bind_in("t_ws13" + stag, expert_tier->tensor_desc(mi, MoETensorKind::GateS, full_stage_experts),
+                                        expert_tier->device_ptr(mi, MoETensorKind::GateS, full_stage_experts), ws13); !st) return st;
+                if (Status st = bind_in("t_w2" + stag, expert_tier->tensor_desc(mi, MoETensorKind::UpW, full_stage_experts),
+                                        expert_tier->device_ptr(mi, MoETensorKind::UpW, full_stage_experts), w2); !st) return st;
+                if (Status st = bind_in("t_ws2" + stag, expert_tier->tensor_desc(mi, MoETensorKind::UpS, full_stage_experts),
+                                        expert_tier->device_ptr(mi, MoETensorKind::UpS, full_stage_experts), ws2); !st) return st;
             } else {
                 if (Status st = bind_w(lp + "mlp.experts.w13_weight", w13); !st) return st;
                 if (Status st = bind_w(lp + "mlp.experts.w13_weight_scale", ws13); !st) return st;
@@ -1981,6 +1993,10 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         final_f32 = fo[0];
     }
     if (Status st = rmsnorm_f32_to_bf16(final_f32, "model.llm.norm.weight", final_bf16); !st) return st;
+    if (!emit_logits) {
+        if (Status st = gb.mark_output(final_bf16, "h_chunk"); !st) return st;
+        return gb.finalize(out_graph);
+    }
     if (Status st = linear_i8(final_bf16, "model.llm.unembed.weight", raw_logits); !st) return st;
     {
         AttrMap sca;
@@ -1994,6 +2010,47 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, ao); !st) return st;
         if (Status st = gb.mark_output(ao[0], "argmax"); !st) return st;
     }
+    return gb.finalize(out_graph);
+}
+
+Status build_inkling_lm_head_graph(const OpsetRegistry& opset,
+                                   const ModelConfig& cfg,
+                                   const WeightStore& weights,
+                                   const LoomContainer* loom_c,
+                                   void* d_h_last,
+                                   Graph& out_graph,
+                                   std::vector<InputBind>& out_binds) {
+    if (!loom_c) return Status::error(StatusCode::VerifyFailed, "inkling lm_head requires LoomContainer");
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    uint32_t h_in = 0, wt = 0, ws = 0;
+    if (Status st = bind_in("h_last", TensorDesc::make_dense(DType::BF16, {1, H}), d_h_last, h_in); !st) return st;
+    const std::string wn = "model.llm.unembed.weight";
+    const WeightTensor* w = weights.find(wn);
+    if (!w) return Status::error(StatusCode::NotFound, "missing inkling unembed weight");
+    const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+    const std::string sn = (qe && !qe->scale_tensor.empty()) ? qe->scale_tensor : (wn + ".scales");
+    const WeightTensor* s = weights.find(sn);
+    if (!s) return Status::error(StatusCode::NotFound, "missing inkling unembed scales");
+    if (Status st = bind_in(wn, w->desc, w->device_ptr, wt); !st) return st;
+    if (Status st = bind_in(sn, s->desc, s->device_ptr, ws); !st) return st;
+    AttrMap qa;
+    qa.set("trans_b", true);
+    qa.set("rot_block", static_cast<int64_t>(0));
+    qa.set("rot_seed", static_cast<int64_t>(0));
+    std::vector<uint32_t> raw, out;
+    if (Status st = gb.add_node("core", "linear_i8_w8a8", {h_in, wt, ws}, 1, qa, {}, raw); !st) return st;
+    AttrMap sca;
+    sca.set("cap", cfg.final_logit_softcapping);
+    if (Status st = gb.add_node("core", "softcap", {raw[0]}, 1, sca, {}, out); !st) return st;
+    if (Status st = gb.mark_output(out[0], "logits"); !st) return st;
     return gb.finalize(out_graph);
 }
 
@@ -3220,7 +3277,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             tcfg.les_k = is_ink ? 0 : s.eng_cfg.les_k;
             tcfg.les_max_copy = s.eng_cfg.les_max_copy;
             tcfg.gpu_paging = is_ink ? (s.eng_cfg.gpu_paging == 0 ? 0 : 1) : s.eng_cfg.gpu_paging;
-            tcfg.allocate_full_stage = !is_ink && ((s.eng_cfg.chunk_size > 1u) || !s.eng_cfg.draft_model_path.empty());
+            tcfg.allocate_full_stage = (s.eng_cfg.chunk_size >= 16u) || (!is_ink && !s.eng_cfg.draft_model_path.empty());
             s.expert_tier = std::make_unique<ExpertTier>();
             if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
         } else {
@@ -3421,11 +3478,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.use_inkling) {
         // Minimal 1-layer cache solely to own pos_ids_ptr() updated by kv.prepare_step().
         kv_cfg.num_layers = 1u;
-        kv_cfg.max_seq_len = 64u;
+        kv_cfg.max_seq_len = std::max<uint32_t>(64u, s.kv_seq_cap);
         kv_cfg.num_kv_heads = 1u;
         kv_cfg.head_dim = s.cfg.head_dim;
         kv_cfg.dtype = s.cfg.dtype;
-        kv_cfg.max_batch_tokens = 16u;
+        kv_cfg.max_batch_tokens = std::max<uint32_t>(16u, s.chunk_size);
     } else {
         kv_cfg.num_layers = s.cfg.num_hidden_layers;
         kv_cfg.max_seq_len = s.kv_seq_cap;
@@ -3485,7 +3542,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         if (s.h_greedy_tok) { (void)hipHostFree(s.h_greedy_tok); s.h_greedy_tok = nullptr; }
         if (s.d_greedy_tok) { (void)hipFree(s.d_greedy_tok); s.d_greedy_tok = nullptr; }
     }
-    s.use_chunked = !s.use_inkling && (s.chunk_size >= 16u && s.eng_cfg.max_seq >= s.chunk_size);
+    s.use_chunked = (s.chunk_size >= 16u && s.eng_cfg.max_seq >= s.chunk_size);
 
     if (hipMalloc(&s.d_tok, sizeof(int32_t)) != hipSuccess ||
         hipMalloc(&s.d_cos, cs_bytes) != hipSuccess ||
@@ -3720,6 +3777,17 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         bool waiting_for_pred = expect_les && tier_ptr->has_contiguous_next_moe(0u);
         for (uint32_t ni = 0; ni < static_cast<uint32_t>(nodes.size()); ++ni) {
             if (nodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
+            if (s.use_inkling && mode == TierHookMode::FullStage) {
+                bool is_i8_layer = false;
+                for (uint32_t nj = ni + 1u; nj < static_cast<uint32_t>(nodes.size()); ++nj) {
+                    if (nodes[nj].qualified_name.find("moe_topk_route") != std::string::npos) break;
+                    if (nodes[nj].qualified_name.find("inkling_moe_i8_w13_silu") != std::string::npos) {
+                        is_i8_layer = true;
+                        break;
+                    }
+                }
+                if (!is_i8_layer) continue;
+            }
             Executable::NodeHook hk;
             hk.node_index = ni;
             if (waiting_for_pred) {
@@ -3848,6 +3916,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             pbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                             s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
                                             s.d_zaya_state_conv, s.d_zaya_state_v, pg, pbinds);
+        } else if (s.use_inkling) {
+            pbst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                               s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                               s.inkling_conv, s.chunk_size, s.d_chunk_tok, pg, pbinds,
+                                               nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false);
         } else {
             pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                        s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
@@ -3859,24 +3932,39 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         for (size_t t = 0; t < n_taps; ++t) pouts.push_back(s.tap_chunk[t]);
         if (Status st = compile_capture(pg, pbinds, pouts, s.pf_exec, s.pf_b, !has_tier,
                                         has_tier ? TierHookMode::FullStage : TierHookMode::None); !st) return st;
-        if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
-                                            s.d_h_last, lg, lbinds); !st) return st;
+        if (s.use_inkling) {
+            if (Status st = build_inkling_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                        s.d_h_last, lg, lbinds); !st) return st;
+        } else {
+            if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
+                                                s.d_h_last, lg, lbinds); !st) return st;
+        }
         if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
-        // Zaya: keep smaller padded-tail prefill graphs so a large default
+        // Zaya/Inkling: keep smaller padded-tail prefill graphs so a large default
         // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
-        if (s.use_zaya && !s.use_draft) {
+        if ((s.use_zaya || s.use_inkling) && !s.use_draft) {
             const uint32_t tier_ms[] = {64u, 256u, 512u};
             for (uint32_t tm : tier_ms) {
                 if (tm >= s.chunk_size) continue;
                 Graph tg;
                 std::vector<InputBind> tbinds;
-                if (Status st = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
-                                                         s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
-                                                         s.d_cos, s.d_sin, s.d_zaya_state_conv, s.d_zaya_state_v,
-                                                         tg, tbinds); !st) return st;
+                Status tbst = Status::ok();
+                if (s.use_inkling) {
+                    tbst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                       s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                       s.inkling_conv, tm, s.d_chunk_tok, tg, tbinds,
+                                                       nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false);
+                } else {
+                    tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                    s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
+                                                    s.d_cos, s.d_sin, s.d_zaya_state_conv, s.d_zaya_state_v,
+                                                    tg, tbinds);
+                }
+                if (!tbst) return tbst;
                 decltype(s.pf_tails)::value_type tp;
                 tp.m = tm;
-                if (Status st = compile_capture(tg, tbinds, {s.d_h_chunk}, tp.exec, tp.bind); !st) return st;
+                if (Status st = compile_capture(tg, tbinds, {s.d_h_chunk}, tp.exec, tp.bind, !has_tier,
+                                                has_tier ? TierHookMode::FullStage : TierHookMode::None); !st) return st;
                 s.pf_tails.push_back(std::move(tp));
             }
         }
@@ -4326,7 +4414,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         const size_t kPaddedTailMinTokens = (s.expert_tier && s.expert_tier->active()) ? 16u : 32u;
         const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
         size_t tail_tier = s.pf_tails.size();
-        if (s.use_zaya && !s.use_draft && tail_tokens > 0) {
+        if ((s.use_zaya || (s.use_inkling && tail_tokens >= 16u)) && !s.use_draft && tail_tokens > 0) {
             for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
                 if (static_cast<size_t>(s.pf_tails[ti].m) >= tail_tokens) {
                     tail_tier = ti;
@@ -4347,11 +4435,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             Executable& tail_exec = use_tail_tier ? s.pf_tails[tail_tier].exec : s.pf_exec;
             Bindings& tail_bind = use_tail_tier ? *s.pf_tails[tail_tier].bind : *s.pf_b;
             const size_t cbytes = cs * sizeof(int32_t);
-            // Prefill attention aligns query row 0 to absolute position
-            // max(seq_len - chunk_size, 0).
-            const size_t kv_start = req.prompt_ids.size() > cs
-                                        ? (req.prompt_ids.size() - cs)
-                                        : 0u;
+            // Inkling reads POS[m] directly, so place real tail tokens at row 0
+            // with trailing -1 pads. Zaya/MiniCPM align query rows to window end.
+            const size_t kv_start = s.use_inkling ? pf_pos
+                                    : (req.prompt_ids.size() > cs ? (req.prompt_ids.size() - cs) : 0u);
             const size_t row_off = pf_pos - kv_start;
             std::vector<int32_t> host_tok(cs, req.prompt_ids[pf_pos]);
             std::memcpy(host_tok.data() + row_off, req.prompt_ids.data() + pf_pos,
