@@ -257,6 +257,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_inkling_norm_clip_bf16
     flydsl_inkling_kv_append_bf16
     flydsl_inkling_sdpa_bf16
+    flydsl_inkling_sdpa_decode_splitk_bf16
+    flydsl_inkling_sdpa_wmma_bf16
+    flydsl_inkling_sdpa_combine_bf16
     flydsl_inkling_moe_i8_w13_silu_bf16
     flydsl_inkling_moe_i8_w13_silu_wmma_bf16
     flydsl_inkling_moe_i8_w2_wmma_bf16
@@ -326,6 +329,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_i8_wmma.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_msg_gate.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_sdpa.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM

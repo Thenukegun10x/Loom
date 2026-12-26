@@ -1857,9 +1857,113 @@ static Status launch_inkling_kv_append(void* const* bufs, const LaunchContext& c
 
     if _has("flydsl_inkling_sdpa_bf16"):
         sym = f"loom_aot_flydsl_inkling_sdpa_bf16_{arch}"
-        parts.append(f"""
+        have_fast_sdpa = all(_has(k) for k in (
+            "flydsl_inkling_sdpa_decode_splitk_bf16",
+            "flydsl_inkling_sdpa_wmma_bf16",
+            "flydsl_inkling_sdpa_combine_bf16",
+        ))
+        if have_fast_sdpa:
+            sds = f"loom_aot_flydsl_inkling_sdpa_decode_splitk_bf16_{arch}"
+            swm = f"loom_aot_flydsl_inkling_sdpa_wmma_bf16_{arch}"
+            scb = f"loom_aot_flydsl_inkling_sdpa_combine_bf16_{arch}"
+            parts.append(f"""
+static void init_inkling_sdpa() {{
+    init_flydsl_inkling_sdpa_bf16();
+    init_flydsl_inkling_sdpa_decode_splitk_bf16();
+    init_flydsl_inkling_sdpa_wmma_bf16();
+    init_flydsl_inkling_sdpa_combine_bf16();
+}}
+static void unload_inkling_sdpa() {{
+    unload_flydsl_inkling_sdpa_combine_bf16();
+    unload_flydsl_inkling_sdpa_wmma_bf16();
+    unload_flydsl_inkling_sdpa_decode_splitk_bf16();
+    unload_flydsl_inkling_sdpa_bf16();
+}}
+static inline size_t align256_sdpa(size_t x) {{ return (x + 255u) & ~size_t(255u); }}
+static inline int32_t inkling_sdpa_splits(int32_t M, int32_t KVH, int32_t cap) {{
+    if (M < 16) return (cap >= 2048) ? 32 : 16;
+    const int32_t q_blks = (M * 3 + 95) / 96;
+    const int32_t gx = q_blks * KVH;
+    return (gx < 32) ? 4 : 1;
+}}
+static size_t workspace_inkling_sdpa(const KernelMatchQuery& q) {{
+    if (!q.inputs || q.inputs->size() < 5) return 0;
+    const auto& ins = *q.inputs;
+    const int32_t M = static_cast<int32_t>(ins[0].dims[0]);
+    const int32_t NH = static_cast<int32_t>(ins[0].dims[1]);
+    const int32_t D = static_cast<int32_t>(ins[0].dims[2]);
+    const int32_t KVH = static_cast<int32_t>(ins[1].dims[1]);
+    const int32_t cap = static_cast<int32_t>(ins[1].dims[0]);
+    const int32_t dr = static_cast<int32_t>(ins[4].dims[0]);
+    if (M <= 0 || D != 128 || dr != 16 || KVH <= 0 || NH != KVH * 3) return 0;
+    const int32_t nsp = inkling_sdpa_splits(M, KVH, cap);
+    if (nsp <= 1) return 0;
+    const size_t n = static_cast<size_t>(nsp) * static_cast<size_t>(M) * static_cast<size_t>(NH);
+    return align256_sdpa(n * 128u * 4u) + align256_sdpa(n * 4u) + align256_sdpa(n * 4u);
+}}
+static Status launch_inkling_sdpa(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& q = ctx.inputs[0];
+    const TensorDesc& kc = ctx.inputs[1];
+    const TensorDesc& rp = ctx.inputs[4];
+    const int32_t M = static_cast<int32_t>(q.dims[0]);
+    const int32_t NH = static_cast<int32_t>(q.dims[1]);
+    const int32_t D = static_cast<int32_t>(q.dims[2]);
+    const int32_t KVH = static_cast<int32_t>(kc.dims[1]);
+    const int32_t cap = static_cast<int32_t>(kc.dims[0]);
+    const int32_t dr = static_cast<int32_t>(rp.dims[0]);
+    const int32_t sw = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t re = static_cast<int32_t>(ctx.attrs->get_i64("rel_extent", 1024));
+    const float sc = static_cast<float>(ctx.attrs->get_f64("scaling", 0.08838834764831845));
+    if (M <= 0) return Status::ok();
+    if (D == 128 && dr == 16 && KVH > 0 && NH == KVH * 3) {{
+        const int32_t nsp = inkling_sdpa_splits(M, KVH, cap);
+        if (nsp <= 1) {{
+            // M >= 256 (gx >= 64): direct sink+gate fused BF16 output, zero workspace.
+            int32_t rc = {swm}_call(
+                bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+                bufs[8], bufs[8], bufs[8],
+                M, NH, KVH, cap, sw, re, sc, 1, ctx.stream);
+            if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa wmma failed (rc=" + std::to_string(rc) + ")");
+            return Status::ok();
+        }}
+        const size_t n = static_cast<size_t>(nsp) * static_cast<size_t>(M) * static_cast<size_t>(NH);
+        const size_t b_acc = align256_sdpa(n * 128u * 4u);
+        const size_t b_m = align256_sdpa(n * 4u);
+        const size_t b_l = align256_sdpa(n * 4u);
+        if (ctx.workspace && ctx.workspace_bytes >= b_acc + b_m + b_l) {{
+            uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
+            void* p_acc = ws; ws += b_acc;
+            void* p_m = ws; ws += b_m;
+            void* p_l = ws;
+            int32_t rc = 0;
+            if (M < 16) {{
+                rc = {sds}_call(
+                    bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[7],
+                    p_acc, p_m, p_l,
+                    M, NH, KVH, cap, sw, re, sc, nsp, ctx.stream);
+                if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa decode_splitk failed (rc=" + std::to_string(rc) + ")");
+            }} else {{
+                rc = {swm}_call(
+                    bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+                    p_acc, p_m, p_l,
+                    M, NH, KVH, cap, sw, re, sc, nsp, ctx.stream);
+                if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa wmma failed (rc=" + std::to_string(rc) + ")");
+            }}
+            rc = {scb}_call(p_acc, p_m, p_l, bufs[5], bufs[6], bufs[7], bufs[8], M, NH, nsp, ctx.stream);
+            if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa combine failed (rc=" + std::to_string(rc) + ")");
+            return Status::ok();
+        }}
+    }}
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+        M, NH, KVH, D, cap, sw, re, dr, sc, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+        else:
+            parts.append(f"""
 static void init_inkling_sdpa() {{ init_flydsl_inkling_sdpa_bf16(); }}
 static void unload_inkling_sdpa() {{ unload_flydsl_inkling_sdpa_bf16(); }}
+static size_t workspace_inkling_sdpa(const KernelMatchQuery&) {{ return 0; }}
 static Status launch_inkling_sdpa(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& q = ctx.inputs[0];
     const TensorDesc& kc = ctx.inputs[1];
@@ -2441,6 +2545,25 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
 
+    if _has("flydsl_inkling_sdpa_bf16"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "inkling_sdpa", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_inkling_sdpa_bf16";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.hip_graph_safe = true;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.workspace_fn = workspace_inkling_sdpa;
+        ke.launch = launch_inkling_sdpa;
+        ke.init_module = init_inkling_sdpa;
+        ke.unload_module = unload_inkling_sdpa;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
     for op_n, vid, fn_n, ins, outs in (
         ("inkling_attn_res", "flydsl_inkling_attn_res_fp32", "inkling_attn_res", "{}", "{}"),
         ("inkling_shortconv", "flydsl_inkling_shortconv_bf16", "inkling_shortconv", "{}", "{DType::BF16}"),
@@ -2448,9 +2571,6 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
          "{DType::BF16, DType::BF16, DType::INT32}", "{DType::BF16}"),
         ("inkling_kv_append", "flydsl_inkling_kv_append_bf16", "inkling_kv_append",
          "{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}", "{}"),
-        ("inkling_sdpa", "flydsl_inkling_sdpa_bf16", "inkling_sdpa",
-         "{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}",
-         "{DType::BF16}"),
         ("inkling_moe_i8_w13_silu", "flydsl_inkling_moe_i8_w13_silu_bf16", "inkling_moe_i8_w13_silu",
          "{DType::INT32, DType::FP32, DType::INT32, DType::INT8, DType::FP16}", "{DType::BF16}"),
         ("inkling_moe_i8_w2_reduce", "flydsl_inkling_moe_i8_w2_reduce_bf16", "inkling_moe_i8_w2_reduce",
@@ -4713,6 +4833,8 @@ def main() -> int:
     inkling_i8_wmma_file = inkling_i8_wmma_file.resolve() if inkling_i8_wmma_file.is_file() else None
     inkling_msg_gate_file = kernels_dir / "inkling_msg_gate.py"
     inkling_msg_gate_file = inkling_msg_gate_file.resolve() if inkling_msg_gate_file.is_file() else None
+    inkling_sdpa_file = kernels_dir / "inkling_sdpa.py"
+    inkling_sdpa_file = inkling_sdpa_file.resolve() if inkling_sdpa_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -4787,6 +4909,8 @@ def main() -> int:
             extra_deps.append(nvfp4_wmma_file)
             if nvfp4_file:
                 extra_deps.append(nvfp4_file)
+        if inkling_sdpa_file and str(e.get("factory", "")).startswith("inkling_sdpa_"):
+            extra_deps.append(inkling_sdpa_file)
         if inkling_msg_gate_file and str(e.get("factory", "")).startswith("inkling_msg_gate_"):
             extra_deps.append(inkling_msg_gate_file)
             if nvfp4_file:
