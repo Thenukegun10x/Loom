@@ -3386,6 +3386,7 @@ struct LoomEngine::Impl {
     void* d_ctx_out_verify = nullptr;
     void* d_ctx_out_chunk = nullptr;
     void* d_draft_base_logits = nullptr;
+    void* d_draft_base_argmax = nullptr;
     void* d_markov_logits = nullptr;
     void* d_draft_tokens = nullptr;
     void* d_conf_raw = nullptr;
@@ -4353,6 +4354,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             s.d_ctx_out_chunk = draft_alloc(static_cast<size_t>(s.chunk_size) * s.dcfg.hidden_size * sizeof(uint16_t));
         }
         s.d_draft_base_logits = draft_alloc(static_cast<size_t>(s.pad_lm_m) * static_cast<size_t>(s.dcfg.draft_vocab_size) * sizeof(uint16_t));
+        s.d_draft_base_argmax = draft_alloc(static_cast<size_t>(s.pad_lm_m) * sizeof(int32_t));
         s.d_markov_logits = draft_alloc(static_cast<size_t>(s.dcfg.draft_vocab_size) * sizeof(uint16_t));
         s.d_draft_tokens = draft_alloc(static_cast<size_t>(s.draft_B) * sizeof(int32_t));
         if (s.dcfg.enable_confidence_head && s.dcfg.markov_rank > 0) {
@@ -4368,7 +4370,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             !s.d_block_tok || !s.d_block_store_pos || !s.d_block_pos || !s.d_block_seq ||
             !s.d_prev_id || !s.d_ctx_pos_1 || !s.d_ctx_append_1 ||
             !s.d_ctx_pos_verify || !s.d_ctx_append_verify || !s.d_ctx_out_1 || !s.d_ctx_out_verify ||
-            !s.d_draft_base_logits || !s.d_markov_logits || !s.d_draft_tokens ||
+            !s.d_draft_base_logits || !s.d_draft_base_argmax || !s.d_markov_logits || !s.d_draft_tokens ||
             (s.use_chunked && (!s.d_ctx_pos_chunk || !s.d_ctx_append_chunk || !s.d_ctx_out_chunk)) ||
             (s.dcfg.enable_confidence_head && s.dcfg.markov_rank > 0 && !s.d_conf_raw)) {
             return Status::error(StatusCode::OutOfMemory, "failed allocating DSpark draft buffers");
@@ -5042,9 +5044,14 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 draft_head_w = s.draft_weights;
                 draft_head_loom = s.draft_loom.get();
             }
+            const bool base_argmax = s.dcfg.markov_rank <= 0;
             if (Status st = build_lmhead_pad_graph(s.opset, s.cfg, s.dcfg, *s.weights, *draft_head_w, draft_head_loom,
-                                                   false, s.d_draft_hn_pad, dlg, dlbinds); !st) return st;
-            if (Status st = compile_capture(dlg, dlbinds, {s.d_draft_base_logits}, s.draft_lm_exec, s.draft_lm_b); !st) return st;
+                                                   false, s.d_draft_hn_pad, dlg, dlbinds, base_argmax); !st) return st;
+            if (base_argmax) {
+                if (Status st = compile_capture(dlg, dlbinds, {s.d_draft_base_logits, s.d_draft_base_argmax},
+                                                s.draft_lm_exec, s.draft_lm_b); !st) return st;
+            } else if (Status st = compile_capture(dlg, dlbinds, {s.d_draft_base_logits},
+                                                   s.draft_lm_exec, s.draft_lm_b); !st) return st;
         }
         if (s.dcfg.markov_rank > 0) {
             std::string w2_actual;
@@ -6458,8 +6465,6 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             std::vector<uint16_t> h_verify_logits(static_cast<size_t>(s.verify_M) * static_cast<size_t>(V));
             std::vector<uint16_t> h_step_logits(static_cast<size_t>(V));
             std::vector<uint16_t> h_conf_buf(1, 0);
-            std::vector<uint16_t> h_base_logits;
-            if (s.dcfg.markov_rank <= 0) h_base_logits.resize(static_cast<size_t>(B) * static_cast<size_t>(V));
             std::vector<int32_t> draft_tokens_buf(static_cast<size_t>(B), 0);
             std::vector<int32_t> block_tok_buf(static_cast<size_t>(B));
             std::vector<int32_t> block_pos_buf(static_cast<size_t>(B));
@@ -6603,18 +6608,16 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         }
                     }
                 } else {
-                    if (!hip_ok(hipMemcpyAsync(h_base_logits.data(), s.d_draft_base_logits,
-                                               static_cast<size_t>(B) * static_cast<size_t>(V) * sizeof(uint16_t),
-                                               hipMemcpyDeviceToHost, s.stream), "D2H base logits") ||
-                        !hip_ok(hipStreamSynchronize(s.stream), "sync base logits")) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, "D2H/sync base logits failed");
-                    }
+                    // Pure DFlash: the LM-head graph already ran lowest-index argmax
+                    // per row on device, so only B-1 int32 rows cross PCIe. Rows 0 is
+                    // the anchor (not proposed); rows 1..B-1 are the draft tokens.
                     proposed_count = std::min<int64_t>(B - 1, s.draft_cap_limit);
-                    for (int64_t i = 0; i < proposed_count; ++i) {
-                        draft_tokens[static_cast<size_t>(i)] =
-                            argmax_bf16_row(h_base_logits.data() +
-                                            static_cast<size_t>(i + 1) * static_cast<size_t>(V), V);
+                    if (!hip_ok(hipMemcpyAsync(draft_tokens, static_cast<const int32_t*>(s.d_draft_base_argmax) + 1,
+                                               static_cast<size_t>(proposed_count) * sizeof(int32_t),
+                                               hipMemcpyDeviceToHost, s.stream), "D2H base argmax") ||
+                        !hip_ok(hipStreamSynchronize(s.stream), "sync base argmax")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2H/sync base argmax failed");
                     }
                 }
                 out.spec_rounds += 1;
