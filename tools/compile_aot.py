@@ -1592,10 +1592,12 @@ static Status launch_moe_nvfp4_w2_reduce(void* const* bufs, const LaunchContext&
     return Status::ok();
 }}""")
 
-    if (_has("flydsl_moe_align_sort_int32") and _has("flydsl_moe_weighted_reduce_bf16") and
+    if (_has("flydsl_moe_align_sort_int32") and _has("flydsl_moe_build_tiles_int32") and
+        _has("flydsl_moe_weighted_reduce_bf16") and
         _has("flydsl_moe_nvfp4_w13_silu_wmma_bf16") and _has("flydsl_moe_nvfp4_w13_silu_wmma_small_bf16") and
         _has("flydsl_moe_nvfp4_w2_wmma_bf16") and _has("flydsl_moe_nvfp4_w2_wmma_small_bf16")):
         s_sort = f"loom_aot_flydsl_moe_align_sort_int32_{arch}"
+        s_bt = f"loom_aot_flydsl_moe_build_tiles_int32_{arch}"
         s_w13_l = f"loom_aot_flydsl_moe_nvfp4_w13_silu_wmma_bf16_{arch}"
         s_w13_s = f"loom_aot_flydsl_moe_nvfp4_w13_silu_wmma_small_bf16_{arch}"
         s_w2_l = f"loom_aot_flydsl_moe_nvfp4_w2_wmma_bf16_{arch}"
@@ -1604,6 +1606,7 @@ static Status launch_moe_nvfp4_w2_reduce(void* const* bufs, const LaunchContext&
         parts.append(f"""
 static void init_moe_nvfp4_bf16_wmma() {{
     init_flydsl_moe_align_sort_int32();
+    init_flydsl_moe_build_tiles_int32();
     init_flydsl_moe_nvfp4_w13_silu_wmma_bf16();
     init_flydsl_moe_nvfp4_w13_silu_wmma_small_bf16();
     init_flydsl_moe_nvfp4_w2_wmma_bf16();
@@ -1616,6 +1619,7 @@ static void unload_moe_nvfp4_bf16_wmma() {{
     unload_flydsl_moe_nvfp4_w2_wmma_bf16();
     unload_flydsl_moe_nvfp4_w13_silu_wmma_small_bf16();
     unload_flydsl_moe_nvfp4_w13_silu_wmma_bf16();
+    unload_flydsl_moe_build_tiles_int32();
     unload_flydsl_moe_align_sort_int32();
 }}
 static size_t align256_nvfp4(size_t x) {{ return (x + 255u) & ~size_t(255u); }}
@@ -1628,7 +1632,9 @@ static size_t workspace_moe_nvfp4_bf16_wmma(const KernelMatchQuery& q) {{
     const size_t I = static_cast<size_t>(ins[3].dims[1] / 2);
     const size_t H = static_cast<size_t>(ins[6].dims[1]);
     const size_t mp = M * tk;
+    const size_t max_tiles = (mp + 31u) / 32u + E;
     return align256_nvfp4(mp * 4u) + align256_nvfp4((E + 1u) * 4u) +
+           align256_nvfp4(max_tiles * 4u) * 2u + 256u +
            align256_nvfp4(mp * I * 2u) + align256_nvfp4(mp * H * 2u);
 }}
 static Status launch_moe_nvfp4_bf16_wmma(void* const* bufs, const LaunchContext& ctx) {{
@@ -1644,33 +1650,41 @@ static Status launch_moe_nvfp4_bf16_wmma(void* const* bufs, const LaunchContext&
     const int32_t H = static_cast<int32_t>(w2.dims[1]);
     if (M <= 0 || tk <= 0 || E <= 0) return Status::ok();
     const size_t mp = static_cast<size_t>(M) * static_cast<size_t>(tk);
+    const bool use_large = (M >= 384) && ((H % 128) == 0) && (((I * 2) % 128) == 0) && ((K % 128) == 0) && ((I % 128) == 0);
+    const int32_t bm = use_large ? 64 : 32;
+    const int32_t max_tiles = static_cast<int32_t>((mp + static_cast<size_t>(bm) - 1u) / static_cast<size_t>(bm) + static_cast<size_t>(E));
     const size_t b_slot = align256_nvfp4(mp * 4u);
     const size_t b_off = align256_nvfp4(static_cast<size_t>(E + 1) * 4u);
+    const size_t b_tile = align256_nvfp4(static_cast<size_t>(max_tiles) * 4u);
     const size_t b_mid = align256_nvfp4(mp * static_cast<size_t>(I) * 2u);
     const size_t b_part = align256_nvfp4(mp * static_cast<size_t>(H) * 2u);
-    if (!ctx.workspace || ctx.workspace_bytes < (b_slot + b_off + b_mid + b_part)) {{
+    if (!ctx.workspace || ctx.workspace_bytes < (b_slot + b_off + b_tile * 2u + 256u + b_mid + b_part)) {{
         return Status::error(StatusCode::OutOfMemory, "moe_nvfp4_bf16_wmma workspace too small");
     }}
     uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
-    void* p_slot = ws;
-    void* p_off = ws + b_slot;
-    void* p_mid = ws + b_slot + b_off;
-    void* p_part = ws + b_slot + b_off + b_mid;
+    void* p_slot = ws; ws += b_slot;
+    void* p_off = ws; ws += b_off;
+    void* p_te = ws; ws += b_tile;
+    void* p_tm = ws; ws += b_tile;
+    void* p_tcnt = ws; ws += 256u;
+    void* p_mid = ws; ws += b_mid;
+    void* p_part = ws;
     const float gcap = static_cast<float>(ctx.attrs->get_f64("gate_softcap", 0.0));
     const float ucap = static_cast<float>(ctx.attrs->get_f64("up_softcap", 0.0));
     int32_t rc = {s_sort}_call(bufs[1], p_slot, p_off, M * tk, E, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_bf16_wmma align_sort failed (rc=" + std::to_string(rc) + ")");
-    const bool use_large = (M >= 384) && ((H % 128) == 0) && (((I * 2) % 128) == 0);
+    rc = {s_bt}_call(p_off, p_te, p_tm, p_tcnt, E, bm, max_tiles, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_bf16_wmma build_tiles failed (rc=" + std::to_string(rc) + ")");
     if (use_large) {{
-        rc = {s_w13_l}_call(bufs[0], p_slot, p_off, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+        rc = {s_w13_l}_call(bufs[0], p_slot, p_off, p_te, p_tm, p_tcnt, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
     }} else {{
-        rc = {s_w13_s}_call(bufs[0], p_slot, p_off, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+        rc = {s_w13_s}_call(bufs[0], p_slot, p_off, p_te, p_tm, p_tcnt, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
     }}
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_bf16_wmma w13 failed (rc=" + std::to_string(rc) + ")");
     if (use_large) {{
-        rc = {s_w2_l}_call(p_mid, p_slot, p_off, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
+        rc = {s_w2_l}_call(p_mid, p_slot, p_off, p_te, p_tm, p_tcnt, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
     }} else {{
-        rc = {s_w2_s}_call(p_mid, p_slot, p_off, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
+        rc = {s_w2_s}_call(p_mid, p_slot, p_off, p_te, p_tm, p_tcnt, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
     }}
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_bf16_wmma w2 failed (rc=" + std::to_string(rc) + ")");
     rc = {s_red}_call(p_part, bufs[2], bufs[9], M, tk, H, ctx.stream);
@@ -2485,7 +2499,8 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
 
-    if (_has("flydsl_moe_align_sort_int32") and _has("flydsl_moe_weighted_reduce_bf16") and
+    if (_has("flydsl_moe_align_sort_int32") and _has("flydsl_moe_build_tiles_int32") and
+        _has("flydsl_moe_weighted_reduce_bf16") and
         _has("flydsl_moe_nvfp4_w13_silu_wmma_bf16") and _has("flydsl_moe_nvfp4_w13_silu_wmma_small_bf16") and
         _has("flydsl_moe_nvfp4_w2_wmma_bf16") and _has("flydsl_moe_nvfp4_w2_wmma_small_bf16")):
         parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_nvfp4_bf16_wmma", 2)) {{

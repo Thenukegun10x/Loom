@@ -385,28 +385,29 @@ def make_inkling_msg_gate_apply_gemv_launcher(dtype_str: str = "fp32"):
 
 # ---------------------------------------------------------------------------
 # 3b. apply_tiled (M >= 16, R == 64): BH=32, BM=64, block=256
-#     Loads FORGET_W[32,64] + GAIN_W[32,64] once per CTA (coalesced) and
-#     g_bf16[64,64] once per CTA into LDS; coalesced HS/MSG/OUT across h!
+#     Transposed f_lds/ga_lds [64, 32] FP32 (8KB each) + packed g_lds [64, 32]
+#     BF16x2 (8KB) -> 24 KB total LDS (< 32 KB cliff -> 2 CTAs/CU!).
+#     Vectorized float4/int4 loads; r-outer loop reads f/ga once per r and
+#     broadcasts g across all 32 h-lanes for 8 tokens (4x fewer LDS loads).
 # ---------------------------------------------------------------------------
 
 def make_inkling_msg_gate_apply_tiled_launcher(dtype_str: str = "fp32"):
     del dtype_str
     BH, BM, R_C = 32, 64, 64
-    W_STRIDE = R_C + 1  # 65 -> zero bank conflicts when lanes index h!
-    G_STRIDE = R_C + 1
+    R_W2 = R_C // 2  # 32 Int32 (bf16x2)
     NTHR = 256  # 8 rows of m x 32 cols of h
 
     @fx.struct
     class ApplyShared:
-        f_lds: fx.Array[fx.Float32, BH * W_STRIDE, 16]
-        ga_lds: fx.Array[fx.Float32, BH * W_STRIDE, 16]
-        g_lds: fx.Array[fx.Float32, BM * G_STRIDE, 16]
+        f_lds: fx.Array[fx.Float32, R_C * BH, 16]
+        ga_lds: fx.Array[fx.Float32, R_C * BH, 16]
+        g_lds: fx.Array[fx.Int32, BM * R_W2, 16]
 
     @flyc.kernel(known_block_size=[NTHR, 1, 1])
     def _apply_tiled_kernel(
         HS: fx.Pointer,       # FP32 [M, H]
         MSG: fx.Pointer,      # FP32 [M, H]
-        G_BF16: fx.Pointer,   # BF16 [M, 64]
+        G_BF16: fx.Pointer,   # BF16 [M, 64] viewed as Int32 [M, 32]
         FORGET_W: fx.Pointer, # FP32 [H, 64]
         GAIN_W: fx.Pointer,   # FP32 [H, 64]
         OUT: fx.Pointer,      # FP32 [M, H]
@@ -422,61 +423,98 @@ def make_inkling_msg_gate_apply_tiled_launcher(dtype_str: str = "fp32"):
         ga_lds = smem.ga_lds
         g_lds = smem.g_lds
 
-        # Coalesced load FORGET_W[32, 64] and GAIN_W[32, 64]: 2048 floats / 256 = 8 per thread.
-        for it in range_constexpr(8):
-            idx = tid + fx.Int32(it * NTHR)
-            hr = _shrui_i32(idx, 6)  # 0..31
-            rr = idx & fx.Int32(63)
-            hg = h_base + hr
-            ok = hg < H
-            safe_h = fx.min(hg, H - fx.Int32(1))
-            fv = ok.select(FORGET_W[safe_h * R + rr], fx.Float32(0.0))
-            gv = ok.select(GAIN_W[safe_h * R + rr], fx.Float32(0.0))
-            (f_lds.ptr + hr * fx.Int32(W_STRIDE) + rr).store(fv.ir_value())
-            (ga_lds.ptr + hr * fx.Int32(W_STRIDE) + rr).store(gv.ir_value())
+        r_v4 = _shrui_i32(R, 2)
+        fw_t = fx.rocdl.make_buffer_tensor(fx.make_view(FORGET_W, fx.make_layout(H * R, 1)))
+        gw_t = fx.rocdl.make_buffer_tensor(fx.make_view(GAIN_W, fx.make_layout(H * R, 1)))
+        fw_d = fx.logical_divide(fw_t, fx.make_layout(4, 1))
+        gw_d = fx.logical_divide(gw_t, fx.make_layout(4, 1))
+        g_t = fx.rocdl.make_buffer_tensor(fx.make_view(G_BF16, fx.make_layout(M * fx.Int32(R_W2), 1)))
+        g_d = fx.logical_divide(g_t, fx.make_layout(4, 1))
+        atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+        zero_f4 = fx.Vector.from_elements([fx.Float32(0.0)] * 4, fx.Float32)
+        zero_i4 = fx.Vector.from_elements([fx.Int32(0)] * 4, fx.Int32)
 
-        # Coalesced load G_BF16[64, 64]: 4096 bf16 / 256 = 16 per thread.
-        for it in range_constexpr(16):
-            idx = tid + fx.Int32(it * NTHR)
-            mr = _shrui_i32(idx, 6)  # 0..63
-            rr = idx & fx.Int32(63)
-            mg = m_base + mr
-            ok = mg < M
-            safe_m = fx.min(mg, M - fx.Int32(1))
-            gv = ok.select(G_BF16[safe_m * R + rr].to(fx.Float32), fx.Float32(0.0))
-            (g_lds.ptr + mr * fx.Int32(G_STRIDE) + rr).store(gv.ir_value())
+        # Coalesced float4 load FORGET_W[32, 64] & GAIN_W[32, 64] -> transposed [64, 32] LDS.
+        # 512 float4s / 256 threads = 2 iterations.
+        for it in range_constexpr(2):
+            idx4 = tid + fx.Int32(it * NTHR)
+            hr = _shrui_i32(idx4, 4)          # 0..31
+            rr = (idx4 & fx.Int32(15)) << fx.Int32(2)  # 0,4,...,60
+            hg_l = h_base + hr
+            if_w = scf.IfOp((hg_l < H).ir_value(), [zero_f4.ir_value().type, zero_f4.ir_value().type], has_else=True)
+            with ir.InsertionPoint(if_w.then_block):
+                v_idx = hg_l * r_v4 + (idx4 & fx.Int32(15))
+                fv = _load_vec(atom, 4, fx.Float32, fw_d, v_idx)
+                gv = _load_vec(atom, 4, fx.Float32, gw_d, v_idx)
+                scf.yield_([fv.ir_value(), gv.ir_value()])
+            with ir.InsertionPoint(if_w.else_block):
+                scf.yield_([zero_f4.ir_value(), zero_f4.ir_value()])
+            fv_r = fx.Vector(if_w.results[0])
+            gv_r = fx.Vector(if_w.results[1])
+            for k in range_constexpr(4):
+                off = (rr + fx.Int32(k)) * fx.Int32(BH) + hr
+                (f_lds.ptr + off).store(fv_r[k].ir_value())
+                (ga_lds.ptr + off).store(gv_r[k].ir_value())
+
+        # Coalesced int4 load G_BF16[64, 32] (bf16x2) -> [64, 32] LDS.
+        # 512 int4s / 256 threads = 2 iterations.
+        for it in range_constexpr(2):
+            idx4 = tid + fx.Int32(it * NTHR)
+            mr = _shrui_i32(idx4, 3)          # 0..63
+            r2 = (idx4 & fx.Int32(7)) << fx.Int32(2)   # 0,4,...,28
+            mg_l = m_base + mr
+            if_g = scf.IfOp((mg_l < M).ir_value(), [zero_i4.ir_value().type], has_else=True)
+            with ir.InsertionPoint(if_g.then_block):
+                g_idx = mg_l * fx.Int32(R_W2 // 4) + (idx4 & fx.Int32(7))
+                scf.yield_([_load_vec(atom, 4, fx.Int32, g_d, g_idx).ir_value()])
+            with ir.InsertionPoint(if_g.else_block):
+                scf.yield_([zero_i4.ir_value()])
+            (g_lds.ptr + mr * fx.Int32(R_W2) + r2).store(if_g.results[0])
 
         _wg_barrier()
 
+        # r-outer loop: load f/ga [r, h_loc] once (conflict-free across 32 h-lanes),
+        # broadcast g_bf16x2 [mr, r//2] across all 32 lanes for 8 tokens.
+        zf = fx.Float32(0.0)
+        init_args = [zf.ir_value()] * 16  # fa[0..7], ga[0..7]
+        idx_ty, i32_ty = ir.IndexType.get(), ir.IntegerType.get_signless(32)
+        lp = scf.ForOp(
+            arith.index_cast(idx_ty, fx.Int32(0).ir_value()),
+            arith.index_cast(idx_ty, fx.Int32(R_W2).ir_value()),
+            arith.index_cast(idx_ty, fx.Int32(1).ir_value()),
+            init_args,
+        )
+        with ir.InsertionPoint(lp.body):
+            r2 = fx.Int32(arith.index_cast(i32_ty, lp.induction_variable))
+            r0 = r2 << fx.Int32(1)
+            off0 = r0 * fx.Int32(BH) + h_loc
+            off1 = off0 + fx.Int32(BH)
+            f0 = (f_lds.ptr + off0).load(fx.Float32)
+            f1 = (f_lds.ptr + off1).load(fx.Float32)
+            ga0 = (ga_lds.ptr + off0).load(fx.Float32)
+            ga1 = (ga_lds.ptr + off1).load(fx.Float32)
+            fa_out = []
+            ga_out = []
+            for mi in range_constexpr(8):
+                mr = m_grp + fx.Int32(mi * 8)
+                gw = (g_lds.ptr + mr * fx.Int32(R_W2) + r2).load(fx.Int32)
+                g0, g1 = _unpack_bf16x2_f32(gw)
+                cf = fx.Float32(lp.inner_iter_args[mi])
+                cg = fx.Float32(lp.inner_iter_args[8 + mi])
+                fa_out.append((cf + f0 * g0 + f1 * g1).ir_value())
+                ga_out.append((cg + ga0 * g0 + ga1 * g1).ir_value())
+            scf.yield_(fa_out + ga_out)
+
         hg = h_base + h_loc
         in_h = hg < H
-        # Each thread owns 1 h_loc across 8 tokens (m_grp, m_grp+8, ..., m_grp+56).
         for mi in range_constexpr(8):
             mr = m_grp + fx.Int32(mi * 8)
             mg = m_base + mr
-            def _do_tok(m_g=mg, m_r=mr):
-                fa = fx.Float32(0.0)
-                ga = fx.Float32(0.0)
-                f_row = f_lds.ptr + h_loc * fx.Int32(W_STRIDE)
-                ga_row = ga_lds.ptr + h_loc * fx.Int32(W_STRIDE)
-                g_row = g_lds.ptr + m_r * fx.Int32(G_STRIDE)
-                idx_ty, i32_ty = ir.IndexType.get(), ir.IntegerType.get_signless(32)
-                lp = scf.ForOp(
-                    arith.index_cast(idx_ty, fx.Int32(0).ir_value()),
-                    arith.index_cast(idx_ty, fx.Int32(R_C).ir_value()),
-                    arith.index_cast(idx_ty, fx.Int32(1).ir_value()),
-                    [fa.ir_value(), ga.ir_value()],
-                )
-                with ir.InsertionPoint(lp.body):
-                    rr = fx.Int32(arith.index_cast(i32_ty, lp.induction_variable))
-                    cf = fx.Float32(lp.inner_iter_args[0])
-                    cg = fx.Float32(lp.inner_iter_args[1])
-                    gv = (g_row + rr).load(fx.Float32)
-                    cf = cf + (f_row + rr).load(fx.Float32) * gv
-                    cg = cg + (ga_row + rr).load(fx.Float32) * gv
-                    scf.yield_([cf.ir_value(), cg.ir_value()])
-                fg = _tanh_f32(fx.Float32(lp.results[0]))
-                tg = _tanh_f32(fx.Float32(lp.results[1]))
+            fa_v = fx.Float32(lp.results[mi])
+            ga_v = fx.Float32(lp.results[8 + mi])
+            def _do_tok(m_g=mg, fv=fa_v, gv=ga_v):
+                fg = _tanh_f32(fv)
+                tg = _tanh_f32(gv)
                 o_idx = m_g * H + hg
                 OUT[o_idx] = (fx.Float32(1.0) - fg) * HS[o_idx] + tg * MSG[o_idx]
             _scf_if_do((mg < M) & in_h, _do_tok)
@@ -497,7 +535,7 @@ def make_inkling_msg_gate_apply_tiled_launcher(dtype_str: str = "fp32"):
 
     def sample_args():
         pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
-        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
-        return (pf, pf, pb, pf, pf, pf, fx.Int32(1024), fx.Int32(2304), fx.Int32(64), fx.Stream(None))
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (pf, pf, pi, pf, pf, pf, fx.Int32(1024), fx.Int32(2304), fx.Int32(64), fx.Stream(None))
 
     return launch, sample_args

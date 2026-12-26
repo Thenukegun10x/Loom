@@ -1790,6 +1790,7 @@ from expert_copy import make_expert_copy_batch_launcher
 from expert_page import make_expert_page_plan_launcher
 from nvfp4 import make_nvfp4_moe_w13_silu_launcher, make_nvfp4_moe_w2_launcher
 from nvfp4_wmma import (
+    make_moe_build_tiles_launcher,
     make_nvfp4_moe_w13_silu_bf16_wmma_launcher,
     make_nvfp4_moe_w2_bf16_wmma_launcher,
 )
@@ -1917,6 +1918,7 @@ FACTORIES = {
     "expert_page_plan": make_expert_page_plan_launcher,
     "nvfp4_moe_w13_silu": make_nvfp4_moe_w13_silu_launcher,
     "nvfp4_moe_w2": make_nvfp4_moe_w2_launcher,
+    "moe_build_tiles": make_moe_build_tiles_launcher,
     "nvfp4_moe_w13_silu_bf16_wmma": make_nvfp4_moe_w13_silu_bf16_wmma_launcher,
     "nvfp4_moe_w2_bf16_wmma": make_nvfp4_moe_w2_bf16_wmma_launcher,
     "inkling_attn_res": make_inkling_attn_res_launcher,

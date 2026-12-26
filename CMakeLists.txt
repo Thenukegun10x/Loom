@@ -242,6 +242,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_expert_page_plan_i32
     flydsl_moe_nvfp4_w13_silu_bf16
     flydsl_moe_nvfp4_w2_reduce_bf16
+    flydsl_moe_build_tiles_int32
     flydsl_moe_nvfp4_w13_silu_wmma_bf16
     flydsl_moe_nvfp4_w13_silu_wmma_small_bf16
     flydsl_moe_nvfp4_w2_wmma_bf16
