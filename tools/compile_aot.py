@@ -2339,6 +2339,65 @@ static Status launch_inkling_rmsnorm_f32(void* const* bufs, const LaunchContext&
     return Status::ok();
 }}""")
 
+    if _has("flydsl_inkling_shortconv_m1_res_bf16"):
+        sym = f"loom_aot_flydsl_inkling_shortconv_m1_res_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_shortconv_res() {{ init_flydsl_inkling_shortconv_m1_res_bf16(); }}
+static void unload_inkling_shortconv_res() {{ unload_flydsl_inkling_shortconv_m1_res_bf16(); }}
+static Status launch_inkling_shortconv_res(void* const* bufs, const LaunchContext& ctx) {{
+    const bool has_res = (ctx.num_inputs >= 5u);
+    const int32_t C = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    const int32_t sw = static_cast<int32_t>(ctx.inputs[2].dims[0]);
+    const int32_t rb = ctx.attrs->get_bool("round_bf16", false) ? 1 : 0;
+    void* res_ptr = has_res ? bufs[4] : bufs[2];
+    void* out_ptr = has_res ? bufs[5] : bufs[4];
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], res_ptr, out_ptr, C, sw, has_res ? 1 : 0, rb, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_shortconv_res failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_shortconv_m1_nc_static_bf16") and _has("flydsl_inkling_shortconv_m1_nc_dyn_bf16"):
+        syms = f"loom_aot_flydsl_inkling_shortconv_m1_nc_static_bf16_{arch}"
+        symd = f"loom_aot_flydsl_inkling_shortconv_m1_nc_dyn_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_shortconv_nc() {{
+    init_flydsl_inkling_shortconv_m1_nc_static_bf16();
+    init_flydsl_inkling_shortconv_m1_nc_dyn_bf16();
+}}
+static void unload_inkling_shortconv_nc() {{
+    unload_flydsl_inkling_shortconv_m1_nc_dyn_bf16();
+    unload_flydsl_inkling_shortconv_m1_nc_static_bf16();
+}}
+static Status launch_inkling_shortconv_nc(void* const* bufs, const LaunchContext& ctx) {{
+    const bool dyn = ctx.attrs->get_bool("dynamic", false);
+    const int32_t KVH = static_cast<int32_t>(ctx.attrs->get_i64("n_heads", 8));
+    const int32_t sw = static_cast<int32_t>(ctx.inputs[2].dims[0]);
+    const int32_t mode = static_cast<int32_t>(ctx.attrs->get_i64("mode", 1));
+    const float th = static_cast<float>(ctx.attrs->get_f64("thresh", 22.627416997969522));
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    int32_t rc = 0;
+    if (!dyn) {{
+        rc = {syms}_call(bufs[0], bufs[1], bufs[0], bufs[2], bufs[3], bufs[4], KVH, sw, mode, th, eps, ctx.stream);
+    }} else {{
+        rc = {symd}_call(bufs[0], bufs[1], bufs[4], bufs[2], bufs[3], bufs[5], KVH, sw, mode, th, eps, ctx.stream);
+    }}
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_shortconv_nc failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_router_m1_bf16"):
+        sym = f"loom_aot_flydsl_inkling_router_m1_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_router_bf16() {{ init_flydsl_inkling_router_m1_bf16(); }}
+static void unload_inkling_router_bf16() {{ unload_flydsl_inkling_router_m1_bf16(); }}
+static Status launch_inkling_router_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t N = static_cast<int32_t>(ctx.inputs[1].dims[0]);
+    const int32_t K = static_cast<int32_t>(ctx.inputs[1].dims[1]);
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], N, K, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_router_bf16 failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
     # 5. moe_weighted_reduce
     for dt in ("bf16", "fp32"):
         kid = f"flydsl_moe_weighted_reduce_{dt}"
@@ -2781,8 +2840,18 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         ("cast", "flydsl_inkling_cast_bf16_f32", "inkling_cast_bf16_f32", "{DType::BF16}", "{DType::FP32}"),
         ("inkling_rmsnorm_f32", "flydsl_inkling_rmsnorm_f32_bf16", "inkling_rmsnorm_f32",
          "{DType::FP32, DType::BF16}", "{DType::BF16}"),
+        ("inkling_shortconv_res", "flydsl_inkling_shortconv_m1_res_bf16", "inkling_shortconv_res",
+         "{}", "{DType::FP32}"),
+        ("inkling_shortconv_norm_clip", "flydsl_inkling_shortconv_m1_nc_static_bf16", "inkling_shortconv_nc",
+         "{}", "{DType::BF16}"),
+        ("inkling_router_bf16", "flydsl_inkling_router_m1_bf16", "inkling_router_bf16",
+         "{DType::BF16, DType::FP32}", "{DType::FP32}"),
     ):
-        chk_id = "flydsl_inkling_shortconv_static_bf16" if op_n == "inkling_shortconv" else vid
+        chk_id = (
+            "flydsl_inkling_shortconv_static_bf16"
+            if op_n == "inkling_shortconv"
+            else ("flydsl_inkling_shortconv_m1_nc_static_bf16" if op_n == "inkling_shortconv_norm_clip" else vid)
+        )
         if _has(chk_id):
             parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "{op_n}", 2)) {{
         KernelEntry ke;
@@ -5143,6 +5212,9 @@ def main() -> int:
             "inkling_msg_gate_m1_norm_down",
             "inkling_msg_gate_m1_apply_v4",
             "inkling_rmsnorm_f32_v4",
+            "inkling_shortconv_m1_res",
+            "inkling_shortconv_m1_norm_clip",
+            "inkling_router_m1_bf16",
         ):
             extra_deps.append(inkling_dec_opt_file)
             if inkling_msg_gate_file:

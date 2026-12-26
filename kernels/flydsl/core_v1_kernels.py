@@ -1813,6 +1813,9 @@ from inkling_decode_opt import (
     make_inkling_msg_gate_m1_apply_v4_launcher,
     make_inkling_msg_gate_m1_norm_down_launcher,
     make_inkling_rmsnorm_f32_v4_launcher,
+    make_inkling_router_m1_bf16_launcher,
+    make_inkling_shortconv_m1_norm_clip_launcher,
+    make_inkling_shortconv_m1_res_launcher,
 )
 from inkling_msg_gate import (
     make_inkling_msg_gate_apply_gemv_launcher,
@@ -1960,4 +1963,7 @@ FACTORIES = {
     "inkling_cast": make_inkling_cast_launcher,
     "inkling_rmsnorm_f32": make_inkling_rmsnorm_f32_launcher,
     "inkling_rmsnorm_f32_v4": make_inkling_rmsnorm_f32_v4_launcher,
+    "inkling_shortconv_m1_res": make_inkling_shortconv_m1_res_launcher,
+    "inkling_shortconv_m1_norm_clip": make_inkling_shortconv_m1_norm_clip_launcher,
+    "inkling_router_m1_bf16": make_inkling_router_m1_bf16_launcher,
 }

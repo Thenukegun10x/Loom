@@ -1829,19 +1829,36 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         if (!is_sliding) {
             if (Status st = linear_dense(kh, lp + "attn.k_sconv.weight_proj", k_dyn); !st) return st;
         }
-        if (Status st = shortconv(k_lin, lp + (is_sliding ? "attn.k_sconv.weight" : "attn.k_sconv.static_w"),
-                                  conv_states[slot * 4u + 0u], KVH * D, pos_ids, !is_sliding, k_dyn,
-                                  "ck" + stag, k_sc); !st) return st;
-        if (Status st = reshape(k_sc, {Mi, KVH, D}, k_3d); !st) return st;
-        {
+        if (M == 1u && D == 128) {
+            uint32_t kw = 0, kst = 0;
+            if (Status st = bind_w(lp + (is_sliding ? "attn.k_sconv.weight" : "attn.k_sconv.static_w"), kw); !st) return st;
+            if (Status st = bind_in("ck" + stag, TensorDesc::make_dense(DType::FP32, {16, KVH * D}), conv_states[slot * 4u + 0u], kst); !st) return st;
+            std::vector<uint32_t> sins = {k_lin, kw, kst, pos_ids};
+            if (!is_sliding) sins.push_back(k_dyn);
             AttrMap ca;
+            ca.set("dynamic", !is_sliding);
+            ca.set("head_dim", static_cast<int64_t>(D));
+            ca.set("n_heads", KVH);
             ca.set("mode", static_cast<int64_t>(1));
-            ca.set("use_scale", false);
-            ca.set("use_log", false);
             ca.set("thresh", cfg.qk_l2_clip_threshold);
             ca.set("eps", cfg.rms_norm_eps);
-            if (Status st = gb.add_node("core", "inkling_norm_clip", {k_3d, w_qsc, pos_ids}, 1, ca, {}, tmp); !st) return st;
+            if (Status st = gb.add_node("core", "inkling_shortconv_norm_clip", sins, 1, ca, {}, tmp); !st) return st;
             k_n = tmp[0];
+        } else {
+            if (Status st = shortconv(k_lin, lp + (is_sliding ? "attn.k_sconv.weight" : "attn.k_sconv.static_w"),
+                                      conv_states[slot * 4u + 0u], KVH * D, pos_ids, !is_sliding, k_dyn,
+                                      "ck" + stag, k_sc); !st) return st;
+            if (Status st = reshape(k_sc, {Mi, KVH, D}, k_3d); !st) return st;
+            {
+                AttrMap ca;
+                ca.set("mode", static_cast<int64_t>(1));
+                ca.set("use_scale", false);
+                ca.set("use_log", false);
+                ca.set("thresh", cfg.qk_l2_clip_threshold);
+                ca.set("eps", cfg.rms_norm_eps);
+                if (Status st = gb.add_node("core", "inkling_norm_clip", {k_3d, w_qsc, pos_ids}, 1, ca, {}, tmp); !st) return st;
+                k_n = tmp[0];
+            }
         }
 
         uint32_t v_lin = 0, v_dyn = 0, v_sc = 0, v_3d = 0, v_n = 0;
@@ -1849,18 +1866,34 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         if (!is_sliding) {
             if (Status st = linear_dense(vh, lp + "attn.v_sconv.weight_proj", v_dyn); !st) return st;
         }
-        if (Status st = shortconv(v_lin, lp + (is_sliding ? "attn.v_sconv.weight" : "attn.v_sconv.static_w"),
-                                  conv_states[slot * 4u + 1u], KVH * D, pos_ids, !is_sliding, v_dyn,
-                                  "cv" + stag, v_sc); !st) return st;
-        if (Status st = reshape(v_sc, {Mi, KVH, D}, v_3d); !st) return st;
-        {
+        if (M == 1u && D == 128) {
+            uint32_t vw = 0, vst = 0;
+            if (Status st = bind_w(lp + (is_sliding ? "attn.v_sconv.weight" : "attn.v_sconv.static_w"), vw); !st) return st;
+            if (Status st = bind_in("cv" + stag, TensorDesc::make_dense(DType::FP32, {16, KVH * D}), conv_states[slot * 4u + 1u], vst); !st) return st;
+            std::vector<uint32_t> sins = {v_lin, vw, vst, pos_ids};
+            if (!is_sliding) sins.push_back(v_dyn);
             AttrMap ca;
+            ca.set("dynamic", !is_sliding);
+            ca.set("head_dim", static_cast<int64_t>(D));
+            ca.set("n_heads", KVH);
             ca.set("mode", static_cast<int64_t>(2));
-            ca.set("use_scale", false);
-            ca.set("use_log", false);
             ca.set("eps", cfg.rms_norm_eps);
-            if (Status st = gb.add_node("core", "inkling_norm_clip", {v_3d, w_qsc, pos_ids}, 1, ca, {}, tmp); !st) return st;
+            if (Status st = gb.add_node("core", "inkling_shortconv_norm_clip", sins, 1, ca, {}, tmp); !st) return st;
             v_n = tmp[0];
+        } else {
+            if (Status st = shortconv(v_lin, lp + (is_sliding ? "attn.v_sconv.weight" : "attn.v_sconv.static_w"),
+                                      conv_states[slot * 4u + 1u], KVH * D, pos_ids, !is_sliding, v_dyn,
+                                      "cv" + stag, v_sc); !st) return st;
+            if (Status st = reshape(v_sc, {Mi, KVH, D}, v_3d); !st) return st;
+            {
+                AttrMap ca;
+                ca.set("mode", static_cast<int64_t>(2));
+                ca.set("use_scale", false);
+                ca.set("use_log", false);
+                ca.set("eps", cfg.rms_norm_eps);
+                if (Status st = gb.add_node("core", "inkling_norm_clip", {v_3d, w_qsc, pos_ids}, 1, ca, {}, tmp); !st) return st;
+                v_n = tmp[0];
+            }
         }
 
         uint32_t kc_tid = 0, vc_tid = 0, ks_tid = 0, vs_tid = 0;
@@ -1932,16 +1965,29 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             if (Status st = emit_kv_append(); !st) return st;
         }
         if (Status st = linear_i8(sdpa_o, lp + "attn.wo_ud.weight", o_lin); !st) return st;
-        if (Status st = shortconv(o_lin, lp + "attn_sconv.weight", conv_states[slot * 4u + 2u],
-                                  H, pos_ids, false, 0u, "ca" + stag, ac_b); !st) return st;
-        if (Status st = cast_dt(ac_b, "fp32", ac_f); !st) return st;
-
         std::vector<uint32_t> mlp_bs = bs_in;
-        uint32_t res_f = ac_f;
-        if (is_bnd) {
-            mlp_bs.push_back(block_res);
+        uint32_t res_f = 0;
+        if (M == 1u) {
+            uint32_t aw = 0, ast = 0;
+            if (Status st = bind_w(lp + "attn_sconv.weight", aw); !st) return st;
+            if (Status st = bind_in("ca" + stag, TensorDesc::make_dense(DType::FP32, {16, H}), conv_states[slot * 4u + 2u], ast); !st) return st;
+            std::vector<uint32_t> sins = {o_lin, aw, ast, pos_ids};
+            if (!is_bnd) sins.push_back(block_res);
+            AttrMap sa;
+            sa.set("round_bf16", false);
+            if (Status st = gb.add_node("core", "inkling_shortconv_res", sins, 1, sa, {}, tmp); !st) return st;
+            res_f = tmp[0];
+            if (is_bnd) mlp_bs.push_back(block_res);
         } else {
-            if (Status st = add_f32(block_res, ac_f, res_f); !st) return st;
+            if (Status st = shortconv(o_lin, lp + "attn_sconv.weight", conv_states[slot * 4u + 2u],
+                                      H, pos_ids, false, 0u, "ca" + stag, ac_b); !st) return st;
+            if (Status st = cast_dt(ac_b, "fp32", ac_f); !st) return st;
+            res_f = ac_f;
+            if (is_bnd) {
+                mlp_bs.push_back(block_res);
+            } else {
+                if (Status st = add_f32(block_res, ac_f, res_f); !st) return st;
+            }
         }
         mlp_bs.push_back(res_f);
 
@@ -1957,10 +2003,17 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             if (Status st = msg_gate(mlp_h_f, m_mlp, lp + "controllers.mlp", mlp_h_f); !st) return st;
         }
         if (Status st = rmsnorm_f32_to_bf16(mlp_h_f, lp + "mlp_norm.weight", mlp_in_bf16); !st) return st;
-        if (Status st = cast_dt(mlp_in_bf16, "fp32", mlp_in_f32); !st) return st;
 
         uint32_t r_logits = 0, w_rb = 0;
-        if (Status st = linear_dense(mlp_in_f32, lp + "mlp.gate.weight", r_logits); !st) return st;
+        if (M == 1u && (H % 4) == 0 && (E % 2) == 0) {
+            uint32_t w_rg = 0;
+            if (Status st = bind_w(lp + "mlp.gate.weight", w_rg); !st) return st;
+            if (Status st = gb.add_node("core", "inkling_router_bf16", {mlp_in_bf16, w_rg}, 1, AttrMap{}, {}, tmp); !st) return st;
+            r_logits = tmp[0];
+        } else {
+            if (Status st = cast_dt(mlp_in_bf16, "fp32", mlp_in_f32); !st) return st;
+            if (Status st = linear_dense(mlp_in_f32, lp + "mlp.gate.weight", r_logits); !st) return st;
+        }
         if (Status st = bind_w(lp + "mlp.gate.bias", w_rb); !st) return st;
         AttrMap ra;
         ra.set("top_k", TK);
@@ -2106,6 +2159,16 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             }
         }
 
+        if (M == 1u) {
+            uint32_t mw = 0, mst = 0;
+            if (Status st = bind_w(lp + "mlp_sconv.weight", mw); !st) return st;
+            if (Status st = bind_in("cm" + stag, TensorDesc::make_dense(DType::FP32, {16, H}), conv_states[slot * 4u + 3u], mst); !st) return st;
+            AttrMap sa;
+            sa.set("round_bf16", true);
+            if (Status st = gb.add_node("core", "inkling_shortconv_res", {mlp_out, mw, mst, pos_ids, res_f}, 1, sa, {}, tmp); !st) return st;
+            h_out = tmp[0];
+            return Status::ok();
+        }
         uint32_t mc_b = 0, mc_f = 0, sum_f = 0, out_b = 0;
         if (Status st = shortconv(mlp_out, lp + "mlp_sconv.weight", conv_states[slot * 4u + 3u],
                                   H, pos_ids, false, 0u, "cm" + stag, mc_b); !st) return st;

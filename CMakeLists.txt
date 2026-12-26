@@ -277,6 +277,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_inkling_cast_bf16_f32
     flydsl_inkling_rmsnorm_f32_bf16
     flydsl_inkling_rmsnorm_f32_v4_bf16
+    flydsl_inkling_shortconv_m1_res_bf16
+    flydsl_inkling_shortconv_m1_nc_static_bf16
+    flydsl_inkling_shortconv_m1_nc_dyn_bf16
+    flydsl_inkling_router_m1_bf16
   )
 
   if(WIN32)
