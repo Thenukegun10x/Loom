@@ -271,18 +271,26 @@ LoomTensorEntry make_entry(const std::string& name, DType dt, LayoutKind layout,
 int main(int argc, char** argv) {
     std::string model_dir, out_path;
     bool do_crc = true;
+    uint32_t rot_block = 0u;
+    uint64_t rot_seed = 1337u;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (a == "--no-checksums") do_crc = false;
+        else if (a == "--rot-block" && i + 1 < argc) rot_block = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--rot-seed" && i + 1 < argc) rot_seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         else {
-            std::fprintf(stderr, "Usage: loom_pack_inkling --model-dir <dir> --out <file.loom> [--no-checksums]\n");
+            std::fprintf(stderr, "Usage: loom_pack_inkling --model-dir <dir> --out <file.loom> [--no-checksums] [--rot-block 0|128] [--rot-seed <u64>]\n");
             return 2;
         }
     }
     if (model_dir.empty() || out_path.empty()) {
-        std::fprintf(stderr, "Usage: loom_pack_inkling --model-dir <dir> --out <file.loom> [--no-checksums]\n");
+        std::fprintf(stderr, "Usage: loom_pack_inkling --model-dir <dir> --out <file.loom> [--no-checksums] [--rot-block 0|128] [--rot-seed <u64>]\n");
+        return 2;
+    }
+    if (rot_block != 0u && rot_block != 128u) {
+        std::fprintf(stderr, "--rot-block must be 0 or 128 (got %u)\n", rot_block);
         return 2;
     }
 
@@ -404,6 +412,8 @@ int main(int argc, char** argv) {
         {"model.loop_num_passes", LoomMetaValue::make_u64(loop_passes)},
         {"model.loop_gate_rank", LoomMetaValue::make_u64(loop_gate_rank)},
         {"model.nvfp4_layer_end", LoomMetaValue::make_u64(nvfp4_layer_end)},
+        {"model.quant_rot_block", LoomMetaValue::make_u64(rot_block)},
+        {"model.quant_rot_seed", LoomMetaValue::make_u64(rot_seed)},
         {"split.role", LoomMetaValue::make_string("text")},
     };
 
@@ -621,9 +631,18 @@ int main(int argc, char** argv) {
             if (!read_slice(st_in, info.offset, raw.data(), raw.size())) return 1;
             std::vector<int8_t> qi8;
             std::vector<uint16_t> sf16;
-            if (Status st = int8_quantize_chunk(raw.data(), DType::BF16, rows, cols, qi8, sf16); !st) {
+            if (rot_block > 0u && (cols % static_cast<int64_t>(rot_block)) != 0) {
+                std::fprintf(stderr, "cols=%lld not divisible by rot_block=%u on %s\n",
+                             static_cast<long long>(cols), rot_block, name.c_str());
+                return 1;
+            }
+            if (Status st = int8_quantize_chunk(raw.data(), DType::BF16, rows, cols, qi8, sf16, rot_block, rot_seed); !st) {
                 std::fprintf(stderr, "int8_quantize_chunk failed on %s: %s\n", name.c_str(), st.message.c_str());
                 return 1;
+            }
+            if (rot_block > 0u) {
+                std::printf("[RWHT-%u INT8] %s [%lld, %lld]\n", rot_block, name.c_str(),
+                            static_cast<long long>(rows), static_cast<long long>(cols));
             }
             if (!emit_bytes(make_entry(name, DType::INT8, LayoutKind::DenseContiguous, {rows, cols}, qi8.size()),
                             qi8.data(), qi8.size()) ||

@@ -1508,10 +1508,16 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         uint32_t wt = 0, ws = 0;
         if (Status st = bind_w(wn, wt); !st) return st;
         if (Status st = bind_w(sn, ws); !st) return st;
+        const int64_t rb = (qe && qe->rot_kind == "rwht")
+                               ? static_cast<int64_t>(qe->rot_block)
+                               : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_block", 0));
+        const int64_t rs = (qe && qe->rot_kind == "rwht")
+                               ? static_cast<int64_t>(qe->rot_seed)
+                               : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_seed", 1337));
         AttrMap qa;
         qa.set("trans_b", true);
-        qa.set("rot_block", static_cast<int64_t>(0));
-        qa.set("rot_seed", static_cast<int64_t>(0));
+        qa.set("rot_block", rb);
+        qa.set("rot_seed", rs);
         std::vector<uint32_t> o;
         if (Status st = gb.add_node("core", "linear_i8_w8a8", {x_bf16, wt, ws}, 1, qa, {}, o); !st) return st;
         out_tid = o[0];
@@ -2051,10 +2057,16 @@ Status build_inkling_lm_head_graph(const OpsetRegistry& opset,
     if (!s) return Status::error(StatusCode::NotFound, "missing inkling unembed scales");
     if (Status st = bind_in(wn, w->desc, w->device_ptr, wt); !st) return st;
     if (Status st = bind_in(sn, s->desc, s->device_ptr, ws); !st) return st;
+    const int64_t rb = (qe && qe->rot_kind == "rwht")
+                           ? static_cast<int64_t>(qe->rot_block)
+                           : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_block", 0));
+    const int64_t rs = (qe && qe->rot_kind == "rwht")
+                           ? static_cast<int64_t>(qe->rot_seed)
+                           : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_seed", 1337));
     AttrMap qa;
     qa.set("trans_b", true);
-    qa.set("rot_block", static_cast<int64_t>(0));
-    qa.set("rot_seed", static_cast<int64_t>(0));
+    qa.set("rot_block", rb);
+    qa.set("rot_seed", rs);
     std::vector<uint32_t> raw, out;
     if (Status st = gb.add_node("core", "linear_i8_w8a8", {h_in, wt, ws}, 1, qa, {}, raw); !st) return st;
     AttrMap sca;
