@@ -177,6 +177,9 @@ Executable& Executable::operator=(Executable&& other) noexcept {
         captured_ptrs_ = std::move(other.captured_ptrs_);
         launch_count_ = other.launch_count_;
         hip_graph_replay_count_ = other.hip_graph_replay_count_;
+        profile_ablate_ = other.profile_ablate_;
+        node_hooks_ = std::move(other.node_hooks_);
+        after_run_cleanup_ = std::move(other.after_run_cleanup_);
 
         other.arena_ptr_ = nullptr;
         other.workspace_ptr_ = nullptr;
@@ -187,6 +190,9 @@ Executable& Executable::operator=(Executable&& other) noexcept {
         other.output_count_ = 0;
         other.launch_count_ = 0;
         other.hip_graph_replay_count_ = 0;
+        other.profile_ablate_ = false;
+        other.node_hooks_.clear();
+        other.after_run_cleanup_ = nullptr;
     }
     return *this;
 }
