@@ -43,6 +43,7 @@ void print_usage() {
         "  --max-seq <n>           Maximum sequence length (default: 4096)\n"
         "  --chunk-size <n>        Prefill chunk size\n"
         "  --prompt <text>         Prompt text (uses embedded chat template unless --raw-prompt)\n"
+        "  --prompt-file <path>    Read prompt text from UTF-8 file (for long prompts)\n"
         "  --prompt-ids <csv>      Comma-separated token IDs\n"
         "  --raw-prompt            Bypass chat templating\n"
         "  --enable-thinking       Enable thinking/reasoning mode\n"
@@ -69,6 +70,7 @@ int main(int argc, char** argv) {
     EngineConfig ecfg;
     std::string prompt_csv = "0";
     std::string prompt_text;
+    std::string prompt_file;
     bool prompt_text_set = false;
     bool raw_prompt = false;
     int enable_thinking = -1;
@@ -116,6 +118,7 @@ int main(int argc, char** argv) {
         else if (a == "--act-group" && i + 1 < argc) ecfg.act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) { prompt_text = argv[++i]; prompt_text_set = true; }
+        else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
         else if (a == "--raw-prompt") raw_prompt = true;
         else if (a == "--enable-thinking") enable_thinking = 1;
         else if (a == "--no-thinking") enable_thinking = 0;
@@ -145,6 +148,19 @@ int main(int argc, char** argv) {
     if (ecfg.model_path.empty()) {
         std::fprintf(stderr, "[loom_run] --model <path> is required (use --help for usage)\n");
         return 2;
+    }
+    if (!prompt_file.empty()) {
+        if (prompt_text_set) {
+            std::fprintf(stderr, "[loom_run] specify only one of --prompt or --prompt-file\n");
+            return 2;
+        }
+        std::ifstream pin(prompt_file, std::ios::binary);
+        if (!pin) {
+            std::fprintf(stderr, "[loom_run] failed opening --prompt-file: %s\n", prompt_file.c_str());
+            return 2;
+        }
+        prompt_text.assign((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
+        prompt_text_set = true;
     }
 
     if ((top_k_set || top_p_set || min_p_set) && !temperature_set) temperature_cli = 1.0;
