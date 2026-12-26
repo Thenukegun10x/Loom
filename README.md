@@ -2,7 +2,7 @@
 
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-> **Status: 0.0.2-alpha.** Current focus is Zaya-1.5-8B (AR + single-forward diffusion), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+> **Status: 0.0.2-alpha.** Current focus is Zaya-1.5-8B (AR + single-forward diffusion), Inkling-2-Mini (looped MoE transformer with NVFP4/INT8 offloading and INT8 KV), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
 >
 > *Note: Loom is an independent project and is not affiliated with AMD's HRX ("Loom") compiler/IR stack.*
 
@@ -10,12 +10,15 @@
 
 ## Highlights
 
-- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`153` kernel objects).
+- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`200` kernel objects).
 - **Zero-runtime-Python execution:** `loom_run` and `loom_serve` are standalone statically-linked (`/MT`) binaries (~4.4–4.6 MB). No Python, FlyDSL, or VC++ Redistributable required at runtime — only `amdhip64_7.dll` (bundled in the release ZIP or from ROCm 7.2) and the AMD GPU driver.
 - **Single-file `.loom` models:** Metadata, tensor index, quant descriptors, tokenizer, chat template, and aligned tensor data in one file.
-- **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation) and grouped INT4 W4A8 kernels, plus vectorized INT8 MoE and quantized LM head paths.
+- **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation), grouped INT4 W4A8 kernels, and lossless NVFP4 MoE kernels (BF16 WMMA prefill + decode), plus vectorized INT8 MoE and quantized LM head paths.
+- **MoE expert offloading & GPU-managed paging:** Offload routed experts to pinned host RAM with a configurable VRAM cache (`--expert-cache-gb`), optional pinned input embeddings (`--offload-embeddings`), mapped zero-bounce H2D DMA, and single-graph **halving-LFU (`hl=32`, LRU tie-break)** GPU-side paging (`gpu_paging=1`).
+- **LES (Look-ahead Expert Prefetch):** Speculative next-layer expert prefetching overlapped behind layer compute and auto-tuned against PCIe H2D bandwidth, compute shadow, and online hit precision (see [Expert offloading & LES](#expert-offloading--les-look-ahead-expert-prefetch)).
 - **HIP Graph decode:** Static graph capture/replay for decode; chunked prefill with padded-tail graph reuse.
 - **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with chat templates, streaming, stop sequences, and reasoning/answer splitting.
+- **Inkling-2-Mini support:** Looped transformer with resident NVFP4 `L0–19` experts, offloaded INT8 `L20–23` epilogue with double-buffered layer-major group-staged prefill, Attention Residuals, MessageGate, shortconv, GQA-3 Split-K SDPA, and optional `g32_fp16` INT8 KV cache (`1.88×` compression).
 - **Zaya support (AR + single-forward diffusion):** CCA projection/ring state, fused router with cross-layer EDA state, top-1 MoE experts, partial RoPE, custom chat template, INT8 experts/attention/LM head, plus Zaya single-forward self-speculative decoding (16-row mask canvas, 8 causal verify rows, INT8 diffusion head + rank-256 Markov chain).
 
 ---
@@ -25,10 +28,33 @@
 | Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.2-alpha`) |
 |---|---|---|---|---|
 | **Zaya-1.5-8B** | Zaya decoder (CCA + router EDA + top-1 MoE) | `zaya-1.5-8b-mtp-i8.loom` (~10.0 GiB) or `zaya-1.5-8b-ar-i8.loom` (~9.3 GiB) | Built-in single-forward diffusion (16-row canvas, 8 verify rows) | Tested (AR + MTP) |
+| **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht.loom` (~16.5 GiB; ~11.8 GB resident, experts/embed offloaded) | AR only | Tested (16 GB VRAM w/ offload + INT8 KV) |
 | **MiniCPM5-15B-A2.5B** | Generic Llama-style MoE decoder (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-15b-a2.5b-i4.loom` (~8.7 GiB) + `minicpm5-15b-a2.5b-dspark-i8.loom` (~441 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 | **MiniCPM5-2B** | Generic Llama-style dense transformer (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-2b-i8.loom` (~2.6 GiB) + `minicpm5-2b-dspark-i8.loom` (~341 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 
-Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the three models above are validated for `0.0.2-alpha`.
+Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the four models above are validated.
+
+---
+
+## Expert offloading & LES (Look-ahead Expert Prefetch)
+
+Models whose experts exceed VRAM can keep routed experts in pinned host RAM with a fixed VRAM cache (`--expert-cache-gb <GB>`). Loom supports two decode paging modes:
+
+- **GPU-managed single-graph paging (`--gpu-paging auto|on`, default for Inkling):** A single-WG FlyDSL planner (`core.moe_page_remap@v2` in `kernels/flydsl/expert_page.py`) resolves routed IDs entirely on the GPU with zero host synchronization, copying misses straight from mapped pinned RAM so decode stays one `hipGraphLaunch`. Eviction uses **halving-LFU (`hl=32`, LRU tie-break)**: per-expert saturating counts `[0..15]` are halved every 32 calls to adapt across topic shifts, cutting H2D bytes by **8.5–12.7%** and boosting hit rate by **+3.5–5.8 pp** vs pure LRU on Inkling-2-Mini (`13` slots).
+- **Host-hooked decode paging (`--gpu-paging off`):** Uses CPU-side `ExpertTier` with 2-hit promotion + optional scratch slots and **LES**.
+
+### What is LES?
+
+**LES (Look-ahead Expert Prefetch)** is Loom's speculative MoE prefetching mechanism (`--les-k <auto|0|n>`, `--les-max-copy <n>`), adapted from MiniCPM-style look-ahead routing. In naive expert offloading, each MoE layer stalls sequentially: run router → sync IDs to CPU → check cache → DMA missing experts over PCIe → run experts.
+
+LES eliminates part of that stall by **predicting layer `L+1`'s experts inside layer `L`**, with zero extra RMSNorm:
+
+1. **Zero-extra-norm look-ahead:** Layer `L`'s already-normalized MLP input (`n2_L`) is fed directly into layer `L+1`'s router (`mlp.gate.weight`) *before* layer `L`'s own router runs.
+2. **Overlapped D2H:** The tiny predicted top-`K` IDs copy back asynchronously behind layer `L`'s router and drain in the same sync already required for layer `L`'s slot lookup.
+3. **Shadow-overlapped H2D:** Predicted non-resident experts are queued on a dedicated `copy_stream_` *after* layer `L`'s demand copies, overlapping layer `L+1`'s PCIe transfer behind layer `L`'s GPU compute.
+4. **Self-calibrating auto-tune (RAM/PCIe aware):** Rather than hardcoding a fixed prefetch count, Loom measures real PCIe H2D bandwidth and adjacent-layer compute shadow during the first ~20 intervals (`raw_cap = 0.35 * est_shadow_ms * bw_h2d_gbps / expert_mb`, clamped `[0, 4]`), then adjusts the cap live over 128-prefetch windows based on observed precision (`< 0.42` / `< 0.55` / `>= 0.70`).
+
+**Current status:** LES runs on generic MoE CPU-hook decode (e.g., MiniCPM5-15B-A2.5B with `--gpu-paging off`). It is currently disabled on Inkling-2-Mini and bypassed under `gpu_paging=1` — see [Known limitations](#known-limitations). Offline causal ablations via `LOOM_TRACE_EXPERTS=<path>` showed that for Inkling's final four offloaded layers (`L20–23`), adjacent-layer shadow (`~0.185 ms`) is shorter than one `7.97 MB` INT8 expert DMA (`~0.295 ms` @ `27 GB/s`), whereas a causal `online_sgd` predictor over `L0–15` router logits feeding non-polluting prefetch slots during the `~5.4 ms` idle-PCIe window before `L20` can hide `~0.9–1.8 ms/tok` — planned as a future single-graph LES upgrade.
 
 ---
 
@@ -168,6 +194,27 @@ Set `"reasoning":{"effort":"none"}` to skip reasoning, or start the server with 
 
 ---
 
+## Quick start: Inkling-2-Mini (looped MoE, 16 GB VRAM with offloading)
+
+With a packed `inkling-2-mini-nvfp4-rwht.loom` (~16.5 GiB: lossless NVFP4 `L0–19` experts kept in VRAM, INT8 RWHT-128 dense layers, INT8 `L20–23` epilogue experts pinned to RAM at ~3.89 GiB, and BF16 input embeddings pinned to RAM at ~883 MiB via `--offload-embeddings`):
+
+```powershell
+.\build\windows-release\loom_run.exe `
+  --model "G:\Models Hip Inference\Inkling-2-Mini\inkling-2-mini-nvfp4-rwht.loom" `
+  --expert-cache-gb 0.42 --offload-embeddings --kv-dtype int8 `
+  --max-seq 4096 --chunk-size 768 `
+  --prompt-file "prompt.txt" --no-thinking --max-new 256 --temperature 0
+```
+
+Useful flags for long-context / offloaded runs:
+- `--prompt-file <path>` — read a UTF-8 prompt directly from disk (avoids Windows CLI length limits)
+- `--kv-dtype int8` — `g32_fp16` INT8 KV cache (`136 B` vs `256 B` BF16 per head/token = `1.88×` smaller KV)
+- `--expert-cache-gb 0.42` — `13` VRAM slots per offloaded `L20–23` layer (~395 MiB); use `0.26` (`8` slots) for `16k–30k` context on 16 GB cards
+- `--offload-embeddings` — pins the untied BF16 embedding table in RAM (works on all models, even resident ones)
+- `LOOM_TRACE_EXPERTS=<file>` (env var) — dumps per-layer router logits/IDs and hidden taps during Inkling decode for offline cache/LES ablation (zero overhead when unset)
+
+---
+
 ## Quick start: MiniCPM5-15B-A2.5B (+ DSpark)
 
 With pre-packed `.loom` files (`minicpm5-15b-a2.5b-i4.loom` = INT4-g32 experts + INT8 RWHT-128 attn/dense/LM head; optional draft `minicpm5-15b-a2.5b-dspark-i8.loom` = INT8 DSpark):
@@ -219,11 +266,25 @@ MiniCPM5-2B runs on Loom's generic Llama-style dense decoder (`RMSNorm`, `RoPE`,
 
 ---
 
-## Measured performance (`0.0.1-alpha`)
+## Measured performance
 
-RX 9070 XT (`gfx1201`), `--kv-dtype bf16`, `--chunk-size 1024`, greedy (`--temperature 0`), sequential runs with no competing GPU processes:
+RX 9070 XT (`gfx1201`), greedy (`--temperature 0`), sequential runs with no competing GPU processes.
 
-### Zaya-1.5-8B (`zaya-1.5-8b-mtp-i8.loom` / optional `zaya-1.5-8b-ar-i8.loom`)
+### Inkling-2-Mini (`inkling-2-mini-nvfp4-rwht.loom`, INT8 KV, `--offload-embeddings`)
+
+Measured on `main` (`55c2c83` for `2.6k`/short; `fc59b93` before decode fusions & `hLFU32` for `15k`/`30k`):
+
+| Workload | Cache (`slots`) | Prefill | Decode | Hit rate / KV |
+|---|---|---:|---:|---:|
+| `APACHE-2.0.txt` (`2,631` tok, `ms=4096`, `c768`, 255 dec) | `0.42 GB` (`13`, `hLFU32`) | **3,639.0 tok/s** (723.0 ms) | **71.25 tok/s** (14.04 ms/tok) | **60.1%** (+5.8 pp vs LRU) / 174.5 MB |
+| C++20 SPSC prompt (`49` tok, `ms=4096`, `c768`, 255 dec) | `0.42 GB` (`13`, `hLFU32`) | 272.5 tok/s (179.8 ms) | **73.02 tok/s** (13.69 ms/tok) | **61.4%** (+3.5 pp vs LRU) / 174.5 MB |
+| C++20 SPSC prompt (`49` tok, LRU baseline, 255 dec) | `0.42 GB` (`13`, LRU) | 269.3 tok/s (181.9 ms) | 71.31 tok/s (14.02 ms/tok) | 57.9% / 174.5 MB |
+| Long ctx (`14,978` tok, `ms=16384`, `c768`, `fc59b93`, 23 dec) | `0.26 GB` (`8`, LRU) | **4,228.5 tok/s** (3,542.2 ms) | 56.06 tok/s (17.84 ms/tok) | 41.4% / 384.5 MB *(vs 699.5 MB BF16)* |
+| Ultra-long (`29,954` tok, `ms=32768`, `c512`, `fc59b93`, 23 dec) | `0.26 GB` (`8`, LRU) | 1,009.5 tok/s *(WDDM prefill spill)* | 51.62 tok/s (19.37 ms/tok) | 41.4% / 664.5 MB |
+
+On the `14,978`-token prompt, switching KV from BF16 to `g32_fp16` INT8 saved `315 MB` of VRAM and eliminated WDDM prefill spilling (`859.5 → 4,228.5 tok/s`, **4.92×** faster prefill). On `APACHE-2.0.txt`, `24/24` greedy tokens matched BF16 KV. Across both 255-token decode workloads, switching `gpu_paging=1` from pure LRU to `hLFU32` dropped H2D transfers by `3.77 GB` (`-12.7%`) on `APACHE-2.0.txt` and `2.34 GB` (`-8.5%`) on the C++20 prompt (`-0.33 ms/tok`).
+
+### Zaya-1.5-8B (`zaya-1.5-8b-mtp-i8.loom` / optional `zaya-1.5-8b-ar-i8.loom`, `0.0.1-alpha`, BF16 KV)
 
 | Workload | Result |
 |---|---:|
@@ -262,6 +323,13 @@ Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify
 ---
 
 ## Known limitations
+
+### Inkling-2-Mini alpha
+- **Decoding mode:** AR only (no companion draft / MTP head yet).
+- **LES status:** LES is currently disabled on Inkling (`tcfg.les_k = 0`) and bypassed under `gpu_paging=1`; the active decode cache optimization is GPU-side `hLFU32` eviction without speculative prefetching. Single-graph idle-bus prefetch (`online_sgd` over `L0–15` router logits into non-polluting prefetch slots) is not wired yet.
+- **CPU-hook fallback:** `--gpu-paging off` currently fails on Inkling with `ExpertTier hook count mismatch` (the `is_i8_layer` filter in `attach_tier_hooks` only runs in `FullStage`).
+- **30k WDDM headroom:** At `29,954` tokens (`chunk=512`, `664.50 MB` INT8 KV) on Windows 16 GB cards, prefill sits at the WDDM spill boundary (`~1,010 tok/s`); `15k` tokens (`chunk=768`, `384.50 MB` INT8 KV) runs cleanly unspilled (`4,228.5 tok/s`).
+- **Validation:** Parity verified against standalone kernel references (INT8 KV, `qkv_m1`, `msg_gate`, `shortconv`, `router_bf16`) and `24/24` greedy match vs BF16 KV on `APACHE-2.0.txt`; full end-to-end eval suite vs Hugging Face is not automated.
 
 ### Zaya alpha
 - **Diffusion scope:** single-forward self-speculative decoding (8 verify rows + 16 mask canvas rows + INT8 draft output layer + rank-256 Markov chain) is supported; double-forward / AR-seeded 15-draft mode and confidence truncation are not.
