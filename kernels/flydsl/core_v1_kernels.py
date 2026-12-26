@@ -1796,6 +1796,7 @@ from nvfp4_wmma import (
 )
 from inkling_i8_wmma import (
     make_inkling_moe_i8_w13_silu_wmma_launcher,
+    make_inkling_moe_i8_w2_acc_wmma_launcher,
     make_inkling_moe_i8_w2_wmma_launcher,
 )
 from inkling_sdpa import (
@@ -1934,6 +1935,7 @@ FACTORIES = {
     "inkling_moe_i8_w2_reduce": make_inkling_moe_i8_w2_reduce_launcher,
     "inkling_moe_i8_w13_silu_wmma": make_inkling_moe_i8_w13_silu_wmma_launcher,
     "inkling_moe_i8_w2_wmma": make_inkling_moe_i8_w2_wmma_launcher,
+    "inkling_moe_i8_w2_acc_wmma": make_inkling_moe_i8_w2_acc_wmma_launcher,
     "inkling_msg_gate_norm_cat": make_inkling_msg_gate_norm_cat_launcher,
     "inkling_msg_gate_down_gemv": make_inkling_msg_gate_down_gemv_launcher,
     "inkling_msg_gate_down_wmma": make_inkling_msg_gate_down_wmma_launcher,

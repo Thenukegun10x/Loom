@@ -265,6 +265,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_inkling_moe_i8_w13_silu_bf16
     flydsl_inkling_moe_i8_w13_silu_wmma_bf16
     flydsl_inkling_moe_i8_w2_wmma_bf16
+    flydsl_inkling_moe_i8_w2_acc_bf16
     flydsl_inkling_moe_i8_w2_reduce_bf16
     flydsl_inkling_softcap_bf16
     flydsl_inkling_cast_f32_bf16

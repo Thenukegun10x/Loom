@@ -12,6 +12,7 @@
 #include "flydsl_act_rwht_quant_a8_pt_bf16.h"
 #include "flydsl_moe_align_sort_int32.h"
 #include "flydsl_inkling_moe_i8_w13_silu_wmma_bf16.h"
+#include "flydsl_inkling_moe_i8_w2_acc_bf16.h"
 #include "flydsl_inkling_moe_i8_w2_wmma_bf16.h"
 #include "flydsl_moe_weighted_reduce_bf16.h"
 
@@ -4352,6 +4353,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                     loom_aot_flydsl_inkling_moe_i8_w13_silu_wmma_bf16_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS ||
                     loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_gfx1201__module_init() != FLYDSL_AOT_SUCCESS ||
                     loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_inkling_moe_i8_w2_acc_bf16_gfx1201__module_init() != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_inkling_moe_i8_w2_acc_bf16_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS ||
                     loom_aot_flydsl_moe_weighted_reduce_bf16_gfx1201__module_init() != FLYDSL_AOT_SUCCESS ||
                     loom_aot_flydsl_moe_weighted_reduce_bf16_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS) {
                     return Status::error(StatusCode::BackendError, "failed loading Inkling group-staged AOT kernels");
@@ -5108,7 +5111,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 for (size_t cb = 0; cb < n_chunks; ) {
                     size_t ce = cb, pbytes = 0;
                     while (ce < n_chunks) {
-                        const size_t cb_part = a256_lm(chunks[ce].m * TK * H * 2u);
+                        const size_t cb_part = a256_lm(chunks[ce].m * H * 2u);
                         if (ce > cb && pbytes + cb_part > max_part_bytes) break;
                         pbytes += cb_part;
                         ++ce;
@@ -5235,7 +5238,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         bsl += a256(mp * sizeof(int32_t));
                         bof += off_stride;
                         btw += a256(mp * sizeof(float));
-                        bpt += a256(mp * H * 2u);
+                        bpt += a256(m * H * 2u);
                     }
                     need_xq = std::max(need_xq, bxq);
                     need_xs = std::max(need_xs, bxs);
@@ -5296,7 +5299,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                             sl_c[bi] = static_cast<uint8_t*>(s.d_ep_slot) + osl; osl += a256(ch.m * TK * sizeof(int32_t));
                             of_c[bi] = static_cast<uint8_t*>(s.d_ep_off) + oof; oof += off_stride;
                             tw_c[bi] = static_cast<uint8_t*>(s.d_ep_tw) + otw; otw += a256(ch.m * TK * sizeof(float));
-                            pt_c[bi] = static_cast<uint8_t*>(s.d_ep_part) + opt; opt += a256(ch.m * TK * H * 2u);
+                            pt_c[bi] = static_cast<uint8_t*>(s.d_ep_part) + opt; opt += a256(ch.m * H * 2u);
                             if (multi) {
                                 uint8_t* sp = slab + ch.slab_off;
                                 if (!hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off, ch.m * sizeof(int32_t),
@@ -5333,10 +5336,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                                 return Status::error(StatusCode::BackendError, "Inkling group-stage quant_x/align_sort failed");
                             }
                             if (!hip_ok(hipMemcpyAsync(tw_c[bi], s.d_ep_w, ch.m * TK * sizeof(float),
-                                                       hipMemcpyDeviceToDevice, s.stream), "D2D ep topk_w")) {
+                                                       hipMemcpyDeviceToDevice, s.stream), "D2D ep topk_w") ||
+                                !hip_ok(hipMemsetAsync(pt_c[bi], 0, ch.m * H * 2u, s.stream), "memset ep acc")) {
                                 s.expert_tier->invalidate_vram_cache();
                                 s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "D2D ep topk_w failed");
+                                return Status::error(StatusCode::BackendError, "D2D ep topk_w / memset acc failed");
                             }
                             if (b_multi && !hip_ok(hipMemcpyAsync(slab + ch.res_off, s.d_ep_res_f, ch.bs_plane_bytes,
                                                                   hipMemcpyDeviceToHost, s.stream), "D2H ep res_f")) {
@@ -5384,8 +5388,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                                     loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_gfx1201_call(
                                         p_mid, p_mq, p_ms, p_msum,
                                         mp32, static_cast<int32_t>(I), static_cast<int32_t>(I), 0, 0, s.stream) != FLYDSL_AOT_SUCCESS ||
-                                    loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_gfx1201_call(
-                                        p_mq, p_ms, sl_c[bi], off_g, gptrs[2], gptrs[3], pt_c[bi],
+                                    loom_aot_flydsl_inkling_moe_i8_w2_acc_bf16_gfx1201_call(
+                                        p_mq, p_ms, sl_c[bi], tw_c[bi], off_g, gptrs[2], gptrs[3], pt_c[bi],
                                         mi32, static_cast<int32_t>(TK), static_cast<int32_t>(ec),
                                         static_cast<int32_t>(H), static_cast<int32_t>(I), s.stream) != FLYDSL_AOT_SUCCESS) {
                                     s.expert_tier->invalidate_vram_cache();
@@ -5416,13 +5420,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                             const size_t bi = ci - cb;
                             auto& ch = chunks[ci];
                             auto& bk = s.lm_pf_buckets[ch.bkt_idx];
-                            if (loom_aot_flydsl_moe_weighted_reduce_bf16_gfx1201_call(
-                                    pt_c[bi], tw_c[bi], s.d_ep_mlp_out,
-                                    static_cast<int32_t>(ch.m), static_cast<int32_t>(TK),
-                                    static_cast<int32_t>(H), s.stream) != FLYDSL_AOT_SUCCESS) {
+                            if (!hip_ok(hipMemcpyAsync(s.d_ep_mlp_out, pt_c[bi], ch.h_bytes,
+                                                       hipMemcpyDeviceToDevice, s.stream), "D2D ep acc out")) {
                                 s.expert_tier->invalidate_vram_cache();
                                 s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "Inkling group-stage reduce failed");
+                                return Status::error(StatusCode::BackendError, "D2D ep acc out failed");
                             }
                             if (multi && !hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off,
                                                                 ch.m * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D lm post pos")) {
@@ -6552,7 +6554,7 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
                         hipMalloc(&pxs, a256(m * 4u)) == hipSuccess &&
                         hipMalloc(&psl, a256(mp * 4u)) == hipSuccess &&
                         hipMalloc(&pof, a256((E + 1u) * 4u)) == hipSuccess &&
-                        hipMalloc(&ppt, a256(mp * H * 2u)) == hipSuccess) {
+                        hipMalloc(&ppt, a256(m * H * 2u)) == hipSuccess) {
                         uint8_t* wp = static_cast<uint8_t*>(s.d_lm_ws);
                         void* pmid = wp; wp += a256(mp * I * 2u);
                         void* pmq = wp; wp += a256(mp * I);
@@ -6583,6 +6585,7 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
                             t_dma_enq += std::chrono::duration<double, std::milli>(td_enq - td0).count();
                             t_dma += std::chrono::duration<double, std::milli>(td1 - td0).count();
                             (void)hipMemsetAsync(pmid, 0, mp * I * 2u, s.stream);
+                            (void)hipMemsetAsync(ppt, 0, m * H * 2u, s.stream);
                             (void)hipEventRecord(e0, s.stream);
                             (void)loom_aot_flydsl_inkling_moe_i8_w13_silu_wmma_bf16_gfx1201_call(
                                 pxq, pxs, psl, static_cast<int32_t*>(pof) + eg, gptrs[0], gptrs[1], pmid,
@@ -6591,8 +6594,8 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
                                 static_cast<float>(s.cfg.mlp_gate_softcap), static_cast<float>(s.cfg.mlp_up_softcap), s.stream);
                             (void)loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_gfx1201_call(
                                 pmid, pmq, pms, pmsum, static_cast<int32_t>(mp), static_cast<int32_t>(I), static_cast<int32_t>(I), 0, 0, s.stream);
-                            (void)loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_gfx1201_call(
-                                pmq, pms, psl, static_cast<int32_t*>(pof) + eg, gptrs[2], gptrs[3], ppt,
+                            (void)loom_aot_flydsl_inkling_moe_i8_w2_acc_bf16_gfx1201_call(
+                                pmq, pms, psl, s.d_ep_w, static_cast<int32_t*>(pof) + eg, gptrs[2], gptrs[3], ppt,
                                 static_cast<int32_t>(m), static_cast<int32_t>(TK), static_cast<int32_t>(ec),
                                 static_cast<int32_t>(H), static_cast<int32_t>(I), s.stream);
                             (void)hipEventRecord(e1, s.stream);

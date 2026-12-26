@@ -4952,7 +4952,7 @@ def main() -> int:
             extra_deps.append(inkling_msg_gate_file)
             if nvfp4_file:
                 extra_deps.append(nvfp4_file)
-        if inkling_i8_wmma_file and e.get("factory") in ("inkling_moe_i8_w13_silu_wmma", "inkling_moe_i8_w2_wmma"):
+        if inkling_i8_wmma_file and e.get("factory") in ("inkling_moe_i8_w13_silu_wmma", "inkling_moe_i8_w2_wmma", "inkling_moe_i8_w2_acc_wmma"):
             extra_deps.append(inkling_i8_wmma_file)
             if nvfp4_file:
                 extra_deps.append(nvfp4_file)
