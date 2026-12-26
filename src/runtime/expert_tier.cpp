@@ -1121,6 +1121,85 @@ Status ExpertTier::stage_full_layer(uint32_t moe_idx, void* compute_stream) {
 #endif
 }
 
+uint32_t ExpertTier::max_group_experts() const {
+    if (!active_ || !vram_pool_ || vram_pool_bytes_ == 0 || layers_.empty() || n_experts_ == 0) return 0u;
+    size_t per_e_sum = 0;
+    for (const LayerMeta& lm : layers_) {
+        size_t s = 0;
+        for (size_t k = 0; k < n_planes_; ++k) s += lm.planes[k].expert_bytes;
+        per_e_sum = std::max(per_e_sum, s);
+    }
+    if (per_e_sum == 0) return 0u;
+    uint32_t g = static_cast<uint32_t>(std::min<size_t>(n_experts_, vram_pool_bytes_ / per_e_sum));
+    while (g > 0u) {
+        bool fits = true;
+        for (const LayerMeta& lm : layers_) {
+            size_t off = 0;
+            for (size_t k = 0; k < n_planes_; ++k) off += align_up_256(static_cast<size_t>(g) * lm.planes[k].expert_bytes);
+            if (off > vram_pool_bytes_) { fits = false; break; }
+        }
+        if (fits) return g;
+        --g;
+    }
+    return 0u;
+}
+
+Status ExpertTier::stage_expert_group(uint32_t moe_idx, uint32_t e_beg, uint32_t e_cnt,
+                                      void* compute_stream, void** out_ptrs, size_t max_planes) {
+#if !LOOM_HAS_HIP
+    (void)moe_idx; (void)e_beg; (void)e_cnt; (void)compute_stream; (void)out_ptrs; (void)max_planes;
+    return Status::error(StatusCode::Unsupported, "ExpertTier requires HIP");
+#else
+    if (!active_ || !vram_pool_ || moe_idx >= layers_.size() || e_cnt == 0u ||
+        e_beg + e_cnt > n_experts_ || !out_ptrs || max_planes < n_planes_) {
+        return Status::error(StatusCode::InvalidArg, "ExpertTier::stage_expert_group invalid state/args");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    hipStream_t hs = static_cast<hipStream_t>(compute_stream);
+    const LayerMeta& lm = layers_[moe_idx];
+    const uint8_t* layer_host = static_cast<const uint8_t*>(host_slab_) + lm.host_layer_offset;
+    uint8_t* pool = static_cast<uint8_t*>(vram_pool_);
+    size_t off = 0;
+    uint64_t group_bytes = 0;
+    for (size_t k = 0; k < n_planes_; ++k) {
+        const PlaneInfo& pi = lm.planes[k];
+        const size_t plane_bytes = static_cast<size_t>(e_cnt) * pi.expert_bytes;
+        const size_t plane_span = align_up_256(plane_bytes);
+        if (off + plane_span > vram_pool_bytes_) {
+            return Status::error(StatusCode::OutOfMemory, "ExpertTier::stage_expert_group exceeds vram_pool_");
+        }
+        uint8_t* dst_plane = pool + off;
+        out_ptrs[k] = dst_plane;
+        for (uint32_t i = 0; i < e_cnt; ++i) {
+            const uint32_t e = e_beg + i;
+            const uint8_t* src = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes + pi.slab_offset;
+            hipError_t he = hipMemcpyAsync(dst_plane + static_cast<size_t>(i) * pi.expert_bytes,
+                                           src, pi.expert_bytes, hipMemcpyHostToDevice, hs);
+            if (he != hipSuccess) {
+                return Status::error(StatusCode::BackendError,
+                                     std::string("ExpertTier stage_expert_group H2D failed: ") + hipGetErrorString(he));
+            }
+        }
+        off += plane_span;
+        group_bytes += plane_bytes;
+    }
+    if (e_beg == 0u) ++full_stage_calls_;
+    stage_bytes_h2d_ += group_bytes;
+    full_stage_enqueue_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return Status::ok();
+#endif
+}
+
+void ExpertTier::invalidate_vram_cache() {
+    for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+        policy_.clear_layer_lru(mi);
+    }
+    policy_dirty_on_cpu_ = true;
+    gpu_state_dirty_ = false;
+    last_staged_moe_ = -1;
+    prefetched_full_moe_ = -1;
+}
+
 Status ExpertTier::prepare_gpu_paging(void* compute_stream) {
 #if !LOOM_HAS_HIP
     (void)compute_stream;

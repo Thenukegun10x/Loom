@@ -9,6 +9,11 @@
 #include "loom/tokenizer.hpp"
 #include "loom/weight_store.hpp"
 #include "register_kernels_gfx1201.hpp"
+#include "flydsl_act_rwht_quant_a8_pt_bf16.h"
+#include "flydsl_moe_align_sort_int32.h"
+#include "flydsl_inkling_moe_i8_w13_silu_wmma_bf16.h"
+#include "flydsl_inkling_moe_i8_w2_wmma_bf16.h"
+#include "flydsl_moe_weighted_reduce_bf16.h"
 
 #include <hip/hip_runtime.h>
 
@@ -1463,6 +1468,8 @@ enum class InklingStage : uint8_t {
     Body = 1,
     EpiLayer = 2,
     FinalNorm = 3,
+    EpiPre = 4,
+    EpiPost = 5,
 };
 
 Status build_inkling_decoder_graph(const OpsetRegistry& opset,
@@ -1487,7 +1494,8 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                                    uint32_t epi_layer = 0u,
                                    void* d_stage_h_in = nullptr,
                                    const std::vector<void*>* d_stage_bs = nullptr,
-                                   void* d_emb_in = nullptr) {
+                                   void* d_emb_in = nullptr,
+                                   void* d_stage_res_f = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -1649,11 +1657,28 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             if (Status st = gb.add_node("core", "rmsnorm", {tmp[0], w_en}, 1, en_attrs, {}, tmp); !st) return st;
         }
         if (Status st = cast_dt(tmp[0], "fp32", h_f32); !st) return st;
+    } else if (stage == InklingStage::EpiPost) {
+        if (!d_stage_h_in || !d_stage_res_f) {
+            return Status::error(StatusCode::InvalidArg, "inkling EpiPost missing mlp_out/res_f buffers");
+        }
+        uint32_t mlp_out_in = 0, res_f_in = 0, mc_b = 0, mc_f = 0, sum_f = 0, out_b = 0;
+        if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), pos_kv.pos_ids_ptr(), pos_ids); !st) return st;
+        if (Status st = bind_in("stage_mlp_out", TensorDesc::make_dense(DType::BF16, {Mi, H}), d_stage_h_in, mlp_out_in); !st) return st;
+        if (Status st = bind_in("stage_res_f", TensorDesc::make_dense(DType::FP32, {Mi, H}), d_stage_res_f, res_f_in); !st) return st;
+        const std::string lp = "model.llm.layers." + std::to_string(epi_layer) + ".";
+        const std::string stag = "#s" + std::to_string(epi_layer);
+        if (Status st = shortconv(mlp_out_in, lp + "mlp_sconv.weight", conv_states[epi_layer * 4u + 3u],
+                                  H, pos_ids, false, 0u, "cm" + stag, mc_b); !st) return st;
+        if (Status st = cast_dt(mc_b, "fp32", mc_f); !st) return st;
+        if (Status st = add_f32(res_f_in, mc_f, sum_f); !st) return st;
+        if (Status st = cast_dt(sum_f, "bf16", out_b); !st) return st;
+        if (Status st = gb.mark_output(out_b, "epi_h"); !st) return st;
+        return gb.finalize(out_graph);
     } else {
         if (!d_stage_h_in || !d_stage_bs) {
             return Status::error(StatusCode::InvalidArg, "inkling stage graph missing activation buffers");
         }
-        if (stage == InklingStage::EpiLayer) {
+        if (stage == InklingStage::EpiLayer || stage == InklingStage::EpiPre) {
             if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), pos_kv.pos_ids_ptr(), pos_ids); !st) return st;
         }
         uint32_t h_in_b = 0;
@@ -1861,6 +1886,14 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         std::vector<uint32_t> rout;
         if (Status st = gb.add_node("core", "moe_topk_route", {r_logits, w_rb}, 2, ra, {}, rout); !st) return st;
         uint32_t topk_ids = rout[0], topk_w = rout[1];
+        if (stage == InklingStage::EpiPre) {
+            if (Status st = gb.mark_output(mlp_in_bf16, "epi_mlp_in"); !st) return st;
+            if (Status st = gb.mark_output(res_f, "epi_res_f"); !st) return st;
+            if (Status st = gb.mark_output(topk_ids, "epi_topk_ids"); !st) return st;
+            if (Status st = gb.mark_output(topk_w, "epi_topk_w"); !st) return st;
+            h_out = res_f;
+            return Status::ok();
+        }
 
         uint32_t mlp_out = 0;
         if (li < cfg.nvfp4_layer_end) {
@@ -2069,6 +2102,9 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         uint32_t h_out_b = 0;
         if (Status st = cast_dt(h_f32, "bf16", h_out_b); !st) return st;
         if (Status st = gb.mark_output(h_out_b, "epi_h"); !st) return st;
+        return gb.finalize(out_graph);
+    } else if (stage == InklingStage::EpiPre) {
+        if (Status st = run_layer(epi_layer, epi_layer, -1, h_f32, bs, 0u, 0u, h_f32); !st) return st;
         return gb.finalize(out_graph);
     }
 
@@ -3170,9 +3206,11 @@ struct LoomEngine::Impl {
 
     // Layer-major prefill for offloaded Inkling (streams each offloaded epilogue layer once per prompt).
     bool use_inkling_lm_pf = false;
+    bool use_inkling_grp_stage = false;
     uint32_t inkling_lm_split_layer = 0;
     uint32_t inkling_lm_n_bs = 0;
     uint32_t inkling_lm_n_epi = 0;
+    uint32_t inkling_grp_experts = 0;
     void* d_lm_h_tmp = nullptr;
     std::vector<void*> d_lm_bs;
     void* d_lm_h_1 = nullptr;
@@ -3183,6 +3221,24 @@ struct LoomEngine::Impl {
     size_t d_lm_arena_bytes = 0;
     void* d_lm_ws = nullptr;
     size_t d_lm_ws_bytes = 0;
+    // Group-staged Inkling epilogue scratch (reuses ExpertTier::vram_pool_ — zero 973 MiB pf_stage!).
+    void* d_ep_mlp_in = nullptr;
+    void* d_ep_mlp_out = nullptr;
+    void* d_ep_res_f = nullptr;
+    void* d_ep_ids = nullptr;
+    void* d_ep_w = nullptr;
+    void* d_ep_xq = nullptr;
+    size_t d_ep_xq_bytes = 0;
+    void* d_ep_xs = nullptr;
+    size_t d_ep_xs_bytes = 0;
+    void* d_ep_slot = nullptr;
+    size_t d_ep_slot_bytes = 0;
+    void* d_ep_off = nullptr;
+    size_t d_ep_off_bytes = 0;
+    void* d_ep_tw = nullptr;
+    size_t d_ep_tw_bytes = 0;
+    void* d_ep_part = nullptr;
+    size_t d_ep_part_bytes = 0;
     // Pinned host copy of an untied BF16 input embedding table (Inkling offload auto-on, or --offload-embeddings).
     void* h_embed_pin = nullptr;
     uint64_t embed_vocab = 0;
@@ -3204,6 +3260,10 @@ struct LoomEngine::Impl {
         std::unique_ptr<Bindings> body_bind;
         std::vector<Executable> epi_exec;
         std::vector<std::unique_ptr<Bindings>> epi_bind;
+        std::vector<Executable> epi_pre_exec;
+        std::vector<std::unique_ptr<Bindings>> epi_pre_bind;
+        std::vector<Executable> epi_post_exec;
+        std::vector<std::unique_ptr<Bindings>> epi_post_bind;
     };
     std::vector<InklingLmBucket> lm_pf_buckets;
 
@@ -3239,6 +3299,17 @@ struct LoomEngine::Impl {
         lm_pf_buckets.clear();
         if (d_lm_arena) (void)hipFree(d_lm_arena);
         if (d_lm_ws) (void)hipFree(d_lm_ws);
+        if (d_ep_mlp_in) (void)hipFree(d_ep_mlp_in);
+        if (d_ep_mlp_out) (void)hipFree(d_ep_mlp_out);
+        if (d_ep_res_f) (void)hipFree(d_ep_res_f);
+        if (d_ep_ids) (void)hipFree(d_ep_ids);
+        if (d_ep_w) (void)hipFree(d_ep_w);
+        if (d_ep_xq) (void)hipFree(d_ep_xq);
+        if (d_ep_xs) (void)hipFree(d_ep_xs);
+        if (d_ep_slot) (void)hipFree(d_ep_slot);
+        if (d_ep_off) (void)hipFree(d_ep_off);
+        if (d_ep_tw) (void)hipFree(d_ep_tw);
+        if (d_ep_part) (void)hipFree(d_ep_part);
         if (h_lm_slab) (void)hipHostFree(h_lm_slab);
         if (h_embed_pin) (void)hipHostFree(h_embed_pin);
         if (h_emb_chunk_pin) (void)hipHostFree(h_emb_chunk_pin);
@@ -3519,7 +3590,23 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 tcfg.les_k = is_ink ? 0 : s.eng_cfg.les_k;
                 tcfg.les_max_copy = s.eng_cfg.les_max_copy;
                 tcfg.gpu_paging = is_ink ? (s.eng_cfg.gpu_paging == 0 ? 0 : 1) : s.eng_cfg.gpu_paging;
-                tcfg.allocate_full_stage = (s.eng_cfg.chunk_size >= 16u) || (!is_ink && !s.eng_cfg.draft_model_path.empty());
+                bool ink_group_ok = false;
+                if (is_ink && s.eng_cfg.chunk_size >= 16u && s.eng_cfg.draft_model_path.empty()) {
+                    const uint32_t nl = static_cast<uint32_t>(peek.meta_u64("model.num_layers", peek.meta_u64("model.num_hidden_layers", 0)));
+                    const uint32_t nve = static_cast<uint32_t>(peek.meta_u64("model.nvfp4_layer_end", 0));
+                    const uint32_t lce = static_cast<uint32_t>(peek.meta_u64("model.loop_core_end", 0));
+                    const uint32_t nb = static_cast<uint32_t>(peek.meta_u64("model.n_layers_per_attn_res_block", 6));
+                    const uint32_t hs = static_cast<uint32_t>(peek.meta_u64("model.hidden_size", 0));
+                    const uint32_t mi = static_cast<uint32_t>(peek.meta_u64("model.moe_intermediate_size", 0));
+                    ink_group_ok = (nl > nve && nve >= lce && hs > 0 && mi > 0 &&
+                                    (hs % 128u) == 0u && (mi % 128u) == 0u && ((mi * 2u) % 128u) == 0u);
+                    for (uint32_t li = nve; ink_group_ok && li < nl; ++li) {
+                        if (nb > 0u && (li % nb) == 0u) ink_group_ok = false;
+                    }
+                }
+                tcfg.allocate_full_stage = ink_group_ok
+                                               ? false
+                                               : ((s.eng_cfg.chunk_size >= 16u) || (!is_ink && !s.eng_cfg.draft_model_path.empty()));
                 s.expert_tier = std::make_unique<ExpertTier>();
                 if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
             }
@@ -4230,7 +4317,36 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             s.inkling_lm_n_bs = lm_n_bs;
             s.inkling_lm_n_epi = lm_n_epi;
             const size_t H = static_cast<size_t>(s.cfg.hidden_size);
+            const size_t I = static_cast<size_t>(s.cfg.moe_intermediate_size);
+            const size_t TK = static_cast<size_t>(s.cfg.num_experts_per_tok);
             const size_t bs_bytes = static_cast<size_t>(s.chunk_size) * H * sizeof(float);
+            const bool grp_stage = (!s.expert_tier->has_full_stage() &&
+                                    (H % 128u) == 0u && (I % 128u) == 0u && ((I * 2u) % 128u) == 0u &&
+                                    s.expert_tier->max_group_experts() > 0u);
+            s.use_inkling_grp_stage = grp_stage;
+            if (grp_stage) {
+                s.inkling_grp_experts = s.expert_tier->max_group_experts();
+                if (loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_gfx1201__module_init() != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_moe_align_sort_int32_gfx1201__module_init() != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_moe_align_sort_int32_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_inkling_moe_i8_w13_silu_wmma_bf16_gfx1201__module_init() != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_inkling_moe_i8_w13_silu_wmma_bf16_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_gfx1201__module_init() != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_moe_weighted_reduce_bf16_gfx1201__module_init() != FLYDSL_AOT_SUCCESS ||
+                    loom_aot_flydsl_moe_weighted_reduce_bf16_gfx1201__module_load(s.dev_idx) != FLYDSL_AOT_SUCCESS) {
+                    return Status::error(StatusCode::BackendError, "failed loading Inkling group-staged AOT kernels");
+                }
+                const size_t cs = static_cast<size_t>(s.chunk_size);
+                if (hipMalloc(&s.d_ep_mlp_in, cs * s.h_row_bytes) != hipSuccess ||
+                    hipMalloc(&s.d_ep_mlp_out, cs * s.h_row_bytes) != hipSuccess ||
+                    hipMalloc(&s.d_ep_res_f, bs_bytes) != hipSuccess ||
+                    hipMalloc(&s.d_ep_ids, cs * TK * sizeof(int32_t)) != hipSuccess ||
+                    hipMalloc(&s.d_ep_w, cs * TK * sizeof(float)) != hipSuccess) {
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating Inkling group-stage epilogue buffers");
+                }
+            }
             if (hipMalloc(&s.d_lm_h_tmp, static_cast<size_t>(s.chunk_size) * s.h_row_bytes) != hipSuccess ||
                 hipMalloc(&s.d_lm_h_1, s.h_row_bytes) != hipSuccess) {
                 return Status::error(StatusCode::OutOfMemory, "failed allocating Inkling layer-major h buffers");
@@ -4278,7 +4394,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                     for (uint32_t k = 0; k < lm_n_bs; ++k) bouts.push_back(s.d_lm_bs[k]);
                     if (Status st = compile_capture(bg, bbinds, bouts, bk.body_exec, bk.body_bind, false,
                                                     TierHookMode::None, false, true); !st) return st;
-                    if (!bk.body_exec.nodes().empty()) {
+                    if (!grp_stage && !bk.body_exec.nodes().empty()) {
                         Executable::NodeHook pf0;
                         pf0.node_index = 0u;
                         pf0.after_launch = [tier_ptr](void* const*, const LaunchContext&, void* st) -> Status {
@@ -4290,40 +4406,79 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                         bk.body_exec.set_after_run_cleanup([tier_ptr]() { tier_ptr->release_all_layers(); });
                     }
                 }
-                bk.epi_exec.resize(lm_n_epi);
-                bk.epi_bind.resize(lm_n_epi);
-                for (uint32_t mi = 0; mi < lm_n_epi; ++mi) {
-                    const uint32_t li = lm_split + mi;
-                    void* h_in_ptr = ((mi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
-                    void* h_out_ptr = ((mi & 1u) != 0u) ? s.d_h_chunk : s.d_lm_h_tmp;
-                    Graph eg;
-                    std::vector<InputBind> ebinds;
-                    if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
-                                                                s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
-                                                                s.inkling_conv, bm, nullptr, eg, ebinds,
-                                                                nullptr, tier_ptr, true, false,
-                                                                InklingStage::EpiLayer, lm_split, li,
-                                                                h_in_ptr, &s.d_lm_bs); !st) return st;
-                    if (Status st = compile_capture(eg, ebinds, {h_out_ptr}, bk.epi_exec[mi], bk.epi_bind[mi], false,
-                                                    TierHookMode::None, false, true); !st) return st;
-                    const auto& enodes = bk.epi_exec[mi].nodes();
-                    std::vector<Executable::NodeHook> ehooks;
-                    for (uint32_t ni = 0; ni < static_cast<uint32_t>(enodes.size()); ++ni) {
-                        if (enodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
-                        Executable::NodeHook hk;
-                        hk.node_index = ni;
-                        hk.after_launch = [tier_ptr, mi](void* const*, const LaunchContext&, void* st) -> Status {
-                            return tier_ptr->stage_full_layer(mi, st);
-                        };
-                        ehooks.push_back(std::move(hk));
+                if (grp_stage) {
+                    bk.epi_pre_exec.resize(lm_n_epi);
+                    bk.epi_pre_bind.resize(lm_n_epi);
+                    bk.epi_post_exec.resize(lm_n_epi);
+                    bk.epi_post_bind.resize(lm_n_epi);
+                    for (uint32_t mi = 0; mi < lm_n_epi; ++mi) {
+                        const uint32_t li = lm_split + mi;
+                        void* h_in_ptr = ((mi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
+                        void* h_out_ptr = ((mi & 1u) != 0u) ? s.d_h_chunk : s.d_lm_h_tmp;
+                        {
+                            Graph preg;
+                            std::vector<InputBind> prebinds;
+                            if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                                        s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                                        s.inkling_conv, bm, nullptr, preg, prebinds,
+                                                                        nullptr, tier_ptr, true, false,
+                                                                        InklingStage::EpiPre, lm_split, li,
+                                                                        h_in_ptr, &s.d_lm_bs); !st) return st;
+                            if (Status st = compile_capture(preg, prebinds,
+                                                            {s.d_ep_mlp_in, s.d_ep_res_f, s.d_ep_ids, s.d_ep_w},
+                                                            bk.epi_pre_exec[mi], bk.epi_pre_bind[mi], false,
+                                                            TierHookMode::None, false, true); !st) return st;
+                        }
+                        {
+                            Graph postg;
+                            std::vector<InputBind> postbinds;
+                            if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                                        s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                                        s.inkling_conv, bm, nullptr, postg, postbinds,
+                                                                        nullptr, tier_ptr, true, false,
+                                                                        InklingStage::EpiPost, lm_split, li,
+                                                                        s.d_ep_mlp_out, nullptr, nullptr, s.d_ep_res_f); !st) return st;
+                            if (Status st = compile_capture(postg, postbinds, {h_out_ptr},
+                                                            bk.epi_post_exec[mi], bk.epi_post_bind[mi], false,
+                                                            TierHookMode::None, false, true); !st) return st;
+                        }
                     }
-                    if (ehooks.size() != 1u) {
-                        return Status::error(StatusCode::Internal,
-                                             "Inkling layer-major epi hook mismatch on L" + std::to_string(li) +
-                                             ": got " + std::to_string(ehooks.size()));
+                } else {
+                    bk.epi_exec.resize(lm_n_epi);
+                    bk.epi_bind.resize(lm_n_epi);
+                    for (uint32_t mi = 0; mi < lm_n_epi; ++mi) {
+                        const uint32_t li = lm_split + mi;
+                        void* h_in_ptr = ((mi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
+                        void* h_out_ptr = ((mi & 1u) != 0u) ? s.d_h_chunk : s.d_lm_h_tmp;
+                        Graph eg;
+                        std::vector<InputBind> ebinds;
+                        if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                                    s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                                    s.inkling_conv, bm, nullptr, eg, ebinds,
+                                                                    nullptr, tier_ptr, true, false,
+                                                                    InklingStage::EpiLayer, lm_split, li,
+                                                                    h_in_ptr, &s.d_lm_bs); !st) return st;
+                        if (Status st = compile_capture(eg, ebinds, {h_out_ptr}, bk.epi_exec[mi], bk.epi_bind[mi], false,
+                                                        TierHookMode::None, false, true); !st) return st;
+                        const auto& enodes = bk.epi_exec[mi].nodes();
+                        std::vector<Executable::NodeHook> ehooks;
+                        for (uint32_t ni = 0; ni < static_cast<uint32_t>(enodes.size()); ++ni) {
+                            if (enodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
+                            Executable::NodeHook hk;
+                            hk.node_index = ni;
+                            hk.after_launch = [tier_ptr, mi](void* const*, const LaunchContext&, void* st) -> Status {
+                                return tier_ptr->stage_full_layer(mi, st);
+                            };
+                            ehooks.push_back(std::move(hk));
+                        }
+                        if (ehooks.size() != 1u) {
+                            return Status::error(StatusCode::Internal,
+                                                 "Inkling layer-major epi hook mismatch on L" + std::to_string(li) +
+                                                 ": got " + std::to_string(ehooks.size()));
+                        }
+                        bk.epi_exec[mi].set_node_hooks(std::move(ehooks));
+                        bk.epi_exec[mi].set_after_run_cleanup([tier_ptr]() { tier_ptr->release_all_layers(); });
                     }
-                    bk.epi_exec[mi].set_node_hooks(std::move(ehooks));
-                    bk.epi_exec[mi].set_after_run_cleanup([tier_ptr]() { tier_ptr->release_all_layers(); });
                 }
                 s.lm_pf_buckets.push_back(std::move(bk));
             }
@@ -4336,6 +4491,21 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                     max_arena = std::max(max_arena, ex.arena_bytes());
                     max_ws = std::max(max_ws, ex.workspace_bytes());
                 }
+                for (const auto& ex : bk.epi_pre_exec) {
+                    max_arena = std::max(max_arena, ex.arena_bytes());
+                    max_ws = std::max(max_ws, ex.workspace_bytes());
+                }
+                for (const auto& ex : bk.epi_post_exec) {
+                    max_arena = std::max(max_arena, ex.arena_bytes());
+                    max_ws = std::max(max_ws, ex.workspace_bytes());
+                }
+            }
+            if (grp_stage) {
+                auto a256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+                const size_t mp = static_cast<size_t>(s.chunk_size) * TK;
+                const size_t grp_ws = a256(mp * I * 2u) + a256(mp * I) + 2u * a256(mp * 4u) +
+                                      a256(static_cast<size_t>(s.chunk_size) * 4u);
+                max_ws = std::max(max_ws, grp_ws);
             }
             if (max_arena > 0 && hipMalloc(&s.d_lm_arena, max_arena) != hipSuccess) {
                 return Status::error(StatusCode::OutOfMemory, "failed allocating shared Inkling layer-major arena");
@@ -4350,9 +4520,16 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 for (auto& ex : bk.epi_exec) {
                     if (Status st = ex.bind_external_storage(s.d_lm_arena, max_arena, s.d_lm_ws, max_ws); !st) return st;
                 }
+                for (auto& ex : bk.epi_pre_exec) {
+                    if (Status st = ex.bind_external_storage(s.d_lm_arena, max_arena, s.d_lm_ws, max_ws); !st) return st;
+                }
+                for (auto& ex : bk.epi_post_exec) {
+                    if (Status st = ex.bind_external_storage(s.d_lm_arena, max_arena, s.d_lm_ws, max_ws); !st) return st;
+                }
             }
-            std::fprintf(stderr, "[lm_prefill] enabled: split=L%u epi=%u bs=%u buckets=%zu shared_arena=%.2f MiB shared_ws=%.2f MiB bs_tmp=%.2f MiB\n",
+            std::fprintf(stderr, "[lm_prefill] enabled: split=L%u epi=%u bs=%u buckets=%zu grp_stage=%u(E_grp=%u) shared_arena=%.2f MiB shared_ws=%.2f MiB bs_tmp=%.2f MiB\n",
                          lm_split, lm_n_epi, lm_n_bs, s.lm_pf_buckets.size(),
+                         grp_stage ? 1u : 0u, s.inkling_grp_experts,
                          static_cast<double>(max_arena) / (1024.0 * 1024.0),
                          static_cast<double>(max_ws) / (1024.0 * 1024.0),
                          static_cast<double>(bs_bytes * lm_n_bs + static_cast<size_t>(s.chunk_size) * s.h_row_bytes) / (1024.0 * 1024.0));
@@ -4808,15 +4985,20 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             size_t tok_off = 0;
             size_t pos_off = 0;
             size_t emb_off = 0;
+            size_t res_off = 0;
             size_t h_bytes = 0;
             size_t bs_plane_bytes = 0;
             std::vector<int32_t> host_tok;
             std::vector<int32_t> host_pos;
         };
         const size_t H = static_cast<size_t>(s.cfg.hidden_size);
+        const size_t I = static_cast<size_t>(s.cfg.moe_intermediate_size);
+        const size_t TK = static_cast<size_t>(s.cfg.num_experts_per_tok);
+        const uint32_t E = s.cfg.num_experts;
         const uint32_t n_bs = s.inkling_lm_n_bs;
         const uint32_t n_epi = s.inkling_lm_n_epi;
         const bool use_pin_emb = (s.h_embed_pin != nullptr);
+        const bool grp_stage = s.use_inkling_grp_stage;
         std::vector<LmChunk> chunks;
         size_t total_slab = 0;
         const size_t full_idx = s.lm_pf_buckets.size() - 1u;
@@ -4831,7 +5013,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ch.tok_off = ch.slab_off + ch.h_bytes + static_cast<size_t>(n_bs) * ch.bs_plane_bytes;
             ch.pos_off = ch.tok_off + ch.m * sizeof(int32_t);
             ch.emb_off = ch.pos_off + ch.m * sizeof(int32_t);
-            total_slab = ch.emb_off + (use_pin_emb ? ch.h_bytes : 0u);
+            ch.res_off = ch.emb_off + (use_pin_emb ? ch.h_bytes : 0u);
+            total_slab = ch.res_off + (grp_stage ? ch.bs_plane_bytes : 0u);
             ch.host_tok.assign(req.prompt_ids.begin() + static_cast<ptrdiff_t>(pf_pos),
                                req.prompt_ids.begin() + static_cast<ptrdiff_t>(pf_pos + ch.m));
             ch.host_pos.resize(ch.m);
@@ -4855,7 +5038,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ch.tok_off = ch.slab_off + ch.h_bytes + static_cast<size_t>(n_bs) * ch.bs_plane_bytes;
             ch.pos_off = ch.tok_off + ch.m * sizeof(int32_t);
             ch.emb_off = ch.pos_off + ch.m * sizeof(int32_t);
-            total_slab = ch.emb_off + (use_pin_emb ? ch.h_bytes : 0u);
+            ch.res_off = ch.emb_off + (use_pin_emb ? ch.h_bytes : 0u);
+            total_slab = ch.res_off + (grp_stage ? ch.bs_plane_bytes : 0u);
             ch.host_tok.assign(ch.m, req.prompt_ids[pf_pos]);
             std::memcpy(ch.host_tok.data(), req.prompt_ids.data() + pf_pos, tail_tokens * sizeof(int32_t));
             ch.host_pos.assign(ch.m, -1);
@@ -4955,48 +5139,266 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 }
             }
 
-            // Phase B: Offloaded epilogue layer-by-layer (each layer streams over PCIe exactly once per prompt).
-            for (uint32_t mi = 0; mi < n_epi; ++mi) {
-                void* h_in_ptr = ((mi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
-                void* h_out_ptr = ((mi & 1u) != 0u) ? s.d_h_chunk : s.d_lm_h_tmp;
-                for (size_t ci = 0; ci < n_chunks; ++ci) {
-                    if (is_cancelled()) {
-                        s.clear_prefix_cache_unlocked();
-                        out.finish_reason = FinishReason::Cancelled;
-                        return Status::ok();
+            // Phase B: Offloaded epilogue layer-by-layer (each layer/expert-group streams over PCIe once per macro-batch).
+            if (grp_stage) {
+                auto a256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+                constexpr size_t kMaxPartBytes = 128ull * 1024ull * 1024ull;
+                // Build chunk macro-batches whose combined PART buffers stay <= 128 MiB.
+                std::vector<std::pair<size_t, size_t>> mbatches;
+                for (size_t cb = 0; cb < n_chunks; ) {
+                    size_t ce = cb, pbytes = 0;
+                    while (ce < n_chunks) {
+                        const size_t cb_part = a256(chunks[ce].m * TK * H * 2u);
+                        if (ce > cb && pbytes + cb_part > kMaxPartBytes) break;
+                        pbytes += cb_part;
+                        ++ce;
                     }
-                    auto& ch = chunks[ci];
-                    auto& bk = s.lm_pf_buckets[ch.bkt_idx];
-                    if (multi) {
-                        uint8_t* sp = slab + ch.slab_off;
-                        if (!hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off, ch.m * sizeof(int32_t),
-                                                   hipMemcpyHostToDevice, s.stream), "H2D lm pos_ids")) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "H2D lm pos_ids failed");
-                        }
-                        if (!hip_ok(hipMemcpyAsync(h_in_ptr, sp, ch.h_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm h")) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "H2D lm h failed");
-                        }
-                        for (uint32_t k = 0; k < n_bs; ++k) {
-                            if (!hip_ok(hipMemcpyAsync(s.d_lm_bs[k],
-                                                       sp + ch.h_bytes + static_cast<size_t>(k) * ch.bs_plane_bytes,
-                                                       ch.bs_plane_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm bs")) {
+                    mbatches.emplace_back(cb, ce);
+                    cb = ce;
+                }
+                size_t need_xq = 0, need_xs = 0, need_slot = 0, need_off = 0, need_tw = 0, need_part = 0;
+                const size_t off_stride = a256((static_cast<size_t>(E) + 1u) * sizeof(int32_t));
+                for (const auto& [cb, ce] : mbatches) {
+                    size_t bxq = 0, bxs = 0, bsl = 0, bof = 0, btw = 0, bpt = 0;
+                    for (size_t ci = cb; ci < ce; ++ci) {
+                        const size_t m = chunks[ci].m;
+                        const size_t mp = m * TK;
+                        bxq += a256(m * H);
+                        bxs += a256(m * sizeof(float));
+                        bsl += a256(mp * sizeof(int32_t));
+                        bof += off_stride;
+                        btw += a256(mp * sizeof(float));
+                        bpt += a256(mp * H * 2u);
+                    }
+                    need_xq = std::max(need_xq, bxq);
+                    need_xs = std::max(need_xs, bxs);
+                    need_slot = std::max(need_slot, bsl);
+                    need_off = std::max(need_off, bof);
+                    need_tw = std::max(need_tw, btw);
+                    need_part = std::max(need_part, bpt);
+                }
+                auto grow_dev = [](void*& ptr, size_t& cap, size_t need, const char* what) -> Status {
+                    if (need <= cap) return Status::ok();
+                    if (ptr) { (void)hipFree(ptr); ptr = nullptr; cap = 0; }
+                    if (hipMalloc(&ptr, need) != hipSuccess) {
+                        return Status::error(StatusCode::OutOfMemory, what);
+                    }
+                    cap = need;
+                    return Status::ok();
+                };
+                if (Status st = grow_dev(s.d_ep_xq, s.d_ep_xq_bytes, need_xq, "alloc d_ep_xq"); !st) return st;
+                if (Status st = grow_dev(s.d_ep_xs, s.d_ep_xs_bytes, need_xs, "alloc d_ep_xs"); !st) return st;
+                if (Status st = grow_dev(s.d_ep_slot, s.d_ep_slot_bytes, need_slot, "alloc d_ep_slot"); !st) return st;
+                if (Status st = grow_dev(s.d_ep_off, s.d_ep_off_bytes, need_off, "alloc d_ep_off"); !st) return st;
+                if (Status st = grow_dev(s.d_ep_tw, s.d_ep_tw_bytes, need_tw, "alloc d_ep_tw"); !st) return st;
+                if (Status st = grow_dev(s.d_ep_part, s.d_ep_part_bytes, need_part, "alloc d_ep_part"); !st) return st;
+
+                const size_t max_mp = static_cast<size_t>(s.chunk_size) * TK;
+                uint8_t* ws_p = static_cast<uint8_t*>(s.d_lm_ws);
+                void* p_mid = ws_p; ws_p += a256(max_mp * I * 2u);
+                void* p_mq = ws_p; ws_p += a256(max_mp * I);
+                void* p_ms = ws_p; ws_p += a256(max_mp * sizeof(float));
+                void* p_msum = ws_p; ws_p += a256(max_mp * sizeof(float));
+                void* p_xsum = ws_p;
+                const float gcap = static_cast<float>(s.cfg.mlp_gate_softcap);
+                const float ucap = static_cast<float>(s.cfg.mlp_up_softcap);
+                const uint32_t e_grp = s.inkling_grp_experts;
+
+                for (uint32_t mi = 0; mi < n_epi; ++mi) {
+                    void* h_in_ptr = ((mi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
+                    void* h_out_ptr = ((mi & 1u) != 0u) ? s.d_h_chunk : s.d_lm_h_tmp;
+                    for (const auto& [cb, ce] : mbatches) {
+                        const bool b_multi = ((ce - cb) > 1u);
+                        std::vector<void*> xq_c(ce - cb), xs_c(ce - cb), sl_c(ce - cb), of_c(ce - cb), tw_c(ce - cb), pt_c(ce - cb);
+                        size_t oxq = 0, oxs = 0, osl = 0, oof = 0, otw = 0, opt = 0;
+                        // B1: EpiPre (attn + norm + route) + quant_x + align_sort per chunk.
+                        for (size_t ci = cb; ci < ce; ++ci) {
+                            if (is_cancelled()) {
+                                (void)hipStreamSynchronize(s.stream);
+                                s.expert_tier->invalidate_vram_cache();
                                 s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "H2D lm bs failed");
+                                out.finish_reason = FinishReason::Cancelled;
+                                return Status::ok();
+                            }
+                            const size_t bi = ci - cb;
+                            auto& ch = chunks[ci];
+                            auto& bk = s.lm_pf_buckets[ch.bkt_idx];
+                            xq_c[bi] = static_cast<uint8_t*>(s.d_ep_xq) + oxq; oxq += a256(ch.m * H);
+                            xs_c[bi] = static_cast<uint8_t*>(s.d_ep_xs) + oxs; oxs += a256(ch.m * sizeof(float));
+                            sl_c[bi] = static_cast<uint8_t*>(s.d_ep_slot) + osl; osl += a256(ch.m * TK * sizeof(int32_t));
+                            of_c[bi] = static_cast<uint8_t*>(s.d_ep_off) + oof; oof += off_stride;
+                            tw_c[bi] = static_cast<uint8_t*>(s.d_ep_tw) + otw; otw += a256(ch.m * TK * sizeof(float));
+                            pt_c[bi] = static_cast<uint8_t*>(s.d_ep_part) + opt; opt += a256(ch.m * TK * H * 2u);
+                            if (multi) {
+                                uint8_t* sp = slab + ch.slab_off;
+                                if (!hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off, ch.m * sizeof(int32_t),
+                                                           hipMemcpyHostToDevice, s.stream), "H2D lm pos_ids") ||
+                                    !hip_ok(hipMemcpyAsync(h_in_ptr, sp, ch.h_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm h")) {
+                                    s.expert_tier->invalidate_vram_cache();
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "H2D lm pre failed");
+                                }
+                                for (uint32_t k = 0; k < n_bs; ++k) {
+                                    if (!hip_ok(hipMemcpyAsync(s.d_lm_bs[k],
+                                                               sp + ch.h_bytes + static_cast<size_t>(k) * ch.bs_plane_bytes,
+                                                               ch.bs_plane_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm bs")) {
+                                        s.expert_tier->invalidate_vram_cache();
+                                        s.clear_prefix_cache_unlocked();
+                                        return Status::error(StatusCode::BackendError, "H2D lm bs failed");
+                                    }
+                                }
+                            }
+                            if (Status st = bk.epi_pre_exec[mi].run(*bk.epi_pre_bind[mi], s.stream); !st) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return st;
+                            }
+                            const int32_t mi32 = static_cast<int32_t>(ch.m);
+                            const int32_t mp32 = static_cast<int32_t>(ch.m * TK);
+                            if (loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_gfx1201_call(
+                                    s.d_ep_mlp_in, xq_c[bi], xs_c[bi], p_xsum,
+                                    mi32, static_cast<int32_t>(H), static_cast<int32_t>(H), 0, 0, s.stream) != FLYDSL_AOT_SUCCESS ||
+                                loom_aot_flydsl_moe_align_sort_int32_gfx1201_call(
+                                    s.d_ep_ids, sl_c[bi], of_c[bi], mp32, static_cast<int32_t>(E), s.stream) != FLYDSL_AOT_SUCCESS) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "Inkling group-stage quant_x/align_sort failed");
+                            }
+                            if (!hip_ok(hipMemcpyAsync(tw_c[bi], s.d_ep_w, ch.m * TK * sizeof(float),
+                                                       hipMemcpyDeviceToDevice, s.stream), "D2D ep topk_w")) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "D2D ep topk_w failed");
+                            }
+                            if (b_multi && !hip_ok(hipMemcpyAsync(slab + ch.res_off, s.d_ep_res_f, ch.bs_plane_bytes,
+                                                                  hipMemcpyDeviceToHost, s.stream), "D2H ep res_f")) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "D2H ep res_f failed");
+                            }
+                        }
+                        // B2: Stage experts [eg, eg+ec) into vram_pool_ (0 extra stage VRAM) and run W13 -> quant_mid -> W2 across batch chunks.
+                        for (uint32_t eg = 0; eg < E; eg += e_grp) {
+                            const uint32_t ec = std::min<uint32_t>(e_grp, E - eg);
+                            void* gptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                            if (Status st = s.expert_tier->stage_expert_group(mi, eg, ec, s.stream, gptrs, 4u); !st) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return st;
+                            }
+                            for (size_t ci = cb; ci < ce; ++ci) {
+                                const size_t bi = ci - cb;
+                                const auto& ch = chunks[ci];
+                                const int32_t mi32 = static_cast<int32_t>(ch.m);
+                                const int32_t mp32 = static_cast<int32_t>(ch.m * TK);
+                                void* off_g = static_cast<int32_t*>(of_c[bi]) + eg;
+                                if (!hip_ok(hipMemsetAsync(p_mid, 0, ch.m * TK * I * 2u, s.stream), "memset p_mid")) {
+                                    s.expert_tier->invalidate_vram_cache();
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "memset p_mid failed");
+                                }
+                                if (loom_aot_flydsl_inkling_moe_i8_w13_silu_wmma_bf16_gfx1201_call(
+                                        xq_c[bi], xs_c[bi], sl_c[bi], off_g, gptrs[0], gptrs[1], p_mid,
+                                        mi32, static_cast<int32_t>(TK), static_cast<int32_t>(ec),
+                                        static_cast<int32_t>(I), static_cast<int32_t>(H), gcap, ucap, s.stream) != FLYDSL_AOT_SUCCESS ||
+                                    loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_gfx1201_call(
+                                        p_mid, p_mq, p_ms, p_msum,
+                                        mp32, static_cast<int32_t>(I), static_cast<int32_t>(I), 0, 0, s.stream) != FLYDSL_AOT_SUCCESS ||
+                                    loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_gfx1201_call(
+                                        p_mq, p_ms, sl_c[bi], off_g, gptrs[2], gptrs[3], pt_c[bi],
+                                        mi32, static_cast<int32_t>(TK), static_cast<int32_t>(ec),
+                                        static_cast<int32_t>(H), static_cast<int32_t>(I), s.stream) != FLYDSL_AOT_SUCCESS) {
+                                    s.expert_tier->invalidate_vram_cache();
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "Inkling group-stage w13/quant_mid/w2 failed");
+                                }
+                            }
+                        }
+                        // B3: Weighted reduce + EpiPost (mlp_sconv + residual add + cast bf16) per chunk.
+                        for (size_t ci = cb; ci < ce; ++ci) {
+                            const size_t bi = ci - cb;
+                            auto& ch = chunks[ci];
+                            auto& bk = s.lm_pf_buckets[ch.bkt_idx];
+                            if (loom_aot_flydsl_moe_weighted_reduce_bf16_gfx1201_call(
+                                    pt_c[bi], tw_c[bi], s.d_ep_mlp_out,
+                                    static_cast<int32_t>(ch.m), static_cast<int32_t>(TK),
+                                    static_cast<int32_t>(H), s.stream) != FLYDSL_AOT_SUCCESS) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "Inkling group-stage reduce failed");
+                            }
+                            if (multi && !hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off,
+                                                                ch.m * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D lm post pos")) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "H2D lm post pos failed");
+                            }
+                            if (b_multi && !hip_ok(hipMemcpyAsync(s.d_ep_res_f, slab + ch.res_off, ch.bs_plane_bytes,
+                                                                  hipMemcpyHostToDevice, s.stream), "H2D ep res_f")) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "H2D ep res_f failed");
+                            }
+                            if (Status st = bk.epi_post_exec[mi].run(*bk.epi_post_bind[mi], s.stream); !st) {
+                                s.expert_tier->invalidate_vram_cache();
+                                s.clear_prefix_cache_unlocked();
+                                return st;
+                            }
+                            if (multi && (mi + 1u) < n_epi) {
+                                if (!hip_ok(hipMemcpyAsync(slab + ch.slab_off, h_out_ptr, ch.h_bytes,
+                                                           hipMemcpyDeviceToHost, s.stream), "D2H lm h out")) {
+                                    s.expert_tier->invalidate_vram_cache();
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "D2H lm h out failed");
+                                }
                             }
                         }
                     }
-                    if (Status st = bk.epi_exec[mi].run(*bk.epi_bind[mi], s.stream); !st) {
-                        s.clear_prefix_cache_unlocked();
-                        return st;
-                    }
-                    // Skip D2H on the last layer: only chunk C-1's final row is needed for FinalNorm.
-                    if (multi && (mi + 1u) < n_epi) {
-                        if (!hip_ok(hipMemcpyAsync(slab + ch.slab_off, h_out_ptr, ch.h_bytes,
-                                                   hipMemcpyDeviceToHost, s.stream), "D2H lm h out")) {
+                }
+                s.expert_tier->invalidate_vram_cache();
+            } else {
+                for (uint32_t mi = 0; mi < n_epi; ++mi) {
+                    void* h_in_ptr = ((mi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
+                    void* h_out_ptr = ((mi & 1u) != 0u) ? s.d_h_chunk : s.d_lm_h_tmp;
+                    for (size_t ci = 0; ci < n_chunks; ++ci) {
+                        if (is_cancelled()) {
                             s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "D2H lm h out failed");
+                            out.finish_reason = FinishReason::Cancelled;
+                            return Status::ok();
+                        }
+                        auto& ch = chunks[ci];
+                        auto& bk = s.lm_pf_buckets[ch.bkt_idx];
+                        if (multi) {
+                            uint8_t* sp = slab + ch.slab_off;
+                            if (!hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off, ch.m * sizeof(int32_t),
+                                                       hipMemcpyHostToDevice, s.stream), "H2D lm pos_ids")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "H2D lm pos_ids failed");
+                            }
+                            if (!hip_ok(hipMemcpyAsync(h_in_ptr, sp, ch.h_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm h")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "H2D lm h failed");
+                            }
+                            for (uint32_t k = 0; k < n_bs; ++k) {
+                                if (!hip_ok(hipMemcpyAsync(s.d_lm_bs[k],
+                                                           sp + ch.h_bytes + static_cast<size_t>(k) * ch.bs_plane_bytes,
+                                                           ch.bs_plane_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm bs")) {
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "H2D lm bs failed");
+                                }
+                            }
+                        }
+                        if (Status st = bk.epi_exec[mi].run(*bk.epi_bind[mi], s.stream); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                        // Skip D2H on the last layer: only chunk C-1's final row is needed for FinalNorm.
+                        if (multi && (mi + 1u) < n_epi) {
+                            if (!hip_ok(hipMemcpyAsync(slab + ch.slab_off, h_out_ptr, ch.h_bytes,
+                                                       hipMemcpyDeviceToHost, s.stream), "D2H lm h out")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "D2H lm h out failed");
+                            }
                         }
                     }
                 }
@@ -6029,14 +6431,93 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
                 if (Status st = bk.body_exec.profile_nodes(*bk.body_bind, s.stream, 5, bprof, &bwall_ms); st) {
                     dump_profile_section("prefill body M=chunk", bprof, bwall_ms, out);
                 }
-                for (uint32_t mi = 0; mi < static_cast<uint32_t>(bk.epi_exec.size()); ++mi) {
-                    bk.epi_exec[mi].set_profile_ablate(true);
-                    std::vector<Executable::NodeProfile> eprof;
-                    double ewall_ms = 0.0;
-                    if (Status st = bk.epi_exec[mi].profile_nodes(*bk.epi_bind[mi], s.stream, 5, eprof, &ewall_ms); st) {
-                        char en[48];
-                        std::snprintf(en, sizeof(en), "prefill epi L%u M=chunk", s.inkling_lm_split_layer + mi);
-                        dump_profile_section(en, eprof, ewall_ms, out);
+                if (s.use_inkling_grp_stage) {
+                    const uint32_t mi = 0u;
+                    if (!bk.epi_pre_exec.empty()) {
+                        std::vector<Executable::NodeProfile> preprof, postprof;
+                        double prew = 0.0, postw = 0.0;
+                        if (Status st = bk.epi_pre_exec[mi].profile_nodes(*bk.epi_pre_bind[mi], s.stream, 5, preprof, &prew); st) {
+                            dump_profile_section("prefill epi_pre L20 M=chunk", preprof, prew, out);
+                        }
+                        if (Status st = bk.epi_post_exec[mi].profile_nodes(*bk.epi_post_bind[mi], s.stream, 5, postprof, &postw); st) {
+                            dump_profile_section("prefill epi_post L20 M=chunk", postprof, postw, out);
+                        }
+                    }
+                    // Time one group-staged MoE pass (DMA + w13 + quant_mid + w2 + reduce) in GDDR6.
+                    const size_t H = static_cast<size_t>(s.cfg.hidden_size);
+                    const size_t I = static_cast<size_t>(s.cfg.moe_intermediate_size);
+                    const size_t TK = static_cast<size_t>(s.cfg.num_experts_per_tok);
+                    const uint32_t E = s.cfg.num_experts;
+                    const size_t m = bk.m, mp = m * TK;
+                    auto a256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+                    void *pxq=nullptr, *pxs=nullptr, *psl=nullptr, *pof=nullptr, *ppt=nullptr;
+                    if (hipMalloc(&pxq, a256(m * H)) == hipSuccess &&
+                        hipMalloc(&pxs, a256(m * 4u)) == hipSuccess &&
+                        hipMalloc(&psl, a256(mp * 4u)) == hipSuccess &&
+                        hipMalloc(&pof, a256((E + 1u) * 4u)) == hipSuccess &&
+                        hipMalloc(&ppt, a256(mp * H * 2u)) == hipSuccess) {
+                        uint8_t* wp = static_cast<uint8_t*>(s.d_lm_ws);
+                        void* pmid = wp; wp += a256(mp * I * 2u);
+                        void* pmq = wp; wp += a256(mp * I);
+                        void* pms = wp; wp += a256(mp * 4u);
+                        void* pmsum = wp; wp += a256(mp * 4u);
+                        void* pxsum = wp;
+                        (void)loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_gfx1201_call(
+                            s.d_ep_mlp_in, pxq, pxs, pxsum, static_cast<int32_t>(m), static_cast<int32_t>(H), static_cast<int32_t>(H), 0, 0, s.stream);
+                        (void)loom_aot_flydsl_moe_align_sort_int32_gfx1201_call(
+                            s.d_ep_ids, psl, pof, static_cast<int32_t>(mp), static_cast<int32_t>(E), s.stream);
+                        (void)hipStreamSynchronize(s.stream);
+                        hipEvent_t e0, e1;
+                        (void)hipEventCreate(&e0);
+                        (void)hipEventCreate(&e1);
+                        float t_dma = 0.0f, t_cmp = 0.0f;
+                        for (uint32_t eg = 0; eg < E; eg += s.inkling_grp_experts) {
+                            const uint32_t ec = std::min<uint32_t>(s.inkling_grp_experts, E - eg);
+                            void* gptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+                            (void)hipEventRecord(e0, s.stream);
+                            (void)s.expert_tier->stage_expert_group(mi, eg, ec, s.stream, gptrs, 4u);
+                            (void)hipEventRecord(e1, s.stream);
+                            (void)hipEventSynchronize(e1);
+                            float td = 0.0f; (void)hipEventElapsedTime(&td, e0, e1); t_dma += td;
+                            (void)hipMemsetAsync(pmid, 0, mp * I * 2u, s.stream);
+                            (void)hipEventRecord(e0, s.stream);
+                            (void)loom_aot_flydsl_inkling_moe_i8_w13_silu_wmma_bf16_gfx1201_call(
+                                pxq, pxs, psl, static_cast<int32_t*>(pof) + eg, gptrs[0], gptrs[1], pmid,
+                                static_cast<int32_t>(m), static_cast<int32_t>(TK), static_cast<int32_t>(ec),
+                                static_cast<int32_t>(I), static_cast<int32_t>(H),
+                                static_cast<float>(s.cfg.mlp_gate_softcap), static_cast<float>(s.cfg.mlp_up_softcap), s.stream);
+                            (void)loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_gfx1201_call(
+                                pmid, pmq, pms, pmsum, static_cast<int32_t>(mp), static_cast<int32_t>(I), static_cast<int32_t>(I), 0, 0, s.stream);
+                            (void)loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_gfx1201_call(
+                                pmq, pms, psl, static_cast<int32_t*>(pof) + eg, gptrs[2], gptrs[3], ppt,
+                                static_cast<int32_t>(m), static_cast<int32_t>(TK), static_cast<int32_t>(ec),
+                                static_cast<int32_t>(H), static_cast<int32_t>(I), s.stream);
+                            (void)hipEventRecord(e1, s.stream);
+                            (void)hipEventSynchronize(e1);
+                            float tc = 0.0f; (void)hipEventElapsedTime(&tc, e0, e1); t_cmp += tc;
+                        }
+                        std::fprintf(stderr, "[profile epi L20 grp-moe M=%zu E_grp=%u] dma=%.3f ms (%.1f GB/s) compute=%.3f ms\n",
+                                     m, s.inkling_grp_experts, t_dma,
+                                     (1020.4 / 1000.0) / (t_dma / 1000.0), t_cmp);
+                        (void)hipEventDestroy(e0);
+                        (void)hipEventDestroy(e1);
+                        s.expert_tier->invalidate_vram_cache();
+                    }
+                    if (pxq) (void)hipFree(pxq);
+                    if (pxs) (void)hipFree(pxs);
+                    if (psl) (void)hipFree(psl);
+                    if (pof) (void)hipFree(pof);
+                    if (ppt) (void)hipFree(ppt);
+                } else {
+                    for (uint32_t mi = 0; mi < static_cast<uint32_t>(bk.epi_exec.size()); ++mi) {
+                        bk.epi_exec[mi].set_profile_ablate(true);
+                        std::vector<Executable::NodeProfile> eprof;
+                        double ewall_ms = 0.0;
+                        if (Status st = bk.epi_exec[mi].profile_nodes(*bk.epi_bind[mi], s.stream, 5, eprof, &ewall_ms); st) {
+                            char en[48];
+                            std::snprintf(en, sizeof(en), "prefill epi L%u M=chunk", s.inkling_lm_split_layer + mi);
+                            dump_profile_section(en, eprof, ewall_ms, out);
+                        }
                     }
                 }
             }

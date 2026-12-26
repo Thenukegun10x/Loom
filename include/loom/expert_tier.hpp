@@ -101,6 +101,9 @@ public:
 
     bool active() const { return active_; }
     bool has_full_stage() const { return stage_base_ != nullptr; }
+    size_t vram_pool_bytes() const { return vram_pool_bytes_; }
+    // Largest expert-group width that fits all planes inside vram_pool_ (256B-aligned per plane).
+    uint32_t max_group_experts() const;
     bool gpu_paging() const { return gpu_paging_; }
     uint32_t gpu_page_splits() const { return gpu_page_splits_; }
     void* host_layer_dev_ptr(uint32_t moe_idx) const;
@@ -148,6 +151,12 @@ public:
     // Prefill path hook: streams all `n_experts` of `moe_idx` into the reusable
     // full-layer VRAM staging buffer on `compute_stream`.
     Status stage_full_layer(uint32_t moe_idx, void* compute_stream);
+    // Streams experts [e_beg, e_beg + e_cnt) of `moe_idx` directly into `vram_pool_`
+    // (zero extra stage VRAM), writing each plane's device pointer into `out_ptrs`.
+    // Caller must call `invalidate_vram_cache()` once prefill finishes before decode.
+    Status stage_expert_group(uint32_t moe_idx, uint32_t e_beg, uint32_t e_cnt,
+                              void* compute_stream, void** out_ptrs, size_t max_planes);
+    void invalidate_vram_cache();
     // Begins async H2D staging of `moe_idx` into `stage_base_` on `copy_stream_`
     // so PCIe overlaps earlier layers; subsequent `stage_full_layer(moe_idx, hs)`
     // waits on `copy_done_ev_` instead of re-copying.
