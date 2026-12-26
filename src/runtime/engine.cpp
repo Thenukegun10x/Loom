@@ -1697,10 +1697,28 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         }
     }
 
+    const bool use_les_proto = (M == 1u && stage == InklingStage::Full && expert_tier && expert_tier->les_proto_active());
+    uint32_t exec_layer_idx = 0u;
+    uint32_t les_seq_tid = 0u, les_db_tid = 0u, les_rl_tid = 0u, les_sid_tid = 0u, les_slc_tid = 0u;
+    std::vector<std::pair<std::string, uint32_t>> les_mark_outs;
+    if (use_les_proto) {
+        if (Status st = bind_in("les_seq", TensorDesc::make_dense(DType::INT32, {1}),
+                                expert_tier->les_proto_seq_dev_ptr(), les_seq_tid); !st) return st;
+        if (Status st = bind_in("les_db", TensorDesc::make_dense(DType::INT32, {1}),
+                                expert_tier->les_proto_doorbell_dev_ptr(), les_db_tid); !st) return st;
+        if (Status st = bind_in("les_rl", TensorDesc::make_dense(DType::INT32, {5 * E}),
+                                expert_tier->les_proto_tap_rl_dev_ptr(), les_rl_tid); !st) return st;
+        if (Status st = bind_in("les_sid", TensorDesc::make_dense(DType::INT32, {static_cast<int64_t>(expert_tier->n_moe_layers()) * TK}),
+                                expert_tier->les_proto_snap_ids_dev_ptr(), les_sid_tid); !st) return st;
+        if (Status st = bind_in("les_slc", TensorDesc::make_dense(DType::INT32, {static_cast<int64_t>(expert_tier->n_moe_layers()) * E}),
+                                expert_tier->les_proto_snap_loc_dev_ptr(), les_slc_tid); !st) return st;
+    }
+
     auto run_layer = [&](uint32_t li, uint32_t slot, int32_t loop_layer_idx,
                          uint32_t h_in, const std::vector<uint32_t>& bs_in,
                          uint32_t prev_bs12, uint32_t prev_h,
                          uint32_t& h_out) -> Status {
+        const uint32_t cur_exec = exec_layer_idx++;
         const bool is_bnd = (li % n_blk) == 0u;
         const bool is_sliding = cfg.is_inkling_local_layer(li);
         const bool has_msg = (loop_layer_idx >= 0);
@@ -2014,6 +2032,26 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             if (Status st = cast_dt(mlp_in_bf16, "fp32", mlp_in_f32); !st) return st;
             if (Status st = linear_dense(mlp_in_f32, lp + "mlp.gate.weight", r_logits); !st) return st;
         }
+        if (use_les_proto) {
+            int32_t tap_i = -1;
+            if (cur_exec == 0u) tap_i = 0;
+            else if (cur_exec == 4u) tap_i = 1;
+            else if (cur_exec == 8u) tap_i = 2;
+            else if (cur_exec == 12u) tap_i = 3;
+            else if (cur_exec == 15u) tap_i = 4;
+            if (tap_i >= 0) {
+                AttrMap ta;
+                ta.set("src_off", static_cast<int64_t>(0));
+                ta.set("dst_off", static_cast<int64_t>(tap_i) * E);
+                ta.set("n_words", E);
+                ta.set("ring_doorbell", static_cast<int64_t>(tap_i == 4 ? 1 : 0));
+                std::vector<uint32_t> tout;
+                if (Status st = gb.add_node("core", "les_tap",
+                                            {r_logits, les_rl_tid, les_seq_tid, les_db_tid, r_logits},
+                                            1, ta, {}, tout); !st) return st;
+                les_mark_outs.emplace_back("les_rl" + std::to_string(tap_i), tout[0]);
+            }
+        }
         if (Status st = bind_w(lp + "mlp.gate.bias", w_rb); !st) return st;
         AttrMap ra;
         ra.set("top_k", TK);
@@ -2106,8 +2144,41 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                     pa.set("src_total_u4", src_u4);
                     pa.set("dst_total_u4", dst_u4);
                     std::vector<uint32_t> page_out;
-                    if (Status st = gb.add_node("core", "moe_page_remap", {topk_ids, w_hp, w_vp, w_pm, w_ps}, 1, pa, {}, page_out); !st) return st;
-                    topk_ids = page_out[0];
+                    const uint32_t raw_topk_ids = topk_ids;
+                    if (use_les_proto) {
+                        uint32_t w_pmf = 0;
+                        if (Status st = bind_in("tier_pfmeta" + ltag,
+                                                TensorDesc::make_dense(DType::INT32, {static_cast<int64_t>(expert_tier->les_proto_pf_meta_ints())}),
+                                                expert_tier->les_proto_pf_meta_dev_ptr(mi), w_pmf); !st) return st;
+                        pa.set("pf_k", static_cast<int64_t>(expert_tier->les_proto_pf_k()));
+                        if (Status st = gb.add_node("core", "moe_page_remap_les",
+                                                    {topk_ids, w_hp, w_vp, w_pm, w_ps, w_pmf, les_seq_tid},
+                                                    1, pa, {}, page_out); !st) return st;
+                        topk_ids = page_out[0];
+                        AttrMap ta1;
+                        ta1.set("src_off", static_cast<int64_t>(0));
+                        ta1.set("dst_off", static_cast<int64_t>(mi) * TK);
+                        ta1.set("n_words", TK);
+                        ta1.set("ring_doorbell", static_cast<int64_t>(0));
+                        std::vector<uint32_t> sid_o;
+                        if (Status st = gb.add_node("core", "les_tap",
+                                                    {raw_topk_ids, les_sid_tid, les_seq_tid, les_db_tid, topk_ids},
+                                                    1, ta1, {}, sid_o); !st) return st;
+                        les_mark_outs.emplace_back("les_sid" + std::to_string(mi), sid_o[0]);
+                        AttrMap ta2;
+                        ta2.set("src_off", static_cast<int64_t>(0));
+                        ta2.set("dst_off", static_cast<int64_t>(mi) * E);
+                        ta2.set("n_words", E);
+                        ta2.set("ring_doorbell", static_cast<int64_t>(0));
+                        std::vector<uint32_t> slc_o;
+                        if (Status st = gb.add_node("core", "les_tap",
+                                                    {w_ps, les_slc_tid, les_seq_tid, les_db_tid, topk_ids},
+                                                    1, ta2, {}, slc_o); !st) return st;
+                        les_mark_outs.emplace_back("les_slc" + std::to_string(mi), slc_o[0]);
+                    } else {
+                        if (Status st = gb.add_node("core", "moe_page_remap", {topk_ids, w_hp, w_vp, w_pm, w_ps}, 1, pa, {}, page_out); !st) return st;
+                        topk_ids = page_out[0];
+                    }
                 }
                 if (Status st = bind_in("t_w13" + stag, expert_tier->tensor_desc(mi, MoETensorKind::GateW, full_stage_experts),
                                         expert_tier->device_ptr(mi, MoETensorKind::GateW, full_stage_experts), w13); !st) return st;
@@ -2283,6 +2354,9 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         std::vector<uint32_t> ao;
         if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, ao); !st) return st;
         if (Status st = gb.mark_output(ao[0], "argmax"); !st) return st;
+    }
+    for (const auto& lm : les_mark_outs) {
+        if (Status st = gb.mark_output(lm.second, lm.first); !st) return st;
     }
     return gb.finalize(out_graph);
 }
@@ -3550,6 +3624,7 @@ struct LoomEngine::Impl {
             if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
         }
         if (Status st = kv.prepare_step(pos, 1, 1, stream); !st) { err = st.message; return false; }
+        if (expert_tier && expert_tier->les_proto_active()) expert_tier->begin_les_proto_step();
         if (Status st = exec.run(*b, stream); !st) { err = st.message; return false; }
         if (fetch_logits) {
             void* host_dst = h_logits_pinned ? static_cast<void*>(h_logits_pinned)
@@ -3601,6 +3676,7 @@ struct LoomEngine::Impl {
             if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
         }
         if (Status st = kv.prepare_step(pos, 1, 1, stream); !st) { err = st.message; return false; }
+        if (expert_tier && expert_tier->les_proto_active()) expert_tier->begin_les_proto_step();
         if (Status st = exec.run(*b, stream); !st) { err = st.message; return false; }
         he = hipMemcpyAsync(h_greedy_tok, d_greedy_tok, sizeof(int32_t), hipMemcpyDeviceToHost, stream);
         if (he != hipSuccess) { err = std::string("D2H greedy tok: ") + hipGetErrorString(he); return false; }
@@ -4457,6 +4533,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 if (s.expert_tier->has_contiguous_next_moe(mi)) {
                     outs.push_back(s.expert_tier->les_pred_dev_ptr(mi + 1u));
                 }
+            }
+        }
+        if (s.use_inkling && has_tier && s.expert_tier->les_proto_active()) {
+            const uint32_t n_les_outs = 5u + 2u * s.expert_tier->n_moe_layers();
+            for (uint32_t k = 0; k < n_les_outs; ++k) {
+                outs.push_back(s.expert_tier->les_proto_sink_dev_ptr(k));
             }
         }
         const bool use_gpu_page_exec = has_tier && s.expert_tier->gpu_paging();

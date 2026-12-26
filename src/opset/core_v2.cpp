@@ -3593,6 +3593,117 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(mdr)); !st) return st;
 
+    {
+        OpSchema ltap;
+        ltap.domain = "core";
+        ltap.name = "les_tap";
+        ltap.since_version = 2;
+        ltap.min_inputs = 5;
+        ltap.max_inputs = 5;
+        ltap.min_outputs = 1;
+        ltap.max_outputs = 1;
+        ltap.inputs = {
+            {"src", dtype_bit(DType::FP32) | dtype_bit(DType::INT32), false, false},
+            {"dst", dtype_bit(DType::INT32), false, true},
+            {"seq_in", dtype_bit(DType::INT32), false, false},
+            {"doorbell_out", dtype_bit(DType::INT32), false, true},
+            {"dep", dtype_bit(DType::FP32) | dtype_bit(DType::INT32), false, false},
+        };
+        ltap.outputs = {{"out", dtype_bit(DType::INT32), false, false}};
+        ltap.attrs = {
+            {"src_off", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+            {"dst_off", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+            {"n_words", AttrKind::I64, true, false, static_cast<int64_t>(0)},
+            {"ring_doorbell", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+        };
+        ltap.flags = OpFlags::HipGraphSafe;
+        ltap.verify = [](const OpCallView& c) {
+            if (c.attrs.get_i64("n_words", 0) < 0 || c.attrs.get_i64("src_off", 0) < 0 ||
+                c.attrs.get_i64("dst_off", 0) < 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.les_tap@v2: invalid attrs");
+            }
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::INT32, {1}).same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.les_tap@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        ltap.infer_outputs = [](const OpCallView&, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::INT32, {1}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(ltap)); !st) return st;
+    }
+
+    {
+        OpSchema mples;
+        mples.domain = "core";
+        mples.name = "moe_page_remap_les";
+        mples.since_version = 2;
+        mples.min_inputs = 7;
+        mples.max_inputs = 7;
+        mples.min_outputs = 1;
+        mples.max_outputs = 1;
+        mples.inputs = {
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"host_pool", dtype_bit(DType::INT32), false, false},
+            {"vram_pool", dtype_bit(DType::INT32), false, true},
+            {"plane_meta", dtype_bit(DType::INT32), false, false},
+            {"state", dtype_bit(DType::INT32), false, true},
+            {"pf_meta", dtype_bit(DType::INT32), false, true},
+            {"seq_in", dtype_bit(DType::INT32), false, false},
+        };
+        mples.outputs = {{"slot_ids", dtype_bit(DType::INT32), false, false}};
+        mples.attrs = {
+            {"num_experts", AttrKind::I64, true, false, static_cast<int64_t>(0)},
+            {"n_total", AttrKind::I64, true, false, static_cast<int64_t>(0)},
+            {"max_moves", AttrKind::I64, true, false, static_cast<int64_t>(0)},
+            {"num_planes", AttrKind::I64, false, true, static_cast<int64_t>(4)},
+            {"splits", AttrKind::I64, false, true, static_cast<int64_t>(4)},
+            {"src_total_u4", AttrKind::I64, true, false, static_cast<int64_t>(0)},
+            {"dst_total_u4", AttrKind::I64, true, false, static_cast<int64_t>(0)},
+            {"pf_k", AttrKind::I64, true, false, static_cast<int64_t>(0)},
+        };
+        mples.flags = OpFlags::HipGraphSafe;
+        mples.verify = [](const OpCallView& c) {
+            const TensorDesc& ids = c.inputs[0];
+            const int64_t ne = c.attrs.get_i64("num_experts", 0);
+            const int64_t nt = c.attrs.get_i64("n_total", 0);
+            const int64_t mm = c.attrs.get_i64("max_moves", 0);
+            const int64_t pfk = c.attrs.get_i64("pf_k", 0);
+            const int64_t np = c.attrs.get_i64("num_planes", 4);
+            const int64_t sp = c.attrs.get_i64("splits", 4);
+            const int64_t su = c.attrs.get_i64("src_total_u4", 0);
+            const int64_t du = c.attrs.get_i64("dst_total_u4", 0);
+            if (ids.rank != 2 || ids.dims[0] <= 0 || ids.dims[1] <= 0 ||
+                ne <= 0 || ne > 1024 || nt <= 0 || nt > ne || pfk <= 0 || pfk >= nt ||
+                mm <= 0 || mm > ne || np <= 0 || np > 16 || sp <= 0 || sp > 64 ||
+                su <= 0 || du <= 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap_les@v2: invalid shape or attrs");
+            }
+            if (c.inputs[3].rank != 1 || c.inputs[3].dims[0] < np * 7) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap_les@v2: plane_meta too small");
+            }
+            if (c.inputs[4].rank != 1 || c.inputs[4].dims[0] < (3 * ne + 3 * nt + 5 + pfk)) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap_les@v2: state buffer too small");
+            }
+            if (c.inputs[5].rank != 1 || c.inputs[5].dims[0] < (6 + 3 * pfk)) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap_les@v2: pf_meta too small");
+            }
+            if (!c.explicit_outputs.empty() && !ids.same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap_les@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        mples.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(c.inputs[0]);
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(mples)); !st) return st;
+    }
+
     return registry.register_op(std::move(mred));
 }
 

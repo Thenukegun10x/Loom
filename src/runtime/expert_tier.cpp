@@ -8,12 +8,19 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #if LOOM_HAS_HIP
 #include <hip/hip_runtime.h>
 #include "flydsl_expert_copy_batch_i32.h"
 #include "flydsl_expert_page_plan_i32.h"
+#include "flydsl_expert_page_plan_les_i32.h"
+#include "flydsl_les_tap_f32.h"
+#endif
+
+#if defined(_MSC_VER) || defined(__x86_64__)
+#include <immintrin.h>
 #endif
 
 #if defined(_WIN32)
@@ -188,6 +195,29 @@ void ExpertTier::release() {
     gpu_misses_ = 0;
     gpu_dups_ = 0;
     gpu_bytes_h2d_ = 0;
+    stop_les_proto_worker();
+    if (d_les_sink_) { (void)hipFree(d_les_sink_); d_les_sink_ = nullptr; }
+    if (h_les_snap_loc_) { (void)hipHostFree(h_les_snap_loc_); h_les_snap_loc_ = nullptr; }
+    d_les_snap_loc_ = nullptr;
+    if (h_les_snap_ids_) { (void)hipHostFree(h_les_snap_ids_); h_les_snap_ids_ = nullptr; }
+    d_les_snap_ids_ = nullptr;
+    if (h_les_tap_rl_) { (void)hipHostFree(h_les_tap_rl_); h_les_tap_rl_ = nullptr; }
+    d_les_tap_rl_ = nullptr;
+    if (h_les_pf_meta_) { (void)hipHostFree(h_les_pf_meta_); h_les_pf_meta_ = nullptr; }
+    d_les_pf_meta_ = nullptr;
+    if (h_les_doorbell_) { (void)hipHostFree(h_les_doorbell_); h_les_doorbell_ = nullptr; }
+    d_les_doorbell_ = nullptr;
+    if (h_les_seq_) { (void)hipHostFree(h_les_seq_); h_les_seq_ = nullptr; }
+    d_les_seq_ = nullptr;
+    les_proto_pf_k_ = 0u;
+    les_proto_pf_meta_stride_ = 0u;
+    les_proto_seq_ = 0;
+    les_proto_issued_ = 0u;
+    les_proto_cancel_layers_ = 0u;
+    les_proto_cancel_exps_ = 0u;
+    les_proto_tokens_ = 0u;
+    les_proto_sgd_ms_ = 0.0;
+    les_proto_enq_ms_ = 0.0;
     host_slab_dev_ = nullptr;
     if (d_plane_meta_) { (void)hipFree(d_plane_meta_); d_plane_meta_ = nullptr; }
     if (d_op_idx_) { (void)hipFree(d_op_idx_); d_op_idx_ = nullptr; }
@@ -248,6 +278,252 @@ size_t ExpertTier::host_layer_u4(uint32_t moe_idx) const {
 size_t ExpertTier::vram_layer_u4(uint32_t moe_idx) const {
     if (moe_idx >= layers_.size()) return 0u;
     return layers_[moe_idx].vram_layer_bytes / 16u;
+}
+
+void* ExpertTier::les_proto_pf_meta_dev_ptr(uint32_t moe_idx) const {
+    if (!d_les_pf_meta_ || moe_idx >= layers_.size()) return nullptr;
+    return d_les_pf_meta_ + static_cast<size_t>(moe_idx) * les_proto_pf_meta_stride_;
+}
+
+void* ExpertTier::les_proto_sink_dev_ptr(uint32_t slot) const {
+    if (!d_les_sink_ || slot >= 16u) return nullptr;
+    return d_les_sink_ + slot;
+}
+
+void ExpertTier::begin_les_proto_step() {
+#if LOOM_HAS_HIP
+    if (les_proto_pf_k_ == 0u || !h_les_seq_) return;
+    ++les_proto_seq_;
+    std::atomic_ref<int32_t>(*h_les_seq_).store(les_proto_seq_, std::memory_order_release);
+#endif
+}
+
+void ExpertTier::stop_les_proto_worker() {
+    les_proto_stop_.store(true, std::memory_order_release);
+    if (les_proto_thread_.joinable()) {
+        les_proto_thread_.join();
+    }
+    les_proto_stop_.store(false, std::memory_order_release);
+}
+
+void ExpertTier::les_proto_worker_loop() {
+#if LOOM_HAS_HIP
+    constexpr uint32_t kNumTaps = 5u;
+    constexpr uint32_t kNumLayers = 4u;
+    const uint32_t E = n_experts_;
+    const uint32_t TK = top_k_;
+    const uint32_t pf_k = les_proto_pf_k_;
+    const uint32_t in_dim = kNumTaps * E; // 640
+
+    // Row-major [E, in_dim] per target layer so dot products & SGD updates are stride-1.
+    std::vector<std::vector<float>> W(kNumLayers, std::vector<float>(static_cast<size_t>(E) * in_dim, 0.0f));
+    std::vector<std::vector<float>> b(kNumLayers, std::vector<float>(E, 0.0f));
+    std::vector<float> x_ema_mu(in_dim, 0.0f);
+    std::vector<float> x_ema_var(in_dim, 1.0f);
+    std::vector<float> x_raw(in_dim, 0.0f);
+    std::vector<float> x_n(in_dim, 0.0f);
+    std::vector<float> prev_x_n(in_dim, 0.0f);
+    std::vector<float> scores(kNumLayers * E, 0.0f);
+    std::vector<float> y_vec(E, 0.0f);
+    std::vector<int32_t> loc_snap(E, -1);
+    std::vector<int32_t> pf_slots_cur(pf_k, 0);
+    std::vector<std::vector<int32_t>> plan(kNumLayers);
+    for (auto& pl : plan) pl.reserve(pf_k);
+    std::vector<std::tuple<float, uint32_t, int32_t>> cands;
+    cands.reserve(kNumLayers * pf_k);
+    std::vector<std::pair<float, int32_t>> layer_nonres;
+    layer_nonres.reserve(E);
+
+    bool has_prev_x = false;
+    bool ema_init = false;
+    int32_t next_seq = 1;
+    int32_t last_seen_seq = 0;
+    auto last_active = std::chrono::steady_clock::now();
+    hipStream_t cs = static_cast<hipStream_t>(copy_stream_);
+
+    while (!les_proto_stop_.load(std::memory_order_acquire)) {
+        const int32_t db = std::atomic_ref<int32_t>(*h_les_doorbell_).load(std::memory_order_acquire);
+        if (db < next_seq) {
+            const auto now = std::chrono::steady_clock::now();
+            const double idle_ms = std::chrono::duration<double, std::milli>(now - last_active).count();
+            if (idle_ms < 25.0) {
+#if defined(_MSC_VER) || defined(__x86_64__)
+                _mm_pause();
+#endif
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            continue;
+        }
+        last_active = std::chrono::steady_clock::now();
+        if (db < last_seen_seq) {
+            next_seq = db;
+        }
+        const int32_t cur_seq = db;
+        last_seen_seq = cur_seq;
+        next_seq = cur_seq + 1;
+
+        const auto ts0 = std::chrono::steady_clock::now();
+        // 1. Causal SGD update from previous step (t-1).
+        if (has_prev_x) {
+            constexpr float kLr = 0.03f;
+            constexpr float kL2 = 1e-3f;
+            const float keep_w = 1.0f - kLr * kL2;
+            const float* px = prev_x_n.data();
+            for (uint32_t j = 0; j < kNumLayers; ++j) {
+                std::fill(y_vec.begin(), y_vec.end(), 0.0f);
+                const int32_t* ids_j = h_les_snap_ids_ + static_cast<size_t>(j) * TK;
+                for (uint32_t k = 0; k < TK; ++k) {
+                    const int32_t id = ids_j[k];
+                    if (id >= 0 && static_cast<uint32_t>(id) < E) y_vec[static_cast<uint32_t>(id)] = 1.0f;
+                }
+                float* Wj = W[j].data();
+                float* bj = b[j].data();
+                for (uint32_t e = 0; e < E; ++e) {
+                    float* row = Wj + static_cast<size_t>(e) * in_dim;
+                    float dot = bj[e];
+                    for (uint32_t i = 0; i < in_dim; ++i) dot += row[i] * px[i];
+                    if (dot > 10.0f) dot = 10.0f;
+                    else if (dot < -10.0f) dot = -10.0f;
+                    const float prob = 1.0f / (1.0f + std::exp(-dot));
+                    const float g = prob - y_vec[e];
+                    const float step = kLr * g;
+                    bj[e] -= step;
+                    for (uint32_t i = 0; i < in_dim; ++i) {
+                        row[i] = row[i] * keep_w - step * px[i];
+                    }
+                }
+            }
+        }
+
+        // 2. Read current step's r_logits[0,4,8,12,15] and EMA-normalize.
+        const float* rl_src = reinterpret_cast<const float*>(h_les_tap_rl_);
+        std::memcpy(x_raw.data(), rl_src, in_dim * sizeof(float));
+        if (!ema_init) {
+            x_ema_mu = x_raw;
+            std::fill(x_ema_var.begin(), x_ema_var.end(), 1.0f);
+            ema_init = true;
+        } else {
+            for (uint32_t i = 0; i < in_dim; ++i) {
+                const float mu = 0.98f * x_ema_mu[i] + 0.02f * x_raw[i];
+                const float df = x_raw[i] - mu;
+                x_ema_mu[i] = mu;
+                x_ema_var[i] = 0.98f * x_ema_var[i] + 0.02f * df * df;
+            }
+        }
+        for (uint32_t i = 0; i < in_dim; ++i) {
+            x_n[i] = (x_raw[i] - x_ema_mu[i]) / (std::sqrt(x_ema_var[i]) + 1e-2f);
+        }
+        prev_x_n = x_n;
+        has_prev_x = true;
+
+        // 3. Score all 4 layers and pick top non-resident candidates up to budget.
+        cands.clear();
+        const float* xn = x_n.data();
+        for (uint32_t j = 0; j < kNumLayers; ++j) {
+            plan[j].clear();
+            const int32_t* lsrc = h_les_snap_loc_ + static_cast<size_t>(j) * E;
+            if (cur_seq == 1) {
+                std::fill(loc_snap.begin(), loc_snap.end(), -1);
+            } else {
+                std::memcpy(loc_snap.data(), lsrc, E * sizeof(int32_t));
+            }
+            const float* Wj = W[j].data();
+            const float* bj = b[j].data();
+            layer_nonres.clear();
+            for (uint32_t e = 0; e < E; ++e) {
+                if (loc_snap[e] >= 0) continue;
+                const float* row = Wj + static_cast<size_t>(e) * in_dim;
+                float dot = bj[e];
+                for (uint32_t i = 0; i < in_dim; ++i) dot += row[i] * xn[i];
+                scores[static_cast<size_t>(j) * E + e] = dot;
+                layer_nonres.emplace_back(dot, static_cast<int32_t>(e));
+            }
+            const size_t take = std::min<size_t>(pf_k, layer_nonres.size());
+            if (take > 0) {
+                std::partial_sort(layer_nonres.begin(), layer_nonres.begin() + take, layer_nonres.end(),
+                                  [](const auto& a, const auto& b2) { return a.first > b2.first; });
+                for (size_t k = 0; k < take; ++k) {
+                    cands.emplace_back(layer_nonres[k].first, j, layer_nonres[k].second);
+                }
+            }
+        }
+        const size_t keep = std::min<size_t>(les_proto_budget_, cands.size());
+        if (keep < cands.size()) {
+            std::partial_sort(cands.begin(), cands.begin() + keep, cands.end(),
+                              [](const auto& a, const auto& b2) { return std::get<0>(a) > std::get<0>(b2); });
+        }
+        for (size_t i = 0; i < keep; ++i) {
+            plan[std::get<1>(cands[i])].push_back(std::get<2>(cands[i]));
+        }
+        const auto ts1 = std::chrono::steady_clock::now();
+        les_proto_sgd_ms_ += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+
+        // 4. Issue 4-plane H2D DMAs in layer order (L20 -> L23) on copy_stream_.
+        uint64_t step_issued = 0;
+        const auto te0 = std::chrono::steady_clock::now();
+        for (uint32_t j = 0; j < kNumLayers; ++j) {
+            int32_t* pm = h_les_pf_meta_ + static_cast<size_t>(j) * les_proto_pf_meta_stride_;
+            int32_t* pf_slots = pm + 2;
+            int32_t* pf_ids = pf_slots + pf_k;
+            int32_t* pf_seq = pf_ids + pf_k;
+
+            const int32_t enter = std::atomic_ref<int32_t>(pm[0]).load(std::memory_order_acquire);
+            if (enter >= cur_seq || plan[j].empty()) {
+                if (enter >= cur_seq && !plan[j].empty()) {
+                    ++les_proto_cancel_layers_;
+                    les_proto_cancel_exps_ += plan[j].size();
+                }
+                for (uint32_t p = 0; p < pf_k; ++p) {
+                    pf_ids[p] = -1;
+                    pf_seq[p] = 0;
+                }
+                std::atomic_ref<int32_t>(pm[1]).store(cur_seq, std::memory_order_release);
+                continue;
+            }
+            for (uint32_t p = 0; p < pf_k; ++p) {
+                pf_slots_cur[p] = std::atomic_ref<int32_t>(pf_slots[p]).load(std::memory_order_acquire);
+                pf_ids[p] = -1;
+                pf_seq[p] = 0;
+            }
+            const LayerMeta& lm = layers_[j];
+            const uint8_t* layer_host = static_cast<const uint8_t*>(host_slab_) + lm.host_layer_offset;
+            uint8_t* layer_vram = static_cast<uint8_t*>(vram_pool_) + lm.vram_layer_offset;
+            uint32_t copied = 0u;
+            for (uint32_t p = 0; p < static_cast<uint32_t>(plan[j].size()) && p < pf_k; ++p) {
+                if (std::atomic_ref<int32_t>(pm[0]).load(std::memory_order_acquire) >= cur_seq) {
+                    les_proto_cancel_exps_ += (plan[j].size() - p);
+                    break;
+                }
+                const int32_t e = plan[j][p];
+                const int32_t dst_slot = pf_slots_cur[p];
+                if (dst_slot < 0 || static_cast<uint32_t>(dst_slot) >= policy_.n_total()) continue;
+                const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
+                bool ok = true;
+                for (size_t k = 0; k < n_planes_; ++k) {
+                    const PlaneInfo& pi = lm.planes[k];
+                    uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(dst_slot) * pi.expert_bytes;
+                    if (hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs) != hipSuccess) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+                pf_ids[p] = e;
+                pf_seq[p] = cur_seq;
+                ++copied;
+                ++step_issued;
+            }
+            if (copied > 0u) {
+                (void)hipStreamSynchronize(cs);
+            }
+            std::atomic_ref<int32_t>(pm[1]).store(cur_seq, std::memory_order_release);
+        }
+        les_proto_issued_ += step_issued;
+        ++les_proto_tokens_;
+        les_proto_enq_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+    }
+#endif
 }
 
 TensorDesc ExpertTier::tensor_desc(uint32_t moe_idx, MoETensorKind kind, bool full_stage) const {
@@ -558,6 +834,29 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     gpu_misses_ = 0;
     gpu_dups_ = 0;
     gpu_bytes_h2d_ = 0;
+    stop_les_proto_worker();
+    if (d_les_sink_) { (void)hipFree(d_les_sink_); d_les_sink_ = nullptr; }
+    if (h_les_snap_loc_) { (void)hipHostFree(h_les_snap_loc_); h_les_snap_loc_ = nullptr; }
+    d_les_snap_loc_ = nullptr;
+    if (h_les_snap_ids_) { (void)hipHostFree(h_les_snap_ids_); h_les_snap_ids_ = nullptr; }
+    d_les_snap_ids_ = nullptr;
+    if (h_les_tap_rl_) { (void)hipHostFree(h_les_tap_rl_); h_les_tap_rl_ = nullptr; }
+    d_les_tap_rl_ = nullptr;
+    if (h_les_pf_meta_) { (void)hipHostFree(h_les_pf_meta_); h_les_pf_meta_ = nullptr; }
+    d_les_pf_meta_ = nullptr;
+    if (h_les_doorbell_) { (void)hipHostFree(h_les_doorbell_); h_les_doorbell_ = nullptr; }
+    d_les_doorbell_ = nullptr;
+    if (h_les_seq_) { (void)hipHostFree(h_les_seq_); h_les_seq_ = nullptr; }
+    d_les_seq_ = nullptr;
+    les_proto_pf_k_ = 0u;
+    les_proto_pf_meta_stride_ = 0u;
+    les_proto_seq_ = 0;
+    les_proto_issued_ = 0u;
+    les_proto_cancel_layers_ = 0u;
+    les_proto_cancel_exps_ = 0u;
+    les_proto_tokens_ = 0u;
+    les_proto_sgd_ms_ = 0.0;
+    les_proto_enq_ms_ = 0.0;
     host_slab_dev_ = nullptr;
     if (d_plane_meta_) { (void)hipFree(d_plane_meta_); d_plane_meta_ = nullptr; }
                 if (d_op_idx_) { (void)hipFree(d_op_idx_); d_op_idx_ = nullptr; }
@@ -621,7 +920,20 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                         r[6] = 0;
                     }
                 }
-                state_stride_ints_ = static_cast<size_t>(3u * n_experts_ + 2u * n_total + 5u);
+                uint32_t proto_pf_k = 0u;
+                if (const char* lp = std::getenv("LOOM_LES_PROTO"); lp && lp[0] && inkling_i8 && n_moe_layers_ == 4u) {
+                    const long v = std::strtol(lp, nullptr, 10);
+                    if (v >= 1 && static_cast<long>(n_total) - v >= static_cast<long>(top_k_)) {
+                        proto_pf_k = static_cast<uint32_t>(v);
+                    } else if (v >= 1) {
+                        std::fprintf(stderr,
+                                     "[les_proto] disabled: perm=%ld < top_k=%u (increase --expert-cache-gb or lower LOOM_LES_PROTO)\n",
+                                     static_cast<long>(n_total) - v, top_k_);
+                    }
+                }
+                state_stride_ints_ = (proto_pf_k > 0u)
+                    ? static_cast<size_t>(3u * n_experts_ + 3u * n_total + 5u + proto_pf_k)
+                    : static_cast<size_t>(3u * n_experts_ + 2u * n_total + 5u);
                 const size_t total_state_ints = static_cast<size_t>(n_moe_layers_) * state_stride_ints_;
                 if (hipMalloc(&d_h2p_meta_, h2p_ints * sizeof(int32_t)) == hipSuccess &&
                     hipMalloc(&d_page_state_, total_state_ints * sizeof(int32_t)) == hipSuccess &&
@@ -637,6 +949,51 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                     prev_gpu_misses_.assign(n_moe_layers_, 0u);
                     prev_gpu_dups_.assign(n_moe_layers_, 0u);
                     policy_dirty_on_cpu_ = true;
+                    if (proto_pf_k > 0u) {
+                        const bool les_ok =
+                            (loom_aot_flydsl_les_tap_f32_gfx1201__module_init() == FLYDSL_AOT_SUCCESS) &&
+                            (loom_aot_flydsl_les_tap_f32_gfx1201__module_load(-1) == FLYDSL_AOT_SUCCESS) &&
+                            (loom_aot_flydsl_expert_page_plan_les_i32_gfx1201__module_init() == FLYDSL_AOT_SUCCESS) &&
+                            (loom_aot_flydsl_expert_page_plan_les_i32_gfx1201__module_load(-1) == FLYDSL_AOT_SUCCESS);
+                        const size_t pm_stride = 6u + 3u * static_cast<size_t>(proto_pf_k);
+                        const size_t tap_rl_n = 5u * static_cast<size_t>(n_experts_);
+                        const size_t snap_ids_n = static_cast<size_t>(n_moe_layers_) * static_cast<size_t>(top_k_);
+                        const size_t snap_loc_n = static_cast<size_t>(n_moe_layers_) * static_cast<size_t>(n_experts_);
+                        const unsigned int mflags = hipHostMallocMapped | hipHostMallocDefault;
+                        if (les_ok &&
+                            hipHostMalloc(&h_les_seq_, sizeof(int32_t), mflags) == hipSuccess &&
+                            hipHostGetDevicePointer(reinterpret_cast<void**>(&d_les_seq_), h_les_seq_, 0) == hipSuccess &&
+                            hipHostMalloc(&h_les_doorbell_, sizeof(int32_t), mflags) == hipSuccess &&
+                            hipHostGetDevicePointer(reinterpret_cast<void**>(&d_les_doorbell_), h_les_doorbell_, 0) == hipSuccess &&
+                            hipHostMalloc(&h_les_pf_meta_, n_moe_layers_ * pm_stride * sizeof(int32_t), mflags) == hipSuccess &&
+                            hipHostGetDevicePointer(reinterpret_cast<void**>(&d_les_pf_meta_), h_les_pf_meta_, 0) == hipSuccess &&
+                            hipHostMalloc(&h_les_tap_rl_, tap_rl_n * sizeof(int32_t), mflags) == hipSuccess &&
+                            hipHostGetDevicePointer(reinterpret_cast<void**>(&d_les_tap_rl_), h_les_tap_rl_, 0) == hipSuccess &&
+                            hipHostMalloc(&h_les_snap_ids_, snap_ids_n * sizeof(int32_t), mflags) == hipSuccess &&
+                            hipHostGetDevicePointer(reinterpret_cast<void**>(&d_les_snap_ids_), h_les_snap_ids_, 0) == hipSuccess &&
+                            hipHostMalloc(&h_les_snap_loc_, snap_loc_n * sizeof(int32_t), mflags) == hipSuccess &&
+                            hipHostGetDevicePointer(reinterpret_cast<void**>(&d_les_snap_loc_), h_les_snap_loc_, 0) == hipSuccess &&
+                            hipMalloc(&d_les_sink_, 16u * sizeof(int32_t)) == hipSuccess) {
+                            les_proto_pf_k_ = proto_pf_k;
+                            les_proto_pf_meta_stride_ = pm_stride;
+                            les_proto_budget_ = std::min<uint32_t>(32u, proto_pf_k * 4u);
+                            if (const char* lb = std::getenv("LOOM_LES_BUDGET"); lb && lb[0]) {
+                                const long bv = std::strtol(lb, nullptr, 10);
+                                if (bv >= 0 && bv <= 32) les_proto_budget_ = static_cast<uint32_t>(bv);
+                            }
+                            *h_les_seq_ = 0;
+                            *h_les_doorbell_ = 0;
+                            std::memset(h_les_pf_meta_, 0, n_moe_layers_ * pm_stride * sizeof(int32_t));
+                            std::memset(h_les_tap_rl_, 0, tap_rl_n * sizeof(int32_t));
+                            std::memset(h_les_snap_ids_, 0, snap_ids_n * sizeof(int32_t));
+                            std::memset(h_les_snap_loc_, 0xff, snap_loc_n * sizeof(int32_t));
+                            std::fprintf(stderr, "[les_proto] enabled: pf_k=%u perm=%u total=%u budget=%u (ridx=0,4,8,12,15 online_sgd)\n",
+                                         les_proto_pf_k_, n_total - les_proto_pf_k_, n_total, les_proto_budget_);
+                        } else {
+                            release();
+                            return Status::error(StatusCode::BackendError, "ExpertTier failed initializing LOOM_LES_PROTO buffers/kernels");
+                        }
+                    }
                 } else {
                     if (d_h2p_meta_) { (void)hipFree(d_h2p_meta_); d_h2p_meta_ = nullptr; }
                     if (d_page_state_) { (void)hipFree(d_page_state_); d_page_state_ = nullptr; }
@@ -1356,6 +1713,23 @@ Status ExpertTier::prepare_gpu_paging(void* compute_stream) {
                 act[e] = 0;
                 freq[e] = 0;
             }
+            if (les_proto_pf_k_ > 0u) {
+                const uint32_t perm_cnt = nt - les_proto_pf_k_;
+                int32_t* role = freq + n_experts_;
+                int32_t* pf_used = role + nt;
+                for (uint32_t s = 0; s < nt; ++s) {
+                    role[s] = (s < perm_cnt) ? 0 : 1;
+                }
+                for (uint32_t p = 0; p < les_proto_pf_k_; ++p) {
+                    pf_used[p] = 0;
+                }
+                int32_t* pm = h_les_pf_meta_ + static_cast<size_t>(mi) * les_proto_pf_meta_stride_;
+                std::memset(pm, 0, les_proto_pf_meta_stride_ * sizeof(int32_t));
+                for (uint32_t p = 0; p < les_proto_pf_k_; ++p) {
+                    pm[2u + p] = static_cast<int32_t>(perm_cnt + p);
+                    pm[2u + les_proto_pf_k_ + p] = -1;
+                }
+            }
             // Re-index stamps tightly into [1..nt] preserving relative LRU order.
             std::vector<std::pair<uint64_t, uint32_t>> ord;
             ord.reserve(nt);
@@ -1384,6 +1758,9 @@ Status ExpertTier::prepare_gpu_paging(void* compute_stream) {
                                  std::string("ExpertTier sync_policy_to_gpu H2D failed: ") + hipGetErrorString(he));
         }
         policy_dirty_on_cpu_ = false;
+    }
+    if (les_proto_pf_k_ > 0u && !les_proto_thread_.joinable() && copy_stream_) {
+        les_proto_thread_ = std::thread([this]() { les_proto_worker_loop(); });
     }
     gpu_state_dirty_ = true;
     return Status::ok();
@@ -1426,6 +1803,37 @@ Status ExpertTier::sync_gpu_to_policy(void* compute_stream) {
         gpu_misses_ += dm;
         gpu_dups_ += dd;
         gpu_bytes_h2d_ += static_cast<uint64_t>(dm) * layers_[mi].expert_exact_bytes;
+    }
+    if (les_proto_pf_k_ > 0u && h_les_pf_meta_) {
+        uint64_t p_hits = 0, p_swaps = 0, p_early = 0, p_spins = 0;
+        for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+            const int32_t* pm = h_les_pf_meta_ + static_cast<size_t>(mi) * les_proto_pf_meta_stride_;
+            const size_t cb = 2u + 3u * static_cast<size_t>(les_proto_pf_k_);
+            p_hits += static_cast<uint64_t>(pm[cb + 0u]);
+            p_swaps += static_cast<uint64_t>(pm[cb + 1u]);
+            p_early += static_cast<uint64_t>(pm[cb + 2u]);
+            p_spins += static_cast<uint64_t>(pm[cb + 3u]);
+        }
+        const double nt_f = les_proto_tokens_ > 0 ? static_cast<double>(les_proto_tokens_) : 1.0;
+        const double prec = les_proto_issued_ > 0 ? (100.0 * static_cast<double>(p_hits) / static_cast<double>(les_proto_issued_)) : 0.0;
+        std::fprintf(stderr,
+                     "[les_proto] tok=%llu issued=%llu (%.2f/tok) pf_hits=%llu (%.2f/tok, prec=%.1f%%) swaps=%llu "
+                     "early=%llu/%llu spins=%llu cancel_L=%llu cancel_E=%llu sgd=%.3fms/tok dma_sync=%.3fms/tok\n",
+                     static_cast<unsigned long long>(les_proto_tokens_),
+                     static_cast<unsigned long long>(les_proto_issued_),
+                     static_cast<double>(les_proto_issued_) / nt_f,
+                     static_cast<unsigned long long>(p_hits),
+                     static_cast<double>(p_hits) / nt_f,
+                     prec,
+                     static_cast<unsigned long long>(p_swaps),
+                     static_cast<unsigned long long>(p_early),
+                     static_cast<unsigned long long>(les_proto_tokens_ * n_moe_layers_),
+                     static_cast<unsigned long long>(p_spins),
+                     static_cast<unsigned long long>(les_proto_cancel_layers_),
+                     static_cast<unsigned long long>(les_proto_cancel_exps_),
+                     les_proto_sgd_ms_ / nt_f,
+                     les_proto_enq_ms_ / nt_f);
+        gpu_bytes_h2d_ += les_proto_issued_ * layers_[0].expert_exact_bytes;
     }
     gpu_state_dirty_ = false;
     return Status::ok();

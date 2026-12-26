@@ -1541,6 +1541,52 @@ static Status launch_moe_page_remap(void* const* bufs, const LaunchContext& ctx)
     return Status::ok();
 }}""")
 
+    if _has("flydsl_les_tap_f32"):
+        tap_sym = f"loom_aot_flydsl_les_tap_f32_{arch}"
+        parts.append(f"""
+static Status launch_les_tap(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t src_off = static_cast<int32_t>(ctx.attrs->get_i64("src_off", 0));
+    const int32_t dst_off = static_cast<int32_t>(ctx.attrs->get_i64("dst_off", 0));
+    const int32_t n_words = static_cast<int32_t>(ctx.attrs->get_i64("n_words", 0));
+    const int32_t ring = static_cast<int32_t>(ctx.attrs->get_i64("ring_doorbell", 0));
+    int32_t rc = {tap_sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], src_off, dst_off, n_words, ring, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "les_tap failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_expert_page_plan_les_i32") and _has("flydsl_expert_copy_batch_i32"):
+        planl_sym = f"loom_aot_flydsl_expert_page_plan_les_i32_{arch}"
+        copy_sym = f"loom_aot_flydsl_expert_copy_batch_i32_{arch}"
+        parts.append(f"""
+static void init_moe_page_remap_les() {{
+    init_flydsl_expert_page_plan_les_i32();
+    init_flydsl_expert_copy_batch_i32();
+}}
+static void unload_moe_page_remap_les() {{
+    unload_flydsl_expert_page_plan_les_i32();
+    unload_flydsl_expert_copy_batch_i32();
+}}
+static Status launch_moe_page_remap_les(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[0];
+    const int32_t n_req = static_cast<int32_t>(ids.dims[0] * ids.dims[1]);
+    const int32_t ne = static_cast<int32_t>(ctx.attrs->get_i64("num_experts", 1));
+    const int32_t nt = static_cast<int32_t>(ctx.attrs->get_i64("n_total", 1));
+    const int32_t mm = static_cast<int32_t>(ctx.attrs->get_i64("max_moves", 1));
+    const int32_t np = static_cast<int32_t>(ctx.attrs->get_i64("num_planes", 4));
+    const int32_t sp = static_cast<int32_t>(ctx.attrs->get_i64("splits", 4));
+    const int32_t su = static_cast<int32_t>(ctx.attrs->get_i64("src_total_u4", 0));
+    const int32_t du = static_cast<int32_t>(ctx.attrs->get_i64("dst_total_u4", 0));
+    const int32_t pfk = static_cast<int32_t>(ctx.attrs->get_i64("pf_k", 1));
+    if (!ctx.workspace || ctx.workspace_bytes < static_cast<size_t>(mm) * 3u * sizeof(int32_t)) {{
+        return Status::error(StatusCode::InvalidArg, "moe_page_remap_les workspace too small");
+    }}
+    int32_t rc = {planl_sym}_call(bufs[0], bufs[4], bufs[7], ctx.workspace, bufs[5], bufs[6], n_req, ne, nt, mm, pfk, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_page_remap_les plan failed (rc=" + std::to_string(rc) + ")");
+    rc = {copy_sym}_call(bufs[1], bufs[2], bufs[2], bufs[3], ctx.workspace, su, du, du, mm, np, sp, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_page_remap_les copy failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
     # 4c. Native lossless NVFP4 MoE W4A8 kernels
     if _has("flydsl_moe_nvfp4_w13_silu_bf16"):
         sym = f"loom_aot_flydsl_moe_nvfp4_w13_silu_bf16_{arch}"
@@ -2684,6 +2730,46 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_moe_page_remap;
         ke.init_module = init_moe_page_remap;
         ke.unload_module = unload_moe_page_remap;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    if _has("flydsl_les_tap_f32"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "les_tap", 2)) {{
+        for (int m = 0; m < 2; ++m) {{
+            const DType dt = (m == 0) ? DType::FP32 : DType::INT32;
+            KernelEntry ke;
+            ke.op_id = s->id;
+            ke.variant_id = (m == 0) ? "flydsl_les_tap_f32" : "flydsl_les_tap_i32";
+            ke.arch = "{arch}";
+            ke.device = DeviceType::Hip;
+            ke.backend = Backend::FlyDsl;
+            ke.priority = 100;
+            ke.hip_graph_safe = true;
+            ke.input_dtypes = {{dt, DType::INT32, DType::INT32, DType::INT32, dt}};
+            ke.output_dtypes = {{DType::INT32}};
+            ke.launch = launch_les_tap;
+            ke.init_module = init_flydsl_les_tap_f32;
+            ke.unload_module = unload_flydsl_les_tap_f32;
+            if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+        }}
+    }}""")
+
+    if _has("flydsl_expert_page_plan_les_i32") and _has("flydsl_expert_copy_batch_i32"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "moe_page_remap_les", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_moe_page_remap_les_i32";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.hip_graph_safe = true;
+        ke.input_dtypes = {{DType::INT32, DType::INT32, DType::INT32, DType::INT32, DType::INT32, DType::INT32, DType::INT32}};
+        ke.output_dtypes = {{DType::INT32}};
+        ke.workspace_fn = workspace_moe_page_remap;
+        ke.launch = launch_moe_page_remap_les;
+        ke.init_module = init_moe_page_remap_les;
+        ke.unload_module = unload_moe_page_remap_les;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
 
@@ -5108,6 +5194,8 @@ def main() -> int:
     expert_copy_file = expert_copy_file.resolve() if expert_copy_file.is_file() else None
     expert_page_file = kernels_dir / "expert_page.py"
     expert_page_file = expert_page_file.resolve() if expert_page_file.is_file() else None
+    expert_les_file = kernels_dir / "expert_les.py"
+    expert_les_file = expert_les_file.resolve() if expert_les_file.is_file() else None
     nvfp4_file = kernels_dir / "nvfp4.py"
     nvfp4_file = nvfp4_file.resolve() if nvfp4_file.is_file() else None
     nvfp4_wmma_file = kernels_dir / "nvfp4_wmma.py"
@@ -5192,6 +5280,10 @@ def main() -> int:
             extra_deps.append(expert_copy_file)
         if expert_page_file and e.get("factory") == "expert_page_plan":
             extra_deps.append(expert_page_file)
+        if expert_les_file and e.get("factory") in ("les_tap", "expert_page_plan_les"):
+            extra_deps.append(expert_les_file)
+            if expert_page_file:
+                extra_deps.append(expert_page_file)
         if nvfp4_file and e.get("factory") in ("nvfp4_moe_w13_silu", "nvfp4_moe_w2"):
             extra_deps.append(nvfp4_file)
         if nvfp4_wmma_file and e.get("factory") in ("nvfp4_moe_w13_silu_bf16_wmma", "nvfp4_moe_w2_bf16_wmma"):

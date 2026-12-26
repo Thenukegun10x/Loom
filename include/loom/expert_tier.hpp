@@ -4,9 +4,11 @@
 #include "loom/tier_policy.hpp"
 #include "loom/types.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace loom {
@@ -113,6 +115,19 @@ public:
     size_t page_state_ints() const { return state_stride_ints_; }
     size_t host_layer_u4(uint32_t moe_idx) const;
     size_t vram_layer_u4(uint32_t moe_idx) const;
+
+    // Experimental single-graph idle-bus online_sgd LES prototype (LOOM_LES_PROTO=<pf_k>).
+    bool les_proto_active() const { return les_proto_pf_k_ > 0u; }
+    uint32_t les_proto_pf_k() const { return les_proto_pf_k_; }
+    void* les_proto_pf_meta_dev_ptr(uint32_t moe_idx) const;
+    size_t les_proto_pf_meta_ints() const { return les_proto_pf_meta_stride_; }
+    void* les_proto_seq_dev_ptr() const { return d_les_seq_; }
+    void* les_proto_doorbell_dev_ptr() const { return d_les_doorbell_; }
+    void* les_proto_tap_rl_dev_ptr() const { return d_les_tap_rl_; }
+    void* les_proto_snap_ids_dev_ptr() const { return d_les_snap_ids_; }
+    void* les_proto_snap_loc_dev_ptr() const { return d_les_snap_loc_; }
+    void* les_proto_sink_dev_ptr(uint32_t slot) const;
+    void begin_les_proto_step();
 
     // Ensures device LRU tables reflect the latest CPU policy state before
     // launching a GPU-paged graph (`moe_page_remap`). Zero-cost when clean.
@@ -245,6 +260,35 @@ private:
     uint64_t gpu_misses_ = 0;
     uint64_t gpu_dups_ = 0;
     uint64_t gpu_bytes_h2d_ = 0;
+
+    // Experimental single-graph online_sgd LES prototype state.
+    uint32_t les_proto_pf_k_ = 0u;
+    uint32_t les_proto_budget_ = 16u;
+    size_t les_proto_pf_meta_stride_ = 0u;
+    int32_t* h_les_seq_ = nullptr;
+    int32_t* d_les_seq_ = nullptr;
+    int32_t* h_les_doorbell_ = nullptr;
+    int32_t* d_les_doorbell_ = nullptr;
+    int32_t* h_les_pf_meta_ = nullptr;
+    int32_t* d_les_pf_meta_ = nullptr;
+    int32_t* h_les_tap_rl_ = nullptr;
+    int32_t* d_les_tap_rl_ = nullptr;
+    int32_t* h_les_snap_ids_ = nullptr;
+    int32_t* d_les_snap_ids_ = nullptr;
+    int32_t* h_les_snap_loc_ = nullptr;
+    int32_t* d_les_snap_loc_ = nullptr;
+    int32_t* d_les_sink_ = nullptr;
+    int32_t les_proto_seq_ = 0;
+    std::atomic<bool> les_proto_stop_{false};
+    std::thread les_proto_thread_;
+    uint64_t les_proto_issued_ = 0u;
+    uint64_t les_proto_cancel_layers_ = 0u;
+    uint64_t les_proto_cancel_exps_ = 0u;
+    uint64_t les_proto_tokens_ = 0u;
+    double les_proto_sgd_ms_ = 0.0;
+    double les_proto_enq_ms_ = 0.0;
+    void les_proto_worker_loop();
+    void stop_les_proto_worker();
     int32_t* d_plane_meta_ = nullptr;
     int32_t* d_op_idx_ = nullptr;
     int32_t* h_op_idx_pin_ = nullptr;
