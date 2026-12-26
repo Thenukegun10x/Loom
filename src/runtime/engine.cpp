@@ -167,7 +167,8 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                             void* d_greedy_tok = nullptr,
                             ExpertTier* expert_tier = nullptr,
                             bool full_stage_experts = false,
-                            bool emit_les_preds = false) {
+                            bool emit_les_preds = false,
+                            void* d_emb_in = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -267,19 +268,26 @@ Status build_decoder_graph(const OpsetRegistry& opset,
     const int64_t Q_DIM = HQ * D;
     const int64_t half_d = D / 2;
 
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
     uint32_t tok_id = 0, pos_ids = 0, seq_len = 0, cos_t = 0, sin_t = 0;
-    if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_id); !st) return st;
+    if (!d_emb_in) {
+        if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_id); !st) return st;
+    }
     if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), kv.pos_ids_ptr(), pos_ids); !st) return st;
     if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_len); !st) return st;
     if (Status st = bind_in("cos", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), half_d}), d_cos, cos_t); !st) return st;
     if (Status st = bind_in("sin", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), half_d}), d_sin, sin_t); !st) return st;
 
     uint32_t w_emb = 0;
-    if (Status st = bind_w("model.embed_tokens.weight", w_emb); !st) return st;
-
+    uint32_t h = 0;
     std::vector<uint32_t> tmp;
-    if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
-    uint32_t h = tmp[0];
+    if (d_emb_in) {
+        if (Status st = bind_in("emb_in", TensorDesc::make_dense(dt, {Mi, H}), d_emb_in, h); !st) return st;
+    } else {
+        if (Status st = bind_w("model.embed_tokens.weight", w_emb); !st) return st;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
+        h = tmp[0];
+    }
 
     AttrMap norm_attrs;
     norm_attrs.set("eps", cfg.rms_norm_eps);
@@ -885,6 +893,9 @@ Status build_decoder_graph(const OpsetRegistry& opset,
     uint32_t w_fn = 0, w_lm = 0;
     if (Status st = bind_w("model.norm.weight", w_fn); !st) return st;
     if (lm_name == "model.embed_tokens.weight") {
+        if (d_emb_in) {
+            return Status::error(StatusCode::Unsupported, "cannot offload tied model.embed_tokens.weight without separate lm_head.weight");
+        }
         w_lm = w_emb;
     } else {
         if (Status st = bind_w(lm_name, w_lm); !st) return st;
@@ -924,7 +935,8 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                                 uint32_t canvas_rows = 0u,
                                 void* d_pos_ids = nullptr,
                                 void* d_kv_pos_ids = nullptr,
-                                void* d_greedy_tok = nullptr) {
+                                void* d_greedy_tok = nullptr,
+                                void* d_emb_in = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -984,8 +996,11 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
     const int64_t Mi = static_cast<int64_t>(M);
     const DType dt = DType::BF16;
 
+    const int64_t H_z = static_cast<int64_t>(cfg.hidden_size);
     uint32_t tok_id = 0, pos_ids = 0, kv_pos_ids = 0, seq_len = 0, cos_t = 0, sin_t = 0;
-    if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_id); !st) return st;
+    if (!d_emb_in) {
+        if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_id); !st) return st;
+    }
     if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}),
                             sf_mode ? d_pos_ids : kv.pos_ids_ptr(), pos_ids); !st) return st;
     if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_len); !st) return st;
@@ -998,10 +1013,15 @@ Status build_zaya_decoder_graph(const OpsetRegistry& opset,
     if (Status st = bind_in("sin", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), static_cast<int64_t>(ROT)}), d_sin, sin_t); !st) return st;
 
     uint32_t w_emb = 0;
-    if (Status st = bind_weight("model.embed_tokens.weight", w_emb); !st) return st;
+    uint32_t emb_tid = 0;
     std::vector<uint32_t> tmp;
-    if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
-    uint32_t emb_tid = tmp[0];
+    if (d_emb_in) {
+        if (Status st = bind_in("emb_in", TensorDesc::make_dense(dt, {Mi, H_z}), d_emb_in, emb_tid); !st) return st;
+    } else {
+        if (Status st = bind_weight("model.embed_tokens.weight", w_emb); !st) return st;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
+        emb_tid = tmp[0];
+    }
 
     uint32_t w_in_scale = 0, w_in_bias = 0;
     if (Status st = bind_weight("model.input_hidden_states_scale", w_in_scale); !st) return st;
@@ -1466,7 +1486,8 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                                    uint32_t split_layer = 0u,
                                    uint32_t epi_layer = 0u,
                                    void* d_stage_h_in = nullptr,
-                                   const std::vector<void*>* d_stage_bs = nullptr) {
+                                   const std::vector<void*>* d_stage_bs = nullptr,
+                                   void* d_emb_in = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -1613,14 +1634,20 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
     std::vector<uint32_t> tmp;
     std::vector<uint32_t> bs;
     if (stage == InklingStage::Full || stage == InklingStage::Body) {
-        if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok, tok_id); !st) return st;
         if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), pos_kv.pos_ids_ptr(), pos_ids); !st) return st;
-        if (Status st = bind_w("model.llm.embed.weight", w_emb); !st) return st;
         if (Status st = bind_w("model.llm.embed_norm.weight", w_en); !st) return st;
-        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
         AttrMap en_attrs;
         en_attrs.set("eps", cfg.rms_norm_eps);
-        if (Status st = gb.add_node("core", "rmsnorm", {tmp[0], w_en}, 1, en_attrs, {}, tmp); !st) return st;
+        if (d_emb_in) {
+            uint32_t emb_in = 0;
+            if (Status st = bind_in("emb_in", TensorDesc::make_dense(DType::BF16, {Mi, H}), d_emb_in, emb_in); !st) return st;
+            if (Status st = gb.add_node("core", "rmsnorm", {emb_in, w_en}, 1, en_attrs, {}, tmp); !st) return st;
+        } else {
+            if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok, tok_id); !st) return st;
+            if (Status st = bind_w("model.llm.embed.weight", w_emb); !st) return st;
+            if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
+            if (Status st = gb.add_node("core", "rmsnorm", {tmp[0], w_en}, 1, en_attrs, {}, tmp); !st) return st;
+        }
         if (Status st = cast_dt(tmp[0], "fp32", h_f32); !st) return st;
     } else {
         if (!d_stage_h_in || !d_stage_bs) {
@@ -2548,7 +2575,8 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
                                KvCache& draft_kv, uint32_t rope_rows,
                                void* block_tok_ptr, void* block_abs_pos_ptr, void* block_store_pos_ptr,
                                void* block_seq_ptr, void* cos_ptr, void* sin_ptr,
-                               Graph& out_graph, std::vector<InputBind>& out_binds) {
+                               Graph& out_graph, std::vector<InputBind>& out_binds,
+                               void* d_emb_in = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
@@ -2562,7 +2590,10 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
                                cos_ptr, cos_tid); !st) return st;
     if (Status st = io.bind_in("sin", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
                                sin_ptr, sin_tid); !st) return st;
-    if (Status st = io.bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {B}), block_tok_ptr, tok_tid); !st) return st;
+    const bool use_ext_emb = (!own_embed && d_emb_in != nullptr);
+    if (!use_ext_emb) {
+        if (Status st = io.bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {B}), block_tok_ptr, tok_tid); !st) return st;
+    }
     if (Status st = io.bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {B}), block_abs_pos_ptr, pos_tid); !st) return st;
     if (Status st = io.bind_in("store_pos_ids", TensorDesc::make_dense(DType::INT32, {B}), block_store_pos_ptr, store_tid); !st) return st;
     if (Status st = io.bind_in("block_seq_len", TensorDesc::make_dense(DType::INT32, {1}), block_seq_ptr, seq_tid); !st) return st;
@@ -2576,14 +2607,19 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
                                    vc_tids[static_cast<size_t>(l)]); !st) return st;
     }
     uint32_t w_emb = 0;
-    if (own_embed) {
-        if (Status st = io.bind_weight(draft_w, "embed_tokens.weight", w_emb); !st) return st;
+    uint32_t x = 0;
+    if (use_ext_emb) {
+        if (Status st = io.bind_in("emb_in", TensorDesc::make_dense(DType::BF16, {B, dcfg.hidden_size}), d_emb_in, x); !st) return st;
     } else {
-        if (Status st = io.bind_weight(target_w, "model.embed_tokens.weight", w_emb); !st) return st;
+        if (own_embed) {
+            if (Status st = io.bind_weight(draft_w, "embed_tokens.weight", w_emb); !st) return st;
+        } else {
+            if (Status st = io.bind_weight(target_w, "model.embed_tokens.weight", w_emb); !st) return st;
+        }
+        std::vector<uint32_t> emb_out;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, emb_out); !st) return st;
+        x = emb_out[0];
     }
-    std::vector<uint32_t> emb_out;
-    if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, emb_out); !st) return st;
-    uint32_t x = emb_out[0];
 
     AttrMap rope_attrs, sdpa_attrs;
     rope_attrs.set("head_dim", dcfg.head_dim);
@@ -3147,6 +3183,19 @@ struct LoomEngine::Impl {
     size_t d_lm_arena_bytes = 0;
     void* d_lm_ws = nullptr;
     size_t d_lm_ws_bytes = 0;
+    // Pinned host copy of an untied BF16 input embedding table (Inkling offload auto-on, or --offload-embeddings).
+    void* h_embed_pin = nullptr;
+    uint64_t embed_vocab = 0;
+    size_t embed_bytes = 0;
+    void* h_emb_chunk_pin = nullptr;
+    void* h_emb_sf_pin = nullptr;
+    void* h_emb_verify_pin = nullptr;
+    void* h_emb_block_pin = nullptr;
+    void* d_emb_1 = nullptr;
+    void* d_emb_chunk = nullptr;
+    void* d_emb_sf = nullptr;
+    void* d_emb_verify = nullptr;
+    void* d_emb_block = nullptr;
     Executable lm_norm_exec;
     std::unique_ptr<Bindings> lm_norm_bind;
     struct InklingLmBucket {
@@ -3191,6 +3240,16 @@ struct LoomEngine::Impl {
         if (d_lm_arena) (void)hipFree(d_lm_arena);
         if (d_lm_ws) (void)hipFree(d_lm_ws);
         if (h_lm_slab) (void)hipHostFree(h_lm_slab);
+        if (h_embed_pin) (void)hipHostFree(h_embed_pin);
+        if (h_emb_chunk_pin) (void)hipHostFree(h_emb_chunk_pin);
+        if (h_emb_sf_pin) (void)hipHostFree(h_emb_sf_pin);
+        if (h_emb_verify_pin) (void)hipHostFree(h_emb_verify_pin);
+        if (h_emb_block_pin) (void)hipHostFree(h_emb_block_pin);
+        if (d_emb_1) (void)hipFree(d_emb_1);
+        if (d_emb_chunk) (void)hipFree(d_emb_chunk);
+        if (d_emb_sf) (void)hipFree(d_emb_sf);
+        if (d_emb_verify) (void)hipFree(d_emb_verify);
+        if (d_emb_block) (void)hipFree(d_emb_block);
         if (d_tok) (void)hipFree(d_tok);
         if (d_cos) (void)hipFree(d_cos);
         if (d_sin) (void)hipFree(d_sin);
@@ -3213,6 +3272,24 @@ struct LoomEngine::Impl {
         if (stream) (void)hipStreamDestroy(stream);
     }
 
+    bool gather_embed_rows(const int32_t* ids, size_t n, void* dst, std::string& err) const {
+        if (!h_embed_pin || !ids || !dst) {
+            err = "pinned embed buffer missing";
+            return false;
+        }
+        const uint8_t* src_base = static_cast<const uint8_t*>(h_embed_pin);
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t id = ids[i];
+            if (id < 0 || static_cast<uint64_t>(id) >= embed_vocab) {
+                err = "token id out of bounds for pinned embed: " + std::to_string(id);
+                return false;
+            }
+            std::memcpy(out + i * h_row_bytes, src_base + static_cast<size_t>(id) * h_row_bytes, h_row_bytes);
+        }
+        return true;
+    }
+
     bool step_token(int32_t tok, int32_t pos, bool fetch_logits, std::string& err) {
         struct TierGuard {
             ExpertTier* t = nullptr;
@@ -3228,14 +3305,26 @@ struct LoomEngine::Impl {
         if (expert_tier && expert_tier->gpu_paging()) {
             if (Status st = expert_tier->prepare_gpu_paging(stream); !st) { err = st.message; return false; }
         }
-        // Pinned H2D source only when this step syncs before the buffer can be reused.
-        int32_t* tok_src = &tok;
-        if (fetch_logits && h_tok_pinned) {
-            *h_tok_pinned = tok;
-            tok_src = h_tok_pinned;
+        hipError_t he = hipSuccess;
+        if (h_embed_pin) {
+            if (tok < 0 || static_cast<uint64_t>(tok) >= embed_vocab) {
+                err = "token id out of bounds for pinned embed: " + std::to_string(tok);
+                return false;
+            }
+            const uint8_t* row = static_cast<const uint8_t*>(h_embed_pin) +
+                                 static_cast<size_t>(tok) * h_row_bytes;
+            he = hipMemcpyAsync(d_emb_1, row, h_row_bytes, hipMemcpyHostToDevice, stream);
+            if (he != hipSuccess) { err = std::string("H2D emb1: ") + hipGetErrorString(he); return false; }
+        } else {
+            // Pinned H2D source only when this step syncs before the buffer can be reused.
+            int32_t* tok_src = &tok;
+            if (fetch_logits && h_tok_pinned) {
+                *h_tok_pinned = tok;
+                tok_src = h_tok_pinned;
+            }
+            he = hipMemcpyAsync(d_tok, tok_src, sizeof(int32_t), hipMemcpyHostToDevice, stream);
+            if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
         }
-        hipError_t he = hipMemcpyAsync(d_tok, tok_src, sizeof(int32_t), hipMemcpyHostToDevice, stream);
-        if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
         if (Status st = kv.prepare_step(pos, 1, 1, stream); !st) { err = st.message; return false; }
         if (Status st = exec.run(*b, stream); !st) { err = st.message; return false; }
         if (fetch_logits) {
@@ -3272,9 +3361,21 @@ struct LoomEngine::Impl {
         if (expert_tier && expert_tier->gpu_paging()) {
             if (Status st = expert_tier->prepare_gpu_paging(stream); !st) { err = st.message; return false; }
         }
-        *h_tok_pinned = tok;
-        hipError_t he = hipMemcpyAsync(d_tok, h_tok_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream);
-        if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
+        hipError_t he = hipSuccess;
+        if (h_embed_pin) {
+            if (tok < 0 || static_cast<uint64_t>(tok) >= embed_vocab) {
+                err = "token id out of bounds for pinned embed: " + std::to_string(tok);
+                return false;
+            }
+            const uint8_t* row = static_cast<const uint8_t*>(h_embed_pin) +
+                                 static_cast<size_t>(tok) * h_row_bytes;
+            he = hipMemcpyAsync(d_emb_1, row, h_row_bytes, hipMemcpyHostToDevice, stream);
+            if (he != hipSuccess) { err = std::string("H2D emb1: ") + hipGetErrorString(he); return false; }
+        } else {
+            *h_tok_pinned = tok;
+            he = hipMemcpyAsync(d_tok, h_tok_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream);
+            if (he != hipSuccess) { err = std::string("H2D tok: ") + hipGetErrorString(he); return false; }
+        }
         if (Status st = kv.prepare_step(pos, 1, 1, stream); !st) { err = st.message; return false; }
         if (Status st = exec.run(*b, stream); !st) { err = st.message; return false; }
         he = hipMemcpyAsync(h_greedy_tok, d_greedy_tok, sizeof(int32_t), hipMemcpyDeviceToHost, stream);
@@ -3362,12 +3463,35 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     const auto t_load0 = std::chrono::steady_clock::now();
     if (std::filesystem::is_regular_file(s.eng_cfg.model_path)) {
         s.loom_weights = std::make_unique<LoomContainer>();
-        if (s.eng_cfg.expert_cache_gb > 0.0) {
+        if (s.eng_cfg.expert_cache_gb > 0.0 || s.eng_cfg.offload_embeddings) {
             LoomContainer peek;
             if (Status st = LoomContainer::open_file(s.eng_cfg.model_path, peek); !st) return st;
             const bool is_ink = (peek.meta_string("model.arch", "") == "inkling2_loop");
+            const bool use_tier_load = (s.eng_cfg.expert_cache_gb > 0.0);
             const uint32_t nvfp4_end = static_cast<uint32_t>(peek.meta_u64("model.nvfp4_layer_end", 0));
-            auto skip_fn = [is_ink, nvfp4_end](std::string_view n) {
+            const bool want_pin_embed = s.eng_cfg.offload_embeddings || (is_ink && use_tier_load);
+            const std::string emb_name = is_ink ? "model.llm.embed.weight" : "model.embed_tokens.weight";
+            const LoomTensorEntry* emb_te = nullptr;
+            bool has_sep_lm_head = is_ink;
+            if (want_pin_embed) {
+                for (const auto& te : peek.tensor_entries()) {
+                    if (te.name == emb_name) emb_te = &te;
+                    else if (!is_ink && te.name == "lm_head.weight") has_sep_lm_head = true;
+                }
+            }
+            bool pin_embed = want_pin_embed && emb_te &&
+                             emb_te->dtype == DType::BF16 && emb_te->rank == 2 &&
+                             emb_te->dims[0] > 0 && emb_te->dims[1] > 0 &&
+                             emb_te->byte_size == static_cast<uint64_t>(emb_te->dims[0]) *
+                                                      static_cast<uint64_t>(emb_te->dims[1]) * 2u;
+            if (pin_embed && !has_sep_lm_head) {
+                std::fprintf(stderr, "[embed_pin] skipping %s: tied with lm_head (no separate lm_head.weight)\n",
+                             emb_name.c_str());
+                pin_embed = false;
+            }
+            auto skip_fn = [is_ink, use_tier_load, nvfp4_end, pin_embed, &emb_name](std::string_view n) {
+                if (pin_embed && n == emb_name) return true;
+                if (!use_tier_load) return false;
                 return is_ink ? ExpertTier::is_inkling_offload_tensor(n, nvfp4_end)
                               : ExpertTier::is_routed_expert_tensor(n);
             };
@@ -3376,14 +3500,29 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 return st;
             }
             if (Status st = s.loom_weights->to_model_config(s.cfg); !st) return st;
-            ExpertTierConfig tcfg;
-            tcfg.cache_budget_gb = s.eng_cfg.expert_cache_gb;
-            tcfg.les_k = is_ink ? 0 : s.eng_cfg.les_k;
-            tcfg.les_max_copy = s.eng_cfg.les_max_copy;
-            tcfg.gpu_paging = is_ink ? (s.eng_cfg.gpu_paging == 0 ? 0 : 1) : s.eng_cfg.gpu_paging;
-            tcfg.allocate_full_stage = (s.eng_cfg.chunk_size >= 16u) || (!is_ink && !s.eng_cfg.draft_model_path.empty());
-            s.expert_tier = std::make_unique<ExpertTier>();
-            if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
+            if (pin_embed) {
+                const size_t emb_bytes = static_cast<size_t>(emb_te->byte_size);
+                if (hipHostMalloc(&s.h_embed_pin, emb_bytes, hipHostMallocDefault) != hipSuccess) {
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating pinned RAM for " + emb_name);
+                }
+                if (Status st = s.loom_weights->read_tensor_bytes(emb_name, s.h_embed_pin, emb_bytes); !st) {
+                    return st;
+                }
+                s.embed_vocab = static_cast<uint64_t>(emb_te->dims[0]);
+                s.embed_bytes = emb_bytes;
+                std::fprintf(stderr, "[embed_pin] %s pinned to RAM: %.2f MiB (saved from VRAM)\n",
+                             emb_name.c_str(), static_cast<double>(emb_bytes) / (1024.0 * 1024.0));
+            }
+            if (use_tier_load) {
+                ExpertTierConfig tcfg;
+                tcfg.cache_budget_gb = s.eng_cfg.expert_cache_gb;
+                tcfg.les_k = is_ink ? 0 : s.eng_cfg.les_k;
+                tcfg.les_max_copy = s.eng_cfg.les_max_copy;
+                tcfg.gpu_paging = is_ink ? (s.eng_cfg.gpu_paging == 0 ? 0 : 1) : s.eng_cfg.gpu_paging;
+                tcfg.allocate_full_stage = (s.eng_cfg.chunk_size >= 16u) || (!is_ink && !s.eng_cfg.draft_model_path.empty());
+                s.expert_tier = std::make_unique<ExpertTier>();
+                if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
+            }
         } else {
             if (Status st = LoomContainer::open_and_load_file(s.eng_cfg.model_path, *s.loom_weights); !st) return st;
             if (Status st = s.loom_weights->to_model_config(s.cfg); !st) return st;
@@ -3399,6 +3538,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     } else {
         if (s.eng_cfg.expert_cache_gb > 0.0) {
             return Status::error(StatusCode::Unsupported, "--expert-cache-gb requires a .loom container file");
+        }
+        if (s.eng_cfg.offload_embeddings) {
+            return Status::error(StatusCode::Unsupported, "--offload-embeddings requires a .loom container file");
         }
         if (Status st = ModelConfig::load_json(s.eng_cfg.model_path + "/config.json", s.cfg); !st) return st;
         s.st_weights = std::make_unique<SafetensorsLoader>();
@@ -3713,6 +3855,21 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             return Status::error(StatusCode::OutOfMemory, "failed allocating chunk prefill buffers");
         }
     }
+    if (s.h_embed_pin) {
+        if (s.embed_bytes != static_cast<size_t>(s.embed_vocab) * s.h_row_bytes) {
+            return Status::error(StatusCode::VerifyFailed, "pinned embed row size mismatch with hidden_size");
+        }
+        if (hipMalloc(&s.d_emb_1, s.h_row_bytes) != hipSuccess) {
+            return Status::error(StatusCode::OutOfMemory, "failed allocating pinned embed decode buffer");
+        }
+        if (s.use_chunked) {
+            const size_t eb = static_cast<size_t>(s.chunk_size) * s.h_row_bytes;
+            if (hipMalloc(&s.d_emb_chunk, eb) != hipSuccess ||
+                hipHostMalloc(&s.h_emb_chunk_pin, eb, hipHostMallocDefault) != hipSuccess) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating pinned embed chunk buffers");
+            }
+        }
+    }
 
     if (s.use_sf) {
         s.sf_verify_rows = s.sfcfg.draft_steps + 1;
@@ -3749,6 +3906,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         }
         const size_t sf_pinned_ints = 3u * M + 1u + static_cast<size_t>(s.sf_verify_rows) +
                                       static_cast<size_t>(s.sf_steps);
+        if (s.h_embed_pin) {
+            const size_t sfb = static_cast<size_t>(s.sf_M) * s.h_row_bytes;
+            if (hipMalloc(&s.d_emb_sf, sfb) != hipSuccess ||
+                hipHostMalloc(&s.h_emb_sf_pin, sfb, hipHostMallocDefault) != hipSuccess) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating pinned embed sf buffers");
+            }
+        }
         if (hipHostMalloc(&s.h_sf_pinned, sf_pinned_ints * sizeof(int32_t), 0) != hipSuccess) {
             s.h_sf_pinned = nullptr;
         }
@@ -3765,6 +3929,20 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         // Pinned staging for DSpark per-round H2D (block params, prev id, verify tokens,
         // draft-context slots) and D2H (proposed tokens).
         const size_t spec_ints = 4u * static_cast<size_t>(s.draft_B) + 2u + 3u * static_cast<size_t>(s.verify_M);
+        if (s.h_embed_pin) {
+            const size_t vfb = static_cast<size_t>(s.verify_M) * s.h_row_bytes;
+            if (hipMalloc(&s.d_emb_verify, vfb) != hipSuccess ||
+                hipHostMalloc(&s.h_emb_verify_pin, vfb, hipHostMallocDefault) != hipSuccess) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating pinned embed verify buffers");
+            }
+            if (find_weight_any(*s.draft_weights, "embed_tokens.weight") == nullptr) {
+                const size_t bb = static_cast<size_t>(s.draft_B) * s.h_row_bytes;
+                if (hipMalloc(&s.d_emb_block, bb) != hipSuccess ||
+                    hipHostMalloc(&s.h_emb_block_pin, bb, hipHostMallocDefault) != hipSuccess) {
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating pinned embed draft block buffers");
+                }
+            }
+        }
         if (hipHostMalloc(&s.h_spec_pinned, spec_ints * sizeof(int32_t), 0) != hipSuccess) {
             s.h_spec_pinned = nullptr;
         }
@@ -3993,18 +4171,19 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             bst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                            s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
                                            s.d_zaya_state_conv, s.d_zaya_state_v, g, binds,
-                                           0u, 0u, nullptr, nullptr, greedy_out);
+                                           0u, 0u, nullptr, nullptr, greedy_out, s.d_emb_1);
         } else if (s.use_inkling) {
             bst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                               s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
                                               s.inkling_conv, 1u, s.d_tok, g, binds, greedy_out,
-                                              has_tier ? s.expert_tier.get() : nullptr);
+                                              has_tier ? s.expert_tier.get() : nullptr,
+                                              false, true, InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_1);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
                                       g, binds, tap_layers_ptr, greedy_out,
                                       has_tier ? s.expert_tier.get() : nullptr, false,
-                                      has_tier && s.expert_tier->les_k() > 0u);
+                                      has_tier && s.expert_tier->les_k() > 0u, s.d_emb_1);
         }
         if (!bst) return bst;
         std::vector<void*> outs = {s.d_logits};
@@ -4093,7 +4272,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                 s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
                                                                 s.inkling_conv, bm, s.d_chunk_tok, bg, bbinds,
                                                                 nullptr, tier_ptr, true, false,
-                                                                InklingStage::Body, lm_split, 0u); !st) return st;
+                                                                InklingStage::Body, lm_split, 0u,
+                                                                nullptr, nullptr, s.d_emb_chunk); !st) return st;
                     std::vector<void*> bouts = {s.d_h_chunk};
                     for (uint32_t k = 0; k < lm_n_bs; ++k) bouts.push_back(s.d_lm_bs[k]);
                     if (Status st = compile_capture(bg, bbinds, bouts, bk.body_exec, bk.body_bind, false,
@@ -4186,17 +4366,19 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (s.use_zaya) {
                 pbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                 s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
-                                                s.d_zaya_state_conv, s.d_zaya_state_v, pg, pbinds);
+                                                s.d_zaya_state_conv, s.d_zaya_state_v, pg, pbinds,
+                                                0u, 0u, nullptr, nullptr, nullptr, s.d_emb_chunk);
             } else if (s.use_inkling) {
                 pbst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                    s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
                                                    s.inkling_conv, s.chunk_size, s.d_chunk_tok, pg, pbinds,
-                                                   nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false);
+                                                   nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
+                                                   InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk);
             } else {
                 pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                            s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
                                            pg, pbinds, tap_layers_ptr, nullptr,
-                                           has_tier ? s.expert_tier.get() : nullptr, true);
+                                           has_tier ? s.expert_tier.get() : nullptr, true, false, s.d_emb_chunk);
             }
             if (!pbst) return pbst;
             std::vector<void*> pouts = {s.d_h_chunk};
@@ -4224,12 +4406,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                         tbst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                            s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
                                                            s.inkling_conv, tm, s.d_chunk_tok, tg, tbinds,
-                                                           nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false);
+                                                           nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
+                                                           InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk);
                     } else {
                         tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                         s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
                                                         s.d_cos, s.d_sin, s.d_zaya_state_conv, s.d_zaya_state_v,
-                                                        tg, tbinds);
+                                                        tg, tbinds, 0u, 0u, nullptr, nullptr, nullptr, s.d_emb_chunk);
                     }
                     if (!tbst) return tbst;
                     decltype(s.pf_tails)::value_type tp;
@@ -4263,7 +4446,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                                 s.kv, s.kv_seq_cap, static_cast<uint32_t>(mv), false,
                                                 s.d_verify_tok, s.d_cos, s.d_sin, vg, vbinds, tap_layers_ptr, nullptr,
-                                                has_tier ? s.expert_tier.get() : nullptr, !use_direct, false); !st) return st;
+                                                has_tier ? s.expert_tier.get() : nullptr, !use_direct, false, s.d_emb_verify); !st) return st;
             std::vector<void*> vouts = {s.d_verify_hidden};
             for (size_t t = 0; t < n_taps; ++t) vouts.push_back(s.tap_verify[t]);
             const TierHookMode vf_mode = !has_tier ? TierHookMode::None
@@ -4313,7 +4496,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = build_draft_block_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
                                                     *s.weights, s.draft_kv, s.kv_seq_cap,
                                                     s.d_block_tok, s.d_block_pos, s.d_block_store_pos, s.d_block_seq,
-                                                    s.d_draft_cos, s.d_draft_sin, bg, bbinds); !st) return st;
+                                                    s.d_draft_cos, s.d_draft_sin, bg, bbinds, s.d_emb_block); !st) return st;
             if (Status st = compile_capture(bg, bbinds, {s.d_draft_hn}, s.block_exec, s.block_b); !st) return st;
 
             Graph dlg;
@@ -4407,7 +4590,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                     static_cast<uint32_t>(s.sf_M), false, s.d_sf_tok, s.d_cos, s.d_sin,
                     s.d_zaya_state_conv, s.d_zaya_state_v, sg, sbinds,
                     static_cast<uint32_t>(s.sf_verify_rows), static_cast<uint32_t>(s.sf_canvas_rows),
-                    s.d_sf_pos, s.d_sf_kvpos); !st) return st;
+                    s.d_sf_pos, s.d_sf_kvpos, nullptr, s.d_emb_sf); !st) return st;
             if (Status st = compile_capture(sg, sbinds, {s.d_sf_hidden}, s.sf_exec, s.sf_b); !st) return st;
         }
         {
@@ -4624,6 +4807,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             size_t slab_off = 0;
             size_t tok_off = 0;
             size_t pos_off = 0;
+            size_t emb_off = 0;
             size_t h_bytes = 0;
             size_t bs_plane_bytes = 0;
             std::vector<int32_t> host_tok;
@@ -4632,6 +4816,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         const size_t H = static_cast<size_t>(s.cfg.hidden_size);
         const uint32_t n_bs = s.inkling_lm_n_bs;
         const uint32_t n_epi = s.inkling_lm_n_epi;
+        const bool use_pin_emb = (s.h_embed_pin != nullptr);
         std::vector<LmChunk> chunks;
         size_t total_slab = 0;
         const size_t full_idx = s.lm_pf_buckets.size() - 1u;
@@ -4645,7 +4830,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ch.slab_off = total_slab;
             ch.tok_off = ch.slab_off + ch.h_bytes + static_cast<size_t>(n_bs) * ch.bs_plane_bytes;
             ch.pos_off = ch.tok_off + ch.m * sizeof(int32_t);
-            total_slab = ch.pos_off + ch.m * sizeof(int32_t);
+            ch.emb_off = ch.pos_off + ch.m * sizeof(int32_t);
+            total_slab = ch.emb_off + (use_pin_emb ? ch.h_bytes : 0u);
             ch.host_tok.assign(req.prompt_ids.begin() + static_cast<ptrdiff_t>(pf_pos),
                                req.prompt_ids.begin() + static_cast<ptrdiff_t>(pf_pos + ch.m));
             ch.host_pos.resize(ch.m);
@@ -4668,7 +4854,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ch.slab_off = total_slab;
             ch.tok_off = ch.slab_off + ch.h_bytes + static_cast<size_t>(n_bs) * ch.bs_plane_bytes;
             ch.pos_off = ch.tok_off + ch.m * sizeof(int32_t);
-            total_slab = ch.pos_off + ch.m * sizeof(int32_t);
+            ch.emb_off = ch.pos_off + ch.m * sizeof(int32_t);
+            total_slab = ch.emb_off + (use_pin_emb ? ch.h_bytes : 0u);
             ch.host_tok.assign(ch.m, req.prompt_ids[pf_pos]);
             std::memcpy(ch.host_tok.data(), req.prompt_ids.data() + pf_pos, tail_tokens * sizeof(int32_t));
             ch.host_pos.assign(ch.m, -1);
@@ -4692,6 +4879,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 for (const auto& ch : chunks) {
                     std::memcpy(slab + ch.tok_off, ch.host_tok.data(), ch.m * sizeof(int32_t));
                     std::memcpy(slab + ch.pos_off, ch.host_pos.data(), ch.m * sizeof(int32_t));
+                    if (use_pin_emb && !s.gather_embed_rows(ch.host_tok.data(), ch.m, slab + ch.emb_off, err)) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::InvalidArg, err);
+                    }
                 }
             }
             const int32_t req_len = static_cast<int32_t>(req.prompt_ids.size());
@@ -4706,17 +4897,36 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 auto& ch = chunks[ci];
                 auto& bk = s.lm_pf_buckets[ch.bkt_idx];
                 if (multi) {
-                    // Use per-chunk pinned tok/pos slots to avoid overwriting KvCache::pinned_ctrl_ across async chunks.
-                    if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, slab + ch.tok_off, ch.m * sizeof(int32_t),
-                                               hipMemcpyHostToDevice, s.stream), "H2D lm chunk_tok") ||
-                        !hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off, ch.m * sizeof(int32_t),
+                    // Use per-chunk pinned tok/pos/emb slots to avoid overwriting shared staging across async chunks.
+                    if (use_pin_emb) {
+                        if (!hip_ok(hipMemcpyAsync(s.d_emb_chunk, slab + ch.emb_off, ch.h_bytes,
+                                                   hipMemcpyHostToDevice, s.stream), "H2D lm emb")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D lm emb failed");
+                        }
+                    } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, slab + ch.tok_off, ch.m * sizeof(int32_t),
+                                                      hipMemcpyHostToDevice, s.stream), "H2D lm chunk_tok")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D lm chunk_tok failed");
+                    }
+                    if (!hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off, ch.m * sizeof(int32_t),
                                                hipMemcpyHostToDevice, s.stream), "H2D lm pos_ids")) {
                         s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, "H2D lm tok/pos failed");
+                        return Status::error(StatusCode::BackendError, "H2D lm pos_ids failed");
                     }
                 } else {
-                    if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, ch.host_tok.data(), ch.m * sizeof(int32_t),
-                                               hipMemcpyHostToDevice, s.stream), "H2D lm chunk_tok")) {
+                    if (use_pin_emb) {
+                        if (!s.gather_embed_rows(ch.host_tok.data(), ch.m, s.h_emb_chunk_pin, err)) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::InvalidArg, err);
+                        }
+                        if (!hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin, ch.h_bytes,
+                                                   hipMemcpyHostToDevice, s.stream), "H2D lm emb")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D lm emb failed");
+                        }
+                    } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, ch.host_tok.data(), ch.m * sizeof(int32_t),
+                                                      hipMemcpyHostToDevice, s.stream), "H2D lm chunk_tok")) {
                         s.clear_prefix_cache_unlocked();
                         return Status::error(StatusCode::BackendError, "H2D lm chunk_tok failed");
                     }
@@ -4845,7 +5055,16 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 return Status::ok();
             }
             const size_t cbytes = static_cast<size_t>(s.chunk_size) * sizeof(int32_t);
-            if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D chunk_tok")) {
+            if (s.h_embed_pin) {
+                if (!hip_ok(hipStreamSynchronize(s.stream), "sync before emb gather") ||
+                    !s.gather_embed_rows(req.prompt_ids.data() + pf_pos, s.chunk_size, s.h_emb_chunk_pin, err) ||
+                    !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin,
+                                           static_cast<size_t>(s.chunk_size) * s.h_row_bytes,
+                                           hipMemcpyHostToDevice, s.stream), "H2D chunk emb")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, err.empty() ? "H2D chunk emb failed" : err);
+                }
+            } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D chunk_tok")) {
                 s.clear_prefix_cache_unlocked();
                 return Status::error(StatusCode::BackendError, "H2D chunk_tok failed");
             }
@@ -4935,7 +5154,15 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             std::vector<int32_t> host_tok(cs, req.prompt_ids[pf_pos]);
             std::memcpy(host_tok.data() + row_off, req.prompt_ids.data() + pf_pos,
                         tail_tokens * sizeof(int32_t));
-            if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, host_tok.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded chunk_tok")) {
+            if (s.h_embed_pin) {
+                if (!hip_ok(hipStreamSynchronize(s.stream), "sync before padded emb gather") ||
+                    !s.gather_embed_rows(host_tok.data(), cs, s.h_emb_chunk_pin, err) ||
+                    !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin,
+                                           cs * s.h_row_bytes, hipMemcpyHostToDevice, s.stream), "H2D padded chunk emb")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, err.empty() ? "H2D padded chunk emb failed" : err);
+                }
+            } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, host_tok.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded chunk_tok")) {
                 s.clear_prefix_cache_unlocked();
                 return Status::error(StatusCode::BackendError, "H2D padded chunk_tok failed");
             }
@@ -5223,10 +5450,21 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     host_kvpos[row] = -1;
                 }
                 const auto t_s0 = std::chrono::steady_clock::now();
-                if (!hip_ok(hipMemcpyAsync(s.d_sf_tok, host_tok,
-                                           static_cast<size_t>(M) * sizeof(int32_t),
-                                           hipMemcpyHostToDevice, s.stream), "H2D sf_tok") ||
-                    !hip_ok(hipMemcpyAsync(s.d_sf_pos, host_pos,
+                if (s.d_emb_sf) {
+                    if (!s.gather_embed_rows(host_tok, static_cast<size_t>(M), s.h_emb_sf_pin, err) ||
+                        !hip_ok(hipMemcpyAsync(s.d_emb_sf, s.h_emb_sf_pin,
+                                               static_cast<size_t>(M) * s.h_row_bytes,
+                                               hipMemcpyHostToDevice, s.stream), "H2D sf_emb")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, err.empty() ? "single-forward H2D emb failed" : err);
+                    }
+                } else if (!hip_ok(hipMemcpyAsync(s.d_sf_tok, host_tok,
+                                                  static_cast<size_t>(M) * sizeof(int32_t),
+                                                  hipMemcpyHostToDevice, s.stream), "H2D sf_tok")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "single-forward H2D tok failed");
+                }
+                if (!hip_ok(hipMemcpyAsync(s.d_sf_pos, host_pos,
                                            static_cast<size_t>(M) * sizeof(int32_t),
                                            hipMemcpyHostToDevice, s.stream), "H2D sf_pos") ||
                     !hip_ok(hipMemcpyAsync(s.d_sf_kvpos, host_kvpos,
@@ -5433,8 +5671,19 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 for (int64_t i = 0; i < B; ++i) host_block_store[static_cast<size_t>(i)] = static_cast<int32_t>(s.draft_ctx_len + i);
                 const int32_t block_seq = static_cast<int32_t>(s.draft_ctx_len) + static_cast<int32_t>(B);
                 *host_block_seq = block_seq;
-                if (!hip_ok(hipMemcpyAsync(s.d_block_tok, host_block_tok, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_tok") ||
-                    !hip_ok(hipMemcpyAsync(s.d_block_pos, host_block_pos, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_pos") ||
+                if (s.d_emb_block) {
+                    if (!s.gather_embed_rows(host_block_tok, static_cast<size_t>(B), s.h_emb_block_pin, err) ||
+                        !hip_ok(hipMemcpyAsync(s.d_emb_block, s.h_emb_block_pin,
+                                               static_cast<size_t>(B) * s.h_row_bytes,
+                                               hipMemcpyHostToDevice, s.stream), "H2D block_emb")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, err.empty() ? "draft block H2D emb failed" : err);
+                    }
+                } else if (!hip_ok(hipMemcpyAsync(s.d_block_tok, host_block_tok, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_tok")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "draft block H2D failed");
+                }
+                if (!hip_ok(hipMemcpyAsync(s.d_block_pos, host_block_pos, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_pos") ||
                     !hip_ok(hipMemcpyAsync(s.d_block_store_pos, host_block_store, static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_store_pos") ||
                     !hip_ok(hipMemcpyAsync(s.d_block_seq, host_block_seq, sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D block_seq")) {
                     s.clear_prefix_cache_unlocked();
@@ -5538,8 +5787,16 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 host_verify_tokens[0] = anchor_tok;
                 for (int64_t i = 0; i < proposed_count; ++i) host_verify_tokens[static_cast<size_t>(i + 1)] = draft_tokens[static_cast<size_t>(i)];
                 for (int64_t i = 0; i < verify_n; ++i) host_verify_pos[static_cast<size_t>(i)] = p + static_cast<int32_t>(i);
-                if (!hip_ok(hipMemcpyAsync(s.d_verify_tok, host_verify_tokens,
-                                           static_cast<size_t>(verify_n) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D verify_tok")) {
+                if (s.d_emb_verify) {
+                    if (!s.gather_embed_rows(host_verify_tokens, static_cast<size_t>(verify_n), s.h_emb_verify_pin, err) ||
+                        !hip_ok(hipMemcpyAsync(s.d_emb_verify, s.h_emb_verify_pin,
+                                               static_cast<size_t>(verify_n) * s.h_row_bytes,
+                                               hipMemcpyHostToDevice, s.stream), "H2D verify_emb")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, err.empty() ? "H2D verify_emb failed" : err);
+                    }
+                } else if (!hip_ok(hipMemcpyAsync(s.d_verify_tok, host_verify_tokens,
+                                                  static_cast<size_t>(verify_n) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D verify_tok")) {
                     s.clear_prefix_cache_unlocked();
                     return Status::error(StatusCode::BackendError, "H2D verify_tok failed");
                 }
@@ -5746,8 +6003,17 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
         auto prep_lm_pf = [&](size_t M, uint32_t seed) -> Status {
             std::vector<int32_t> toks = make_profile_tokens(
                 M, s.cfg.vocab_size, seed, have_prompt ? &s.last_prompt_ids : nullptr);
-            if (hipMemcpyAsync(s.d_chunk_tok, toks.data(), M * sizeof(int32_t),
-                               hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+            if (s.h_embed_pin) {
+                std::string gerr;
+                if (!s.gather_embed_rows(toks.data(), M, s.h_emb_chunk_pin, gerr)) {
+                    return Status::error(StatusCode::InvalidArg, gerr);
+                }
+                if (hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin, M * s.h_row_bytes,
+                                   hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+                    return Status::error(StatusCode::BackendError, "profile H2D prefill emb failed");
+                }
+            } else if (hipMemcpyAsync(s.d_chunk_tok, toks.data(), M * sizeof(int32_t),
+                                      hipMemcpyHostToDevice, s.stream) != hipSuccess) {
                 return Status::error(StatusCode::BackendError, "profile H2D prefill tokens failed");
             }
             (void)s.kv.prepare_step(0, static_cast<int32_t>(M), static_cast<int32_t>(M), s.stream);
@@ -5781,8 +6047,17 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
         auto prep_prefill = [&](size_t M, uint32_t seed) -> Status {
             std::vector<int32_t> toks = make_profile_tokens(
                 M, s.cfg.vocab_size, seed, have_prompt ? &s.last_prompt_ids : nullptr);
-            if (hipMemcpyAsync(s.d_chunk_tok, toks.data(), M * sizeof(int32_t),
-                               hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+            if (s.h_embed_pin) {
+                std::string gerr;
+                if (!s.gather_embed_rows(toks.data(), M, s.h_emb_chunk_pin, gerr)) {
+                    return Status::error(StatusCode::InvalidArg, gerr);
+                }
+                if (hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin, M * s.h_row_bytes,
+                                   hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+                    return Status::error(StatusCode::BackendError, "profile H2D prefill emb failed");
+                }
+            } else if (hipMemcpyAsync(s.d_chunk_tok, toks.data(), M * sizeof(int32_t),
+                                      hipMemcpyHostToDevice, s.stream) != hipSuccess) {
                 return Status::error(StatusCode::BackendError, "profile H2D prefill tokens failed");
             }
             if (have_prompt && s.last_prompt_ids.size() <= M) {
@@ -5821,7 +6096,15 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
             1, s.cfg.effective_vocab_size(), 0xdec0deu, s.last_prompt_ids.empty() ? nullptr : &s.last_prompt_ids);
         int32_t dval = dtok[0];
         if (!s.last_prompt_ids.empty()) dval = s.last_prompt_ids.back();
-        if (hipMemcpyAsync(s.d_tok, &dval, sizeof(int32_t), hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+        if (s.h_embed_pin) {
+            if (dval < 0 || static_cast<uint64_t>(dval) >= s.embed_vocab ||
+                hipMemcpyAsync(s.d_emb_1,
+                               static_cast<const uint8_t*>(s.h_embed_pin) +
+                                   static_cast<size_t>(dval) * s.h_row_bytes,
+                               s.h_row_bytes, hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+                return Status::error(StatusCode::BackendError, "profile H2D decode emb failed");
+            }
+        } else if (hipMemcpyAsync(s.d_tok, &dval, sizeof(int32_t), hipMemcpyHostToDevice, s.stream) != hipSuccess) {
             return Status::error(StatusCode::BackendError, "profile H2D decode token failed");
         }
         std::vector<Executable::NodeProfile> dprof;
@@ -5849,7 +6132,15 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
         for (int64_t c = 0; c < s.sf_canvas_rows; ++c) {
             pos[static_cast<size_t>(s.sf_verify_rows + c)] = prof_anchor + static_cast<int32_t>(1 + c);
         }
-        (void)hipMemcpyAsync(s.d_sf_tok, tok.data(), static_cast<size_t>(M) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        if (s.d_emb_sf) {
+            std::string gerr;
+            if (s.gather_embed_rows(tok.data(), static_cast<size_t>(M), s.h_emb_sf_pin, gerr)) {
+                (void)hipMemcpyAsync(s.d_emb_sf, s.h_emb_sf_pin, static_cast<size_t>(M) * s.h_row_bytes,
+                                     hipMemcpyHostToDevice, s.stream);
+            }
+        } else {
+            (void)hipMemcpyAsync(s.d_sf_tok, tok.data(), static_cast<size_t>(M) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        }
         (void)hipMemcpyAsync(s.d_sf_pos, pos.data(), static_cast<size_t>(M) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
         (void)hipMemcpyAsync(s.d_sf_kvpos, kvpos.data(), static_cast<size_t>(M) * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
         (void)s.kv.prepare_explicit(kvpos.data(), static_cast<int32_t>(M), static_cast<int32_t>(s.sf_verify_rows), s.stream);
@@ -5878,6 +6169,15 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
     }
     if (s.use_draft) {
         if (section_enabled("draft block")) {
+            if (s.d_emb_block) {
+                std::vector<int32_t> btok = make_profile_tokens(static_cast<size_t>(s.draft_B), s.cfg.vocab_size, 0xb10c);
+                std::string gerr;
+                if (s.gather_embed_rows(btok.data(), static_cast<size_t>(s.draft_B), s.h_emb_block_pin, gerr)) {
+                    (void)hipMemcpyAsync(s.d_emb_block, s.h_emb_block_pin,
+                                         static_cast<size_t>(s.draft_B) * s.h_row_bytes,
+                                         hipMemcpyHostToDevice, s.stream);
+                }
+            }
             std::vector<Executable::NodeProfile> bprof;
             double bwall_ms = 0.0;
             if (Status st = s.block_exec.profile_nodes(*s.block_b, s.stream, 5, bprof, &bwall_ms); st) {
@@ -5890,6 +6190,15 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
             if (const char* vm = std::getenv("LOOM_PROFILE_VERIFY_M"); vm && vm[0]) {
                 const long m = std::strtol(vm, nullptr, 10);
                 if (m >= 1 && static_cast<size_t>(m) <= s.vf_execs.size()) vidx = static_cast<size_t>(m - 1);
+            }
+            if (s.d_emb_verify) {
+                std::vector<int32_t> vtok = make_profile_tokens(vidx + 1u, s.cfg.vocab_size, 0x9e1f);
+                std::string gerr;
+                if (s.gather_embed_rows(vtok.data(), vidx + 1u, s.h_emb_verify_pin, gerr)) {
+                    (void)hipMemcpyAsync(s.d_emb_verify, s.h_emb_verify_pin,
+                                         (vidx + 1u) * s.h_row_bytes,
+                                         hipMemcpyHostToDevice, s.stream);
+                }
             }
             std::fprintf(stderr, "[profile] target verify graph M=%zu\n", vidx + 1);
             s.vf_execs[vidx].set_profile_ablate(true);

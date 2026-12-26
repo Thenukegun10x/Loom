@@ -1263,6 +1263,34 @@ Status LoomContainer::load_weights_if(const std::function<bool(std::string_view)
 #endif
 }
 
+Status LoomContainer::read_tensor_bytes(std::string_view name, void* dst, size_t dst_bytes) const {
+    const LoomSectionEntry* sec_data = find_section(kLoomTagData);
+    if (!sec_data) return Status::error(StatusCode::VerifyFailed, "loom container missing DATA section");
+    const LoomTensorEntry* found = nullptr;
+    for (const auto& te : tensor_entries_) {
+        if (te.name == name) { found = &te; break; }
+    }
+    if (!found) return Status::error(StatusCode::NotFound, "tensor not found in loom container: " + std::string(name));
+    if (!dst || dst_bytes < static_cast<size_t>(found->byte_size)) {
+        return Status::error(StatusCode::InvalidArg, "host buffer too small for tensor: " + std::string(name));
+    }
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) return Status::error(StatusCode::NotFound, "failed opening loom file: " + path_);
+    in.seekg(static_cast<std::streamoff>(sec_data->offset + found->data_offset), std::ios::beg);
+    if (!in) return Status::error(StatusCode::VerifyFailed, "seek failed for tensor: " + std::string(name));
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t rem = static_cast<size_t>(found->byte_size);
+    while (rem > 0) {
+        const size_t n = std::min<size_t>(rem, kLoadChunkBytes);
+        if (!in.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n))) {
+            return Status::error(StatusCode::VerifyFailed, "short read for tensor: " + std::string(name));
+        }
+        out += n;
+        rem -= n;
+    }
+    return Status::ok();
+}
+
 Status LoomContainer::verify_checksums() const {
     if (!has_checksums()) return Status::ok();
     std::ifstream in(path_, std::ios::binary);

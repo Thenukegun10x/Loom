@@ -222,6 +222,8 @@ public:
     // Loads only tensors for which `skip_pred(name)` returns false into a tightly
     // packed VRAM slab (used by ExpertTier offloading to keep routed experts out of VRAM).
     Status load_weights_if(const std::function<bool(std::string_view)>& skip_pred);
+    // Reads one tensor's raw bytes from DATA into caller-provided host buffer.
+    Status read_tensor_bytes(std::string_view name, void* dst, size_t dst_bytes) const;
     Status verify_checksums() const;
 
     // Populates ModelConfig from standard META keys (no external config.json needed).

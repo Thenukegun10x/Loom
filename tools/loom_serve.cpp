@@ -1469,6 +1469,7 @@ int main(int argc, char** argv) {
             else if (v == "on" || v == "1") ecfg.gpu_paging = 1;
             else { std::fprintf(stderr, "invalid --gpu-paging value: %s (expected auto|on|off)\n", v.c_str()); return 1; }
         }
+        else if (a == "--offload-embeddings") ecfg.offload_embeddings = true;
         else if (a == "--max-seq" && i + 1 < argc) ecfg.max_seq = std::max<uint32_t>(64, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
         else if (a == "--chunk-size" && i + 1 < argc) ecfg.chunk_size = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--draft-window" && i + 1 < argc) ecfg.draft_window = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
@@ -1515,7 +1516,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: loom_serve --model <path> [--draft <path>] [--host 127.0.0.1] [--port 8000] "
-                        "[--model-id name] [--kv-dtype bf16|int8] [--expert-cache-gb gb] [--les-k auto|0|n] [--les-max-copy n] [--gpu-paging auto|on|off] [--max-seq 4096] [--chunk-size 1024] "
+                        "[--model-id name] [--kv-dtype bf16|int8] [--expert-cache-gb gb] [--les-k auto|0|n] [--les-max-copy n] [--gpu-paging auto|on|off] [--offload-embeddings] [--max-seq 4096] [--chunk-size 1024] "
                         "[--api-key key] [--default-sampling [auto|preset]] [--default-temperature 0.0] "
                         "[--default-top-p 1.0] [--default-top-k 0] [--default-min-p 0.0] "
                         "[--default-repetition-penalty 1.0] [--enable-thinking|--no-thinking]\n"

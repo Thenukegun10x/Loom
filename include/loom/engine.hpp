@@ -44,6 +44,7 @@ struct EngineConfig {
     int32_t les_k = -1;                 // -1 = auto (default 16 when offloaded), 0 = off, >0 = explicit top-K (max 32)
     uint32_t les_max_copy = 0u;         // 0 = auto (startup BW/shadow probe + online precision guard), >0 = fixed cap
     int32_t gpu_paging = -1;            // -1 = auto (single HIP graph via mapped pinned RAM), 0 = off, 1 = force on
+    bool offload_embeddings = false;    // Pin untied BF16 embedding table in RAM (saves VRAM even when resident)
     std::string target_arch = "gfx1201";
     int device_index = -1;              // -1 = auto-select matching target_arch
     bool enable_hip_graph = true;

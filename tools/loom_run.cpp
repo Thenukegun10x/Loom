@@ -39,6 +39,7 @@ void print_usage() {
         "  --les-k <auto|0|n>      Look-ahead expert prefetch top-K (default: auto; 0=off, max 32)\n"
         "  --les-max-copy <n>      Cap speculative LES H2D copies per layer (default: 0=auto-tuned)\n"
         "  --gpu-paging <auto|on|off>  GPU-managed single-graph expert paging (default: auto)\n"
+        "  --offload-embeddings    Pin untied BF16 input embedding table in RAM (saves VRAM)\n"
         "  --max-seq <n>           Maximum sequence length (default: 4096)\n"
         "  --chunk-size <n>        Prefill chunk size\n"
         "  --prompt <text>         Prompt text (uses embedded chat template unless --raw-prompt)\n"
@@ -111,6 +112,7 @@ int main(int argc, char** argv) {
             else if (v == "on" || v == "1") ecfg.gpu_paging = 1;
             else { std::fprintf(stderr, "invalid --gpu-paging value: %s (expected auto|on|off)\n", v.c_str()); return 1; }
         }
+        else if (a == "--offload-embeddings") ecfg.offload_embeddings = true;
         else if (a == "--act-group" && i + 1 < argc) ecfg.act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) { prompt_text = argv[++i]; prompt_text_set = true; }
