@@ -461,18 +461,25 @@ def make_inkling_sdpa_wmma_launcher(
     k_stride = D + 8
     k_stride_v8 = k_stride // 8
     k_buf = blk * k_stride
-    v_buf = (n_k16 * 2) * D * 8
+    # Pad each 8-row d-group in v_lds by +8 BF16 (16 B = 4 banks) so c8=0..15 scalar
+    # transpose stores drop from 16-way to 2-way LDS bank conflicts while staying 16B-aligned.
+    v_d_blk_v8 = 16 * 9  # 16 groups of (8 data + 1 pad) v8 = 144 v8 per tk_grp
+    v_buf_v8 = (n_k16 * 2) * v_d_blk_v8
+    v_buf = v_buf_v8 * 8
     n_stages = 2 if double_lds else 1
     k_lds_elems = k_buf * n_stages
     v_lds_elems = v_buf * n_stages
     k_buf_v8 = k_buf // 8
-    v_buf_v8 = v_buf // 8
     # Max dist span in CTA: (q_toks - 1) + (blk - 1) + 1 <= 32 + blk; round d_lo to 8 -> +8
     rp_span = 32 + blk  # 48 for blk=16, 64 for blk=32
     rp_cols = rp_span + 8  # 56 for blk=16, 72 for blk=32
     rp_chunks = rp_cols // 8  # 7 for blk=16, 9 for blk=32
     rp_vecs = 16 * rp_chunks  # 112 for blk=16, 144 for blk=32
-    rp_buf = rp_cols * 16     # transposed [rp_cols, 16] BF16 -> 2 x b128 reads per dist
+    # Pad each c8 group by +8 BF16 (16 B = 4 banks) so c8=0..8 scalar transpose stores
+    # rotate across banks instead of hitting a 9-way conflict on 0 mod 32 banks.
+    rp_c8_stride = 8 * 16 + 8  # 136 BF16 = 17 v8 per c8 group
+    rp_c8_stride_v8 = rp_c8_stride // 8
+    rp_buf = rp_chunks * rp_c8_stride
     rp_buf_v8 = rp_buf // 8
     rp_lds_elems = rp_buf * n_stages
     rp_load_steps = (rp_vecs + block_size - 1) // block_size
@@ -517,8 +524,9 @@ def make_inkling_sdpa_wmma_launcher(
         G = NH // KVH
         total_qg = M * G
         q_blks = (total_qg + fx.Int32(q_per_cta - 1)) // fx.Int32(q_per_cta)
-        q_blk = blk_x % q_blks
-        hkv = blk_x // q_blks
+        # Launch longest causal q_blks first (LPT) so tail waves do not bottleneck on the longest rows.
+        hkv = blk_x % KVH
+        q_blk = (q_blks - fx.Int32(1)) - (blk_x // KVH)
         HQ_TOTAL = M * NH
 
         w_active = warp < fx.Int32(warps_per_cta)
@@ -695,7 +703,7 @@ def make_inkling_sdpa_wmma_launcher(
                             tk_grp = _shrui_i32(tk, 3)
                             k_in_8 = tk & fx.Int32(7)
                             vv = fx.memref_load_vec(vr[st])
-                            bp = smem.v_lds.ptr + v_off + (tk_grp * fx.Int32(D) + c8 * fx.Int32(8)) * fx.Int32(8) + k_in_8
+                            bp = smem.v_lds.ptr + v_off + (tk_grp * fx.Int32(v_d_blk_v8) + c8 * fx.Int32(9)) * fx.Int32(8) + k_in_8
                             for e in range_constexpr(8):
                                 bp[fx.Int32(e * 8)] = vv[e]
 
@@ -717,11 +725,11 @@ def make_inkling_sdpa_wmma_launcher(
                                 if rp_fast:
                                     fx.copy(rp_atom, fx.slice(rp_div, (None, (r * rel_extent + gd) >> fx.Int32(3))), rp_regs[st])
                                     rv = fx.memref_load_vec(rp_regs[st])
-                                    dst_b = smem.rp_lds.ptr + rp_off + c8 * fx.Int32(8 * 16) + r
+                                    dst_b = smem.rp_lds.ptr + rp_off + c8 * fx.Int32(rp_c8_stride) + r
                                     for e in range_constexpr(8):
                                         dst_b[fx.Int32(e * 16)] = rv[e]
                                 else:
-                                    dst_b = smem.rp_lds.ptr + rp_off + c8 * fx.Int32(8 * 16) + r
+                                    dst_b = smem.rp_lds.ptr + rp_off + c8 * fx.Int32(rp_c8_stride) + r
                                     r_off = r * rel_extent
                                     for e in range_constexpr(8):
                                         gde = gd + fx.Int32(e)
@@ -764,7 +772,7 @@ def make_inkling_sdpa_wmma_launcher(
                                     for e in range_constexpr(8):
                                         dist = q_pos - (kp_t + fx.Int32(e))
                                         doff = fx.min(fx.max(dist - d_lo_al, zero_i), fx.Int32(rp_cols - 1))
-                                        rc_v8 = rp_off_v8 + doff * fx.Int32(2)
+                                        rc_v8 = rp_off_v8 + _shrui_i32(doff, 3) * fx.Int32(rp_c8_stride_v8) + (doff & fx.Int32(7)) * fx.Int32(2)
                                         rpl = _load_vec(uni128, 8, elem_ty, srp_div, rc_v8)
                                         rph = _load_vec(uni128, 8, elem_ty, srp_div, rc_v8 + fx.Int32(1))
                                         bias = _dot16_bf16_fdot2(rel_lo, rel_hi, rpl, rph) * log2e
@@ -781,7 +789,7 @@ def make_inkling_sdpa_wmma_launcher(
                                         for e in range_constexpr(8):
                                             dist = q_pos - (kp_t + fx.Int32(e))
                                             doff = fx.min(fx.max(dist - d_lo_al, zero_i), fx.Int32(rp_cols - 1))
-                                            rc_v8 = rp_off_v8 + doff * fx.Int32(2)
+                                            rc_v8 = rp_off_v8 + _shrui_i32(doff, 3) * fx.Int32(rp_c8_stride_v8) + (doff & fx.Int32(7)) * fx.Int32(2)
                                             rpl = _load_vec(uni128, 8, elem_ty, srp_div, rc_v8)
                                             rph = _load_vec(uni128, 8, elem_ty, srp_div, rc_v8 + fx.Int32(1))
                                             bias = _dot16_bf16_fdot2(rel_lo, rel_hi, rpl, rph) * log2e
@@ -860,10 +868,11 @@ def make_inkling_sdpa_wmma_launcher(
                         fx.rocdl.sched_barrier(0)
                         for d16 in range_constexpr(8):
                             d_ch = fx.Int32(d16 * 16) + lw
+                            d_ld = d_ch + _shrui_i32(d_ch, 3)
                             acc_d = oc[d16]
                             for t in range_constexpr(n_k16):
                                 v_grp = fx.Int32(t * 2) + lg
-                                vv = _load_vec(uni128, 8, elem_ty, sv_div, v_off_v8 + v_grp * fx.Int32(D) + d_ch)
+                                vv = _load_vec(uni128, 8, elem_ty, sv_div, v_off_v8 + v_grp * fx.Int32(v_d_blk_v8) + d_ld)
                                 acc_d = _wmma_bf16(p_arr[t], vv, acc_d)
                             oc[d16] = acc_d
                         fx.rocdl.sched_barrier(0)

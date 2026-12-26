@@ -19,10 +19,15 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, math as fmath, range_constexpr
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import arith, scf
+from flydsl._mlir.dialects import arith, gpu, scf
 
 from linear_i4_w4a8 import _LOG2E, _i32_to_f32, _load_vec, _scf_for, _sdot4_i32, _shrui_i32
 from nvfp4 import _group_sum_f32, _softcap_swiglu, _tanh_f32
+
+
+def _wg_barrier():
+    attr = ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")])
+    gpu.barrier(address_spaces=attr)
 
 
 def _exp_f32(x: fx.Float32) -> fx.Float32:
@@ -87,11 +92,12 @@ def make_inkling_attn_res_launcher(dtype_str: str = "fp32"):
 
     @fx.struct
     class AttnResShared:
-        red: fx.Array[fx.Float32, 8, 16]
-        inv: fx.Array[fx.Float32, 8, 16]
-        wts: fx.Array[fx.Float32, 8, 16]
+        # [5] sq warp-sums + [4*5] dot warp-sums, each x 8 warps = 25*8 = 200 floats
+        red_sq: fx.Array[fx.Float32, 40, 16]
+        red_dot: fx.Array[fx.Float32, 160, 16]
+        w_eff: fx.Array[fx.Float32, 20, 16]  # [q*5 + s] = softmax_weight[q, s] * inv_rms[s]
 
-    @flyc.kernel
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _attn_res_kernel(
         S0: fx.Pointer, S1: fx.Pointer, S2: fx.Pointer, S3: fx.Pointer, S4: fx.Pointer,
         Q: fx.Pointer,
@@ -99,71 +105,218 @@ def make_inkling_attn_res_launcher(dtype_str: str = "fp32"):
         M: fx.Int32, H: fx.Int32, num_s: fx.Int32, nq: fx.Int32, eps: fx.Float32,
     ):
         m = fx.block_idx.x
-        qi = fx.block_idx.y
         tid = fx.thread_idx.x
-        if m < M and qi < nq:
+        if m < M:
             smem = fx.SharedAllocator().allocate(AttnResShared).peek()
+            warp = _shrui_i32(tid, 5)
+            lane = tid & fx.Int32(31)
             base = m * H
-            q_base = qi * H
             inv_h = fx.Float32(1.0) / H.to(fx.Float32)
             scale = fmath.rsqrt(H.to(fx.Float32))
-
             ptrs = (S0, S1, S2, S3, S4)
-            # Compute inv_rms[s] and logit[s] for each source s in 0..num_s-1.
-            for s in range_constexpr(5):
-                if fx.Int32(s) < num_s:
-                    sp = ptrs[s]
-                    p_sq = fx.Float32(0.0)
-                    p_dot = fx.Float32(0.0)
-                    for c in fx.range(tid, H, block_size):
-                        xv = sp[base + c]
-                        p_sq = p_sq + xv * xv
-                        p_dot = p_dot + xv * Q[q_base + c]
-                    tot_sq = _block_sum_f32(p_sq, tid, smem.red)
-                    tot_dot = _block_sum_f32(p_dot, tid, smem.red)
-                    if tid == fx.Int32(0):
-                        inv_r = fmath.rsqrt(tot_sq * inv_h + eps)
-                        smem.inv[s] = inv_r
-                        smem.wts[s] = tot_dot * inv_r * scale
-                    fx.gpu.barrier()
+            optrs = (O0, O1, O2, O3)
 
-            # Softmax over s in 0..num_s-1 on thread 0.
-            if tid == fx.Int32(0):
-                mx = fx.Float32(-1e30)
+            use_vec4 = (H & fx.Int32(3)) == fx.Int32(0)
+            if use_vec4:
+                h_v4 = _shrui_i32(H, 2)
+                base_v4 = m * h_v4
+                atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+                q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(nq * H, 1)))
+                q_d = fx.logical_divide(q_t, fx.make_layout(4, 1))
+                # Pass 1: single read per source computes sq[s] AND dot[q, s] for all nq queries.
+                # Only 2 workgroup barriers total across all sources and queries!
                 for s in range_constexpr(5):
                     if fx.Int32(s) < num_s:
-                        mx = fx.max(mx, smem.wts[s])
-                se = fx.Float32(0.0)
-                for s in range_constexpr(5):
-                    if fx.Int32(s) < num_s:
-                        ev = _exp_f32(smem.wts[s] - mx)
-                        smem.wts[s] = ev
-                        se = se + ev
-                inv_se = fx.Float32(1.0) / se
-                for s in range_constexpr(5):
-                    if fx.Int32(s) < num_s:
-                        smem.wts[s] = smem.wts[s] * inv_se
-            fx.gpu.barrier()
+                        sp_t = fx.rocdl.make_buffer_tensor(fx.make_view(ptrs[s], fx.make_layout(M * H, 1)))
+                        sp_d = fx.logical_divide(sp_t, fx.make_layout(4, 1))
+                        p_sq = fx.Float32(0.0)
+                        d0 = fx.Float32(0.0)
+                        d1 = fx.Float32(0.0)
+                        d2 = fx.Float32(0.0)
+                        d3 = fx.Float32(0.0)
+                        for c4 in fx.range(tid, h_v4, block_size):
+                            xv = _load_vec(atom, 4, fx.Float32, sp_d, base_v4 + c4)
+                            p_sq = p_sq + (xv[0] * xv[0] + xv[1] * xv[1]) + (xv[2] * xv[2] + xv[3] * xv[3])
+                            q0 = _load_vec(atom, 4, fx.Float32, q_d, c4)
+                            d0 = d0 + (xv[0] * q0[0] + xv[1] * q0[1]) + (xv[2] * q0[2] + xv[3] * q0[3])
+                            if nq > fx.Int32(1):
+                                q1 = _load_vec(atom, 4, fx.Float32, q_d, h_v4 + c4)
+                                d1 = d1 + (xv[0] * q1[0] + xv[1] * q1[1]) + (xv[2] * q1[2] + xv[3] * q1[3])
+                            if nq > fx.Int32(2):
+                                q2 = _load_vec(atom, 4, fx.Float32, q_d, h_v4 * fx.Int32(2) + c4)
+                                d2 = d2 + (xv[0] * q2[0] + xv[1] * q2[1]) + (xv[2] * q2[2] + xv[3] * q2[3])
+                            if nq > fx.Int32(3):
+                                q3 = _load_vec(atom, 4, fx.Float32, q_d, h_v4 * fx.Int32(3) + c4)
+                                d3 = d3 + (xv[0] * q3[0] + xv[1] * q3[1]) + (xv[2] * q3[2] + xv[3] * q3[3])
+                        w_sq = _warp_sum_f32(p_sq)
+                        w_d0 = _warp_sum_f32(d0)
+                        w_d1 = _warp_sum_f32(d1)
+                        w_d2 = _warp_sum_f32(d2)
+                        w_d3 = _warp_sum_f32(d3)
+                        if lane == fx.Int32(0):
+                            smem.red_sq[fx.Int32(s * 8) + warp] = w_sq
+                            smem.red_dot[fx.Int32((0 * 5 + s) * 8) + warp] = w_d0
+                            smem.red_dot[fx.Int32((1 * 5 + s) * 8) + warp] = w_d1
+                            smem.red_dot[fx.Int32((2 * 5 + s) * 8) + warp] = w_d2
+                            smem.red_dot[fx.Int32((3 * 5 + s) * 8) + warp] = w_d3
+                _wg_barrier()
 
-            w0 = smem.wts[0] * smem.inv[0]
-            w1 = smem.wts[1] * smem.inv[1]
-            w2 = smem.wts[2] * smem.inv[2]
-            w3 = smem.wts[3] * smem.inv[3]
-            w4 = smem.wts[4] * smem.inv[4]
-            for c in fx.range(tid, H, block_size):
-                acc = w0 * S0[base + c]
-                acc = acc + (num_s > fx.Int32(1)).select(w1 * S1[base + c], fx.Float32(0.0))
-                acc = acc + (num_s > fx.Int32(2)).select(w2 * S2[base + c], fx.Float32(0.0))
-                acc = acc + (num_s > fx.Int32(3)).select(w3 * S3[base + c], fx.Float32(0.0))
-                acc = acc + (num_s > fx.Int32(4)).select(w4 * S4[base + c], fx.Float32(0.0))
-                if qi == fx.Int32(0):
-                    O0[base + c] = acc
-                elif qi == fx.Int32(1):
-                    O1[base + c] = acc
-                elif qi == fx.Int32(2):
-                    O2[base + c] = acc
-                else:
-                    O3[base + c] = acc
+                # Warp 0 reduces all 8 warps, computes inv_rms[s] and softmax weights per query.
+                def _warp0_reduce():
+                    def _inv_s(s_i):
+                        if_i = scf.IfOp((fx.Int32(s_i) < num_s).ir_value(), [ir.F32Type.get()], has_else=True)
+                        with ir.InsertionPoint(if_i.then_block):
+                            sv = (lane < fx.Int32(8)).select(smem.red_sq[fx.Int32(s_i * 8) + fx.min(lane, fx.Int32(7))], fx.Float32(0.0))
+                            scf.yield_([fmath.rsqrt(_group_sum_f32(sv, 8) * inv_h + eps).ir_value()])
+                        with ir.InsertionPoint(if_i.else_block):
+                            scf.yield_([fx.Float32(0.0).ir_value()])
+                        return fx.Float32(if_i.results[0])
+                    inv0 = _inv_s(0); inv1 = _inv_s(1); inv2 = _inv_s(2); inv3 = _inv_s(3); inv4 = _inv_s(4)
+                    invs = (inv0, inv1, inv2, inv3, inv4)
+                    for q in range_constexpr(4):
+                        def _do_q(qq=q):
+                            def _dot_s(s_i):
+                                if_d = scf.IfOp((fx.Int32(s_i) < num_s).ir_value(), [ir.F32Type.get()], has_else=True)
+                                with ir.InsertionPoint(if_d.then_block):
+                                    dv = (lane < fx.Int32(8)).select(smem.red_dot[fx.Int32((qq * 5 + s_i) * 8) + fx.min(lane, fx.Int32(7))], fx.Float32(0.0))
+                                    scf.yield_([(_group_sum_f32(dv, 8) * invs[s_i] * scale).ir_value()])
+                                with ir.InsertionPoint(if_d.else_block):
+                                    scf.yield_([fx.Float32(-1e30).ir_value()])
+                                return fx.Float32(if_d.results[0])
+                            l0 = _dot_s(0); l1 = _dot_s(1); l2 = _dot_s(2); l3 = _dot_s(3); l4 = _dot_s(4)
+                            def _sm():
+                                mx = l0
+                                mx = (num_s > fx.Int32(1)).select(fx.max(mx, l1), mx)
+                                mx = (num_s > fx.Int32(2)).select(fx.max(mx, l2), mx)
+                                mx = (num_s > fx.Int32(3)).select(fx.max(mx, l3), mx)
+                                mx = (num_s > fx.Int32(4)).select(fx.max(mx, l4), mx)
+                                e0 = _exp_f32(l0 - mx)
+                                e1 = (num_s > fx.Int32(1)).select(_exp_f32(l1 - mx), fx.Float32(0.0))
+                                e2 = (num_s > fx.Int32(2)).select(_exp_f32(l2 - mx), fx.Float32(0.0))
+                                e3 = (num_s > fx.Int32(3)).select(_exp_f32(l3 - mx), fx.Float32(0.0))
+                                e4 = (num_s > fx.Int32(4)).select(_exp_f32(l4 - mx), fx.Float32(0.0))
+                                inv_se = fx.Float32(1.0) / (e0 + e1 + e2 + e3 + e4)
+                                smem.w_eff[fx.Int32(qq * 5 + 0)] = e0 * inv_se * inv0
+                                smem.w_eff[fx.Int32(qq * 5 + 1)] = (num_s > fx.Int32(1)).select(e1 * inv_se * inv1, fx.Float32(0.0))
+                                smem.w_eff[fx.Int32(qq * 5 + 2)] = (num_s > fx.Int32(2)).select(e2 * inv_se * inv2, fx.Float32(0.0))
+                                smem.w_eff[fx.Int32(qq * 5 + 3)] = (num_s > fx.Int32(3)).select(e3 * inv_se * inv3, fx.Float32(0.0))
+                                smem.w_eff[fx.Int32(qq * 5 + 4)] = (num_s > fx.Int32(4)).select(e4 * inv_se * inv4, fx.Float32(0.0))
+                            _scf_if_void(lane == fx.Int32(0), _sm)
+                        _scf_if_void(fx.Int32(q) < nq, _do_q)
+                _scf_if_void(warp == fx.Int32(0), _warp0_reduce)
+                _wg_barrier()
+
+                # Pass 2: read each active source ONCE per float4 and write all nq outputs!
+                zero_f4 = fx.Vector.from_elements([fx.Float32(0.0)] * 4, fx.Float32)
+                for c4 in fx.range(tid, h_v4, block_size):
+                    idx4 = base_v4 + c4
+                    idx_f = idx4 << fx.Int32(2)
+                    def _ld_s(s_i):
+                        if_l = scf.IfOp((fx.Int32(s_i) < num_s).ir_value(), [zero_f4.ir_value().type], has_else=True)
+                        with ir.InsertionPoint(if_l.then_block):
+                            sp_t = fx.rocdl.make_buffer_tensor(fx.make_view(ptrs[s_i], fx.make_layout(M * H, 1)))
+                            sp_d = fx.logical_divide(sp_t, fx.make_layout(4, 1))
+                            scf.yield_([_load_vec(atom, 4, fx.Float32, sp_d, idx4).ir_value()])
+                        with ir.InsertionPoint(if_l.else_block):
+                            scf.yield_([zero_f4.ir_value()])
+                        return fx.Vector(if_l.results[0])
+                    sv0 = _ld_s(0)
+                    sv1 = _ld_s(1)
+                    sv2 = _ld_s(2)
+                    sv3 = _ld_s(3)
+                    sv4 = _ld_s(4)
+                    svs = (sv0, sv1, sv2, sv3, sv4)
+                    for q in range_constexpr(4):
+                        def _wr_q(qq=q):
+                            a0 = fx.Float32(0.0)
+                            a1 = fx.Float32(0.0)
+                            a2 = fx.Float32(0.0)
+                            a3 = fx.Float32(0.0)
+                            for s in range_constexpr(5):
+                                w = smem.w_eff[fx.Int32(qq * 5 + s)]
+                                sv = svs[s]
+                                a0 = a0 + w * sv[0]
+                                a1 = a1 + w * sv[1]
+                                a2 = a2 + w * sv[2]
+                                a3 = a3 + w * sv[3]
+                            out_v = fx.Vector.from_elements([a0, a1, a2, a3], fx.Float32)
+                            (optrs[qq] + idx_f).store(out_v.ir_value())
+                        _scf_if_void(fx.Int32(q) < nq, _wr_q)
+            else:
+                # Scalar fallback for H % 4 != 0
+                for s in range_constexpr(5):
+                    if fx.Int32(s) < num_s:
+                        sp = ptrs[s]
+                        p_sq = fx.Float32(0.0)
+                        d0 = fx.Float32(0.0); d1 = fx.Float32(0.0); d2 = fx.Float32(0.0); d3 = fx.Float32(0.0)
+                        for c in fx.range(tid, H, block_size):
+                            xv = sp[base + c]
+                            p_sq = p_sq + xv * xv
+                            d0 = d0 + xv * Q[c]
+                            if nq > fx.Int32(1): d1 = d1 + xv * Q[H + c]
+                            if nq > fx.Int32(2): d2 = d2 + xv * Q[H * fx.Int32(2) + c]
+                            if nq > fx.Int32(3): d3 = d3 + xv * Q[H * fx.Int32(3) + c]
+                        w_sq = _warp_sum_f32(p_sq)
+                        w_d0 = _warp_sum_f32(d0); w_d1 = _warp_sum_f32(d1); w_d2 = _warp_sum_f32(d2); w_d3 = _warp_sum_f32(d3)
+                        if lane == fx.Int32(0):
+                            smem.red_sq[fx.Int32(s * 8) + warp] = w_sq
+                            smem.red_dot[fx.Int32((0 * 5 + s) * 8) + warp] = w_d0
+                            smem.red_dot[fx.Int32((1 * 5 + s) * 8) + warp] = w_d1
+                            smem.red_dot[fx.Int32((2 * 5 + s) * 8) + warp] = w_d2
+                            smem.red_dot[fx.Int32((3 * 5 + s) * 8) + warp] = w_d3
+                _wg_barrier()
+                def _warp0_s():
+                    def _inv_ss(s_i):
+                        if_i = scf.IfOp((fx.Int32(s_i) < num_s).ir_value(), [ir.F32Type.get()], has_else=True)
+                        with ir.InsertionPoint(if_i.then_block):
+                            sv = (lane < fx.Int32(8)).select(smem.red_sq[fx.Int32(s_i * 8) + fx.min(lane, fx.Int32(7))], fx.Float32(0.0))
+                            scf.yield_([fmath.rsqrt(_group_sum_f32(sv, 8) * inv_h + eps).ir_value()])
+                        with ir.InsertionPoint(if_i.else_block):
+                            scf.yield_([fx.Float32(0.0).ir_value()])
+                        return fx.Float32(if_i.results[0])
+                    inv0 = _inv_ss(0); inv1 = _inv_ss(1); inv2 = _inv_ss(2); inv3 = _inv_ss(3); inv4 = _inv_ss(4)
+                    invs = (inv0, inv1, inv2, inv3, inv4)
+                    for q in range_constexpr(4):
+                        def _do_qs(qq=q):
+                            def _dot_ss(s_i):
+                                if_d = scf.IfOp((fx.Int32(s_i) < num_s).ir_value(), [ir.F32Type.get()], has_else=True)
+                                with ir.InsertionPoint(if_d.then_block):
+                                    dv = (lane < fx.Int32(8)).select(smem.red_dot[fx.Int32((qq * 5 + s_i) * 8) + fx.min(lane, fx.Int32(7))], fx.Float32(0.0))
+                                    scf.yield_([(_group_sum_f32(dv, 8) * invs[s_i] * scale).ir_value()])
+                                with ir.InsertionPoint(if_d.else_block):
+                                    scf.yield_([fx.Float32(-1e30).ir_value()])
+                                return fx.Float32(if_d.results[0])
+                            l0 = _dot_ss(0); l1 = _dot_ss(1); l2 = _dot_ss(2); l3 = _dot_ss(3); l4 = _dot_ss(4)
+                            def _sms():
+                                mx = l0
+                                mx = (num_s > fx.Int32(1)).select(fx.max(mx, l1), mx)
+                                mx = (num_s > fx.Int32(2)).select(fx.max(mx, l2), mx)
+                                mx = (num_s > fx.Int32(3)).select(fx.max(mx, l3), mx)
+                                mx = (num_s > fx.Int32(4)).select(fx.max(mx, l4), mx)
+                                e0 = _exp_f32(l0 - mx)
+                                e1 = (num_s > fx.Int32(1)).select(_exp_f32(l1 - mx), fx.Float32(0.0))
+                                e2 = (num_s > fx.Int32(2)).select(_exp_f32(l2 - mx), fx.Float32(0.0))
+                                e3 = (num_s > fx.Int32(3)).select(_exp_f32(l3 - mx), fx.Float32(0.0))
+                                e4 = (num_s > fx.Int32(4)).select(_exp_f32(l4 - mx), fx.Float32(0.0))
+                                inv_se = fx.Float32(1.0) / (e0 + e1 + e2 + e3 + e4)
+                                smem.w_eff[fx.Int32(qq * 5 + 0)] = e0 * inv_se * inv0
+                                smem.w_eff[fx.Int32(qq * 5 + 1)] = (num_s > fx.Int32(1)).select(e1 * inv_se * inv1, fx.Float32(0.0))
+                                smem.w_eff[fx.Int32(qq * 5 + 2)] = (num_s > fx.Int32(2)).select(e2 * inv_se * inv2, fx.Float32(0.0))
+                                smem.w_eff[fx.Int32(qq * 5 + 3)] = (num_s > fx.Int32(3)).select(e3 * inv_se * inv3, fx.Float32(0.0))
+                                smem.w_eff[fx.Int32(qq * 5 + 4)] = (num_s > fx.Int32(4)).select(e4 * inv_se * inv4, fx.Float32(0.0))
+                            _scf_if_void(lane == fx.Int32(0), _sms)
+                        _scf_if_void(fx.Int32(q) < nq, _do_qs)
+                _scf_if_void(warp == fx.Int32(0), _warp0_s)
+                _wg_barrier()
+                for c in fx.range(tid, H, block_size):
+                    for q in range_constexpr(4):
+                        def _wrs(qq=q):
+                            acc = fx.Float32(0.0)
+                            for s in range_constexpr(5):
+                                if fx.Int32(s) < num_s:
+                                    acc = acc + smem.w_eff[fx.Int32(qq * 5 + s)] * ptrs[s][base + c]
+                            optrs[qq][base + c] = acc
+                        _scf_if_void(fx.Int32(q) < nq, _wrs)
 
     @flyc.jit
     def launch(
@@ -174,7 +327,7 @@ def make_inkling_attn_res_launcher(dtype_str: str = "fp32"):
         stream: fx.Stream = fx.Stream(None),
     ):
         _attn_res_kernel(S0, S1, S2, S3, S4, Q, O0, O1, O2, O3, M, H, num_s, nq, eps).launch(
-            grid=(fx.max(M, fx.Int32(1)), fx.max(nq, fx.Int32(1)), 1),
+            grid=(fx.max(M, fx.Int32(1)), 1, 1),
             block=(block_size, 1, 1),
             stream=stream,
         )
