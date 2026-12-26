@@ -2,6 +2,7 @@
 #include "loom/engine.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -13,6 +14,16 @@
 using namespace loom;
 
 namespace {
+
+std::string drafter_type_name(const DraftInfo& di) {
+    std::string lower;
+    lower.reserve(di.arch.size());
+    for (unsigned char ch : di.arch) lower.push_back(static_cast<char>(std::tolower(ch)));
+    if (lower.find("dflash") != std::string::npos) return "DFlash";
+    if (lower.find("dspark") != std::string::npos) return "DSpark";
+    if (!di.arch.empty()) return di.arch;
+    return "Draft";
+}
 
 std::vector<int32_t> parse_csv_ids(const std::string& s) {
     std::vector<int32_t> out;
@@ -29,7 +40,7 @@ void print_usage() {
         "Usage: loom_run --model <path> [options]\n"
         "Options:\n"
         "  --model <path>          Model .loom container or safetensors directory (required)\n"
-        "  --draft <path>          Companion DSpark draft .loom (MiniCPM5)\n"
+        "  --draft <path>          Companion drafter .loom (DSpark/DFlash)\n"
         "  --draft-window <n>      Drafter context window\n"
         "  --draft-cap <n>         Max speculative drafts per step (Zaya: 1..7)\n"
         "  --conf-threshold <f>    Draft confidence threshold\n"
@@ -221,21 +232,25 @@ int main(int argc, char** argv) {
         prompt_ids = parse_csv_ids(prompt_csv);
     }
 
+    std::string drafter_type = "Draft";
     if (engine->has_draft()) {
         const DraftInfo& di = engine->draft_info();
         if (di.single_forward) {
+            drafter_type = "Zaya single-forward";
             std::fprintf(stderr, "[loom_run] Zaya single-forward diffusion: canvas_rows=%lld verify_rows=%lld drafts/step=%lld markov_rank=%lld\n",
                          static_cast<long long>(di.block_size), static_cast<long long>(di.draft_steps + 1),
                          static_cast<long long>(di.draft_steps), static_cast<long long>(di.markov_rank));
         } else {
-            std::fprintf(stderr, "[loom_run] DSpark draft: arch=%s L=%lld hidden=%lld block=%lld taps=%zu markov_rank=%lld own_embed=%d own_lm_head=%d (%.2f MB)\n",
-                         di.arch.c_str(), static_cast<long long>(di.num_layers),
+            drafter_type = drafter_type_name(di);
+            std::fprintf(stderr, "[loom_run] %s drafter: arch=%s L=%lld hidden=%lld block=%lld taps=%zu markov_rank=%lld own_embed=%d own_lm_head=%d (%.2f MB)\n",
+                         drafter_type.c_str(), di.arch.c_str(), static_cast<long long>(di.num_layers),
                          static_cast<long long>(di.hidden_size), static_cast<long long>(di.block_size),
                          di.num_taps, static_cast<long long>(di.markov_rank),
                          di.own_embed ? 1 : 0, di.own_lm_head ? 1 : 0,
                          static_cast<double>(di.vram_bytes) / (1024.0 * 1024.0));
-            std::fprintf(stderr, "[loom_run] DSpark drafter window: %lld context tokens%s\n",
-                         static_cast<long long>(di.window_tokens), di.window_unlimited ? " (unlimited)" : "");
+            std::fprintf(stderr, "[loom_run] %s drafter window: %lld context tokens%s\n",
+                         drafter_type.c_str(), static_cast<long long>(di.window_tokens),
+                         di.window_unlimited ? " (unlimited)" : "");
         }
     }
     std::fprintf(stderr, "[loom_run] decode graph: nodes=%zu arena=%.2f MB ws=%.2f MB kv=%.2f MB hip_graph=%d\n",
@@ -311,11 +326,13 @@ int main(int argc, char** argv) {
 
     if (res.used_draft) {
         std::fprintf(stderr,
-                     "[loom_run] DSpark spec: rounds=%d proposed=%d accepted=%d (%.2f tok/round, %.1f%% acceptance)\n"
-                     "[loom_run] DSpark phase avg: draft=%.2f ms markov=%.2f ms verify=%.2f ms ctx=%.2f ms per round\n",
+                     "[loom_run] %s spec: rounds=%d proposed=%d accepted=%d (%.2f tok/round, %.1f%% acceptance)\n"
+                     "[loom_run] %s phase avg: draft=%.2f ms markov=%.2f ms verify=%.2f ms ctx=%.2f ms per round\n",
+                     drafter_type.c_str(),
                      res.spec_rounds, res.spec_proposed, res.spec_accepted,
                      res.spec_rounds > 0 ? static_cast<double>(res.spec_accepted) / res.spec_rounds : 0.0,
                      res.spec_proposed > 0 ? 100.0 * res.spec_accepted / res.spec_proposed : 0.0,
+                     drafter_type.c_str(),
                      res.spec_rounds > 0 ? res.spec_draft_ms / res.spec_rounds : 0.0,
                      res.spec_rounds > 0 ? res.spec_markov_ms / res.spec_rounds : 0.0,
                      res.spec_rounds > 0 ? res.spec_verify_ms / res.spec_rounds : 0.0,
