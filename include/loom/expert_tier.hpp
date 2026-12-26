@@ -102,8 +102,8 @@ public:
     bool active() const { return active_; }
     bool has_full_stage() const { return stage_base_ != nullptr; }
     size_t vram_pool_bytes() const { return vram_pool_bytes_; }
-    // Largest expert-group width that fits all planes inside vram_pool_ (256B-aligned per plane).
-    uint32_t max_group_experts() const;
+    // Largest expert-group width that fits all planes inside vram_pool_ / n_bufs (256B-aligned per plane).
+    uint32_t max_group_experts(uint32_t n_bufs = 1u) const;
     bool gpu_paging() const { return gpu_paging_; }
     uint32_t gpu_page_splits() const { return gpu_page_splits_; }
     void* host_layer_dev_ptr(uint32_t moe_idx) const;
@@ -156,6 +156,13 @@ public:
     // Caller must call `invalidate_vram_cache()` once prefill finishes before decode.
     Status stage_expert_group(uint32_t moe_idx, uint32_t e_beg, uint32_t e_cnt,
                               void* compute_stream, void** out_ptrs, size_t max_planes);
+    // Double-buffered async group staging on copy_stream_ inside vram_pool_ split into n_bufs (<= 2) slots.
+    Status enqueue_expert_group(uint32_t moe_idx, uint32_t e_beg, uint32_t e_cnt,
+                                uint32_t buf_idx, uint32_t n_bufs,
+                                void* compute_stream, void** out_ptrs, size_t max_planes);
+    Status wait_expert_group(uint32_t buf_idx, void* compute_stream);
+    Status mark_expert_group_consumed(uint32_t buf_idx, void* compute_stream);
+    Status sync_group_dma();
     void invalidate_vram_cache();
     // Begins async H2D staging of `moe_idx` into `stage_base_` on `copy_stream_`
     // so PCIe overlaps earlier layers; subsequent `stage_full_layer(moe_idx, hs)`
@@ -246,6 +253,10 @@ private:
     void* copy_stream_ = nullptr;
     void* copy_done_ev_ = nullptr;
     void* stage_wait_ev_ = nullptr;
+    void* grp_copy_done_evs_[2] = {nullptr, nullptr};
+    void* grp_comp_done_evs_[2] = {nullptr, nullptr};
+    bool grp_copy_pending_[2] = {false, false};
+    bool grp_comp_pending_[2] = {false, false};
     int32_t prefetched_full_moe_ = -1;
     std::vector<void*> pref_done_evs_;
     std::vector<uint8_t> pref_live_;

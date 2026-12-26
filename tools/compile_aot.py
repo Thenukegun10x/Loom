@@ -4320,6 +4320,21 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             return {m_cond} && (M % {bm}) == 0 && N >= {min_n}{max_n_cond} && (N % {bn}) == 0 && K >= {bk2} && (K % {bk2}) == 0;
         }};
 """
+        elif e.get("factory") == "linear_fp32_tiled":
+            min_m = int(e.get("min_m", 16))
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() < 2) return false;
+            if (q.attrs && !q.attrs->get_bool("trans_b", true)) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            const TensorDesc& w = (*q.inputs)[1];
+            const int64_t K = x.dims[x.rank - 1];
+            size_t x_numel = 0;
+            if (!x.numel(x_numel) || K <= 0 || (K % 4) != 0) return false;
+            const int64_t M = static_cast<int64_t>(x_numel / static_cast<size_t>(K));
+            const int64_t N = w.dims[0];
+            return M >= {min_m} && N > 0;
+        }};
+"""
         elif e.get("factory") == "sdpa_tiled":
             pred_line = """        ke.predicate = [](const KernelMatchQuery& q) {
             if (!q.inputs || q.inputs->size() < 3) return false;

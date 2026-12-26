@@ -1136,6 +1136,128 @@ def make_linear_wmma_launcher(
     return launch_linear_wmma, sample_args
 
 
+def make_linear_fp32_tiled_launcher(
+    dtype_str: str = "fp32",
+    bm: int = 4,
+    bn: int = 8,
+    wp: int = 4,
+    ilp: int = 2,
+):
+    """Exact FP32 warp-register-tiled GEMM: Y[M, N] = X[M, K] @ W[N, K]^T.
+
+    Zero LDS, zero barriers: each wave32 owns a [bm x bn] output tile,
+    cooperates along K with 128b float4 loads + ILP register prefetch + fmath.fma,
+    and finishes with a 32-wide warp_sum tree reduction matching flydsl_linear_fp32.
+    Tail-safe for arbitrary M, N; requires K % 4 == 0 (enforced by manifest predicate).
+    """
+    from flydsl._mlir import ir
+    from flydsl._mlir.dialects import arith, scf
+
+    del dtype_str
+    block_size = wp * 32
+    n_acc = bm * bn
+    ilp_k = max(1, int(ilp))
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _linear_fp32_tiled_kernel(
+        X: fx.Pointer, W: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        wid = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        m0 = fx.block_idx.y * fx.Int32(bm)
+        n0 = (fx.block_idx.x * fx.Int32(wp) + wid) * fx.Int32(bn)
+
+        if m0 < M and n0 < N:
+            k_vec = K // fx.Int32(4)
+            x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * K, 1)))
+            w_t = fx.rocdl.make_buffer_tensor(fx.make_view(W, fx.make_layout(N * K, 1)))
+            x_div = fx.logical_divide(x_t, fx.make_layout(4, 1))
+            w_div = fx.logical_divide(w_t, fx.make_layout(4, 1))
+            vec_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+
+            x_bases = [fx.min(m0 + fx.Int32(r), M - fx.Int32(1)) * k_vec for r in range(bm)]
+            w_bases = [fx.min(n0 + fx.Int32(c), N - fx.Int32(1)) * k_vec for c in range(bn)]
+
+            idx_ty = ir.IndexType.get()
+            i32_ty = ir.IntegerType.get_signless(32)
+            zero_f = fx.Float32(0.0).ir_value()
+            stride_k = 32 * ilp_k
+            full_kv = (k_vec // fx.Int32(stride_k)) * fx.Int32(stride_k)
+
+            def _accum_step(kvi, accs):
+                xv = [_load_vec(vec_atom, 4, fx.Float32, x_div, x_bases[r] + kvi) for r in range(bm)]
+                wv = [_load_vec(vec_atom, 4, fx.Float32, w_div, w_bases[c] + kvi) for c in range(bn)]
+                for r in fx.range_constexpr(bm):
+                    for c in fx.range_constexpr(bn):
+                        a = accs[r * bn + c]
+                        for u in fx.range_constexpr(4):
+                            a = fmath.fma(xv[r][u], wv[c][u], a)
+                        accs[r * bn + c] = a
+
+            lp = scf.ForOp(
+                arith.index_cast(idx_ty, fx.Int32(0).ir_value()),
+                arith.index_cast(idx_ty, full_kv.ir_value()),
+                arith.index_cast(idx_ty, fx.Int32(stride_k).ir_value()),
+                [zero_f for _ in range(n_acc)],
+            )
+            with ir.InsertionPoint(lp.body):
+                kb = fx.Int32(arith.index_cast(i32_ty, lp.induction_variable))
+                accs = [fx.Float32(lp.inner_iter_args[i]) for i in range(n_acc)]
+                for s in fx.range_constexpr(ilp_k):
+                    _accum_step(kb + fx.Int32(s * 32) + lane, accs)
+                scf.YieldOp([a.ir_value() for a in accs])
+
+            lp_t = scf.ForOp(
+                arith.index_cast(idx_ty, (full_kv + lane).ir_value()),
+                arith.index_cast(idx_ty, k_vec.ir_value()),
+                arith.index_cast(idx_ty, fx.Int32(32).ir_value()),
+                [lp.results[i] for i in range(n_acc)],
+            )
+            with ir.InsertionPoint(lp_t.body):
+                kv = fx.Int32(arith.index_cast(i32_ty, lp_t.induction_variable))
+                accs = [fx.Float32(lp_t.inner_iter_args[i]) for i in range(n_acc)]
+                _accum_step(kv, accs)
+                scf.YieldOp([a.ir_value() for a in accs])
+
+            # Keep warp_sum unconditional across the wave (m0/n0 are wave-uniform).
+            for r in fx.range_constexpr(bm):
+                mg = m0 + fx.Int32(r)
+                for c in fx.range_constexpr(bn):
+                    ng = n0 + fx.Int32(c)
+                    tot = fx.coop.warp_sum(fx.Float32(lp_t.results[r * bn + c]), width=32)
+                    if lane == fx.Int32(0) and mg < M and ng < N:
+                        Y[mg * N + ng] = tot
+
+    @flyc.jit
+    def launch_linear_fp32_tiled(
+        X: fx.Pointer, W: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        grid_n = (N + fx.Int32(bn * wp - 1)) // fx.Int32(bn * wp)
+        grid_m = (M + fx.Int32(bm - 1)) // fx.Int32(bm)
+        _linear_fp32_tiled_kernel(X, W, Y, M, N, K).launch(
+            grid=(grid_n, grid_m, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Float32, None, assumed_align=16),
+            fx.Int32(1024),
+            fx.Int32(128),
+            fx.Int32(2304),
+            fx.Stream(None),
+        )
+
+    return launch_linear_fp32_tiled, sample_args
+
+
 def make_rope_launcher(dtype_str: str):
     """RoPE for q[M, HQ, D], k[M, HKV, D] using device INT32 pos_ids[M].
 
@@ -1722,6 +1844,7 @@ FACTORIES = {
     "silu_mul": make_silu_mul_launcher,
     "rmsnorm": make_rmsnorm_launcher,
     "linear": make_linear_launcher,
+    "linear_fp32_tiled": make_linear_fp32_tiled_launcher,
     "linear_wmma": make_linear_wmma_launcher,
     "rope": make_rope_launcher,
     "sdpa": make_sdpa_launcher,

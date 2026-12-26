@@ -96,6 +96,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_rmsnorm_fp16
     flydsl_rmsnorm_bf16
     flydsl_linear_fp32
+    flydsl_linear_fp32_tiled
     flydsl_linear_bf16
     flydsl_linear_bf16_wmma
     flydsl_linear_bf16_wmma_128
