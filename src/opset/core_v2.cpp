@@ -2182,7 +2182,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     {
         OpSchema s;
         s.domain = "core"; s.name = "inkling_sdpa"; s.since_version = 2;
-        s.min_inputs = 8; s.max_inputs = 8; s.min_outputs = 1; s.max_outputs = 1;
+        s.min_inputs = 8; s.max_inputs = 10; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {
             {"q", dtype_bit(DType::BF16), false, false},
             {"k_cache", dtype_bit(DType::BF16), false, false},
@@ -2192,6 +2192,8 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             {"sinks", dtype_bit(DType::BF16), false, false},
             {"gate", dtype_bit(DType::BF16), false, false},
             {"pos", dtype_bit(DType::INT32), false, false},
+            {"k_in", dtype_bit(DType::BF16), true, false},
+            {"v_in", dtype_bit(DType::BF16), true, false},
         };
         s.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
         s.attrs = {
@@ -2204,8 +2206,17 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             const TensorDesc& q = c.inputs[0], &kc = c.inputs[1], &rel = c.inputs[3], &rp = c.inputs[4];
             if (q.rank != 3 || q.dims[2] != 128 || kc.rank != 3 || kc.dims[2] != 128 ||
                 rel.rank != 3 || rp.rank != 2 || rel.dims[2] != rp.dims[0] ||
-                c.inputs[5].rank != 2 || c.inputs[6].rank != 2 || c.inputs[7].rank != 1) {
+                c.inputs[5].rank != 2 || c.inputs[6].rank != 2 || c.inputs[7].rank != 1 ||
+                c.inputs.size() == 9u) {
                 return Status::error(StatusCode::VerifyFailed, "core.inkling_sdpa@v2: shape mismatch");
+            }
+            if (c.inputs.size() >= 10u) {
+                const TensorDesc& ki = c.inputs[8], &vi = c.inputs[9];
+                if (ki.rank != 3 || vi.rank != 3 ||
+                    ki.dims[0] != q.dims[0] || ki.dims[1] != kc.dims[1] || ki.dims[2] != 128 ||
+                    vi.dims[0] != ki.dims[0] || vi.dims[1] != ki.dims[1] || vi.dims[2] != ki.dims[2]) {
+                    return Status::error(StatusCode::VerifyFailed, "core.inkling_sdpa@v2: k_in/v_in shape mismatch");
+                }
             }
             return Status::ok();
         };

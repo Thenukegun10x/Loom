@@ -509,9 +509,11 @@ def make_inkling_sdpa_wmma_launcher(
         PARTIAL_ACC: fx.Pointer,  # FP32 [num_splits, M*NH, 128]
         PARTIAL_M: fx.Pointer,    # FP32 [num_splits, M*NH]
         PARTIAL_L: fx.Pointer,    # FP32 [num_splits, M*NH]
+        K_IN: fx.Pointer,         # BF16 [M, KVH, 128] (in-chunk K when use_kv_in != 0)
+        V_IN: fx.Pointer,         # BF16 [M, KVH, 128] (in-chunk V when use_kv_in != 0)
         M: fx.Int32, NH: fx.Int32, KVH: fx.Int32,
         kv_cap: fx.Int32, sliding_w: fx.Int32, rel_extent: fx.Int32,
-        scaling: fx.Float32, num_splits: fx.Int32,
+        scaling: fx.Float32, num_splits: fx.Int32, use_kv_in: fx.Int32,
     ):
         blk_x = fx.block_idx.x
         split_id = fx.block_idx.y
@@ -629,6 +631,14 @@ def make_inkling_sdpa_wmma_launcher(
                     fx.rocdl.make_buffer_tensor(fx.make_view(VC, fx.make_layout(kv_cap * KVH * D, 1))),
                     fx.make_layout(8, 1),
                 )
+                kin_div = fx.logical_divide(
+                    fx.rocdl.make_buffer_tensor(fx.make_view(K_IN, fx.make_layout(M * KVH * D, 1))),
+                    fx.make_layout(8, 1),
+                )
+                vin_div = fx.logical_divide(
+                    fx.rocdl.make_buffer_tensor(fx.make_view(V_IN, fx.make_layout(M * KVH * D, 1))),
+                    fx.make_layout(8, 1),
+                )
                 rel_div = fx.logical_divide(
                     fx.rocdl.make_buffer_tensor(fx.make_view(REL, fx.make_layout(HQ_TOTAL * 16, 1))),
                     fx.make_layout(8, 1),
@@ -678,18 +688,54 @@ def make_inkling_sdpa_wmma_launcher(
                 v_regs = [fx.make_rmem_tensor(8, elem_ty) for _ in range(load_steps)]
                 rp_regs = [fx.make_rmem_tensor(8, elem_ty) for _ in range(rp_load_steps)]
 
+                use_kin = use_kv_in != zero_i
+                chunk_p0 = use_kin.select(POS[zero_i], zero_i)
+
                 def _issue_kv(base_row, kr, vr):
-                    for st in range_constexpr(load_steps):
-                        vid = fx.Int32(st * block_size) + tid
-                        if vid < fx.Int32(n_vecs):
-                            tk = _shrui_i32(vid, 4)
-                            c8 = vid & fx.Int32(15)
-                            raw = base_row + tk
-                            kv_r = (raw < t_end).select(raw, last_vc)
-                            slot = kv_r % kv_cap
-                            src = (slot * KVH + hkv) * fx.Int32(16) + c8
-                            fx.copy(kv_atom, fx.slice(kc_div, (None, src)), kr[st])
-                            fx.copy(kv_atom, fx.slice(vc_div, (None, src)), vr[st])
+                    all_cache = (~use_kin) | ((base_row + fx.Int32(blk)) <= chunk_p0)
+                    all_in = use_kin & (base_row >= chunk_p0)
+                    if all_cache:
+                        for st in range_constexpr(load_steps):
+                            vid = fx.Int32(st * block_size) + tid
+                            if vid < fx.Int32(n_vecs):
+                                tk = _shrui_i32(vid, 4)
+                                c8 = vid & fx.Int32(15)
+                                raw = base_row + tk
+                                kv_r = (raw < t_end).select(raw, last_vc)
+                                slot = kv_r % kv_cap
+                                src = (slot * KVH + hkv) * fx.Int32(16) + c8
+                                fx.copy(kv_atom, fx.slice(kc_div, (None, src)), kr[st])
+                                fx.copy(kv_atom, fx.slice(vc_div, (None, src)), vr[st])
+                    elif all_in:
+                        for st in range_constexpr(load_steps):
+                            vid = fx.Int32(st * block_size) + tid
+                            if vid < fx.Int32(n_vecs):
+                                tk = _shrui_i32(vid, 4)
+                                c8 = vid & fx.Int32(15)
+                                raw = base_row + tk
+                                kv_r = (raw < t_end).select(raw, last_vc)
+                                in_r = kv_r - chunk_p0
+                                src = (in_r * KVH + hkv) * fx.Int32(16) + c8
+                                fx.copy(kv_atom, fx.slice(kin_div, (None, src)), kr[st])
+                                fx.copy(kv_atom, fx.slice(vin_div, (None, src)), vr[st])
+                    else:
+                        for st in range_constexpr(load_steps):
+                            vid = fx.Int32(st * block_size) + tid
+                            if vid < fx.Int32(n_vecs):
+                                tk = _shrui_i32(vid, 4)
+                                c8 = vid & fx.Int32(15)
+                                raw = base_row + tk
+                                kv_r = (raw < t_end).select(raw, last_vc)
+                                if kv_r >= chunk_p0:
+                                    in_r = kv_r - chunk_p0
+                                    src = (in_r * KVH + hkv) * fx.Int32(16) + c8
+                                    fx.copy(kv_atom, fx.slice(kin_div, (None, src)), kr[st])
+                                    fx.copy(kv_atom, fx.slice(vin_div, (None, src)), vr[st])
+                                else:
+                                    slot = kv_r % kv_cap
+                                    src = (slot * KVH + hkv) * fx.Int32(16) + c8
+                                    fx.copy(kv_atom, fx.slice(kc_div, (None, src)), kr[st])
+                                    fx.copy(kv_atom, fx.slice(vc_div, (None, src)), vr[st])
 
                 def _store_kv(kr, vr, stage):
                     k_off = stage * fx.Int32(k_buf_v8) if const_expr(n_stages == 2) else zero_i
@@ -969,17 +1015,18 @@ def make_inkling_sdpa_wmma_launcher(
         REL: fx.Pointer, REL_PROJ: fx.Pointer, SINKS: fx.Pointer, GATE: fx.Pointer,
         POS: fx.Pointer, OUT: fx.Pointer,
         PARTIAL_ACC: fx.Pointer, PARTIAL_M: fx.Pointer, PARTIAL_L: fx.Pointer,
+        K_IN: fx.Pointer, V_IN: fx.Pointer,
         M: fx.Int32, NH: fx.Int32, KVH: fx.Int32,
         kv_cap: fx.Int32, sliding_w: fx.Int32, rel_extent: fx.Int32,
-        scaling: fx.Float32, num_splits: fx.Int32,
+        scaling: fx.Float32, num_splits: fx.Int32, use_kv_in: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         G = NH // KVH
         q_blks = (M * G + fx.Int32(q_per_cta - 1)) // fx.Int32(q_per_cta)
         _sdpa_wmma_kernel(
             Q, KC, VC, REL, REL_PROJ, SINKS, GATE, POS, OUT,
-            PARTIAL_ACC, PARTIAL_M, PARTIAL_L,
-            M, NH, KVH, kv_cap, sliding_w, rel_extent, scaling, num_splits,
+            PARTIAL_ACC, PARTIAL_M, PARTIAL_L, K_IN, V_IN,
+            M, NH, KVH, kv_cap, sliding_w, rel_extent, scaling, num_splits, use_kv_in,
         ).launch(grid=(q_blks * KVH, num_splits, 1), block=(block_size, 1, 1), stream=stream)
 
     def sample_args():
@@ -987,10 +1034,10 @@ def make_inkling_sdpa_wmma_launcher(
         pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
         pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
         return (
-            pb, pb, pb, pb, pb, pb, pb, pi, pb, pf, pf, pf,
+            pb, pb, pb, pb, pb, pb, pb, pi, pb, pf, pf, pf, pb, pb,
             fx.Int32(1024), fx.Int32(24), fx.Int32(8),
             fx.Int32(1024), fx.Int32(1024), fx.Int32(1024),
-            fx.Float32(0.0883883476), fx.Int32(1),
+            fx.Float32(0.0883883476), fx.Int32(1), fx.Int32(1),
             fx.Stream(None),
         )
 

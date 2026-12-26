@@ -1929,14 +1929,19 @@ static Status launch_inkling_sdpa(void* const* bufs, const LaunchContext& ctx) {
     const int32_t re = static_cast<int32_t>(ctx.attrs->get_i64("rel_extent", 1024));
     const float sc = static_cast<float>(ctx.attrs->get_f64("scaling", 0.08838834764831845));
     if (M <= 0) return Status::ok();
+    const bool has_kv_in = (ctx.num_inputs >= 10u);
+    void* out_ptr = has_kv_in ? bufs[10] : bufs[8];
+    void* kin_ptr = has_kv_in ? bufs[8] : bufs[1];
+    void* vin_ptr = has_kv_in ? bufs[9] : bufs[2];
+    const int32_t use_kv_in = has_kv_in ? 1 : 0;
     if (D == 128 && dr == 16 && KVH > 0 && NH == KVH * 3) {{
         const int32_t nsp = inkling_sdpa_splits(M, KVH, cap);
         if (nsp <= 1) {{
             // M >= 256 (gx >= 64): direct sink+gate fused BF16 output, zero workspace.
             int32_t rc = {swm}_call(
-                bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
-                bufs[8], bufs[8], bufs[8],
-                M, NH, KVH, cap, sw, re, sc, 1, ctx.stream);
+                bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], out_ptr,
+                out_ptr, out_ptr, out_ptr, kin_ptr, vin_ptr,
+                M, NH, KVH, cap, sw, re, sc, 1, use_kv_in, ctx.stream);
             if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa wmma failed (rc=" + std::to_string(rc) + ")");
             return Status::ok();
         }}
@@ -1951,6 +1956,7 @@ static Status launch_inkling_sdpa(void* const* bufs, const LaunchContext& ctx) {
             void* p_l = ws;
             int32_t rc = 0;
             if (M < 16) {{
+                if (has_kv_in) return Status::error(StatusCode::Unsupported, "inkling_sdpa k_in/v_in requires M >= 16");
                 rc = {sds}_call(
                     bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[7],
                     p_acc, p_m, p_l,
@@ -1958,17 +1964,18 @@ static Status launch_inkling_sdpa(void* const* bufs, const LaunchContext& ctx) {
                 if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa decode_splitk failed (rc=" + std::to_string(rc) + ")");
             }} else {{
                 rc = {swm}_call(
-                    bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
-                    p_acc, p_m, p_l,
-                    M, NH, KVH, cap, sw, re, sc, nsp, ctx.stream);
+                    bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], out_ptr,
+                    p_acc, p_m, p_l, kin_ptr, vin_ptr,
+                    M, NH, KVH, cap, sw, re, sc, nsp, use_kv_in, ctx.stream);
                 if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa wmma failed (rc=" + std::to_string(rc) + ")");
             }}
-            rc = {scb}_call(p_acc, p_m, p_l, bufs[5], bufs[6], bufs[7], bufs[8], M, NH, nsp, ctx.stream);
+            rc = {scb}_call(p_acc, p_m, p_l, bufs[5], bufs[6], bufs[7], out_ptr, M, NH, nsp, ctx.stream);
             if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa combine failed (rc=" + std::to_string(rc) + ")");
             return Status::ok();
         }}
     }}
-    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+    if (has_kv_in) return Status::error(StatusCode::Unsupported, "inkling_sdpa fallback does not support k_in/v_in");
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], out_ptr,
         M, NH, KVH, D, cap, sw, re, dr, sc, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa failed (rc=" + std::to_string(rc) + ")");
     return Status::ok();
@@ -2570,7 +2577,7 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         ke.backend = Backend::FlyDsl;
         ke.priority = 100;
         ke.hip_graph_safe = true;
-        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.input_dtypes = {{}};
         ke.output_dtypes = {{DType::BF16}};
         ke.workspace_fn = workspace_inkling_sdpa;
         ke.launch = launch_inkling_sdpa;

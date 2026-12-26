@@ -1820,7 +1820,13 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         const TensorDesc kvd = TensorDesc::make_dense(DType::BF16, {kv_caps[slot], KVH, D});
         if (Status st = bind_in("kk" + stag, kvd, kv_k[slot], kc_tid); !st) return st;
         if (Status st = bind_in("kv" + stag, kvd, kv_v[slot], vc_tid); !st) return st;
-        if (Status st = gb.add_node("core", "inkling_kv_append", {k_n, v_n, kc_tid, vc_tid, pos_ids}, 0, AttrMap{}, {}, tmp); !st) return st;
+        // For M >= 16 prefill, read in-chunk K/V directly inside inkling_sdpa and commit
+        // to the sliding ring cache *after* SDPA so kv_cap == sliding_window_size never
+        // overwrites previous-chunk keys before attention reads them.
+        const bool defer_kv_append = (M >= 16u);
+        if (!defer_kv_append) {
+            if (Status st = gb.add_node("core", "inkling_kv_append", {k_n, v_n, kc_tid, vc_tid, pos_ids}, 0, AttrMap{}, {}, tmp); !st) return st;
+        }
 
         uint32_t r_lin = 0, r_3d = 0, r_n = 0, sinks = 0, gate = 0, sdpa_o = 0, o_lin = 0, ac_b = 0, ac_f = 0;
         if (Status st = linear_i8(qh, lp + "attn.wr_du.weight", r_lin); !st) return st;
@@ -1844,8 +1850,16 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             sa.set("sliding_window", is_sliding ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
             sa.set("rel_extent", static_cast<int64_t>(is_sliding ? cfg.sliding_window_size : cfg.rel_extent));
             sa.set("scaling", attn_scale);
-            if (Status st = gb.add_node("core", "inkling_sdpa", {q_n, kc_tid, vc_tid, r_n, w_rp, sinks, gate, pos_ids}, 1, sa, {}, tmp); !st) return st;
+            std::vector<uint32_t> sdpa_ins = {q_n, kc_tid, vc_tid, r_n, w_rp, sinks, gate, pos_ids};
+            if (defer_kv_append) {
+                sdpa_ins.push_back(k_n);
+                sdpa_ins.push_back(v_n);
+            }
+            if (Status st = gb.add_node("core", "inkling_sdpa", sdpa_ins, 1, sa, {}, tmp); !st) return st;
             sdpa_o = tmp[0];
+        }
+        if (defer_kv_append) {
+            if (Status st = gb.add_node("core", "inkling_kv_append", {k_n, v_n, kc_tid, vc_tid, pos_ids}, 0, AttrMap{}, {}, tmp); !st) return st;
         }
         if (Status st = linear_i8(sdpa_o, lp + "attn.wo_ud.weight", o_lin); !st) return st;
         if (Status st = shortconv(o_lin, lp + "attn_sconv.weight", conv_states[slot * 4u + 2u],
@@ -5086,12 +5100,16 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             std::vector<StageItem> stage_plan;
             void* db_ptrs[2][4] = {{nullptr, nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr, nullptr}};
             if (grp_stage) {
-                constexpr size_t kMaxPartBytes = 128ull * 1024ull * 1024ull;
+                size_t max_part_bytes = 128ull * 1024ull * 1024ull;
+                if (const char* env_mp = std::getenv("LOOM_LM_MAX_PART_MB")) {
+                    const long mb = std::strtol(env_mp, nullptr, 10);
+                    if (mb > 0) max_part_bytes = static_cast<size_t>(mb) * 1024ull * 1024ull;
+                }
                 for (size_t cb = 0; cb < n_chunks; ) {
                     size_t ce = cb, pbytes = 0;
                     while (ce < n_chunks) {
                         const size_t cb_part = a256_lm(chunks[ce].m * TK * H * 2u);
-                        if (ce > cb && pbytes + cb_part > kMaxPartBytes) break;
+                        if (ce > cb && pbytes + cb_part > max_part_bytes) break;
                         pbytes += cb_part;
                         ++ce;
                     }
