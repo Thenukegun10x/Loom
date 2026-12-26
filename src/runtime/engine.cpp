@@ -1766,7 +1766,50 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         if (Status st = bind_w(lp + "attn.rel_logits_proj.proj", w_rp); !st) return st;
 
         uint32_t q_lin = 0, q_3d = 0, q_n = 0;
-        if (Status st = linear_i8(qh, lp + "attn.wq_du.weight", q_lin); !st) return st;
+        uint32_t r_lin = 0, r_3d = 0, r_n = 0, sinks = 0, gate = 0, sdpa_o = 0, o_lin = 0, ac_b = 0, ac_f = 0;
+        bool fused_qrg = false;
+        if (M < 16u && loom_c) {
+            const std::string wqn = lp + "attn.wq_du.weight";
+            const std::string wrn = lp + "attn.wr_du.weight";
+            const std::string wgn = lp + "attn.gate_attn.weight";
+            auto rot_of = [&](const std::string& wn) -> std::pair<int64_t, int64_t> {
+                const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+                const int64_t rb = (qe && qe->rot_kind == "rwht")
+                                       ? static_cast<int64_t>(qe->rot_block)
+                                       : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_block", 0));
+                const int64_t rs = (qe && qe->rot_kind == "rwht")
+                                       ? static_cast<int64_t>(qe->rot_seed)
+                                       : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_seed", 1337));
+                return {rb, rs};
+            };
+            const auto rq = rot_of(wqn), rr = rot_of(wrn), rg = rot_of(wgn);
+            if (rq == rr && rq == rg && (rq.first == 0 || rq.first == 128)) {
+                auto sc_name = [&](const std::string& wn) -> std::string {
+                    const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+                    return (qe && !qe->scale_tensor.empty()) ? qe->scale_tensor : (wn + ".scales");
+                };
+                uint32_t wq = 0, wsq = 0, wr = 0, wsr = 0, wg = 0, wsg = 0;
+                if (Status st = bind_w(wqn, wq); !st) return st;
+                if (Status st = bind_w(sc_name(wqn), wsq); !st) return st;
+                if (Status st = bind_w(wrn, wr); !st) return st;
+                if (Status st = bind_w(sc_name(wrn), wsr); !st) return st;
+                if (Status st = bind_w(wgn, wg); !st) return st;
+                if (Status st = bind_w(sc_name(wgn), wsg); !st) return st;
+                AttrMap qa;
+                qa.set("rot_block", rq.first);
+                qa.set("rot_seed", rq.second);
+                std::vector<uint32_t> qrg;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv",
+                                            {qh, wq, wsq, wr, wsr, wg, wsg}, 3, qa, {}, qrg); !st) return st;
+                q_lin = qrg[0];
+                r_lin = qrg[1];
+                gate = qrg[2];
+                fused_qrg = true;
+            }
+        }
+        if (!fused_qrg) {
+            if (Status st = linear_i8(qh, lp + "attn.wq_du.weight", q_lin); !st) return st;
+        }
         if (Status st = reshape(q_lin, {Mi, NH, D}, q_3d); !st) return st;
         {
             AttrMap ca;
@@ -1847,8 +1890,9 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             if (Status st = emit_kv_append(); !st) return st;
         }
 
-        uint32_t r_lin = 0, r_3d = 0, r_n = 0, sinks = 0, gate = 0, sdpa_o = 0, o_lin = 0, ac_b = 0, ac_f = 0;
-        if (Status st = linear_i8(qh, lp + "attn.wr_du.weight", r_lin); !st) return st;
+        if (!fused_qrg) {
+            if (Status st = linear_i8(qh, lp + "attn.wr_du.weight", r_lin); !st) return st;
+        }
         if (Status st = reshape(r_lin, {Mi, NH, DR}, r_3d); !st) return st;
         {
             AttrMap ca;
@@ -1863,7 +1907,9 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             r_n = tmp[0];
         }
         if (Status st = linear_dense(qh, lp + "attn.attn_sink_proj.weight", sinks); !st) return st;
-        if (Status st = linear_i8(qh, lp + "attn.gate_attn.weight", gate); !st) return st;
+        if (!fused_qrg) {
+            if (Status st = linear_i8(qh, lp + "attn.gate_attn.weight", gate); !st) return st;
+        }
         {
             AttrMap sa;
             sa.set("sliding_window", is_sliding ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));

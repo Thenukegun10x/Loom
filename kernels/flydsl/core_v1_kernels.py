@@ -1809,6 +1809,11 @@ from inkling_kv_i8 import (
     make_inkling_sdpa_decode_splitk_i8_launcher,
     make_inkling_sdpa_wmma_i8_launcher,
 )
+from inkling_decode_opt import (
+    make_inkling_msg_gate_m1_apply_v4_launcher,
+    make_inkling_msg_gate_m1_norm_down_launcher,
+    make_inkling_rmsnorm_f32_v4_launcher,
+)
 from inkling_msg_gate import (
     make_inkling_msg_gate_apply_gemv_launcher,
     make_inkling_msg_gate_apply_tiled_launcher,
@@ -1949,7 +1954,10 @@ FACTORIES = {
     "inkling_msg_gate_down_wmma": make_inkling_msg_gate_down_wmma_launcher,
     "inkling_msg_gate_apply_gemv": make_inkling_msg_gate_apply_gemv_launcher,
     "inkling_msg_gate_apply_tiled": make_inkling_msg_gate_apply_tiled_launcher,
+    "inkling_msg_gate_m1_norm_down": make_inkling_msg_gate_m1_norm_down_launcher,
+    "inkling_msg_gate_m1_apply_v4": make_inkling_msg_gate_m1_apply_v4_launcher,
     "inkling_softcap": make_inkling_softcap_launcher,
     "inkling_cast": make_inkling_cast_launcher,
     "inkling_rmsnorm_f32": make_inkling_rmsnorm_f32_launcher,
+    "inkling_rmsnorm_f32_v4": make_inkling_rmsnorm_f32_v4_launcher,
 }

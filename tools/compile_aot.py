@@ -1723,12 +1723,18 @@ static Status launch_inkling_attn_res(void* const* bufs, const LaunchContext& ct
             "flydsl_inkling_msg_gate_apply_gemv_fp32",
             "flydsl_inkling_msg_gate_apply_tiled_fp32",
         ))
+        has_mg_m1_fast = all(_has(k) for k in (
+            "flydsl_inkling_msg_gate_m1_norm_down_fp32",
+            "flydsl_inkling_msg_gate_m1_apply_v4_fp32",
+        ))
         if has_fast_mg:
             snc = f"loom_aot_flydsl_inkling_msg_gate_norm_cat_fp32_{arch}"
             sdg = f"loom_aot_flydsl_inkling_msg_gate_down_gemv_bf16_{arch}"
             sdw = f"loom_aot_flydsl_inkling_msg_gate_down_wmma_bf16_{arch}"
             sag = f"loom_aot_flydsl_inkling_msg_gate_apply_gemv_fp32_{arch}"
             sat = f"loom_aot_flydsl_inkling_msg_gate_apply_tiled_fp32_{arch}"
+            sm1nd = f"loom_aot_flydsl_inkling_msg_gate_m1_norm_down_fp32_{arch}" if has_mg_m1_fast else ""
+            sm1ap = f"loom_aot_flydsl_inkling_msg_gate_m1_apply_v4_fp32_{arch}" if has_mg_m1_fast else ""
             parts.append(f"""
 static void init_inkling_msg_gate() {{
     init_flydsl_inkling_msg_gate_fp32();
@@ -1737,8 +1743,10 @@ static void init_inkling_msg_gate() {{
     init_flydsl_inkling_msg_gate_down_wmma_bf16();
     init_flydsl_inkling_msg_gate_apply_gemv_fp32();
     init_flydsl_inkling_msg_gate_apply_tiled_fp32();
+{"    init_flydsl_inkling_msg_gate_m1_norm_down_fp32();\n    init_flydsl_inkling_msg_gate_m1_apply_v4_fp32();" if has_mg_m1_fast else ""}
 }}
 static void unload_inkling_msg_gate() {{
+{"    unload_flydsl_inkling_msg_gate_m1_apply_v4_fp32();\n    unload_flydsl_inkling_msg_gate_m1_norm_down_fp32();" if has_mg_m1_fast else ""}
     unload_flydsl_inkling_msg_gate_apply_tiled_fp32();
     unload_flydsl_inkling_msg_gate_apply_gemv_fp32();
     unload_flydsl_inkling_msg_gate_down_wmma_bf16();
@@ -1770,7 +1778,15 @@ static Status launch_inkling_msg_gate(void* const* bufs, const LaunchContext& ct
         uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
         void* p_cat = ws;
         void* p_g = ws + b_cat;
-        int32_t rc = {snc}_call(bufs[0], bufs[1], p_cat, M, H, eps, ctx.stream);
+        int32_t rc = 0;
+        if (M < 16 && H <= 4096 && ((H % 16) == 0) && {int(has_mg_m1_fast)}) {{
+            {f"rc = {sm1nd}_call(bufs[0], bufs[1], bufs[2], p_g, M, H, R, eps, ctx.stream);" if has_mg_m1_fast else ""}
+            if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate m1_norm_down failed (rc=" + std::to_string(rc) + ")");
+            {f"rc = {sm1ap}_call(bufs[0], bufs[1], p_g, bufs[3], bufs[4], bufs[5], M, H, R, ctx.stream);" if has_mg_m1_fast else ""}
+            if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate m1_apply_v4 failed (rc=" + std::to_string(rc) + ")");
+            return Status::ok();
+        }}
+        rc = {snc}_call(bufs[0], bufs[1], p_cat, M, H, eps, ctx.stream);
         if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate norm_cat failed (rc=" + std::to_string(rc) + ")");
         if (M >= 16) {{
             rc = {sdw}_call(p_cat, bufs[2], p_g, M, 2 * H, R, ctx.stream);
@@ -2297,14 +2313,28 @@ static Status launch_inkling_cast_{nm}(void* const* bufs, const LaunchContext& c
 
     if _has("flydsl_inkling_rmsnorm_f32_bf16"):
         sym = f"loom_aot_flydsl_inkling_rmsnorm_f32_bf16_{arch}"
+        has_rmsv4 = _has("flydsl_inkling_rmsnorm_f32_v4_bf16")
+        symv4 = f"loom_aot_flydsl_inkling_rmsnorm_f32_v4_bf16_{arch}" if has_rmsv4 else ""
         parts.append(f"""
-static void init_inkling_rmsnorm_f32() {{ init_flydsl_inkling_rmsnorm_f32_bf16(); }}
-static void unload_inkling_rmsnorm_f32() {{ unload_flydsl_inkling_rmsnorm_f32_bf16(); }}
+static void init_inkling_rmsnorm_f32() {{
+    init_flydsl_inkling_rmsnorm_f32_bf16();
+{"    init_flydsl_inkling_rmsnorm_f32_v4_bf16();" if has_rmsv4 else ""}
+}}
+static void unload_inkling_rmsnorm_f32() {{
+{"    unload_flydsl_inkling_rmsnorm_f32_v4_bf16();" if has_rmsv4 else ""}
+    unload_flydsl_inkling_rmsnorm_f32_bf16();
+}}
 static Status launch_inkling_rmsnorm_f32(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t M = static_cast<int32_t>(ctx.inputs[0].dims[0]);
     const int32_t H = static_cast<int32_t>(ctx.inputs[0].dims[1]);
     const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
-    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], M, H, eps, ctx.stream);
+    if (M <= 0 || H <= 0) return Status::ok();
+    int32_t rc = 0;
+    if (H <= 4096 && ((H % 4) == 0) && {int(has_rmsv4)}) {{
+        {f"rc = {symv4}_call(bufs[0], bufs[1], bufs[2], M, H, eps, ctx.stream);" if has_rmsv4 else ""}
+    }} else {{
+        rc = {sym}_call(bufs[0], bufs[1], bufs[2], M, H, eps, ctx.stream);
+    }}
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_rmsnorm_f32 failed (rc=" + std::to_string(rc) + ")");
     return Status::ok();
 }}""")
@@ -5023,6 +5053,8 @@ def main() -> int:
     inkling_sdpa_file = inkling_sdpa_file.resolve() if inkling_sdpa_file.is_file() else None
     inkling_kv_i8_file = kernels_dir / "inkling_kv_i8.py"
     inkling_kv_i8_file = inkling_kv_i8_file.resolve() if inkling_kv_i8_file.is_file() else None
+    inkling_dec_opt_file = kernels_dir / "inkling_decode_opt.py"
+    inkling_dec_opt_file = inkling_dec_opt_file.resolve() if inkling_dec_opt_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -5107,6 +5139,14 @@ def main() -> int:
             extra_deps.append(inkling_kv_i8_file)
             if inkling_sdpa_file:
                 extra_deps.append(inkling_sdpa_file)
+        if inkling_dec_opt_file and str(e.get("factory", "")) in (
+            "inkling_msg_gate_m1_norm_down",
+            "inkling_msg_gate_m1_apply_v4",
+            "inkling_rmsnorm_f32_v4",
+        ):
+            extra_deps.append(inkling_dec_opt_file)
+            if inkling_msg_gate_file:
+                extra_deps.append(inkling_msg_gate_file)
         if inkling_msg_gate_file and str(e.get("factory", "")).startswith("inkling_msg_gate_"):
             extra_deps.append(inkling_msg_gate_file)
             if nvfp4_file:
