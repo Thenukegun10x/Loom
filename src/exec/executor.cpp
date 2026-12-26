@@ -171,6 +171,8 @@ Executable& Executable::operator=(Executable&& other) noexcept {
         flat_buffers_ = std::move(other.flat_buffers_);
         arena_ptr_ = other.arena_ptr_;
         workspace_ptr_ = other.workspace_ptr_;
+        owns_arena_ = other.owns_arena_;
+        owns_workspace_ = other.owns_workspace_;
         hip_graph_ = other.hip_graph_;
         hip_graph_exec_ = other.hip_graph_exec_;
         hip_done_event_ = other.hip_done_event_;
@@ -183,6 +185,8 @@ Executable& Executable::operator=(Executable&& other) noexcept {
 
         other.arena_ptr_ = nullptr;
         other.workspace_ptr_ = nullptr;
+        other.owns_arena_ = true;
+        other.owns_workspace_ = true;
         other.hip_graph_ = nullptr;
         other.hip_graph_exec_ = nullptr;
         other.hip_done_event_ = nullptr;
@@ -199,14 +203,33 @@ Executable& Executable::operator=(Executable&& other) noexcept {
 
 void Executable::release_storage() {
     if (device_ == DeviceType::Hip) {
-        detail::free_hip(arena_ptr_);
-        detail::free_hip(workspace_ptr_);
+        if (owns_arena_) detail::free_hip(arena_ptr_);
+        if (owns_workspace_) detail::free_hip(workspace_ptr_);
     } else {
-        detail::free_cpu_aligned(arena_ptr_);
-        detail::free_cpu_aligned(workspace_ptr_);
+        if (owns_arena_) detail::free_cpu_aligned(arena_ptr_);
+        if (owns_workspace_) detail::free_cpu_aligned(workspace_ptr_);
     }
     arena_ptr_ = nullptr;
     workspace_ptr_ = nullptr;
+    owns_arena_ = true;
+    owns_workspace_ = true;
+}
+
+Status Executable::bind_external_storage(void* arena_ptr, size_t arena_bytes,
+                                         void* workspace_ptr, size_t workspace_bytes) {
+    if (arena_bytes < plan_.total_arena_bytes || (plan_.total_arena_bytes > 0 && !arena_ptr)) {
+        return Status::error(StatusCode::InvalidArg, "external arena storage too small or null");
+    }
+    if (workspace_bytes < plan_.max_workspace_bytes || (plan_.max_workspace_bytes > 0 && !workspace_ptr)) {
+        return Status::error(StatusCode::InvalidArg, "external workspace storage too small or null");
+    }
+    release_hip_graph();
+    release_storage();
+    arena_ptr_ = arena_ptr;
+    workspace_ptr_ = workspace_ptr;
+    owns_arena_ = false;
+    owns_workspace_ = false;
+    return Status::ok();
 }
 
 void Executable::release_hip_graph() {
@@ -370,7 +393,9 @@ Status Executable::compile(const Graph& graph,
     }
 
     exec.flat_buffers_.assign(max_bufs, nullptr);
-    if (Status st = exec.allocate_storage(); !st) return st;
+    if (!opts.defer_storage) {
+        if (Status st = exec.allocate_storage(); !st) return st;
+    }
 
     out_exec = std::move(exec);
     return Status::ok();

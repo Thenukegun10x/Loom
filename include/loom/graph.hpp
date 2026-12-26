@@ -109,6 +109,7 @@ struct CompileOptions {
     Backend preferred_backend = Backend::Auto;
     std::string target_arch = "gfx1201";
     bool enable_hip_graph = true;
+    bool defer_storage = false;
     size_t arena_alignment = kDefaultAlignment;
     int event_timeout_ms = 30000;
 };
@@ -175,6 +176,8 @@ public:
 
     // Explicitly captures a HIP Graph for the exact pointer tuple in `bindings`.
     Status capture(const Bindings& bindings, void* stream);
+    // Binds caller-owned arena/workspace storage (caller ensures non-overlapping execution and lifetime).
+    Status bind_external_storage(void* arena_ptr, size_t arena_bytes, void* workspace_ptr, size_t workspace_bytes);
 
     // Hot path: zero hipMalloc, zero schema lookup, zero hash lookup.
     // Uses cached HIP Graph replay when eligible and pointers match.
@@ -254,6 +257,8 @@ private:
     std::vector<void*> flat_buffers_;
     void* arena_ptr_ = nullptr;
     void* workspace_ptr_ = nullptr;
+    bool owns_arena_ = true;
+    bool owns_workspace_ = true;
     void* hip_graph_ = nullptr;
     void* hip_graph_exec_ = nullptr;
     void* hip_done_event_ = nullptr;

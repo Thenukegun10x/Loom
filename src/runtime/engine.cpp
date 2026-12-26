@@ -1438,6 +1438,13 @@ Status build_zaya_sf_head_graph(const OpsetRegistry& opset,
     return gb.finalize(out_graph);
 }
 
+enum class InklingStage : uint8_t {
+    Full = 0,
+    Body = 1,
+    EpiLayer = 2,
+    FinalNorm = 3,
+};
+
 Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                                    const ModelConfig& cfg,
                                    const WeightStore& weights,
@@ -1454,7 +1461,12 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                                    void* d_greedy_out = nullptr,
                                    ExpertTier* expert_tier = nullptr,
                                    bool full_stage_experts = false,
-                                   bool emit_logits = true) {
+                                   bool emit_logits = true,
+                                   InklingStage stage = InklingStage::Full,
+                                   uint32_t split_layer = 0u,
+                                   uint32_t epi_layer = 0u,
+                                   void* d_stage_h_in = nullptr,
+                                   const std::vector<void*>* d_stage_bs = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -1597,19 +1609,37 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         return Status::error(StatusCode::NotFound, "missing FP32 model.llm.message_input.query");
     }
 
-    uint32_t tok_id = 0, pos_ids = 0, w_emb = 0, w_en = 0;
-    if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok, tok_id); !st) return st;
-    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), pos_kv.pos_ids_ptr(), pos_ids); !st) return st;
-    if (Status st = bind_w("model.llm.embed.weight", w_emb); !st) return st;
-    if (Status st = bind_w("model.llm.embed_norm.weight", w_en); !st) return st;
-
+    uint32_t tok_id = 0, pos_ids = 0, w_emb = 0, w_en = 0, h_f32 = 0;
     std::vector<uint32_t> tmp;
-    if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
-    AttrMap en_attrs;
-    en_attrs.set("eps", cfg.rms_norm_eps);
-    if (Status st = gb.add_node("core", "rmsnorm", {tmp[0], w_en}, 1, en_attrs, {}, tmp); !st) return st;
-    uint32_t h_f32 = 0;
-    if (Status st = cast_dt(tmp[0], "fp32", h_f32); !st) return st;
+    std::vector<uint32_t> bs;
+    if (stage == InklingStage::Full || stage == InklingStage::Body) {
+        if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok, tok_id); !st) return st;
+        if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), pos_kv.pos_ids_ptr(), pos_ids); !st) return st;
+        if (Status st = bind_w("model.llm.embed.weight", w_emb); !st) return st;
+        if (Status st = bind_w("model.llm.embed_norm.weight", w_en); !st) return st;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
+        AttrMap en_attrs;
+        en_attrs.set("eps", cfg.rms_norm_eps);
+        if (Status st = gb.add_node("core", "rmsnorm", {tmp[0], w_en}, 1, en_attrs, {}, tmp); !st) return st;
+        if (Status st = cast_dt(tmp[0], "fp32", h_f32); !st) return st;
+    } else {
+        if (!d_stage_h_in || !d_stage_bs) {
+            return Status::error(StatusCode::InvalidArg, "inkling stage graph missing activation buffers");
+        }
+        if (stage == InklingStage::EpiLayer) {
+            if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), pos_kv.pos_ids_ptr(), pos_ids); !st) return st;
+        }
+        uint32_t h_in_b = 0;
+        if (Status st = bind_in("stage_h_in", TensorDesc::make_dense(DType::BF16, {Mi, H}), d_stage_h_in, h_in_b); !st) return st;
+        if (Status st = cast_dt(h_in_b, "fp32", h_f32); !st) return st;
+        bs.reserve(d_stage_bs->size());
+        for (size_t k = 0; k < d_stage_bs->size(); ++k) {
+            uint32_t bt = 0;
+            if (Status st = bind_in("stage_bs_" + std::to_string(k), TensorDesc::make_dense(DType::FP32, {Mi, H}),
+                                    (*d_stage_bs)[k], bt); !st) return st;
+            bs.push_back(bt);
+        }
+    }
 
     auto run_layer = [&](uint32_t li, uint32_t slot, int32_t loop_layer_idx,
                          uint32_t h_in, const std::vector<uint32_t>& bs_in,
@@ -1942,59 +1972,77 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         return cast_dt(out_b, "fp32", h_out);
     };
 
-    std::vector<uint32_t> bs;
     const uint32_t loop_start = cfg.loop_core_start;
     const uint32_t loop_end = cfg.loop_core_end;
     const uint32_t n_loop = loop_end > loop_start ? (loop_end - loop_start) : 0u;
     const uint32_t n_passes = (n_loop > 0u && cfg.loop_num_passes > 1u) ? cfg.loop_num_passes : 1u;
 
-    // 1. Prologue (L0..loop_start-1).
-    for (uint32_t li = 0; li < loop_start; ++li) {
-        const uint32_t h_in = h_f32;
-        if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
-        if ((li % n_blk) == 0u) bs.push_back(h_in);
-    }
-    const uint32_t pre_loop_h = h_f32;
-    const std::vector<uint32_t> pre_loop_bs = bs;
-
-    // 2. First pass over loop layers (no messages).
-    uint32_t prev_bs12 = 0u;
-    for (uint32_t li = loop_start; li < loop_end; ++li) {
-        const uint32_t h_in = h_f32;
-        if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
-        if ((li % n_blk) == 0u) {
-            bs.push_back(h_in);
-            if (li > loop_start) prev_bs12 = h_in;
-        }
-    }
-    uint32_t prev_h = h_f32;
-
-    // 3. Remaining passes over loop layers (cross-pass messages from previous pass).
-    for (uint32_t pass = 1; pass < n_passes; ++pass) {
-        const uint32_t p_bs12 = prev_bs12;
-        const uint32_t p_h = prev_h;
-        h_f32 = pre_loop_h;
-        bs = pre_loop_bs;
-        uint32_t next_bs12 = 0u;
-        for (uint32_t li = loop_start; li < loop_end; ++li) {
-            const uint32_t slot = cfg.num_hidden_layers + (pass - 1u) * n_loop + (li - loop_start);
+    if (stage == InklingStage::Full || stage == InklingStage::Body) {
+        // 1. Prologue (L0..loop_start-1).
+        for (uint32_t li = 0; li < loop_start; ++li) {
             const uint32_t h_in = h_f32;
-            if (Status st = run_layer(li, slot, static_cast<int32_t>(li - loop_start),
-                                      h_in, bs, p_bs12, p_h, h_f32); !st) return st;
+            if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
+            if ((li % n_blk) == 0u) bs.push_back(h_in);
+        }
+        const uint32_t pre_loop_h = h_f32;
+        const std::vector<uint32_t> pre_loop_bs = bs;
+
+        // 2. First pass over loop layers (no messages).
+        uint32_t prev_bs12 = 0u;
+        for (uint32_t li = loop_start; li < loop_end; ++li) {
+            const uint32_t h_in = h_f32;
+            if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
             if ((li % n_blk) == 0u) {
                 bs.push_back(h_in);
-                if (li > loop_start) next_bs12 = h_in;
+                if (li > loop_start) prev_bs12 = h_in;
             }
         }
-        prev_bs12 = next_bs12;
-        prev_h = h_f32;
-    }
+        uint32_t prev_h = h_f32;
 
-    // 4. Epilogue (loop_end..num_hidden_layers-1).
-    for (uint32_t li = loop_end; li < cfg.num_hidden_layers; ++li) {
-        const uint32_t h_in = h_f32;
-        if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
-        if ((li % n_blk) == 0u) bs.push_back(h_in);
+        // 3. Remaining passes over loop layers (cross-pass messages from previous pass).
+        for (uint32_t pass = 1; pass < n_passes; ++pass) {
+            const uint32_t p_bs12 = prev_bs12;
+            const uint32_t p_h = prev_h;
+            h_f32 = pre_loop_h;
+            bs = pre_loop_bs;
+            uint32_t next_bs12 = 0u;
+            for (uint32_t li = loop_start; li < loop_end; ++li) {
+                const uint32_t slot = cfg.num_hidden_layers + (pass - 1u) * n_loop + (li - loop_start);
+                const uint32_t h_in = h_f32;
+                if (Status st = run_layer(li, slot, static_cast<int32_t>(li - loop_start),
+                                          h_in, bs, p_bs12, p_h, h_f32); !st) return st;
+                if ((li % n_blk) == 0u) {
+                    bs.push_back(h_in);
+                    if (li > loop_start) next_bs12 = h_in;
+                }
+            }
+            prev_bs12 = next_bs12;
+            prev_h = h_f32;
+        }
+
+        const uint32_t epi_stop = (stage == InklingStage::Body) ? split_layer : cfg.num_hidden_layers;
+        // 4. Epilogue (loop_end..epi_stop-1).
+        for (uint32_t li = loop_end; li < epi_stop; ++li) {
+            const uint32_t h_in = h_f32;
+            if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
+            if ((li % n_blk) == 0u) bs.push_back(h_in);
+        }
+
+        if (stage == InklingStage::Body) {
+            uint32_t h_out_b = 0;
+            if (Status st = cast_dt(h_f32, "bf16", h_out_b); !st) return st;
+            if (Status st = gb.mark_output(h_out_b, "body_h"); !st) return st;
+            for (size_t k = 0; k < bs.size(); ++k) {
+                if (Status st = gb.mark_output(bs[k], "body_bs_" + std::to_string(k)); !st) return st;
+            }
+            return gb.finalize(out_graph);
+        }
+    } else if (stage == InklingStage::EpiLayer) {
+        if (Status st = run_layer(epi_layer, epi_layer, -1, h_f32, bs, 0u, 0u, h_f32); !st) return st;
+        uint32_t h_out_b = 0;
+        if (Status st = cast_dt(h_f32, "bf16", h_out_b); !st) return st;
+        if (Status st = gb.mark_output(h_out_b, "epi_h"); !st) return st;
+        return gb.finalize(out_graph);
     }
 
     // 5. Final BlockAttentionResidual -> RMSNorm -> cropped unembed -> softcap.
@@ -2009,7 +2057,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         final_f32 = fo[0];
     }
     if (Status st = rmsnorm_f32_to_bf16(final_f32, "model.llm.norm.weight", final_bf16); !st) return st;
-    if (!emit_logits) {
+    if (stage == InklingStage::FinalNorm || !emit_logits) {
         if (Status st = gb.mark_output(final_bf16, "h_chunk"); !st) return st;
         return gb.finalize(out_graph);
     }
@@ -3084,6 +3132,32 @@ struct LoomEngine::Impl {
     std::vector<TailPrefill> pf_tails;
     std::vector<int32_t> last_prompt_ids;
 
+    // Layer-major prefill for offloaded Inkling (streams each offloaded epilogue layer once per prompt).
+    bool use_inkling_lm_pf = false;
+    uint32_t inkling_lm_split_layer = 0;
+    uint32_t inkling_lm_n_bs = 0;
+    uint32_t inkling_lm_n_epi = 0;
+    void* d_lm_h_tmp = nullptr;
+    std::vector<void*> d_lm_bs;
+    void* d_lm_h_1 = nullptr;
+    std::vector<void*> d_lm_bs_1;
+    void* h_lm_slab = nullptr;
+    size_t h_lm_slab_bytes = 0;
+    void* d_lm_arena = nullptr;
+    size_t d_lm_arena_bytes = 0;
+    void* d_lm_ws = nullptr;
+    size_t d_lm_ws_bytes = 0;
+    Executable lm_norm_exec;
+    std::unique_ptr<Bindings> lm_norm_bind;
+    struct InklingLmBucket {
+        uint32_t m = 0;
+        Executable body_exec;
+        std::unique_ptr<Bindings> body_bind;
+        std::vector<Executable> epi_exec;
+        std::vector<std::unique_ptr<Bindings>> epi_bind;
+    };
+    std::vector<InklingLmBucket> lm_pf_buckets;
+
     Executable vf_lm_exec, ctx1_exec, ctx_verify_exec, ctx_chunk_exec, block_exec, draft_lm_exec;
     std::unique_ptr<Bindings> vf_lm_b, ctx1_b, ctx_verify_b, ctx_chunk_b, block_b, draft_lm_b;
     std::vector<Executable> vf_execs;
@@ -3109,6 +3183,14 @@ struct LoomEngine::Impl {
         if (d_chunk_tok) (void)hipFree(d_chunk_tok);
         if (d_h_chunk) (void)hipFree(d_h_chunk);
         if (d_h_last) (void)hipFree(d_h_last);
+        if (d_lm_h_tmp) (void)hipFree(d_lm_h_tmp);
+        for (void* p : d_lm_bs) { if (p) (void)hipFree(p); }
+        if (d_lm_h_1) (void)hipFree(d_lm_h_1);
+        for (void* p : d_lm_bs_1) { if (p) (void)hipFree(p); }
+        lm_pf_buckets.clear();
+        if (d_lm_arena) (void)hipFree(d_lm_arena);
+        if (d_lm_ws) (void)hipFree(d_lm_ws);
+        if (h_lm_slab) (void)hipHostFree(h_lm_slab);
         if (d_tok) (void)hipFree(d_tok);
         if (d_cos) (void)hipFree(d_cos);
         if (d_sin) (void)hipFree(d_sin);
@@ -3876,9 +3958,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                std::unique_ptr<Bindings>& bptr,
                                bool allow_graph = true,
                                TierHookMode tier_mode = TierHookMode::None,
-                               bool expect_les = false) -> Status {
+                               bool expect_les = false,
+                               bool defer_storage = false) -> Status {
         CompileOptions local_opts = opts;
         local_opts.enable_hip_graph = opts.enable_hip_graph && allow_graph;
+        local_opts.defer_storage = defer_storage;
         if (Status st = Executable::compile(gr, s.opset, s.kernels, local_opts, ex); !st) return st;
         if (tier_mode != TierHookMode::None) {
             if (Status st = attach_tier_hooks(ex, tier_mode, expect_les); !st) return st;
@@ -3941,63 +4025,219 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     }
 
     if (s.use_chunked) {
-        Graph pg, lg;
-        std::vector<InputBind> pbinds, lbinds;
-        Status pbst = Status::ok();
-        if (s.use_zaya) {
-            pbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
-                                            s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
-                                            s.d_zaya_state_conv, s.d_zaya_state_v, pg, pbinds);
-        } else if (s.use_inkling) {
-            pbst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
-                                               s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
-                                               s.inkling_conv, s.chunk_size, s.d_chunk_tok, pg, pbinds,
-                                               nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false);
-        } else {
-            pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
-                                       s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
-                                       pg, pbinds, tap_layers_ptr, nullptr,
-                                       has_tier ? s.expert_tier.get() : nullptr, true);
+        const uint32_t n_blk_lm = s.cfg.n_layers_per_attn_res_block > 0 ? s.cfg.n_layers_per_attn_res_block : 6u;
+        bool can_lm_pf = false;
+        uint32_t lm_split = 0u, lm_n_epi = 0u, lm_n_bs = 0u;
+        if (s.use_inkling && has_tier && !s.use_draft) {
+            lm_n_epi = s.expert_tier->n_moe_layers();
+            lm_split = (s.cfg.num_hidden_layers > lm_n_epi) ? (s.cfg.num_hidden_layers - lm_n_epi) : 0u;
+            can_lm_pf = (lm_n_epi > 0u && lm_split >= s.cfg.loop_core_end && lm_split < s.cfg.num_hidden_layers);
+            for (uint32_t li = lm_split; can_lm_pf && li < s.cfg.num_hidden_layers; ++li) {
+                if ((li % n_blk_lm) == 0u) can_lm_pf = false;
+            }
+            if (can_lm_pf) {
+                // Count BlockAttentionResidual entries entering lm_split (prologue + last loop pass + pre-split epilogue).
+                for (uint32_t li = 0u; li < s.cfg.loop_core_start; ++li) if ((li % n_blk_lm) == 0u) ++lm_n_bs;
+                for (uint32_t li = s.cfg.loop_core_start; li < s.cfg.loop_core_end; ++li) if ((li % n_blk_lm) == 0u) ++lm_n_bs;
+                for (uint32_t li = s.cfg.loop_core_end; li < lm_split; ++li) if ((li % n_blk_lm) == 0u) ++lm_n_bs;
+                if (lm_n_bs == 0u) can_lm_pf = false;
+            }
         }
-        if (!pbst) return pbst;
-        std::vector<void*> pouts = {s.d_h_chunk};
-        for (size_t t = 0; t < n_taps; ++t) pouts.push_back(s.tap_chunk[t]);
-        if (Status st = compile_capture(pg, pbinds, pouts, s.pf_exec, s.pf_b, !has_tier,
-                                        has_tier ? TierHookMode::FullStage : TierHookMode::None); !st) return st;
-        if (s.use_inkling) {
+        Graph lg;
+        std::vector<InputBind> lbinds;
+        if (can_lm_pf) {
+            s.use_inkling_lm_pf = true;
+            s.inkling_lm_split_layer = lm_split;
+            s.inkling_lm_n_bs = lm_n_bs;
+            s.inkling_lm_n_epi = lm_n_epi;
+            const size_t H = static_cast<size_t>(s.cfg.hidden_size);
+            const size_t bs_bytes = static_cast<size_t>(s.chunk_size) * H * sizeof(float);
+            if (hipMalloc(&s.d_lm_h_tmp, static_cast<size_t>(s.chunk_size) * s.h_row_bytes) != hipSuccess ||
+                hipMalloc(&s.d_lm_h_1, s.h_row_bytes) != hipSuccess) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating Inkling layer-major h buffers");
+            }
+            s.d_lm_bs.assign(lm_n_bs, nullptr);
+            s.d_lm_bs_1.assign(lm_n_bs, nullptr);
+            for (uint32_t k = 0; k < lm_n_bs; ++k) {
+                if (hipMalloc(&s.d_lm_bs[k], bs_bytes) != hipSuccess ||
+                    hipMalloc(&s.d_lm_bs_1[k], H * sizeof(float)) != hipSuccess) {
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating Inkling layer-major bs buffers");
+                }
+            }
+            // Build final attn_res + rmsnorm (M=1) once.
+            {
+                Graph ng;
+                std::vector<InputBind> nbinds;
+                if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                            s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                            s.inkling_conv, 1u, nullptr, ng, nbinds,
+                                                            nullptr, nullptr, false, false,
+                                                            InklingStage::FinalNorm, lm_split, 0u,
+                                                            s.d_lm_h_1, &s.d_lm_bs_1); !st) return st;
+                if (Status st = compile_capture(ng, nbinds, {s.d_h_last}, s.lm_norm_exec, s.lm_norm_bind, true); !st) return st;
+            }
+            // Build body + 1-layer epilogue graphs for {64, 256, 512, chunk_size}.
+            ExpertTier* tier_ptr = s.expert_tier.get();
+            std::vector<uint32_t> bucket_ms;
+            for (uint32_t tm : {64u, 256u, 512u}) {
+                if (tm < s.chunk_size) bucket_ms.push_back(tm);
+            }
+            bucket_ms.push_back(s.chunk_size);
+            for (uint32_t bm : bucket_ms) {
+                LoomEngine::Impl::InklingLmBucket bk;
+                bk.m = bm;
+                {
+                    Graph bg;
+                    std::vector<InputBind> bbinds;
+                    if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                                s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                                s.inkling_conv, bm, s.d_chunk_tok, bg, bbinds,
+                                                                nullptr, tier_ptr, true, false,
+                                                                InklingStage::Body, lm_split, 0u); !st) return st;
+                    std::vector<void*> bouts = {s.d_h_chunk};
+                    for (uint32_t k = 0; k < lm_n_bs; ++k) bouts.push_back(s.d_lm_bs[k]);
+                    if (Status st = compile_capture(bg, bbinds, bouts, bk.body_exec, bk.body_bind, false,
+                                                    TierHookMode::None, false, true); !st) return st;
+                    if (!bk.body_exec.nodes().empty()) {
+                        Executable::NodeHook pf0;
+                        pf0.node_index = 0u;
+                        pf0.after_launch = [tier_ptr](void* const*, const LaunchContext&, void* st) -> Status {
+                            return tier_ptr->prefetch_full_layer(0u, st);
+                        };
+                        std::vector<Executable::NodeHook> bhooks;
+                        bhooks.push_back(std::move(pf0));
+                        bk.body_exec.set_node_hooks(std::move(bhooks));
+                        bk.body_exec.set_after_run_cleanup([tier_ptr]() { tier_ptr->release_all_layers(); });
+                    }
+                }
+                bk.epi_exec.resize(lm_n_epi);
+                bk.epi_bind.resize(lm_n_epi);
+                for (uint32_t mi = 0; mi < lm_n_epi; ++mi) {
+                    const uint32_t li = lm_split + mi;
+                    void* h_in_ptr = ((mi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
+                    void* h_out_ptr = ((mi & 1u) != 0u) ? s.d_h_chunk : s.d_lm_h_tmp;
+                    Graph eg;
+                    std::vector<InputBind> ebinds;
+                    if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                                s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                                s.inkling_conv, bm, nullptr, eg, ebinds,
+                                                                nullptr, tier_ptr, true, false,
+                                                                InklingStage::EpiLayer, lm_split, li,
+                                                                h_in_ptr, &s.d_lm_bs); !st) return st;
+                    if (Status st = compile_capture(eg, ebinds, {h_out_ptr}, bk.epi_exec[mi], bk.epi_bind[mi], false,
+                                                    TierHookMode::None, false, true); !st) return st;
+                    const auto& enodes = bk.epi_exec[mi].nodes();
+                    std::vector<Executable::NodeHook> ehooks;
+                    for (uint32_t ni = 0; ni < static_cast<uint32_t>(enodes.size()); ++ni) {
+                        if (enodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
+                        Executable::NodeHook hk;
+                        hk.node_index = ni;
+                        hk.after_launch = [tier_ptr, mi](void* const*, const LaunchContext&, void* st) -> Status {
+                            return tier_ptr->stage_full_layer(mi, st);
+                        };
+                        ehooks.push_back(std::move(hk));
+                    }
+                    if (ehooks.size() != 1u) {
+                        return Status::error(StatusCode::Internal,
+                                             "Inkling layer-major epi hook mismatch on L" + std::to_string(li) +
+                                             ": got " + std::to_string(ehooks.size()));
+                    }
+                    bk.epi_exec[mi].set_node_hooks(std::move(ehooks));
+                    bk.epi_exec[mi].set_after_run_cleanup([tier_ptr]() { tier_ptr->release_all_layers(); });
+                }
+                s.lm_pf_buckets.push_back(std::move(bk));
+            }
+            // Share a single arena and workspace across all sequential body/epi bucket graphs.
+            size_t max_arena = 0, max_ws = 0;
+            for (const auto& bk : s.lm_pf_buckets) {
+                max_arena = std::max(max_arena, bk.body_exec.arena_bytes());
+                max_ws = std::max(max_ws, bk.body_exec.workspace_bytes());
+                for (const auto& ex : bk.epi_exec) {
+                    max_arena = std::max(max_arena, ex.arena_bytes());
+                    max_ws = std::max(max_ws, ex.workspace_bytes());
+                }
+            }
+            if (max_arena > 0 && hipMalloc(&s.d_lm_arena, max_arena) != hipSuccess) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating shared Inkling layer-major arena");
+            }
+            if (max_ws > 0 && hipMalloc(&s.d_lm_ws, max_ws) != hipSuccess) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating shared Inkling layer-major workspace");
+            }
+            s.d_lm_arena_bytes = max_arena;
+            s.d_lm_ws_bytes = max_ws;
+            for (auto& bk : s.lm_pf_buckets) {
+                if (Status st = bk.body_exec.bind_external_storage(s.d_lm_arena, max_arena, s.d_lm_ws, max_ws); !st) return st;
+                for (auto& ex : bk.epi_exec) {
+                    if (Status st = ex.bind_external_storage(s.d_lm_arena, max_arena, s.d_lm_ws, max_ws); !st) return st;
+                }
+            }
+            std::fprintf(stderr, "[lm_prefill] enabled: split=L%u epi=%u bs=%u buckets=%zu shared_arena=%.2f MiB shared_ws=%.2f MiB bs_tmp=%.2f MiB\n",
+                         lm_split, lm_n_epi, lm_n_bs, s.lm_pf_buckets.size(),
+                         static_cast<double>(max_arena) / (1024.0 * 1024.0),
+                         static_cast<double>(max_ws) / (1024.0 * 1024.0),
+                         static_cast<double>(bs_bytes * lm_n_bs + static_cast<size_t>(s.chunk_size) * s.h_row_bytes) / (1024.0 * 1024.0));
             if (Status st = build_inkling_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                         s.d_h_last, lg, lbinds); !st) return st;
+            if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
         } else {
-            if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
-                                                s.d_h_last, lg, lbinds); !st) return st;
-        }
-        if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
-        // Zaya/Inkling: keep smaller padded-tail prefill graphs so a large default
-        // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
-        if ((s.use_zaya || s.use_inkling) && !s.use_draft) {
-            const uint32_t tier_ms[] = {64u, 256u, 512u};
-            for (uint32_t tm : tier_ms) {
-                if (tm >= s.chunk_size) continue;
-                Graph tg;
-                std::vector<InputBind> tbinds;
-                Status tbst = Status::ok();
-                if (s.use_inkling) {
-                    tbst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
-                                                       s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
-                                                       s.inkling_conv, tm, s.d_chunk_tok, tg, tbinds,
-                                                       nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false);
-                } else {
-                    tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
-                                                    s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
-                                                    s.d_cos, s.d_sin, s.d_zaya_state_conv, s.d_zaya_state_v,
-                                                    tg, tbinds);
+            Graph pg;
+            std::vector<InputBind> pbinds;
+            Status pbst = Status::ok();
+            if (s.use_zaya) {
+                pbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
+                                                s.d_zaya_state_conv, s.d_zaya_state_v, pg, pbinds);
+            } else if (s.use_inkling) {
+                pbst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                   s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                   s.inkling_conv, s.chunk_size, s.d_chunk_tok, pg, pbinds,
+                                                   nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false);
+            } else {
+                pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
+                                           s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
+                                           pg, pbinds, tap_layers_ptr, nullptr,
+                                           has_tier ? s.expert_tier.get() : nullptr, true);
+            }
+            if (!pbst) return pbst;
+            std::vector<void*> pouts = {s.d_h_chunk};
+            for (size_t t = 0; t < n_taps; ++t) pouts.push_back(s.tap_chunk[t]);
+            if (Status st = compile_capture(pg, pbinds, pouts, s.pf_exec, s.pf_b, !has_tier,
+                                            has_tier ? TierHookMode::FullStage : TierHookMode::None); !st) return st;
+            if (s.use_inkling) {
+                if (Status st = build_inkling_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                            s.d_h_last, lg, lbinds); !st) return st;
+            } else {
+                if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
+                                                    s.d_h_last, lg, lbinds); !st) return st;
+            }
+            if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
+            // Zaya/Inkling: keep smaller padded-tail prefill graphs so a large default
+            // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
+            if ((s.use_zaya || s.use_inkling) && !s.use_draft) {
+                const uint32_t tier_ms[] = {64u, 256u, 512u};
+                for (uint32_t tm : tier_ms) {
+                    if (tm >= s.chunk_size) continue;
+                    Graph tg;
+                    std::vector<InputBind> tbinds;
+                    Status tbst = Status::ok();
+                    if (s.use_inkling) {
+                        tbst = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                           s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                           s.inkling_conv, tm, s.d_chunk_tok, tg, tbinds,
+                                                           nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false);
+                    } else {
+                        tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                        s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
+                                                        s.d_cos, s.d_sin, s.d_zaya_state_conv, s.d_zaya_state_v,
+                                                        tg, tbinds);
+                    }
+                    if (!tbst) return tbst;
+                    decltype(s.pf_tails)::value_type tp;
+                    tp.m = tm;
+                    if (Status st = compile_capture(tg, tbinds, {s.d_h_chunk}, tp.exec, tp.bind, !has_tier,
+                                                    has_tier ? TierHookMode::FullStage : TierHookMode::None); !st) return st;
+                    s.pf_tails.push_back(std::move(tp));
                 }
-                if (!tbst) return tbst;
-                decltype(s.pf_tails)::value_type tp;
-                tp.m = tm;
-                if (Status st = compile_capture(tg, tbinds, {s.d_h_chunk}, tp.exec, tp.bind, !has_tier,
-                                                has_tier ? TierHookMode::FullStage : TierHookMode::None); !st) return st;
-                s.pf_tails.push_back(std::move(tp));
             }
         }
     }
@@ -4376,7 +4616,227 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     }
 
     // 3. Chunked prefill.
-    if (s.use_chunked) {
+    if (s.use_chunked && s.use_inkling_lm_pf) {
+        struct LmChunk {
+            size_t bkt_idx = 0;
+            size_t m = 0;
+            size_t real_tokens = 0;
+            size_t slab_off = 0;
+            size_t tok_off = 0;
+            size_t pos_off = 0;
+            size_t h_bytes = 0;
+            size_t bs_plane_bytes = 0;
+            std::vector<int32_t> host_tok;
+            std::vector<int32_t> host_pos;
+        };
+        const size_t H = static_cast<size_t>(s.cfg.hidden_size);
+        const uint32_t n_bs = s.inkling_lm_n_bs;
+        const uint32_t n_epi = s.inkling_lm_n_epi;
+        std::vector<LmChunk> chunks;
+        size_t total_slab = 0;
+        const size_t full_idx = s.lm_pf_buckets.size() - 1u;
+        while (pf_pos + static_cast<size_t>(s.chunk_size) <= req.prompt_ids.size()) {
+            LmChunk ch;
+            ch.bkt_idx = full_idx;
+            ch.m = s.chunk_size;
+            ch.real_tokens = s.chunk_size;
+            ch.h_bytes = ch.m * H * sizeof(uint16_t);
+            ch.bs_plane_bytes = ch.m * H * sizeof(float);
+            ch.slab_off = total_slab;
+            ch.tok_off = ch.slab_off + ch.h_bytes + static_cast<size_t>(n_bs) * ch.bs_plane_bytes;
+            ch.pos_off = ch.tok_off + ch.m * sizeof(int32_t);
+            total_slab = ch.pos_off + ch.m * sizeof(int32_t);
+            ch.host_tok.assign(req.prompt_ids.begin() + static_cast<ptrdiff_t>(pf_pos),
+                               req.prompt_ids.begin() + static_cast<ptrdiff_t>(pf_pos + ch.m));
+            ch.host_pos.resize(ch.m);
+            for (size_t j = 0; j < ch.m; ++j) ch.host_pos[j] = static_cast<int32_t>(pf_pos + j);
+            chunks.push_back(std::move(ch));
+            pf_pos += static_cast<size_t>(s.chunk_size);
+        }
+        const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
+        if (tail_tokens >= 16u) {
+            size_t bi = full_idx;
+            for (size_t ti = 0; ti < s.lm_pf_buckets.size(); ++ti) {
+                if (static_cast<size_t>(s.lm_pf_buckets[ti].m) >= tail_tokens) { bi = ti; break; }
+            }
+            LmChunk ch;
+            ch.bkt_idx = bi;
+            ch.m = s.lm_pf_buckets[bi].m;
+            ch.real_tokens = tail_tokens;
+            ch.h_bytes = ch.m * H * sizeof(uint16_t);
+            ch.bs_plane_bytes = ch.m * H * sizeof(float);
+            ch.slab_off = total_slab;
+            ch.tok_off = ch.slab_off + ch.h_bytes + static_cast<size_t>(n_bs) * ch.bs_plane_bytes;
+            ch.pos_off = ch.tok_off + ch.m * sizeof(int32_t);
+            total_slab = ch.pos_off + ch.m * sizeof(int32_t);
+            ch.host_tok.assign(ch.m, req.prompt_ids[pf_pos]);
+            std::memcpy(ch.host_tok.data(), req.prompt_ids.data() + pf_pos, tail_tokens * sizeof(int32_t));
+            ch.host_pos.assign(ch.m, -1);
+            for (size_t j = 0; j < tail_tokens; ++j) ch.host_pos[j] = static_cast<int32_t>(pf_pos + j);
+            chunks.push_back(std::move(ch));
+            pf_pos = req.prompt_ids.size();
+        }
+        if (!chunks.empty()) {
+            const size_t n_chunks = chunks.size();
+            const bool multi = (n_chunks > 1u);
+            if (multi && total_slab > s.h_lm_slab_bytes) {
+                if (s.h_lm_slab) { (void)hipHostFree(s.h_lm_slab); s.h_lm_slab = nullptr; s.h_lm_slab_bytes = 0; }
+                if (hipHostMalloc(&s.h_lm_slab, total_slab, hipHostMallocDefault) != hipSuccess) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating pinned Inkling layer-major host slab");
+                }
+                s.h_lm_slab_bytes = total_slab;
+            }
+            uint8_t* slab = static_cast<uint8_t*>(s.h_lm_slab);
+            if (multi) {
+                for (const auto& ch : chunks) {
+                    std::memcpy(slab + ch.tok_off, ch.host_tok.data(), ch.m * sizeof(int32_t));
+                    std::memcpy(slab + ch.pos_off, ch.host_pos.data(), ch.m * sizeof(int32_t));
+                }
+            }
+            const int32_t req_len = static_cast<int32_t>(req.prompt_ids.size());
+
+            // Phase A: Body (L0..split_layer-1) for all chunks; chunk 0 overlaps L20 DMA behind all body compute.
+            for (size_t ci = 0; ci < n_chunks; ++ci) {
+                if (is_cancelled()) {
+                    s.clear_prefix_cache_unlocked();
+                    out.finish_reason = FinishReason::Cancelled;
+                    return Status::ok();
+                }
+                auto& ch = chunks[ci];
+                auto& bk = s.lm_pf_buckets[ch.bkt_idx];
+                if (multi) {
+                    // Use per-chunk pinned tok/pos slots to avoid overwriting KvCache::pinned_ctrl_ across async chunks.
+                    if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, slab + ch.tok_off, ch.m * sizeof(int32_t),
+                                               hipMemcpyHostToDevice, s.stream), "H2D lm chunk_tok") ||
+                        !hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off, ch.m * sizeof(int32_t),
+                                               hipMemcpyHostToDevice, s.stream), "H2D lm pos_ids")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D lm tok/pos failed");
+                    }
+                } else {
+                    if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, ch.host_tok.data(), ch.m * sizeof(int32_t),
+                                               hipMemcpyHostToDevice, s.stream), "H2D lm chunk_tok")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D lm chunk_tok failed");
+                    }
+                    if (Status st = s.kv.prepare_explicit(ch.host_pos.data(), static_cast<int32_t>(ch.m), req_len, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                }
+                if (Status st = bk.body_exec.run(*bk.body_bind, s.stream); !st) {
+                    s.clear_prefix_cache_unlocked();
+                    return st;
+                }
+                if (multi) {
+                    uint8_t* sp = slab + ch.slab_off;
+                    if (!hip_ok(hipMemcpyAsync(sp, s.d_h_chunk, ch.h_bytes, hipMemcpyDeviceToHost, s.stream), "D2H lm h")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2H lm h failed");
+                    }
+                    for (uint32_t k = 0; k < n_bs; ++k) {
+                        if (!hip_ok(hipMemcpyAsync(sp + ch.h_bytes + static_cast<size_t>(k) * ch.bs_plane_bytes,
+                                                   s.d_lm_bs[k], ch.bs_plane_bytes, hipMemcpyDeviceToHost, s.stream), "D2H lm bs")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "D2H lm bs failed");
+                        }
+                    }
+                }
+            }
+
+            // Phase B: Offloaded epilogue layer-by-layer (each layer streams over PCIe exactly once per prompt).
+            for (uint32_t mi = 0; mi < n_epi; ++mi) {
+                void* h_in_ptr = ((mi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
+                void* h_out_ptr = ((mi & 1u) != 0u) ? s.d_h_chunk : s.d_lm_h_tmp;
+                for (size_t ci = 0; ci < n_chunks; ++ci) {
+                    if (is_cancelled()) {
+                        s.clear_prefix_cache_unlocked();
+                        out.finish_reason = FinishReason::Cancelled;
+                        return Status::ok();
+                    }
+                    auto& ch = chunks[ci];
+                    auto& bk = s.lm_pf_buckets[ch.bkt_idx];
+                    if (multi) {
+                        uint8_t* sp = slab + ch.slab_off;
+                        if (!hip_ok(hipMemcpyAsync(s.kv.pos_ids_ptr(), slab + ch.pos_off, ch.m * sizeof(int32_t),
+                                                   hipMemcpyHostToDevice, s.stream), "H2D lm pos_ids")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D lm pos_ids failed");
+                        }
+                        if (!hip_ok(hipMemcpyAsync(h_in_ptr, sp, ch.h_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm h")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D lm h failed");
+                        }
+                        for (uint32_t k = 0; k < n_bs; ++k) {
+                            if (!hip_ok(hipMemcpyAsync(s.d_lm_bs[k],
+                                                       sp + ch.h_bytes + static_cast<size_t>(k) * ch.bs_plane_bytes,
+                                                       ch.bs_plane_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm bs")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "H2D lm bs failed");
+                            }
+                        }
+                    }
+                    if (Status st = bk.epi_exec[mi].run(*bk.epi_bind[mi], s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    // Skip D2H on the last layer: only chunk C-1's final row is needed for FinalNorm.
+                    if (multi && (mi + 1u) < n_epi) {
+                        if (!hip_ok(hipMemcpyAsync(slab + ch.slab_off, h_out_ptr, ch.h_bytes,
+                                                   hipMemcpyDeviceToHost, s.stream), "D2H lm h out")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "D2H lm h out failed");
+                        }
+                    }
+                }
+            }
+
+            // Phase C: FinalNorm + LM head on the last chunk's final real token.
+            if (pf_pos == req.prompt_ids.size()) {
+                const auto& last_ch = chunks.back();
+                const size_t last_row = last_ch.real_tokens - 1u;
+                void* final_h_buf = ((n_epi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
+                if (!hip_ok(hipMemcpyAsync(s.d_lm_h_1,
+                                           static_cast<uint8_t*>(final_h_buf) + last_row * s.h_row_bytes,
+                                           s.h_row_bytes, hipMemcpyDeviceToDevice, s.stream), "D2D lm h1")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "D2D lm h1 failed");
+                }
+                const size_t bs_row_bytes = H * sizeof(float);
+                for (uint32_t k = 0; k < n_bs; ++k) {
+                    if (!hip_ok(hipMemcpyAsync(s.d_lm_bs_1[k],
+                                               static_cast<uint8_t*>(s.d_lm_bs[k]) + last_row * bs_row_bytes,
+                                               bs_row_bytes, hipMemcpyDeviceToDevice, s.stream), "D2D lm bs1")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2D lm bs1 failed");
+                    }
+                }
+                if (Status st = s.lm_norm_exec.run(*s.lm_norm_bind, s.stream); !st) {
+                    s.clear_prefix_cache_unlocked();
+                    return st;
+                }
+                if (Status st = s.lm_exec.run(*s.lm_b, s.stream); !st) {
+                    s.clear_prefix_cache_unlocked();
+                    return st;
+                }
+                if (!hip_ok(hipMemcpyAsync(s.h_logits_pinned ? static_cast<void*>(s.h_logits_pinned)
+                                                             : static_cast<void*>(s.h_logits.data()),
+                                           s.d_logits, s.logits_bytes, hipMemcpyDeviceToHost, s.stream), "D2H logits") ||
+                    !hip_ok(hipStreamSynchronize(s.stream), "sync logits")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "D2H/sync logits failed");
+                }
+                if (s.h_logits_pinned) std::memcpy(s.h_logits.data(), s.h_logits_pinned, s.logits_bytes);
+            } else {
+                // Keep chunks[c].host_pos / host_tok alive until async copies complete.
+                if (!hip_ok(hipStreamSynchronize(s.stream), "sync lm prefill")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "sync lm prefill failed");
+                }
+            }
+        }
+    } else if (s.use_chunked) {
         size_t last_chunk_row = static_cast<size_t>(s.chunk_size - 1u);
         while (pf_pos + static_cast<size_t>(s.chunk_size) <= req.prompt_ids.size()) {
             if (is_cancelled()) {
@@ -5281,7 +5741,41 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
         }
         return false;
     };
-    if (s.use_chunked) {
+    if (s.use_chunked && s.use_inkling_lm_pf) {
+        const bool have_prompt = !s.last_prompt_ids.empty();
+        auto prep_lm_pf = [&](size_t M, uint32_t seed) -> Status {
+            std::vector<int32_t> toks = make_profile_tokens(
+                M, s.cfg.vocab_size, seed, have_prompt ? &s.last_prompt_ids : nullptr);
+            if (hipMemcpyAsync(s.d_chunk_tok, toks.data(), M * sizeof(int32_t),
+                               hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+                return Status::error(StatusCode::BackendError, "profile H2D prefill tokens failed");
+            }
+            (void)s.kv.prepare_step(0, static_cast<int32_t>(M), static_cast<int32_t>(M), s.stream);
+            return Status::ok();
+        };
+        if (!s.lm_pf_buckets.empty()) {
+            auto& bk = s.lm_pf_buckets.back();
+            if (section_enabled("prefill M=chunk")) {
+                bk.body_exec.set_profile_ablate(true);
+                if (Status st = prep_lm_pf(bk.m, 0x5eedu); !st) return st;
+                std::vector<Executable::NodeProfile> bprof;
+                double bwall_ms = 0.0;
+                if (Status st = bk.body_exec.profile_nodes(*bk.body_bind, s.stream, 5, bprof, &bwall_ms); st) {
+                    dump_profile_section("prefill body M=chunk", bprof, bwall_ms, out);
+                }
+                for (uint32_t mi = 0; mi < static_cast<uint32_t>(bk.epi_exec.size()); ++mi) {
+                    bk.epi_exec[mi].set_profile_ablate(true);
+                    std::vector<Executable::NodeProfile> eprof;
+                    double ewall_ms = 0.0;
+                    if (Status st = bk.epi_exec[mi].profile_nodes(*bk.epi_bind[mi], s.stream, 5, eprof, &ewall_ms); st) {
+                        char en[48];
+                        std::snprintf(en, sizeof(en), "prefill epi L%u M=chunk", s.inkling_lm_split_layer + mi);
+                        dump_profile_section(en, eprof, ewall_ms, out);
+                    }
+                }
+            }
+        }
+    } else if (s.use_chunked) {
         s.pf_exec.set_profile_ablate(true);
         const bool have_prompt = !s.last_prompt_ids.empty();
         auto prep_prefill = [&](size_t M, uint32_t seed) -> Status {
