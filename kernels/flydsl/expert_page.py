@@ -1,16 +1,19 @@
-"""Single-WG GPU-managed LRU paging planner for ExpertTier offloading.
+"""Single-WG GPU-managed halving-LFU (LRU tie-break) paging planner for ExpertTier.
 
 Resolves a batch of routed expert IDs (`TOPK_IDS [n_req]`, possibly containing
 duplicates) directly on the GPU without host synchronization:
-  1. Pass 1 pre-pins all already-resident hits in the batch so no hit can ever
-     be evicted by a miss in the same step (multi-token safe).
-  2. Pass 2 resolves unique misses by picking the oldest unpinned LRU victim
-     slot, updating device tables in place, and emitting `(expert, dst_slot, -1)`
-     records into `OP_IDX` for `flydsl_expert_copy_batch_i32`.
-  3. Trailing `OP_IDX` entries `[n_miss, max_moves)` are marked `-1` so fixed-grid
+  1. Periodically halves per-expert frequency counters every 32 calls (hl=32)
+     so the cache adapts cleanly across topic shifts.
+  2. Pass 1 pre-pins all already-resident hits in the batch and increments their
+     saturating frequency counters [0..15] so no hit can be evicted in the same step.
+  3. Pass 2 resolves unique misses by picking the unpinned slot with the lowest
+     `(freq, lru_stamp)` (empty slots always win first), updating device tables
+     in place, and emitting `(expert, dst_slot, -1)` records into `OP_IDX` for
+     `flydsl_expert_copy_batch_i32`.
+  4. Trailing `OP_IDX` entries `[n_miss, max_moves)` are marked `-1` so fixed-grid
      copy blocks inside captured HIP Graphs exit immediately.
 
-STATE layout (int32[2*E + 2*n_total + 5]):
+STATE layout (int32[3*E + 2*n_total + 5]):
   [0 .. E-1]                         locations[e]  (-1 if non-resident, else slot)
   [E .. 2*E-1]                       active_gen[e] (gen when pinned in current step)
   [2*E .. 2*E + n_total - 1]         owners[s]     (expert currently in slot s, or -1)
@@ -20,6 +23,7 @@ STATE layout (int32[2*E + 2*n_total + 5]):
   [2*E + 2*n_total + 2]              hits          (unique resident hits)
   [2*E + 2*n_total + 3]              misses        (cold expert loads)
   [2*E + 2*n_total + 4]              dup_reuses    (duplicate IDs within batch)
+  [2*E + 2*n_total + 5 .. end]       freq[e]       (saturating hl=32 count [0..15])
 """
 
 from __future__ import annotations
@@ -80,6 +84,8 @@ def make_expert_page_plan_launcher(dtype_str: str = "int32"):
         one = fx.Int32(1)
         neg1 = fx.Int32(-1)
         three = fx.Int32(3)
+        fifteen = fx.Int32(15)
+        mask31 = fx.Int32(31)
         limit_val = fx.Int32(0x70000000)
         inf_val = fx.Int32(0x7FFFFFFF)
 
@@ -93,12 +99,18 @@ def make_expert_page_plan_launcher(dtype_str: str = "int32"):
         hits_idx = meta_base + fx.Int32(2)
         miss_idx = meta_base + fx.Int32(3)
         dup_idx = meta_base + fx.Int32(4)
+        freq_base = meta_base + fx.Int32(5)
 
         def _store_s(idx, val):
             STATE[idx] = val
 
         def _store_slot(idx, val):
             SLOT_IDS[idx] = val
+
+        def _bump_freq(e):
+            f = STATE[freq_base + e]
+            nf = (f < fifteen).select(f + one, fifteen)
+            _store_s(freq_base + e, nf)
 
         # Advance batch pin generation (with overflow wrap guard).
         next_gen = STATE[gen_idx] + one
@@ -112,6 +124,21 @@ def make_expert_page_plan_launcher(dtype_str: str = "int32"):
 
         _scf_if_else(next_gen >= limit_val, _wrap_gen, _keep_gen)
         cur_gen = STATE[gen_idx]
+
+        # Halve frequency counters every 32 calls (hl=32) for topic adaptation.
+        do_decay = fx.Int32(arith.andi(cur_gen.ir_value(), mask31.ir_value())) == z
+
+        def _decay_freqs():
+            _scf_for_void(
+                z,
+                E,
+                lambda i: _store_s(
+                    freq_base + i,
+                    fx.Int32(arith.shrui(STATE[freq_base + i].ir_value(), one.ir_value())),
+                ),
+            )
+
+        _scf_if(do_decay, _decay_freqs)
 
         # Pass 1: pre-pin all already-resident experts in this batch.
         def _pass1(r):
@@ -136,6 +163,7 @@ def make_expert_page_plan_launcher(dtype_str: str = "int32"):
                         clk = STATE[clk_idx] + one
                         _store_s(clk_idx, clk)
                         _store_s(st_base + s, clk)
+                        _bump_freq(e)
                         _store_s(hits_idx, STATE[hits_idx] + one)
                         _store_slot(r, s)
 
@@ -167,14 +195,24 @@ def make_expert_page_plan_launcher(dtype_str: str = "int32"):
                 with ir.InsertionPoint(if_dup.else_block):
                     def _scan(cand, sc):
                         v_best = sc[0]
-                        o_best = sc[1]
+                        f_best = sc[1]
+                        o_best = sc[2]
                         ow = STATE[own_base + cand]
                         st = STATE[st_base + cand]
-                        ow_pinned = (ow >= z) & (STATE[act_base + ow] == cur_gen)
-                        take = (~ow_pinned) & (st < o_best)
-                        return [take.select(cand, v_best), take.select(st, o_best)]
+                        is_empty = ow < z
+                        safe_ow = is_empty.select(z, ow)
+                        ow_pinned = (~is_empty) & (STATE[act_base + safe_ow] == cur_gen)
+                        cf = is_empty.select(neg1, STATE[freq_base + safe_ow])
+                        cs = is_empty.select(neg1, st)
+                        better = (cf < f_best) | ((cf == f_best) & (cs < o_best))
+                        take = (~ow_pinned) & better
+                        return [
+                            take.select(cand, v_best),
+                            take.select(cf, f_best),
+                            take.select(cs, o_best),
+                        ]
 
-                    found = _scf_for(z, n_total, one, [neg1, inf_val], _scan)
+                    found = _scf_for(z, n_total, one, [neg1, inf_val, inf_val], _scan)
                     victim_slot = found[0]
                     if_vic = scf.IfOp((victim_slot >= z).ir_value(), [ir.IntegerType.get_signless(32)], has_else=True)
                     with ir.InsertionPoint(if_vic.then_block):
@@ -186,6 +224,7 @@ def make_expert_page_plan_launcher(dtype_str: str = "int32"):
                         clk = STATE[clk_idx] + one
                         _store_s(clk_idx, clk)
                         _store_s(st_base + victim_slot, clk)
+                        _bump_freq(e)
                         _store_s(miss_idx, STATE[miss_idx] + one)
                         _store_slot(r, victim_slot)
 

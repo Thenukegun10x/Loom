@@ -1746,7 +1746,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (c.inputs[3].rank != 1 || c.inputs[3].dims[0] < np * 7) {
             return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap@v2: plane_meta too small");
         }
-        if (c.inputs[4].rank != 1 || c.inputs[4].dims[0] < (2 * ne + 2 * nt + 5)) {
+        if (c.inputs[4].rank != 1 || c.inputs[4].dims[0] < (3 * ne + 2 * nt + 5)) {
             return Status::error(StatusCode::VerifyFailed, "core.moe_page_remap@v2: state buffer too small");
         }
         if (!c.explicit_outputs.empty()) {

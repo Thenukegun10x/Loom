@@ -4460,9 +4460,76 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             }
         }
         const bool use_gpu_page_exec = has_tier && s.expert_tier->gpu_paging();
-        if (Status st = compile_capture(g, binds, outs, s.exec, s.b, !has_tier || use_gpu_page_exec,
+        const char* trace_exp_path = std::getenv("LOOM_TRACE_EXPERTS");
+        const bool do_trace_exp = s.use_inkling && trace_exp_path && trace_exp_path[0] != '\0';
+        if (Status st = compile_capture(g, binds, outs, s.exec, s.b, (!has_tier || use_gpu_page_exec) && !do_trace_exp,
                                         (!has_tier || use_gpu_page_exec) ? TierHookMode::None : TierHookMode::DecodeRemap,
                                         has_tier && !use_gpu_page_exec && s.expert_tier->les_k() > 0u); !st) return st;
+        if (do_trace_exp) {
+            std::FILE* tf = std::fopen(trace_exp_path, "wb");
+            if (!tf) return Status::error(StatusCode::Internal, std::string("failed opening LOOM_TRACE_EXPERTS: ") + trace_exp_path);
+            auto tf_sp = std::shared_ptr<std::FILE>(tf, [](std::FILE* f) { if (f) std::fclose(f); });
+            const auto& dnodes = s.exec.nodes();
+            std::vector<Executable::NodeHook> thooks;
+            uint32_t route_idx = 0u, router_idx = 0u;
+            auto desc_numel = [](const TensorDesc& td) -> size_t {
+                size_t n = 1u;
+                for (uint32_t d = 0; d < td.rank; ++d) n *= static_cast<size_t>(td.dims[d]);
+                return n;
+            };
+            for (uint32_t ni = 0; ni < static_cast<uint32_t>(dnodes.size()); ++ni) {
+                const auto& qn = dnodes[ni].qualified_name;
+                if (qn.find("inkling_router_bf16") != std::string::npos) {
+                    const uint32_t ridx = router_idx++;
+                    if (ridx == 20u || ridx == 28u || ridx == 36u || (ridx >= 40u && ridx <= 47u)) {
+                        Executable::NodeHook hk;
+                        hk.node_index = ni;
+                        hk.after_launch = [tf_sp, ridx, desc_numel](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
+                            const size_t h = desc_numel(ctx.inputs[0]);
+                            std::vector<uint16_t> hb(h);
+                            hipStream_t hs = static_cast<hipStream_t>(st);
+                            if (hipMemcpyAsync(hb.data(), bufs[0], h * 2u, hipMemcpyDeviceToHost, hs) != hipSuccess ||
+                                hipStreamSynchronize(hs) != hipSuccess) {
+                                return Status::error(StatusCode::BackendError, "LOOM_TRACE_EXPERTS router D2H failed");
+                            }
+                            uint32_t hdr[4] = {2u, ridx, static_cast<uint32_t>(h), 0u};
+                            std::fwrite(hdr, sizeof(uint32_t), 4, tf_sp.get());
+                            std::fwrite(hb.data(), sizeof(uint16_t), h, tf_sp.get());
+                            return Status::ok();
+                        };
+                        thooks.push_back(std::move(hk));
+                    }
+                } else if (qn.find("moe_topk_route") != std::string::npos) {
+                    const uint32_t ridx = route_idx++;
+                    Executable::NodeHook hk;
+                    hk.node_index = ni;
+                    hk.after_launch = [tf_sp, ridx, desc_numel](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
+                        const size_t e = desc_numel(ctx.inputs[0]);
+                        const size_t tk = desc_numel(ctx.outputs[0]);
+                        std::vector<int32_t> ids(tk);
+                        std::vector<float> wt(tk), rl(e);
+                        hipStream_t hs = static_cast<hipStream_t>(st);
+                        if (hipMemcpyAsync(rl.data(), bufs[0], e * 4u, hipMemcpyDeviceToHost, hs) != hipSuccess ||
+                            hipMemcpyAsync(ids.data(), bufs[ctx.num_inputs], tk * 4u, hipMemcpyDeviceToHost, hs) != hipSuccess ||
+                            hipMemcpyAsync(wt.data(), bufs[ctx.num_inputs + 1u], tk * 4u, hipMemcpyDeviceToHost, hs) != hipSuccess ||
+                            hipStreamSynchronize(hs) != hipSuccess) {
+                            return Status::error(StatusCode::BackendError, "LOOM_TRACE_EXPERTS route D2H failed");
+                        }
+                        uint32_t hdr[4] = {1u, ridx, static_cast<uint32_t>(e), static_cast<uint32_t>(tk)};
+                        std::fwrite(hdr, sizeof(uint32_t), 4, tf_sp.get());
+                        std::fwrite(ids.data(), sizeof(int32_t), tk, tf_sp.get());
+                        std::fwrite(wt.data(), sizeof(float), tk, tf_sp.get());
+                        std::fwrite(rl.data(), sizeof(float), e, tf_sp.get());
+                        return Status::ok();
+                    };
+                    thooks.push_back(std::move(hk));
+                }
+            }
+            std::fprintf(stderr, "[trace_experts] hooked %zu nodes (%u route, %u router) -> %s\n",
+                         thooks.size(), route_idx, router_idx, trace_exp_path);
+            s.exec.set_node_hooks(std::move(thooks));
+            s.exec.set_after_run_cleanup([tf_sp]() { std::fflush(tf_sp.get()); });
+        }
         s.greedy_graph_ok = (greedy_out != nullptr);
     }
 

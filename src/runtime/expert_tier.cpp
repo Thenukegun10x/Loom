@@ -621,7 +621,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                         r[6] = 0;
                     }
                 }
-                state_stride_ints_ = static_cast<size_t>(2u * n_experts_ + 2u * n_total + 5u);
+                state_stride_ints_ = static_cast<size_t>(3u * n_experts_ + 2u * n_total + 5u);
                 const size_t total_state_ints = static_cast<size_t>(n_moe_layers_) * state_stride_ints_;
                 if (hipMalloc(&d_h2p_meta_, h2p_ints * sizeof(int32_t)) == hipSuccess &&
                     hipMalloc(&d_page_state_, total_state_ints * sizeof(int32_t)) == hipSuccess &&
@@ -1350,9 +1350,11 @@ Status ExpertTier::prepare_gpu_paging(void* compute_stream) {
             int32_t* own = st + 2u * n_experts_;
             int32_t* stp = own + nt;
             int32_t* meta = stp + nt;
+            int32_t* freq = meta + 5;
             for (uint32_t e = 0; e < n_experts_; ++e) {
                 loc[e] = policy_.slot_of(mi, static_cast<int32_t>(e));
                 act[e] = 0;
+                freq[e] = 0;
             }
             // Re-index stamps tightly into [1..nt] preserving relative LRU order.
             std::vector<std::pair<uint64_t, uint32_t>> ord;
