@@ -291,14 +291,15 @@ def make_inkling_msg_gate_launcher(dtype_str: str = "fp32"):
 
 # ---------------------------------------------------------------------------
 # 3. Ring-buffered ShortConvolution (static K=4 & dynamic K=4)
-#    Race-free for ANY M >= 1: each thread owns one channel c, reads the 3
-#    prior tokens from STATE into registers BEFORE looping m=0..M-1 and
-#    writing updated ring slots at the end.
+#    Parallelized along M (TILE_M=8) with a tiny race-free state-commit pass
+#    for M > 1 so multi-chunk prompts (e.g. p0=1024, M=1024, state_w=16) never
+#    clobber prior lag slots before block_idx.y==0 reads them.
 # ---------------------------------------------------------------------------
 
 def make_inkling_shortconv_launcher(dtype_str: str = "bf16", dynamic: int = 0):
     elem_ty = fx.BFloat16 if dtype_str == "bf16" else fx.Float32
     block_size = 256
+    TILE_M = 8
     inv_scale = float(1.0 / (9.0 ** 0.5)) if dynamic else float(1.0 / (5.0 ** 0.5))
 
     @flyc.kernel
@@ -306,22 +307,36 @@ def make_inkling_shortconv_launcher(dtype_str: str = "bf16", dynamic: int = 0):
         X: fx.Pointer,        # elem_ty [M, C]
         W_STAT: fx.Pointer,   # FP32 [C, 4] (static, Conv1d order) or [4, C] (dynamic, lag order)
         DYN_W: fx.Pointer,    # BF16 [M, n_heads*4] (unused when dynamic==0)
-        STATE: fx.Pointer,    # FP32 [state_w, C]
+        STATE: fx.Pointer,    # FP32 [state_w, C] (read-only when commit_inline==0)
         POS: fx.Pointer,      # INT32 [M]
         Y: fx.Pointer,        # elem_ty [M, C]
         M: fx.Int32, C: fx.Int32, head_dim: fx.Int32, n_heads: fx.Int32, state_w: fx.Int32,
+        commit_inline: fx.Int32,
     ):
         c = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
-        if c < C and M > fx.Int32(0):
+        m0 = fx.block_idx.y * fx.Int32(TILE_M)
+        if c < C and m0 < M:
             mask = state_w - fx.Int32(1)
+            m_end = fx.min(m0 + fx.Int32(TILE_M), M)
             p0 = POS[0]
-            # Load prior 3 lags (lag 1, 2, 3) relative to p0 (branchless select).
-            pm1 = p0 - fx.Int32(1)
-            pm2 = p0 - fx.Int32(2)
-            pm3 = p0 - fx.Int32(3)
-            s1 = (pm1 >= fx.Int32(0)).select(STATE[(fx.max(pm1, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
-            s2 = (pm2 >= fx.Int32(0)).select(STATE[(fx.max(pm2, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
-            s3 = (pm3 >= fx.Int32(0)).select(STATE[(fx.max(pm3, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
+
+            def _load_lag(lag_i):
+                sm = m0 - fx.Int32(lag_i)
+                if_x = scf.IfOp((sm >= fx.Int32(0)).ir_value(), [ir.F32Type.get()], has_else=True)
+                with ir.InsertionPoint(if_x.then_block):
+                    ps = POS[sm]
+                    v = (ps >= fx.Int32(0)).select(X[sm * C + c].to(fx.Float32), fx.Float32(0.0))
+                    scf.yield_([v.ir_value()])
+                with ir.InsertionPoint(if_x.else_block):
+                    pl = p0 + sm
+                    v = (pl >= fx.Int32(0)).select(
+                        STATE[(fx.max(pl, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
+                    scf.yield_([v.ir_value()])
+                return fx.Float32(if_x.results[0])
+
+            s1 = _load_lag(1)
+            s2 = _load_lag(2)
+            s3 = _load_lag(3)
 
             if const_expr(dynamic == 0):
                 wb = c * fx.Int32(4)
@@ -338,7 +353,7 @@ def make_inkling_shortconv_launcher(dtype_str: str = "bf16", dynamic: int = 0):
                 dyn_stride = n_heads * fx.Int32(4)
 
             def _step(m, st):
-                st1, st2, st3, last_p = st[0], st[1], st[2], st[3]
+                st1, st2, st3 = st[0], st[1], st[2]
                 pm = POS[m]
                 valid = pm >= fx.Int32(0)
                 xv = valid.select(X[m * C + c].to(fx.Float32), fx.Float32(0.0))
@@ -357,32 +372,83 @@ def make_inkling_shortconv_launcher(dtype_str: str = "bf16", dynamic: int = 0):
                     valid.select(xv, st1),
                     valid.select(st1, st2),
                     valid.select(st2, st3),
-                    valid.select(pm, last_p),
                 ]
 
             idx_ty = ir.IndexType.get()
             i32_ty = ir.IntegerType.get_signless(32)
             for_op = scf.ForOp(
-                arith.index_cast(idx_ty, fx.Int32(0).ir_value()),
-                arith.index_cast(idx_ty, M.ir_value()),
+                arith.index_cast(idx_ty, m0.ir_value()),
+                arith.index_cast(idx_ty, m_end.ir_value()),
                 arith.index_cast(idx_ty, fx.Int32(1).ir_value()),
-                [s1.ir_value(), s2.ir_value(), s3.ir_value(), fx.Int32(-1).ir_value()],
+                [s1.ir_value(), s2.ir_value(), s3.ir_value()],
             )
             with ir.InsertionPoint(for_op.body):
                 iv = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
                 ia = [fx.Float32(for_op.inner_iter_args[0]), fx.Float32(for_op.inner_iter_args[1]),
-                      fx.Float32(for_op.inner_iter_args[2]), fx.Int32(for_op.inner_iter_args[3])]
+                      fx.Float32(for_op.inner_iter_args[2])]
                 nxt = _step(iv, ia)
                 scf.yield_([v.ir_value() for v in nxt])
 
-            # Persist the last 3 valid tokens into the ring state (safe for trailing -1 pads).
-            lp = fx.Int32(for_op.results[3])
-            if lp >= fx.Int32(0):
-                STATE[(lp & mask) * C + c] = fx.Float32(for_op.results[0])
-            if lp >= fx.Int32(1):
-                STATE[((lp - fx.Int32(1)) & mask) * C + c] = fx.Float32(for_op.results[1])
-            if lp >= fx.Int32(2):
-                STATE[((lp - fx.Int32(2)) & mask) * C + c] = fx.Float32(for_op.results[2])
+            r0 = fx.Float32(for_op.results[0])
+            r1 = fx.Float32(for_op.results[1])
+            r2 = fx.Float32(for_op.results[2])
+
+            def _commit_inline():
+                pm0 = POS[m0]
+                def _do_c():
+                    for_last = scf.ForOp(
+                        arith.index_cast(idx_ty, m0.ir_value()),
+                        arith.index_cast(idx_ty, m_end.ir_value()),
+                        arith.index_cast(idx_ty, fx.Int32(1).ir_value()),
+                        [fx.Int32(-1).ir_value()],
+                    )
+                    with ir.InsertionPoint(for_last.body):
+                        iv = fx.Int32(arith.index_cast(i32_ty, for_last.induction_variable))
+                        pv = POS[iv]
+                        cur_lp = fx.Int32(for_last.inner_iter_args[0])
+                        scf.yield_([(pv >= fx.Int32(0)).select(pv, cur_lp).ir_value()])
+                    lp = fx.Int32(for_last.results[0])
+                    _scf_if_void(lp >= fx.Int32(0), lambda: STATE.__setitem__((lp & mask) * C + c, r0))
+                    _scf_if_void(lp >= fx.Int32(1), lambda: STATE.__setitem__(((lp - fx.Int32(1)) & mask) * C + c, r1))
+                    _scf_if_void(lp >= fx.Int32(2), lambda: STATE.__setitem__(((lp - fx.Int32(2)) & mask) * C + c, r2))
+                _scf_if_void(pm0 >= fx.Int32(0), _do_c)
+
+            _scf_if_void(commit_inline != fx.Int32(0), _commit_inline)
+
+    @flyc.kernel
+    def _shortconv_commit_kernel(
+        X: fx.Pointer, STATE: fx.Pointer, POS: fx.Pointer,
+        M: fx.Int32, C: fx.Int32, state_w: fx.Int32,
+    ):
+        c = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        if c < C and M > fx.Int32(0):
+            mask = state_w - fx.Int32(1)
+            # Fixed-step binary search for last valid index (covers M <= 65536, branchless).
+            idx_ty = ir.IndexType.get()
+            i32_ty = ir.IntegerType.get_signless(32)
+            bs = scf.ForOp(
+                arith.index_cast(idx_ty, fx.Int32(0).ir_value()),
+                arith.index_cast(idx_ty, fx.Int32(16).ir_value()),
+                arith.index_cast(idx_ty, fx.Int32(1).ir_value()),
+                [fx.Int32(0).ir_value(), M.ir_value()],
+            )
+            with ir.InsertionPoint(bs.body):
+                cl = fx.Int32(bs.inner_iter_args[0])
+                ch = fx.Int32(bs.inner_iter_args[1])
+                mid = _shrui_i32(cl + ch, 1)
+                in_b = (cl < ch) & (mid < M)
+                safe_m = fx.min(mid, M - fx.Int32(1))
+                pos_ok = in_b & (POS[safe_m] >= fx.Int32(0))
+                nl = pos_ok.select(mid + fx.Int32(1), cl)
+                nh = (in_b & (POS[safe_m] < fx.Int32(0))).select(mid, ch)
+                scf.yield_([nl.ir_value(), nh.ir_value()])
+            last_m = fx.Int32(bs.results[0]) - fx.Int32(1)
+            for back in range_constexpr(3):
+                idx_m = last_m - fx.Int32(back)
+                if idx_m >= fx.Int32(0):
+                    pm = POS[idx_m]
+                    if pm >= fx.Int32(0):
+                        STATE[(pm & mask) * C + c] = X[idx_m * C + c].to(fx.Float32)
 
     @flyc.jit
     def launch(
@@ -392,11 +458,18 @@ def make_inkling_shortconv_launcher(dtype_str: str = "bf16", dynamic: int = 0):
         stream: fx.Stream = fx.Stream(None),
     ):
         gx = (C + fx.Int32(block_size - 1)) // fx.Int32(block_size)
-        _shortconv_kernel(X, W_STAT, DYN_W, STATE, POS, Y, M, C, head_dim, n_heads, state_w).launch(
-            grid=(fx.max(gx, fx.Int32(1)), 1, 1),
+        gy = (M + fx.Int32(TILE_M - 1)) // fx.Int32(TILE_M)
+        inline_c = (gy == fx.Int32(1)).select(fx.Int32(1), fx.Int32(0))
+        _shortconv_kernel(X, W_STAT, DYN_W, STATE, POS, Y, M, C, head_dim, n_heads, state_w, inline_c).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(gy, fx.Int32(1)), 1),
             block=(block_size, 1, 1),
             stream=stream,
         )
+        _scf_if_void(gy > fx.Int32(1), lambda: _shortconv_commit_kernel(X, STATE, POS, M, C, state_w).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        ))
 
     def sample_args():
         pe = flyc.from_c_void_p(elem_ty, None, assumed_align=16)

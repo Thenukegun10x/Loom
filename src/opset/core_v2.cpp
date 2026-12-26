@@ -1933,6 +1933,60 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(mnv_wmma)); !st) return st;
 
+    // Additive v2 op: core.inkling_moe_i8_wmma@v2 runs fused grouped per-row
+    // INT8 WMMA prefill for Inkling L20-23 (quant + align_sort + W13 SoftcappedSwiGLU + quant + W2 + reduce).
+    OpSchema mi8_wmma;
+    mi8_wmma.domain = "core";
+    mi8_wmma.name = "inkling_moe_i8_wmma";
+    mi8_wmma.since_version = 2;
+    mi8_wmma.min_inputs = 7;
+    mi8_wmma.max_inputs = 7;
+    mi8_wmma.min_outputs = 1;
+    mi8_wmma.max_outputs = 1;
+    mi8_wmma.inputs = {
+        {"x", dtype_bit(DType::BF16), false, false},
+        {"topk_ids", dtype_bit(DType::INT32), false, false},
+        {"topk_weights", dtype_bit(DType::FP32), false, false},
+        {"w13", dtype_bit(DType::INT8), false, false},
+        {"ws13", dtype_bit(DType::FP16), false, false},
+        {"w2", dtype_bit(DType::INT8), false, false},
+        {"ws2", dtype_bit(DType::FP16), false, false},
+    };
+    mi8_wmma.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+    mi8_wmma.attrs = {
+        {"gate_softcap", AttrKind::F64, false, true, 4.0},
+        {"up_softcap", AttrKind::F64, false, true, 25.0},
+    };
+    mi8_wmma.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    mi8_wmma.verify = [](const OpCallView& c) {
+        const TensorDesc& x = c.inputs[0];
+        const TensorDesc& ids = c.inputs[1];
+        const TensorDesc& wt = c.inputs[2];
+        const TensorDesc& w13 = c.inputs[3];
+        const TensorDesc& ws13 = c.inputs[4];
+        const TensorDesc& w2 = c.inputs[5];
+        const TensorDesc& ws2 = c.inputs[6];
+        if (x.rank != 2 || ids.rank != 2 || wt.rank != 2 ||
+            w13.rank != 3 || ws13.rank != 2 || w2.rank != 3 || ws2.rank != 2) {
+            return Status::error(StatusCode::VerifyFailed, "core.inkling_moe_i8_wmma@v2: rank mismatch");
+        }
+        const int64_t M = x.dims[0], K = x.dims[1], tk = ids.dims[1];
+        const int64_t E = w13.dims[0], N13 = w13.dims[1], I = N13 / 2, H = w2.dims[1];
+        if (M <= 0 || tk <= 0 || E <= 0 || ids.dims[0] != M || wt.dims[0] != M || wt.dims[1] != tk ||
+            (N13 % 128) != 0 || (H % 128) != 0 || (K % 128) != 0 || (I % 128) != 0 ||
+            w13.dims[2] != K || ws13.dims[0] != E || ws13.dims[1] != N13 ||
+            w2.dims[0] != E || w2.dims[2] != I || ws2.dims[0] != E || ws2.dims[1] != H) {
+            return Status::error(StatusCode::VerifyFailed, "core.inkling_moe_i8_wmma@v2: shape mismatch");
+        }
+        return Status::ok();
+    };
+    mi8_wmma.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[5].dims[1]}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(mi8_wmma)); !st) return st;
+
     // -----------------------------------------------------------------------
     // Inkling-2-Mini (inkling2_loop) additive v2 ops
     // -----------------------------------------------------------------------

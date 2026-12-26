@@ -247,12 +247,19 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_nvfp4_w2_wmma_small_bf16
     flydsl_inkling_attn_res_fp32
     flydsl_inkling_msg_gate_fp32
+    flydsl_inkling_msg_gate_norm_cat_fp32
+    flydsl_inkling_msg_gate_down_gemv_bf16
+    flydsl_inkling_msg_gate_down_wmma_bf16
+    flydsl_inkling_msg_gate_apply_gemv_fp32
+    flydsl_inkling_msg_gate_apply_tiled_fp32
     flydsl_inkling_shortconv_static_bf16
     flydsl_inkling_shortconv_dyn_bf16
     flydsl_inkling_norm_clip_bf16
     flydsl_inkling_kv_append_bf16
     flydsl_inkling_sdpa_bf16
     flydsl_inkling_moe_i8_w13_silu_bf16
+    flydsl_inkling_moe_i8_w13_silu_wmma_bf16
+    flydsl_inkling_moe_i8_w2_wmma_bf16
     flydsl_inkling_moe_i8_w2_reduce_bf16
     flydsl_inkling_softcap_bf16
     flydsl_inkling_cast_f32_bf16
@@ -317,6 +324,8 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4_wmma.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_i8_wmma.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_msg_gate.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM

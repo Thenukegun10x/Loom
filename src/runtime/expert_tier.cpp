@@ -158,6 +158,8 @@ void ExpertTier::release() {
     shadow_samples_ms_.clear();
     pending_pred_moe_ = -1;
     pending_pred_k_ = 0;
+    if (stage_wait_ev_) { (void)hipEventDestroy(static_cast<hipEvent_t>(stage_wait_ev_)); stage_wait_ev_ = nullptr; }
+    prefetched_full_moe_ = -1;
     if (stage_base_) { (void)hipFree(stage_base_); stage_base_ = nullptr; }
     stage_bytes_ = 0;
     if (h_page_state_pin_) { (void)hipHostFree(h_page_state_pin_); h_page_state_pin_ = nullptr; }
@@ -1028,6 +1030,46 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
 #endif
 }
 
+Status ExpertTier::prefetch_full_layer(uint32_t moe_idx, void* compute_stream) {
+#if !LOOM_HAS_HIP
+    (void)moe_idx; (void)compute_stream;
+    return Status::ok();
+#else
+    if (!active_ || !stage_base_ || !copy_stream_ || !copy_done_ev_ || moe_idx >= layers_.size()) {
+        return Status::ok();
+    }
+    if (prefetched_full_moe_ == static_cast<int32_t>(moe_idx) ||
+        last_staged_moe_ == static_cast<int32_t>(moe_idx)) {
+        return Status::ok();
+    }
+    hipStream_t hs = static_cast<hipStream_t>(compute_stream);
+    hipStream_t cs = static_cast<hipStream_t>(copy_stream_);
+    if (!stage_wait_ev_) {
+        hipEvent_t ev = nullptr;
+        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
+            return Status::ok();
+        }
+        stage_wait_ev_ = ev;
+    }
+    // Wait until prior chunk's compute finishes reading stage_base_ before overwriting it.
+    if (hipEventRecord(static_cast<hipEvent_t>(stage_wait_ev_), hs) != hipSuccess ||
+        hipStreamWaitEvent(cs, static_cast<hipEvent_t>(stage_wait_ev_), 0) != hipSuccess) {
+        return Status::ok();
+    }
+    const int32_t prev_last = last_staged_moe_;
+    last_staged_moe_ = -1;
+    if (Status st = stage_full_layer(moe_idx, copy_stream_); !st) {
+        last_staged_moe_ = prev_last;
+        return st;
+    }
+    if (hipEventRecord(static_cast<hipEvent_t>(copy_done_ev_), cs) != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "ExpertTier prefetch_full_layer event record failed");
+    }
+    prefetched_full_moe_ = static_cast<int32_t>(moe_idx);
+    return Status::ok();
+#endif
+}
+
 Status ExpertTier::stage_full_layer(uint32_t moe_idx, void* compute_stream) {
 #if !LOOM_HAS_HIP
     (void)moe_idx; (void)compute_stream;
@@ -1036,9 +1078,20 @@ Status ExpertTier::stage_full_layer(uint32_t moe_idx, void* compute_stream) {
     if (!active_ || !stage_base_ || moe_idx >= layers_.size()) {
         return Status::error(StatusCode::InvalidArg, "ExpertTier::stage_full_layer invalid state/args");
     }
+    if (prefetched_full_moe_ == static_cast<int32_t>(moe_idx) && copy_done_ev_ &&
+        compute_stream != copy_stream_) {
+        hipStream_t hs = static_cast<hipStream_t>(compute_stream);
+        if (hipStreamWaitEvent(hs, static_cast<hipEvent_t>(copy_done_ev_), 0) != hipSuccess) {
+            return Status::error(StatusCode::BackendError, "ExpertTier wait prefetch event failed");
+        }
+        prefetched_full_moe_ = -1;
+        last_staged_moe_ = static_cast<int32_t>(moe_idx);
+        return Status::ok();
+    }
     if (last_staged_moe_ == static_cast<int32_t>(moe_idx)) {
         return Status::ok();
     }
+    prefetched_full_moe_ = -1;
     const auto t0 = std::chrono::steady_clock::now();
     hipStream_t hs = static_cast<hipStream_t>(compute_stream);
     const LayerMeta& lm = layers_[moe_idx];

@@ -1890,30 +1890,40 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                 if (Status st = bind_w(lp + "mlp.experts.w2_weight", w2); !st) return st;
                 if (Status st = bind_w(lp + "mlp.experts.w2_weight_scale", ws2); !st) return st;
             }
-            AttrMap aq1;
-            aq1.set("group_size", H);
-            aq1.set("act_group_size", static_cast<int64_t>(0));
-            aq1.set("rot_block", static_cast<int64_t>(0));
-            aq1.set("rot_seed", static_cast<int64_t>(0));
-            std::vector<uint32_t> xq3;
-            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mlp_in_bf16}, 3, aq1, {}, xq3); !st) return st;
-            AttrMap g13;
-            g13.set("gate_softcap", cfg.mlp_gate_softcap);
-            g13.set("up_softcap", cfg.mlp_up_softcap);
-            std::vector<uint32_t> mid_o;
-            if (Status st = gb.add_node("core", "inkling_moe_i8_w13_silu", {xq3[0], xq3[1], topk_ids, w13, ws13}, 1, g13, {}, mid_o); !st) return st;
-            AttrMap aq2;
-            aq2.set("group_size", I);
-            aq2.set("act_group_size", static_cast<int64_t>(0));
-            aq2.set("rot_block", static_cast<int64_t>(0));
-            aq2.set("rot_seed", static_cast<int64_t>(0));
-            std::vector<uint32_t> mq3;
-            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mid_o[0]}, 3, aq2, {}, mq3); !st) return st;
-            uint32_t mq_3d = 0, ms_3d = 0;
-            if (Status st = reshape(mq3[0], {Mi, TK, I / 4}, mq_3d); !st) return st;
-            if (Status st = reshape(mq3[1], {Mi, TK, 1}, ms_3d); !st) return st;
-            if (Status st = gb.add_node("core", "inkling_moe_i8_w2_reduce", {mq_3d, ms_3d, topk_ids, topk_w, w2, ws2}, 1, AttrMap{}, {}, tmp); !st) return st;
-            mlp_out = tmp[0];
+            if (M >= 16u && (H % 128) == 0 && (I % 128) == 0 && ((I * 2) % 128) == 0) {
+                AttrMap ga;
+                ga.set("gate_softcap", cfg.mlp_gate_softcap);
+                ga.set("up_softcap", cfg.mlp_up_softcap);
+                if (Status st = gb.add_node("core", "inkling_moe_i8_wmma",
+                                            {mlp_in_bf16, topk_ids, topk_w, w13, ws13, w2, ws2},
+                                            1, ga, {}, tmp); !st) return st;
+                mlp_out = tmp[0];
+            } else {
+                AttrMap aq1;
+                aq1.set("group_size", H);
+                aq1.set("act_group_size", static_cast<int64_t>(0));
+                aq1.set("rot_block", static_cast<int64_t>(0));
+                aq1.set("rot_seed", static_cast<int64_t>(0));
+                std::vector<uint32_t> xq3;
+                if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mlp_in_bf16}, 3, aq1, {}, xq3); !st) return st;
+                AttrMap g13;
+                g13.set("gate_softcap", cfg.mlp_gate_softcap);
+                g13.set("up_softcap", cfg.mlp_up_softcap);
+                std::vector<uint32_t> mid_o;
+                if (Status st = gb.add_node("core", "inkling_moe_i8_w13_silu", {xq3[0], xq3[1], topk_ids, w13, ws13}, 1, g13, {}, mid_o); !st) return st;
+                AttrMap aq2;
+                aq2.set("group_size", I);
+                aq2.set("act_group_size", static_cast<int64_t>(0));
+                aq2.set("rot_block", static_cast<int64_t>(0));
+                aq2.set("rot_seed", static_cast<int64_t>(0));
+                std::vector<uint32_t> mq3;
+                if (Status st = gb.add_node("core", "act_rwht_quant_a8", {mid_o[0]}, 3, aq2, {}, mq3); !st) return st;
+                uint32_t mq_3d = 0, ms_3d = 0;
+                if (Status st = reshape(mq3[0], {Mi, TK, I / 4}, mq_3d); !st) return st;
+                if (Status st = reshape(mq3[1], {Mi, TK, 1}, ms_3d); !st) return st;
+                if (Status st = gb.add_node("core", "inkling_moe_i8_w2_reduce", {mq_3d, ms_3d, topk_ids, topk_w, w2, ws2}, 1, AttrMap{}, {}, tmp); !st) return st;
+                mlp_out = tmp[0];
+            }
         }
 
         uint32_t mc_b = 0, mc_f = 0, sum_f = 0, out_b = 0;
@@ -3775,13 +3785,23 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         const auto& nodes = ex.nodes();
         ExpertTier* tier_ptr = s.expert_tier.get();
         bool waiting_for_pred = expect_les && tier_ptr->has_contiguous_next_moe(0u);
+        if (s.use_inkling && mode == TierHookMode::FullStage && !nodes.empty()) {
+            // Overlap L20 (1.02 GB) H2D staging with L0-19 compute (zero extra VRAM).
+            Executable::NodeHook pf0;
+            pf0.node_index = 0u;
+            pf0.after_launch = [tier_ptr](void* const*, const LaunchContext&, void* st) -> Status {
+                return tier_ptr->prefetch_full_layer(0u, st);
+            };
+            hooks.push_back(std::move(pf0));
+        }
         for (uint32_t ni = 0; ni < static_cast<uint32_t>(nodes.size()); ++ni) {
             if (nodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
             if (s.use_inkling && mode == TierHookMode::FullStage) {
                 bool is_i8_layer = false;
                 for (uint32_t nj = ni + 1u; nj < static_cast<uint32_t>(nodes.size()); ++nj) {
                     if (nodes[nj].qualified_name.find("moe_topk_route") != std::string::npos) break;
-                    if (nodes[nj].qualified_name.find("inkling_moe_i8_w13_silu") != std::string::npos) {
+                    if (nodes[nj].qualified_name.find("inkling_moe_i8_w13_silu") != std::string::npos ||
+                        nodes[nj].qualified_name.find("inkling_moe_i8_wmma") != std::string::npos) {
                         is_i8_layer = true;
                         break;
                     }

@@ -148,6 +148,10 @@ public:
     // Prefill path hook: streams all `n_experts` of `moe_idx` into the reusable
     // full-layer VRAM staging buffer on `compute_stream`.
     Status stage_full_layer(uint32_t moe_idx, void* compute_stream);
+    // Begins async H2D staging of `moe_idx` into `stage_base_` on `copy_stream_`
+    // so PCIe overlaps earlier layers; subsequent `stage_full_layer(moe_idx, hs)`
+    // waits on `copy_done_ev_` instead of re-copying.
+    Status prefetch_full_layer(uint32_t moe_idx, void* compute_stream);
 
     // Multi-token verify path hook (stage_base_ bound at width n_experts):
     //   1. Copies `topk_ids` ([m, top_k] int32) to pinned host and dedupes unique experts.
@@ -232,6 +236,8 @@ private:
 
     void* copy_stream_ = nullptr;
     void* copy_done_ev_ = nullptr;
+    void* stage_wait_ev_ = nullptr;
+    int32_t prefetched_full_moe_ = -1;
     std::vector<void*> pref_done_evs_;
     std::vector<uint8_t> pref_live_;
     std::vector<std::vector<int32_t>> pref_issued_ids_;

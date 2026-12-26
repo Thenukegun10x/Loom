@@ -1671,6 +1671,17 @@ from nvfp4_wmma import (
     make_nvfp4_moe_w13_silu_bf16_wmma_launcher,
     make_nvfp4_moe_w2_bf16_wmma_launcher,
 )
+from inkling_i8_wmma import (
+    make_inkling_moe_i8_w13_silu_wmma_launcher,
+    make_inkling_moe_i8_w2_wmma_launcher,
+)
+from inkling_msg_gate import (
+    make_inkling_msg_gate_apply_gemv_launcher,
+    make_inkling_msg_gate_apply_tiled_launcher,
+    make_inkling_msg_gate_down_gemv_launcher,
+    make_inkling_msg_gate_down_wmma_launcher,
+    make_inkling_msg_gate_norm_cat_launcher,
+)
 from inkling import (
     make_inkling_attn_res_launcher,
     make_inkling_cast_launcher,
@@ -1788,6 +1799,13 @@ FACTORIES = {
     "inkling_sdpa": make_inkling_sdpa_launcher,
     "inkling_moe_i8_w13_silu": make_inkling_moe_i8_w13_silu_launcher,
     "inkling_moe_i8_w2_reduce": make_inkling_moe_i8_w2_reduce_launcher,
+    "inkling_moe_i8_w13_silu_wmma": make_inkling_moe_i8_w13_silu_wmma_launcher,
+    "inkling_moe_i8_w2_wmma": make_inkling_moe_i8_w2_wmma_launcher,
+    "inkling_msg_gate_norm_cat": make_inkling_msg_gate_norm_cat_launcher,
+    "inkling_msg_gate_down_gemv": make_inkling_msg_gate_down_gemv_launcher,
+    "inkling_msg_gate_down_wmma": make_inkling_msg_gate_down_wmma_launcher,
+    "inkling_msg_gate_apply_gemv": make_inkling_msg_gate_apply_gemv_launcher,
+    "inkling_msg_gate_apply_tiled": make_inkling_msg_gate_apply_tiled_launcher,
     "inkling_softcap": make_inkling_softcap_launcher,
     "inkling_cast": make_inkling_cast_launcher,
     "inkling_rmsnorm_f32": make_inkling_rmsnorm_f32_launcher,

@@ -1702,9 +1702,83 @@ static Status launch_inkling_attn_res(void* const* bufs, const LaunchContext& ct
 
     if _has("flydsl_inkling_msg_gate_fp32"):
         sym = f"loom_aot_flydsl_inkling_msg_gate_fp32_{arch}"
-        parts.append(f"""
+        has_fast_mg = all(_has(k) for k in (
+            "flydsl_inkling_msg_gate_norm_cat_fp32",
+            "flydsl_inkling_msg_gate_down_gemv_bf16",
+            "flydsl_inkling_msg_gate_down_wmma_bf16",
+            "flydsl_inkling_msg_gate_apply_gemv_fp32",
+            "flydsl_inkling_msg_gate_apply_tiled_fp32",
+        ))
+        if has_fast_mg:
+            snc = f"loom_aot_flydsl_inkling_msg_gate_norm_cat_fp32_{arch}"
+            sdg = f"loom_aot_flydsl_inkling_msg_gate_down_gemv_bf16_{arch}"
+            sdw = f"loom_aot_flydsl_inkling_msg_gate_down_wmma_bf16_{arch}"
+            sag = f"loom_aot_flydsl_inkling_msg_gate_apply_gemv_fp32_{arch}"
+            sat = f"loom_aot_flydsl_inkling_msg_gate_apply_tiled_fp32_{arch}"
+            parts.append(f"""
+static void init_inkling_msg_gate() {{
+    init_flydsl_inkling_msg_gate_fp32();
+    init_flydsl_inkling_msg_gate_norm_cat_fp32();
+    init_flydsl_inkling_msg_gate_down_gemv_bf16();
+    init_flydsl_inkling_msg_gate_down_wmma_bf16();
+    init_flydsl_inkling_msg_gate_apply_gemv_fp32();
+    init_flydsl_inkling_msg_gate_apply_tiled_fp32();
+}}
+static void unload_inkling_msg_gate() {{
+    unload_flydsl_inkling_msg_gate_apply_tiled_fp32();
+    unload_flydsl_inkling_msg_gate_apply_gemv_fp32();
+    unload_flydsl_inkling_msg_gate_down_wmma_bf16();
+    unload_flydsl_inkling_msg_gate_down_gemv_bf16();
+    unload_flydsl_inkling_msg_gate_norm_cat_fp32();
+    unload_flydsl_inkling_msg_gate_fp32();
+}}
+static size_t align256_mg(size_t x) {{ return (x + 255u) & ~size_t(255u); }}
+static size_t workspace_inkling_msg_gate(const KernelMatchQuery& q) {{
+    if (!q.inputs || q.inputs->size() < 3) return 0;
+    const auto& ins = *q.inputs;
+    const size_t M = static_cast<size_t>(ins[0].dims[0]);
+    const size_t H = static_cast<size_t>(ins[0].dims[1]);
+    const size_t R = static_cast<size_t>(ins[2].dims[0]);
+    if (R != 64u || (H % 8u) != 0u) return 0;
+    return align256_mg(M * 2u * H * 2u) + align256_mg(M * R * 2u);
+}}
+static Status launch_inkling_msg_gate(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& hs = ctx.inputs[0];
+    const TensorDesc& dw = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(hs.dims[0]);
+    const int32_t H = static_cast<int32_t>(hs.dims[1]);
+    const int32_t R = static_cast<int32_t>(dw.dims[0]);
+    const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
+    if (M <= 0 || H <= 0) return Status::ok();
+    const size_t b_cat = align256_mg(static_cast<size_t>(M) * 2u * static_cast<size_t>(H) * 2u);
+    const size_t b_g = align256_mg(static_cast<size_t>(M) * static_cast<size_t>(R) * 2u);
+    if (R == 64 && ((H % 8) == 0) && ctx.workspace && ctx.workspace_bytes >= (b_cat + b_g)) {{
+        uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
+        void* p_cat = ws;
+        void* p_g = ws + b_cat;
+        int32_t rc = {snc}_call(bufs[0], bufs[1], p_cat, M, H, eps, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate norm_cat failed (rc=" + std::to_string(rc) + ")");
+        if (M >= 16) {{
+            rc = {sdw}_call(p_cat, bufs[2], p_g, M, 2 * H, R, ctx.stream);
+            if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate down_wmma failed (rc=" + std::to_string(rc) + ")");
+            rc = {sat}_call(bufs[0], bufs[1], p_g, bufs[3], bufs[4], bufs[5], M, H, R, ctx.stream);
+        }} else {{
+            rc = {sdg}_call(p_cat, bufs[2], p_g, M, 2 * H, R, ctx.stream);
+            if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate down_gemv failed (rc=" + std::to_string(rc) + ")");
+            rc = {sag}_call(bufs[0], bufs[1], p_g, bufs[3], bufs[4], bufs[5], M, H, R, ctx.stream);
+        }}
+        if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate apply failed (rc=" + std::to_string(rc) + ")");
+        return Status::ok();
+    }}
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, H, R, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_msg_gate failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+        else:
+            parts.append(f"""
 static void init_inkling_msg_gate() {{ init_flydsl_inkling_msg_gate_fp32(); }}
 static void unload_inkling_msg_gate() {{ unload_flydsl_inkling_msg_gate_fp32(); }}
+static size_t workspace_inkling_msg_gate(const KernelMatchQuery&) {{ return 0; }}
 static Status launch_inkling_msg_gate(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& hs = ctx.inputs[0];
     const TensorDesc& dw = ctx.inputs[2];
@@ -1802,6 +1876,100 @@ static Status launch_inkling_sdpa(void* const* bufs, const LaunchContext& ctx) {
     int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
         M, NH, KVH, D, cap, sw, re, dr, sc, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_sdpa failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}""")
+
+    if _has("flydsl_inkling_moe_i8_w13_silu_wmma_bf16") and _has("flydsl_inkling_moe_i8_w2_wmma_bf16") and \
+       _has("flydsl_act_rwht_quant_a8_pt_bf16") and _has("flydsl_moe_align_sort_int32") and _has("flydsl_moe_weighted_reduce_bf16"):
+        qpt = f"loom_aot_flydsl_act_rwht_quant_a8_pt_bf16_{arch}"
+        srt = f"loom_aot_flydsl_moe_align_sort_int32_{arch}"
+        sw13 = f"loom_aot_flydsl_inkling_moe_i8_w13_silu_wmma_bf16_{arch}"
+        sw2 = f"loom_aot_flydsl_inkling_moe_i8_w2_wmma_bf16_{arch}"
+        sred = f"loom_aot_flydsl_moe_weighted_reduce_bf16_{arch}"
+        parts.append(f"""
+static void init_inkling_moe_i8_wmma() {{
+    init_flydsl_act_rwht_quant_a8_pt_bf16();
+    init_flydsl_moe_align_sort_int32();
+    init_flydsl_inkling_moe_i8_w13_silu_wmma_bf16();
+    init_flydsl_inkling_moe_i8_w2_wmma_bf16();
+    init_flydsl_moe_weighted_reduce_bf16();
+}}
+static void unload_inkling_moe_i8_wmma() {{
+    unload_flydsl_moe_weighted_reduce_bf16();
+    unload_flydsl_inkling_moe_i8_w2_wmma_bf16();
+    unload_flydsl_inkling_moe_i8_w13_silu_wmma_bf16();
+    unload_flydsl_moe_align_sort_int32();
+    unload_flydsl_act_rwht_quant_a8_pt_bf16();
+}}
+static size_t align256_i8w(size_t x) {{ return (x + 255u) & ~size_t(255u); }}
+static size_t workspace_inkling_moe_i8_wmma(const KernelMatchQuery& q) {{
+    if (!q.inputs || q.inputs->size() < 7) return 0;
+    const auto& ins = *q.inputs;
+    const size_t M = static_cast<size_t>(ins[0].dims[0]);
+    const size_t K = static_cast<size_t>(ins[0].dims[1]);
+    const size_t tk = static_cast<size_t>(ins[1].dims[1]);
+    const size_t E = static_cast<size_t>(ins[3].dims[0]);
+    const size_t I = static_cast<size_t>(ins[3].dims[1] / 2);
+    const size_t H = static_cast<size_t>(ins[5].dims[1]);
+    const size_t mp = M * tk;
+    return align256_i8w(M * (K / 4u) * 4u) + align256_i8w(M * 4u) + align256_i8w(M * 4u) +
+           align256_i8w(mp * 4u) + align256_i8w((E + 1u) * 4u) +
+           align256_i8w(mp * I * 2u) +
+           align256_i8w(mp * (I / 4u) * 4u) + align256_i8w(mp * 4u) + align256_i8w(mp * 4u) +
+           align256_i8w(mp * H * 2u);
+}}
+static Status launch_inkling_moe_i8_wmma(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const TensorDesc& ids = ctx.inputs[1];
+    const TensorDesc& w13 = ctx.inputs[3];
+    const TensorDesc& w2 = ctx.inputs[5];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t K = static_cast<int32_t>(x.dims[1]);
+    const int32_t tk = static_cast<int32_t>(ids.dims[1]);
+    const int32_t E = static_cast<int32_t>(w13.dims[0]);
+    const int32_t I = static_cast<int32_t>(w13.dims[1] / 2);
+    const int32_t H = static_cast<int32_t>(w2.dims[1]);
+    if (M <= 0 || tk <= 0 || E <= 0) return Status::ok();
+    const size_t mp = static_cast<size_t>(M) * static_cast<size_t>(tk);
+    const size_t b_xq = align256_i8w(static_cast<size_t>(M) * static_cast<size_t>(K / 4) * 4u);
+    const size_t b_xs = align256_i8w(static_cast<size_t>(M) * 4u);
+    const size_t b_xsum = align256_i8w(static_cast<size_t>(M) * 4u);
+    const size_t b_slot = align256_i8w(mp * 4u);
+    const size_t b_off = align256_i8w(static_cast<size_t>(E + 1) * 4u);
+    const size_t b_mid = align256_i8w(mp * static_cast<size_t>(I) * 2u);
+    const size_t b_mq = align256_i8w(mp * static_cast<size_t>(I / 4) * 4u);
+    const size_t b_ms = align256_i8w(mp * 4u);
+    const size_t b_msum = align256_i8w(mp * 4u);
+    const size_t b_part = align256_i8w(mp * static_cast<size_t>(H) * 2u);
+    const size_t total = b_xq + b_xs + b_xsum + b_slot + b_off + b_mid + b_mq + b_ms + b_msum + b_part;
+    if (!ctx.workspace || ctx.workspace_bytes < total) {{
+        return Status::error(StatusCode::OutOfMemory, "inkling_moe_i8_wmma workspace too small");
+    }}
+    uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
+    void* p_xq = ws; ws += b_xq;
+    void* p_xs = ws; ws += b_xs;
+    void* p_xsum = ws; ws += b_xsum;
+    void* p_slot = ws; ws += b_slot;
+    void* p_off = ws; ws += b_off;
+    void* p_mid = ws; ws += b_mid;
+    void* p_mq = ws; ws += b_mq;
+    void* p_ms = ws; ws += b_ms;
+    void* p_msum = ws; ws += b_msum;
+    void* p_part = ws;
+    const float gcap = static_cast<float>(ctx.attrs->get_f64("gate_softcap", 4.0));
+    const float ucap = static_cast<float>(ctx.attrs->get_f64("up_softcap", 25.0));
+    int32_t rc = {qpt}_call(bufs[0], p_xq, p_xs, p_xsum, M, K, K, 0, 0, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_moe_i8_wmma quant x failed (rc=" + std::to_string(rc) + ")");
+    rc = {srt}_call(bufs[1], p_slot, p_off, M * tk, E, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_moe_i8_wmma align_sort failed (rc=" + std::to_string(rc) + ")");
+    rc = {sw13}_call(p_xq, p_xs, p_slot, p_off, bufs[3], bufs[4], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_moe_i8_wmma w13 failed (rc=" + std::to_string(rc) + ")");
+    rc = {qpt}_call(p_mid, p_mq, p_ms, p_msum, M * tk, I, I, 0, 0, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_moe_i8_wmma quant mid failed (rc=" + std::to_string(rc) + ")");
+    rc = {sw2}_call(p_mq, p_ms, p_slot, p_off, bufs[5], bufs[6], p_part, M, tk, E, H, I, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_moe_i8_wmma w2 failed (rc=" + std::to_string(rc) + ")");
+    rc = {sred}_call(p_part, bufs[2], bufs[7], M, tk, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_moe_i8_wmma reduce failed (rc=" + std::to_string(rc) + ")");
     return Status::ok();
 }}""")
 
@@ -2234,10 +2402,47 @@ def _emit_moe_v2_reg(entry_ids: set, arch: str) -> str:
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
 
+    if (_has("flydsl_inkling_moe_i8_w13_silu_wmma_bf16") and _has("flydsl_inkling_moe_i8_w2_wmma_bf16") and
+        _has("flydsl_act_rwht_quant_a8_pt_bf16") and _has("flydsl_moe_align_sort_int32") and _has("flydsl_moe_weighted_reduce_bf16")):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "inkling_moe_i8_wmma", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_inkling_moe_i8_wmma";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.hip_graph_safe = true;
+        ke.input_dtypes = {{DType::BF16, DType::INT32, DType::FP32, DType::INT8, DType::FP16, DType::INT8, DType::FP16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.workspace_fn = workspace_inkling_moe_i8_wmma;
+        ke.launch = launch_inkling_moe_i8_wmma;
+        ke.init_module = init_inkling_moe_i8_wmma;
+        ke.unload_module = unload_inkling_moe_i8_wmma;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
+    if _has("flydsl_inkling_msg_gate_fp32"):
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "inkling_msg_gate", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.variant_id = "flydsl_inkling_msg_gate_fp32";
+        ke.arch = "{arch}";
+        ke.device = DeviceType::Hip;
+        ke.backend = Backend::FlyDsl;
+        ke.priority = 100;
+        ke.hip_graph_safe = true;
+        ke.input_dtypes = {{DType::FP32, DType::FP32, DType::BF16, DType::FP32, DType::FP32}};
+        ke.output_dtypes = {{DType::FP32}};
+        ke.workspace_fn = workspace_inkling_msg_gate;
+        ke.launch = launch_inkling_msg_gate;
+        ke.init_module = init_inkling_msg_gate;
+        ke.unload_module = unload_inkling_msg_gate;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+
     for op_n, vid, fn_n, ins, outs in (
         ("inkling_attn_res", "flydsl_inkling_attn_res_fp32", "inkling_attn_res", "{}", "{}"),
-        ("inkling_msg_gate", "flydsl_inkling_msg_gate_fp32", "inkling_msg_gate",
-         "{DType::FP32, DType::FP32, DType::BF16, DType::FP32, DType::FP32}", "{DType::FP32}"),
         ("inkling_shortconv", "flydsl_inkling_shortconv_bf16", "inkling_shortconv", "{}", "{DType::BF16}"),
         ("inkling_norm_clip", "flydsl_inkling_norm_clip_bf16", "inkling_norm_clip",
          "{DType::BF16, DType::BF16, DType::INT32}", "{DType::BF16}"),
@@ -4504,6 +4709,10 @@ def main() -> int:
     nvfp4_wmma_file = nvfp4_wmma_file.resolve() if nvfp4_wmma_file.is_file() else None
     inkling_file = kernels_dir / "inkling.py"
     inkling_file = inkling_file.resolve() if inkling_file.is_file() else None
+    inkling_i8_wmma_file = kernels_dir / "inkling_i8_wmma.py"
+    inkling_i8_wmma_file = inkling_i8_wmma_file.resolve() if inkling_i8_wmma_file.is_file() else None
+    inkling_msg_gate_file = kernels_dir / "inkling_msg_gate.py"
+    inkling_msg_gate_file = inkling_msg_gate_file.resolve() if inkling_msg_gate_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -4576,6 +4785,14 @@ def main() -> int:
             extra_deps.append(nvfp4_file)
         if nvfp4_wmma_file and e.get("factory") in ("nvfp4_moe_w13_silu_bf16_wmma", "nvfp4_moe_w2_bf16_wmma"):
             extra_deps.append(nvfp4_wmma_file)
+            if nvfp4_file:
+                extra_deps.append(nvfp4_file)
+        if inkling_msg_gate_file and str(e.get("factory", "")).startswith("inkling_msg_gate_"):
+            extra_deps.append(inkling_msg_gate_file)
+            if nvfp4_file:
+                extra_deps.append(nvfp4_file)
+        if inkling_i8_wmma_file and e.get("factory") in ("inkling_moe_i8_w13_silu_wmma", "inkling_moe_i8_w2_wmma"):
+            extra_deps.append(inkling_i8_wmma_file)
             if nvfp4_file:
                 extra_deps.append(nvfp4_file)
         if inkling_file and str(e.get("factory", "")).startswith("inkling_"):
