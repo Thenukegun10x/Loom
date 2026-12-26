@@ -504,11 +504,6 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
         const double wall_ms = std::chrono::duration<double, std::milli>(w1 - w0).count() / iters;
         if (out_wall_ms) *out_wall_ms = wall_ms;
     }
-    if (!node_hooks_.empty()) {
-        // Per-node event replay below does not invoke host node hooks; skip to avoid
-        // executing hooked graphs (e.g. offloaded MoE) with un-remapped/unstaged buffers.
-        return Status::ok();
-    }
     std::vector<int> ev_start(nodes_.size(), -1), ev_end(nodes_.size(), -1);
     size_t timed_nodes = 0;
     for (size_t i = 0; i < nodes_.size(); ++i) {
@@ -525,6 +520,7 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
         }
     }
     auto enqueue_all = [&]() -> Status {
+        size_t hook_cursor = 0;
         (void)hipEventRecordWithFlags(evs[0], hs, hipEventRecordExternal);
         for (size_t i = 0; i < nodes_.size(); ++i) {
             const CompiledNode& cn = nodes_[i];
@@ -545,6 +541,14 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
             ctx.num_outputs = static_cast<uint32_t>(cn.output_descs.size());
             ctx.attrs = &cn.attrs;
             if (Status st = cn.kernel->launch(flat_buffers_.data(), ctx); !st) return st;
+            while (hook_cursor < node_hooks_.size() && node_hooks_[hook_cursor].node_index == i) {
+                if (node_hooks_[hook_cursor].after_launch) {
+                    if (Status st = node_hooks_[hook_cursor].after_launch(flat_buffers_.data(), ctx, stream); !st) {
+                        return st;
+                    }
+                }
+                ++hook_cursor;
+            }
             if (ev_end[i] >= 0) {
                 (void)hipEventRecordWithFlags(evs[ev_end[i]], hs, hipEventRecordExternal);
             }
@@ -554,7 +558,8 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
     hipGraph_t pg = nullptr;
     hipGraphExec_t pge = nullptr;
     bool use_graph = false;
-    if (hip_graph_eligible_ && hipStreamBeginCapture(hs, hipStreamCaptureModeGlobal) == hipSuccess) {
+    if (node_hooks_.empty() && hip_graph_eligible_ &&
+        hipStreamBeginCapture(hs, hipStreamCaptureModeGlobal) == hipSuccess) {
         Status cst = enqueue_all();
         if (hipStreamEndCapture(hs, &pg) == hipSuccess && cst && pg &&
             hipGraphInstantiate(&pge, pg, nullptr, nullptr, 0) == hipSuccess && pge) {
