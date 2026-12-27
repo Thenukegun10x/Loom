@@ -10,7 +10,8 @@ Safety & design properties:
      or generic presets (default, small, dense-7b).
   3. Direct manifest kernel-ID keying: tunes every tunable entry in
      kernels/flydsl/manifest.json independently (v1, INT4 W4A8, MoE, INT8 W8A8,
-     Markov chain, split-K decode attention) with per-file SHA256 drift tracking.
+     NVFP4/INT8 Inkling MoE GEMV, Markov chain, split-K decode attention) with
+     per-file SHA256 drift tracking.
   4. Cold-cache measurement: ring buffer rotation (> 64 MB MALL) where applicable
      and 128 MB L2/MALL flush fallback when ring == 1.
   5. CPU accuracy gate on every workload BEFORE any candidate enters ranking.
@@ -67,6 +68,8 @@ _FAMILY_ALIASES: Dict[str, Tuple[str, ...]] = {
     ),
     "markov": ("markov_i8_w8a8_argmax_part",),
     "attn": ("loom_decode_splitk", "loom_decode_i8_splitk"),
+    "nvfp4": ("nvfp4_moe_w13_silu", "nvfp4_moe_w2"),
+    "inkling": ("inkling_moe_i8_w13_silu", "inkling_moe_i8_w2_reduce"),
 }
 
 
@@ -361,7 +364,7 @@ def main() -> int:
     parser.add_argument("--profile", type=Path, default=None, help="Load saved JSON workload profile")
     parser.add_argument("--save-profile", type=Path, default=None, help="Write extracted workload profile JSON")
     parser.add_argument("--preset", default="default", choices=sorted(PRESETS.keys()))
-    parser.add_argument("--families", default="", help="Comma-separated families/aliases (v1,i4,moe,i8,markov,attn or factory names)")
+    parser.add_argument("--families", default="", help="Comma-separated families/aliases (v1,i4,moe,i8,markov,attn,nvfp4,inkling or factory names)")
     parser.add_argument("--ids", default="", help="Comma-separated manifest kernel IDs")
     parser.add_argument("--ops", default="", help="Backward-compat comma-separated op/factory filter")
     parser.add_argument("--dry-run", action="store_true", help="Extract profile and print tuning plan without compiling/running GPU")

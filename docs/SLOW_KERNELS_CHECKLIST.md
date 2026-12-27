@@ -7,6 +7,10 @@ Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollu
   - Prefill profiling now writes `d_chunk_tok` from the last request prompt (padded like the real tail layout) or a seeded fallback, and profiles captured tail tiers M=64/256/512 too; decode M=1 token and single-forward verify rows are seeded/current rather than stale buffer contents.
   - Zero-GPU view nodes (`OpFlags::ViewAlias`, e.g. `core.reshape@v2` / `hip_reshape_view`) are excluded from HIP event timing and reported as `(host view, not timed)` with counts.
   - `profile_nodes` now measures event-free graph wall time alongside event-sum and prints `wall=... | event-sum=... (overhead=...) | host-views=...`. Verified: decode M=1 wall ~4.05 ms vs real AR ~4.16 ms/tok; short tail M=64 wall ~15.4 ms vs actual prefill26 ~19.0 ms (LM head/host/cold); long M=1024 wall ~77.3 ms vs actual prefill1005 ~80.1 ms; repeat profiles stable within ~0.1 ms.
+- [x] Inkling NVFP4/INT8 MoE decode GEMV autotune coverage (phase 1):
+  - Wired `nvfp4_moe_w13_silu`, `nvfp4_moe_w2`, `inkling_moe_i8_w13_silu`, `inkling_moe_i8_w2_reduce` into `tools/autotune_specs.py` (`FACTORY_SOURCE_FILE`, compact search spaces over lane_group/rows_per_warp/warps_per_block/cache_mod/ilp, M=1 decoder workloads from model profile, CPU refs for packed sizes <=64 MiB else manifest-default anchor check) and added `nvfp4`/`inkling` family aliases + an `inkling-2-mini` preset.
+  - Verified on `--preset small` (all 4 kernels pass CPU-ref gates with cos=1.000000) and `--preset inkling-2-mini` default params compile/run through loom_bench (fill-byte anchor check passes).
+  - Real Inkling-2-Mini run (`--reps 50 --warmup 20`, 93 tested / 0 rejected) promoted: NVFP4 w13 `rows_per_warp=8, cache_mod=3` (+7.8%; reps100 ABBA 51.65->47.45 us, +8.1%), NVFP4 w2 `rows_per_warp=4, cache_mod=2` (+35.8%; ABBA 34.35->19.10 us, +44.4%), INT8 w13 `rows_per_warp=8, cache_mod=1` (+3.6%; ABBA 82.35->79.10 us, +4.0%); INT8 w2 kept default. Note: NVFP4 numbers were tuned before concurrent `nvfp4.py` packed-scale edits landed (`dispatch_v2` records old `nvfp4.py` hash 7c35f0a1); rerun NVFP4 after those changes before releasing the table.
 - [x] Zaya MTP verify micro-optimizations (o_proj activation quant + router down token tiling):
   - Added a no-XSUM `act_rwht_quant_a8_pt_nosum` variant for `linear_i8_w8a8` (the op never consumes XSUM), removing dead sum reduction for M>1 linear projections such as M=24 o_proj; kept M=1 register-quant paths unchanged.
   - Added a token-tiled (`tile_m=4`) router down-projection kernel selected for M divisible by 4 (MTP M=24, prefill buckets), reusing each weight load across 4 tokens.
@@ -73,6 +77,6 @@ Measurement note: cold checks must rotate >=4 weight buffers (or otherwise pollu
 - [ ] Long-context cold BF16 decode: `loom_decode` KV=65536 **~200 GB/s cold** (vs **468 GB/s warm**).
 
 ## Tuning hygiene
-- [ ] Fix MoE autotune benchmark config to use ring rotation + `batch=1` (current `batch=2` + 128 MB write-flush hides cold weights in MALL and adds writeback noise).
+- [x] MoE autotune benchmark config uses ring rotation + `batch=1` (workloads now set `batch=1`/`use_ring`; MoE weight/scale buffers get >=4 ring copies when <=3 GiB total via `_moe_ring_for_bytes`, else target-ring fallback; 128 MB flush only when ring==1). Fill-byte anchors use non-saturated output scales and scale-safe cosine.
 - [ ] RMSNorm v2 winner chosen via noisy ~2 us ABBA: selected **3.38 us** vs cached best **1.996 us** on `1x2048`.
 - [ ] Guard tiny i4 timings against bogus sub-0.2 us cache samples (high CV), and prefer batched timing for sub-10 us kernels.

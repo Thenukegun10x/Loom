@@ -12,6 +12,8 @@ Zero hardcoded model names or machine-specific ROCm/FlyDSL paths:
       moe_i4:    moe_i4_w4a8_gu_silu_q8 (direct+grouped), moe_i4_w4a8_down (direct+grouped)
       i8_w8a8:   linear_i8_w8a8_gemv, smallk, qkv, gu_silu, markov_i8_w8a8_argmax_part
       attention: loom_decode_splitk, loom_decode_i8_splitk
+      nvfp4:     moe_nvfp4_w13_silu, moe_nvfp4_w2 (resident NVFP4 MoE GEMV)
+      inkling:   inkling_moe_i8_w13_silu, inkling_moe_i8_w2_reduce (offloaded INT8 MoE GEMV)
 """
 
 from __future__ import annotations
@@ -100,6 +102,10 @@ FACTORY_SOURCE_FILE: Dict[str, str] = {
     "markov_i8_w8a8_argmax_final": "linear_i8_w8a8.py",
     "moe_i4_w4a8_gu_silu_q8": "moe_v2.py",
     "moe_i4_w4a8_down": "moe_v2.py",
+    "nvfp4_moe_w13_silu": "nvfp4.py",
+    "nvfp4_moe_w2": "nvfp4.py",
+    "inkling_moe_i8_w13_silu": "inkling.py",
+    "inkling_moe_i8_w2_reduce": "inkling.py",
 }
 
 
@@ -222,6 +228,35 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "bf16_linear_shapes": [{"m": 1, "n": 11008, "k": 4096, "weight": 1.0}],
         "bf16_wmma_shapes": [{"m": 128, "n": 4096, "k": 4096, "weight": 1.0}, {"m": 128, "n": 11008, "k": 4096, "weight": 1.0}],
         "moe_shapes": [],
+    },
+    "inkling-2-mini": {
+        "name": "preset:inkling-2-mini",
+        "hidden_size": 2304,
+        "intermediate_size": 1152,
+        "moe_intermediate_size": 1152,
+        "num_experts": 128,
+        "top_k": 8,
+        "num_heads": 24,
+        "num_kv_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 201024,
+        "prefill_m": 768,
+        "verify_m": 1,
+        "draft_block_size": 1,
+        "markov_rank": 256,
+        "kv_lens": [512, 2048],
+        "i4_modes": [],
+        "i4_linear_shapes": [],
+        "i4_qkv_shapes": [],
+        "i4_gu_shapes": [],
+        "i8_linear_shapes": [],
+        "i8_qkv_shapes": [],
+        "i8_gu_shapes": [],
+        "bf16_linear_shapes": [],
+        "bf16_wmma_shapes": [],
+        "moe_shapes": [
+            {"e": 128, "i_dim": 1152, "k": 2304, "top_k": 8, "weight": 1.0},
+        ],
     },
 }
 
@@ -611,6 +646,70 @@ def _ring_for_bytes(w_bytes: int, target_ring_mb: int) -> int:
     return max(1, min(16, target // max(w_bytes, 1)))
 
 
+def _moe_ring_for_bytes(total_bytes: int, target_ring_mb: int) -> int:
+    """Cold MoE weight rotation: prefer at least 4 ring copies when <=3 GiB total, else honor target."""
+    ring = _ring_for_bytes(total_bytes, target_ring_mb)
+    if ring < 4 and total_bytes > 0 and total_bytes * 4 <= (3 << 30):
+        ring = 4
+    return ring
+
+
+# ---------------------------------------------------------------------------
+# NVFP4 / Inkling MoE CPU reference helpers
+# ---------------------------------------------------------------------------
+def _build_e4m3fn_table() -> np.ndarray:
+    tab = np.zeros(256, dtype=np.float32)
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0x0F
+        mant = b & 0x07
+        if exp == 15 and mant == 7:
+            tab[b] = np.nan
+        elif exp == 0:
+            tab[b] = sign * np.ldexp(float(mant), -9)
+        else:
+            tab[b] = sign * np.ldexp(1.0 + mant / 8.0, exp - 7)
+    return tab
+
+
+_E4M3FN_TABLE = _build_e4m3fn_table()
+_E2M1_TABLE = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=np.float32,
+)
+
+
+def _softcap_swiglu_np(g: np.ndarray, u: np.ndarray, gate_cap: float, up_cap: float) -> np.ndarray:
+    g = np.asarray(g, dtype=np.float32)
+    u = np.asarray(u, dtype=np.float32)
+    gc = (gate_cap * np.tanh(g / gate_cap)) if gate_cap > 0.0 else g
+    uc = (up_cap * np.tanh(u / up_cap)) if up_cap > 0.0 else u
+    s = 1.0 / (1.0 + np.exp(-np.clip(g, -60.0, 60.0)))
+    return (gc * s * uc).astype(np.float32)
+
+
+def _nvfp4_dequant_expert(wp_e: np.ndarray, ws_e: np.ndarray, outer_e: np.float32) -> np.ndarray:
+    """Decode one expert [N, K/2] packed nibbles + [N, K/16] E4M3 scales -> FP32 [N, K] weights."""
+    n, k2 = wp_e.shape
+    k = k2 * 2
+    codes = np.empty((n, k), dtype=np.uint8)
+    codes[:, 0::2] = wp_e & np.uint8(0x0F)
+    codes[:, 1::2] = (wp_e >> np.uint8(4)) & np.uint8(0x0F)
+    vals = _E2M1_TABLE[codes]
+    # Kernel multiplies the int dot (which already carries 2*E2M1) by outer_prefolded.
+    sf = _E4M3FN_TABLE[ws_e].astype(np.float32) * np.float32(2.0 * outer_e)
+    vals *= np.repeat(sf, 16, axis=-1)
+    return vals
+
+
+def _gen_moe_ids(m: int, top_k: int, e: int) -> np.ndarray:
+    return np.array(
+        [[(t * 7 + r * 11) % max(e, 1) for r in range(top_k)] for t in range(m)],
+        dtype=np.int32,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Search spaces (compact, high-signal, always includes manifest default)
 # ---------------------------------------------------------------------------
@@ -766,6 +865,73 @@ def search_space_for_entry(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
             for tk in (16, 32, 64)
             for cm in (0, 2)
         ]
+    elif fac == "nvfp4_moe_w13_silu":
+        ag = int((anchor or {}).get("use_act_g", 32))
+        cands = []
+
+        def _c13(lg: int, rpw: int, w: int, cm: int, ilp: int) -> None:
+            cands.append({
+                "lane_group": lg, "rows_per_warp": rpw, "warps_per_block": w,
+                "cache_mod": cm, "ilp": ilp, "use_act_g": ag,
+            })
+
+        for lg, rpw in ((16, 4), (8, 8), (32, 2), (16, 8), (8, 16), (4, 16)):
+            for cm in (1, 2, 3):
+                _c13(lg, rpw, 4, cm, 2)
+        for lg, rpw in ((16, 4), (8, 8)):
+            for w in (2, 8):
+                _c13(lg, rpw, w, 2, 2)
+            _c13(lg, rpw, 4, 2, 1)
+            _c13(lg, rpw, 4, 0, 2)
+    elif fac == "nvfp4_moe_w2":
+        ag = int((anchor or {}).get("use_act_g", 32))
+        fr = int((anchor or {}).get("fused_reduce", 1))
+        cands = []
+
+        def _c2(lg: int, rpw: int, w: int, cm: int, ilp: int) -> None:
+            cands.append({
+                "lane_group": lg, "rows_per_warp": rpw, "warps_per_block": w,
+                "cache_mod": cm, "ilp": ilp, "fused_reduce": fr, "use_act_g": ag,
+            })
+
+        for lg, rpw in ((16, 2), (16, 4), (8, 4), (8, 8), (32, 1), (32, 2)):
+            for cm in (1, 2, 3):
+                _c2(lg, rpw, 4, cm, 2)
+        for w in (2, 8):
+            _c2(16, 2, w, 2, 2)
+        _c2(16, 2, 4, 2, 1)
+        _c2(16, 2, 4, 0, 2)
+    elif fac == "inkling_moe_i8_w13_silu":
+        cands = []
+
+        def _ci13(lg: int, rpw: int, w: int, cm: int) -> None:
+            cands.append({
+                "lane_group": lg, "rows_per_warp": rpw,
+                "warps_per_block": w, "cache_mod": cm,
+            })
+
+        for lg, rpw in ((16, 4), (8, 8), (32, 2), (16, 8), (8, 16), (4, 16)):
+            for cm in (1, 2, 3):
+                _ci13(lg, rpw, 4, cm)
+        for lg, rpw in ((16, 4), (8, 8)):
+            for w in (2, 8):
+                _ci13(lg, rpw, w, 2)
+            _ci13(lg, rpw, 4, 0)
+    elif fac == "inkling_moe_i8_w2_reduce":
+        cands = []
+
+        def _ci2(lg: int, rpw: int, w: int, cm: int) -> None:
+            cands.append({
+                "lane_group": lg, "rows_per_warp": rpw,
+                "warps_per_block": w, "cache_mod": cm,
+            })
+
+        for lg, rpw in ((16, 2), (16, 4), (8, 4), (8, 8), (32, 1), (32, 2)):
+            for cm in (1, 2, 3):
+                _ci2(lg, rpw, 4, cm)
+        for w in (2, 8):
+            _ci2(16, 2, w, 2)
+        _ci2(16, 2, 4, 0)
     else:
         return []
     return _dedup_params(cands, anchor)
@@ -845,9 +1011,29 @@ def workloads_for_entry(entry: Dict[str, Any], prof: Dict[str, Any]) -> List[Dic
             {"label": f"M{m_val}_E{s['e']}_I{s['i_dim']}_K{s['k']}_tk{s['top_k']}",
              "m": m_val, "e": s["e"], "i_dim": s["i_dim"], "k": s["k"], "top_k": s["top_k"],
              "mode": mode, "rot_block": int(p.get("rot_block", 128)), "grouped": grp,
-             "weight": float(s.get("weight", 1.0)), "batch": 2, "hip_graph": False, "l2_flush_mb": 128}
+             "weight": float(s.get("weight", 1.0)), "batch": 1, "hip_graph": False, "use_ring": True}
             for s in prof["moe_shapes"][:2]
         ]
+    if fac in ("nvfp4_moe_w13_silu", "inkling_moe_i8_w13_silu", "nvfp4_moe_w2", "inkling_moe_i8_w2_reduce"):
+        e = int(prof.get("num_experts") or 0)
+        tk = int(prof.get("top_k") or 0)
+        h = int(prof.get("hidden_size") or 0)
+        moe_i = int(prof.get("moe_intermediate_size") or 0)
+        if e <= 0 or tk <= 0 or h <= 0 or moe_i <= 0:
+            return []
+        if fac in ("nvfp4_moe_w13_silu", "inkling_moe_i8_w13_silu"):
+            return [{
+                "label": f"M1_E{e}_I{moe_i}_K{h}_tk{tk}",
+                "m": 1, "e": e, "i_dim": moe_i, "k": h, "top_k": tk,
+                "gate_cap": 4.0, "up_cap": 25.0,
+                "weight": 1.0, "batch": 1, "hip_graph": False, "use_ring": True,
+            }]
+        return [{
+            "label": f"M1_E{e}_H{h}_K{moe_i}_tk{tk}",
+            "m": 1, "e": e, "h": h, "k": moe_i, "top_k": tk,
+            "gate_cap": 4.0, "up_cap": 25.0,
+            "weight": 1.0, "batch": 1, "hip_graph": False, "use_ring": True,
+        }]
     if fac == "linear_i8_w8a8_gemv":
         shapes = prof["i8_linear_shapes"]
         if "m1" in kid:
@@ -950,6 +1136,37 @@ def _make_check_exact_i32(ref: np.ndarray) -> Callable[[List[Path]], Tuple[bool,
         mm = int(np.sum(got != ref))
         ok = (mm == 0)
         return ok, {"mismatches": mm, "cos": 1.0 if ok else 0.0, "max_abs": float(mm), "reason": "ok" if ok else "token_mismatch"}
+    return _chk
+
+
+def _make_anchor_checker(golden_dir: Path, tag: str) -> Callable[[List[Path]], Tuple[bool, Dict[str, Any]]]:
+    """Compare BF16 output against the manifest-default anchor output (bit-tight for large fill-byte MoE)."""
+    ref_p = golden_dir / f"anchor_out_{tag}.bin"
+
+    def _decode(raw: bytes) -> np.ndarray:
+        return _bf16_to_f32(np.frombuffer(raw, dtype=np.uint16).copy())
+
+    def _chk(out_paths: List[Path]) -> Tuple[bool, Dict[str, Any]]:
+        if not out_paths or not out_paths[0].is_file():
+            return False, {"reason": "missing_output"}
+        raw = out_paths[0].read_bytes()
+        arr = _decode(raw)
+        finite = bool(arr.size > 0 and np.all(np.isfinite(arr)))
+        if not ref_p.is_file():
+            ok = finite and float(np.linalg.norm(arr)) > 0.0
+            if ok:
+                ref_p.write_bytes(raw)
+            return ok, {"cos": 1.0 if ok else 0.0, "max_abs": 0.0, "reason": "ok" if ok else "non_finite_or_zero"}
+        ref_a = _decode(ref_p.read_bytes())
+        if ref_a.shape != arr.shape:
+            return False, {"cos": 0.0, "max_abs": 0.0, "reason": "shape_mismatch"}
+        diff = float(np.max(np.abs(arr - ref_a))) if arr.size else 0.0
+        na = float(np.linalg.norm(arr))
+        nr = float(np.linalg.norm(ref_a))
+        cos = float(np.dot(arr.ravel(), ref_a.ravel()) / (na * nr)) if (na > 0.0 and nr > 0.0) else 0.0
+        ok = finite and na > 0.0 and nr > 0.0 and cos > 0.9999
+        return ok, {"cos": cos, "max_abs": diff, "reason": "ok" if ok else "mismatch_vs_anchor"}
+
     return _chk
 
 
@@ -1235,18 +1452,23 @@ def build_spec_and_checker(
         w_elems_per_mat = e * out_n * (in_k // 8)
         w_bytes = w_elems_per_mat * 4
         ws_bytes = e * out_n * (in_k // w_g) * 2
+        ring_total = ((2 * w_bytes + 2 * ws_bytes) if is_gu else (w_bytes + ws_bytes))
+        moe_ring = _moe_ring_for_bytes(ring_total, target_ring_mb) if wl.get("use_ring") else 1
         if w_bytes <= (64 << 20):
             wq = rng.integers(-7, 8, size=(e, out_n, in_k), dtype=np.int8)
             wp = _pack_i4_nibbles(wq)
             ws = (0.01 + 0.001 * rng.random((e, out_n, in_k // w_g))).astype(np.float16)
-            w_desc_extra: Dict[str, Any] = {"file": _write_arr(golden_dir / "w.bin", wp)}
-            ws_desc_extra: Dict[str, Any] = {"file": _write_arr(golden_dir / "ws.bin", ws)}
+            w_desc_extra: Dict[str, Any] = {"file": _write_arr(golden_dir / "w.bin", wp), "ring": moe_ring}
+            ws_desc_extra: Dict[str, Any] = {"file": _write_arr(golden_dir / "ws.bin", ws), "ring": moe_ring}
             wu_wq = rng.integers(-7, 8, size=(e, out_n, in_k), dtype=np.int8) if is_gu else None
-            wu_desc_extra: Dict[str, Any] = {"file": _write_arr(golden_dir / "wu.bin", _pack_i4_nibbles(wu_wq))} if is_gu else {}
+            wu_desc_extra: Dict[str, Any] = (
+                {"file": _write_arr(golden_dir / "wu.bin", _pack_i4_nibbles(wu_wq)), "ring": moe_ring}
+                if is_gu else {}
+            )
         else:
-            w_desc_extra = {"fill_byte": 0x97}
-            ws_desc_extra = {"fill_byte": 0x20}
-            wu_desc_extra = {"fill_byte": 0x79}
+            w_desc_extra = {"fill_byte": 0x97, "ring": moe_ring}
+            ws_desc_extra = {"fill_byte": 0x20, "ring": moe_ring}
+            wu_desc_extra = {"fill_byte": 0x79, "ring": moe_ring}
 
         if is_gu:
             o_ag = 32 if mode == "g32_a32" else 128
@@ -1331,6 +1553,311 @@ def build_spec_and_checker(
             ok = ok and cos > 0.99999
             return ok, {"cos": cos, "max_abs": diff, "reason": "ok" if ok else "mismatch_vs_anchor"}
         return spec, _chk_moe, []
+
+    if fac in ("nvfp4_moe_w13_silu", "nvfp4_moe_w2", "inkling_moe_i8_w13_silu", "inkling_moe_i8_w2_reduce"):
+        p_eff = dict(entry.get("params") or {})
+        if cand_params:
+            p_eff.update(cand_params)
+        m = int(wl["m"])
+        e = int(wl["e"])
+        top_k = int(wl["top_k"])
+        pairs = m * top_k
+        if fac in ("nvfp4_moe_w13_silu", "inkling_moe_i8_w13_silu"):
+            i_dim = int(wl["i_dim"])
+            k = int(wl["k"])
+            n = 2 * i_dim
+            gate_cap = float(wl.get("gate_cap", 4.0))
+            up_cap = float(wl.get("up_cap", 25.0))
+            topk_ids = _gen_moe_ids(m, top_k, e)
+            active_e = len(set(int(x) for x in topk_ids.reshape(-1).tolist()))
+            x = rng.standard_normal((m, k)).astype(np.float32)
+            is_nvfp4 = (fac == "nvfp4_moe_w13_silu")
+            use_act_g = int(p_eff.get("use_act_g", 32)) if is_nvfp4 else 0
+            if is_nvfp4:
+                w_bytes = e * n * (k // 2)
+                ws_bytes = e * n * (k // 16)
+                outer_bytes = e * 4
+            else:
+                w_bytes = e * n * k
+                ws_bytes = e * n * 2
+                outer_bytes = 0
+            ring = _moe_ring_for_bytes(w_bytes + ws_bytes + outer_bytes, target_ring_mb) if wl.get("use_ring") else 1
+            use_real = (w_bytes <= (64 << 20))
+            if is_nvfp4:
+                if use_act_g == 0:
+                    xq, xs, _ = _quant_a8_cpu(x, k, k)
+                else:
+                    xq, xs, _ = _quant_a8_cpu(x, use_act_g, use_act_g)
+                xs_arg_bytes = xs.nbytes
+                xq_packed = _pack_i8x4(xq)
+                if use_real:
+                    wp = rng.integers(0, 256, size=(e, n, k // 2), dtype=np.uint8)
+                    ws = rng.integers(1, 0x59, size=(e, n, k // 16), dtype=np.uint8)
+                    outer = ((0.10 + 0.54 * rng.random(e)) / (2.0 * 2688.0)).astype(np.float32)
+                    w_desc = {"bytes": w_bytes, "file": _write_arr(golden_dir / "w13.bin", wp), "ring": ring}
+                    ws_desc = {"bytes": ws_bytes, "file": _write_arr(golden_dir / "ws13.bin", ws), "ring": ring}
+                    outer_desc = {"bytes": outer_bytes, "file": _write_arr(golden_dir / "o13.bin", outer), "ring": ring}
+                else:
+                    w_desc = {"bytes": w_bytes, "fill_byte": 0x97, "ring": ring}
+                    ws_desc = {"bytes": ws_bytes, "fill_byte": 0x38, "ring": ring}
+                    outer_desc = {"bytes": outer_bytes, "fill_byte": 0x3b, "ring": ring}
+
+                if use_real:
+                    ag = 32 if use_act_g in (0, 32) else use_act_g
+                    if use_act_g == 0:
+                        xd = xq.astype(np.float32) * xs.reshape(m, 1)
+                    else:
+                        xd = (xq.astype(np.float32).reshape(m, k // ag, ag) * xs[..., None]).reshape(m, k)
+                    deq_cache: Dict[int, np.ndarray] = {}
+                    mid_ref = np.zeros((pairs, i_dim), dtype=np.float32)
+                    for mm in range(m):
+                        for s in range(top_k):
+                            mk = mm * top_k + s
+                            eid = int(topk_ids[mm, s])
+                            if eid not in deq_cache:
+                                deq_cache[eid] = _nvfp4_dequant_expert(wp[eid], ws[eid], outer[eid])
+                            we = deq_cache[eid]
+                            g_vec = xd[mm] @ we[0::2, :].T
+                            u_vec = xd[mm] @ we[1::2, :].T
+                            val = _softcap_swiglu_np(g_vec, u_vec, gate_cap, up_cap)
+                            mid_ref[mk] = _bf16_to_f32(_bf16_bytes(val))
+                    check_fn = _make_check_float(mid_ref, "bf16", 0.9998, 0.02)
+                else:
+                    check_fn = _make_anchor_checker(golden_dir, "nvfp4_w13")
+                out_p = out_dir / "mid.bin"
+                spec = {
+                    "bytes_per_call": float(active_e * (n * (k // 2) + n * (k // 16))),
+                    "flops_per_call": float(pairs * 2.0 * n * k),
+                    "buffers": [
+                        {"name": "xq", "bytes": xq_packed.nbytes, "file": _write_arr(golden_dir / "xq.bin", xq_packed)},
+                        {"name": "xs", "bytes": xs_arg_bytes, "file": _write_arr(golden_dir / "xs.bin", xs)},
+                        {"name": "ids", "bytes": topk_ids.nbytes, "file": _write_arr(golden_dir / "ids.bin", topk_ids)},
+                        {"name": "w13", **w_desc},
+                        {"name": "ws13", **ws_desc},
+                        {"name": "o13", **outer_desc},
+                        {"name": "mid", "bytes": pairs * i_dim * 2, "zero": True},
+                    ],
+                    "launches": [{"dll_slot": 0, "args": [
+                        {"kind": "ptr", "buffer": "xq"}, {"kind": "ptr", "buffer": "xs"},
+                        {"kind": "ptr", "buffer": "ids"}, {"kind": "ptr", "buffer": "w13"},
+                        {"kind": "ptr", "buffer": "ws13"}, {"kind": "ptr", "buffer": "o13"},
+                        {"kind": "ptr", "buffer": "mid"},
+                        {"kind": "i32", "val": m}, {"kind": "i32", "val": top_k},
+                        {"kind": "i32", "val": i_dim}, {"kind": "i32", "val": k},
+                        {"kind": "i32", "val": 32}, {"kind": "f32", "val": gate_cap},
+                        {"kind": "f32", "val": up_cap}, {"kind": "i32", "val": e},
+                        {"kind": "stream"},
+                    ]}],
+                    "outputs": [{"buffer": "mid", "file": str(out_p)}],
+                }
+                return spec, check_fn, []
+
+            # Inkling INT8 w13 GEMV.
+            w_bytes = e * n * k
+            ws_bytes = e * n * 2
+            ring = _moe_ring_for_bytes(w_bytes + ws_bytes, target_ring_mb) if wl.get("use_ring") else 1
+            use_real = (w_bytes <= (64 << 20))
+            xq_i8 = rng.integers(-120, 121, size=(m, k), dtype=np.int8)
+            xq_packed = _pack_i8x4(xq_i8)
+            xs = (0.01 + 0.002 * rng.random((m,))).astype(np.float32)
+            if use_real:
+                w_i8 = rng.integers(-120, 121, size=(e, n, k), dtype=np.int8)
+                wp = _pack_i8x4(w_i8)
+                ws = (0.0005 + 0.0002 * rng.random((e, n))).astype(np.float16)
+                w_desc = {"bytes": w_bytes, "file": _write_arr(golden_dir / "w13.bin", wp), "ring": ring}
+                ws_desc = {"bytes": ws_bytes, "file": _write_arr(golden_dir / "ws13.bin", ws), "ring": ring}
+                mid_ref = np.zeros((pairs, i_dim), dtype=np.float32)
+                dot_cache: Dict[int, np.ndarray] = {}
+                for mm in range(m):
+                    for s in range(top_k):
+                        mk = mm * top_k + s
+                        eid = int(topk_ids[mm, s])
+                        if eid not in dot_cache:
+                            dot_cache[eid] = w_i8[eid].astype(np.int64).T.copy()  # [K, N]
+                        dots = (xq_i8[mm].astype(np.int64) @ dot_cache[eid]).astype(np.float32)  # [N]
+                        g_vec = dots[0::2] * float(xs[mm]) * ws[eid, 0::2].astype(np.float32)
+                        u_vec = dots[1::2] * float(xs[mm]) * ws[eid, 1::2].astype(np.float32)
+                        val = _softcap_swiglu_np(g_vec, u_vec, gate_cap, up_cap)
+                        mid_ref[mk] = _bf16_to_f32(_bf16_bytes(val))
+                check_fn = _make_check_float(mid_ref, "bf16", 0.9995, 0.02)
+            else:
+                w_desc = {"bytes": w_bytes, "fill_byte": 0x01, "ring": ring}
+                ws_desc = {"bytes": ws_bytes, "fill_byte": 0x28, "ring": ring}
+                check_fn = _make_anchor_checker(golden_dir, "inkling_i8_w13")
+            out_p = out_dir / "mid.bin"
+            spec = {
+                "bytes_per_call": float(active_e * (n * k + n * 2)),
+                "flops_per_call": float(pairs * 2.0 * n * k),
+                "buffers": [
+                    {"name": "xq", "bytes": xq_packed.nbytes, "file": _write_arr(golden_dir / "xq.bin", xq_packed)},
+                    {"name": "xs", "bytes": xs.nbytes, "file": _write_arr(golden_dir / "xs.bin", xs)},
+                    {"name": "ids", "bytes": topk_ids.nbytes, "file": _write_arr(golden_dir / "ids.bin", topk_ids)},
+                    {"name": "w13", **w_desc},
+                    {"name": "ws13", **ws_desc},
+                    {"name": "mid", "bytes": pairs * i_dim * 2, "zero": True},
+                ],
+                "launches": [{"dll_slot": 0, "args": [
+                    {"kind": "ptr", "buffer": "xq"}, {"kind": "ptr", "buffer": "xs"},
+                    {"kind": "ptr", "buffer": "ids"}, {"kind": "ptr", "buffer": "w13"},
+                    {"kind": "ptr", "buffer": "ws13"}, {"kind": "ptr", "buffer": "mid"},
+                    {"kind": "i32", "val": m}, {"kind": "i32", "val": top_k},
+                    {"kind": "i32", "val": i_dim}, {"kind": "i32", "val": k},
+                    {"kind": "f32", "val": gate_cap}, {"kind": "f32", "val": up_cap},
+                    {"kind": "i32", "val": e}, {"kind": "stream"},
+                ]}],
+                "outputs": [{"buffer": "mid", "file": str(out_p)}],
+            }
+            return spec, check_fn, []
+
+        # w2 / down projection variants.
+        h_dim = int(wl["h"])
+        k = int(wl["k"])
+        topk_ids = _gen_moe_ids(m, top_k, e)
+        ids_flat = topk_ids.reshape(-1)
+        active_e = len(set(int(x) for x in ids_flat.tolist()))
+        pairs = m * top_k
+        wts = np.zeros((m, top_k), dtype=np.float32)
+        for mm in range(m):
+            raw = 0.25 + 0.1 * np.arange(top_k, dtype=np.float32)
+            wts[mm] = raw / float(np.sum(raw))
+        is_nvfp4 = (fac == "nvfp4_moe_w2")
+        use_act_g = int(p_eff.get("use_act_g", 32)) if is_nvfp4 else 0
+        fused_reduce = int(p_eff.get("fused_reduce", 1)) if is_nvfp4 else 1
+        if is_nvfp4:
+            w_bytes = e * h_dim * (k // 2)
+            ws_bytes = e * h_dim * (k // 16)
+            outer_bytes = e * 4
+        else:
+            w_bytes = e * h_dim * k
+            ws_bytes = e * h_dim * 2
+            outer_bytes = 0
+        ring = _moe_ring_for_bytes(w_bytes + ws_bytes + outer_bytes, target_ring_mb) if wl.get("use_ring") else 1
+        use_real = (w_bytes <= (64 << 20))
+        out_rows = m if fused_reduce else pairs
+        if is_nvfp4:
+            x = rng.standard_normal((pairs, k)).astype(np.float32)
+            if use_act_g == 0:
+                xq, xs, _ = _quant_a8_cpu(x, k, k)
+            else:
+                xq, xs, _ = _quant_a8_cpu(x, use_act_g, use_act_g)
+            xq_packed = _pack_i8x4(xq)
+            if use_real:
+                wp = rng.integers(0, 256, size=(e, h_dim, k // 2), dtype=np.uint8)
+                ws = rng.integers(1, 0x59, size=(e, h_dim, k // 16), dtype=np.uint8)
+                outer = ((0.10 + 0.54 * rng.random(e)) / (2.0 * 2688.0)).astype(np.float32)
+                w_desc = {"bytes": w_bytes, "file": _write_arr(golden_dir / "w2.bin", wp), "ring": ring}
+                ws_desc = {"bytes": ws_bytes, "file": _write_arr(golden_dir / "ws2.bin", ws), "ring": ring}
+                outer_desc = {"bytes": outer_bytes, "file": _write_arr(golden_dir / "o2.bin", outer), "ring": ring}
+                ag = 32 if use_act_g in (0, 32) else use_act_g
+                if use_act_g == 0:
+                    xd = xq.astype(np.float32) * xs.reshape(pairs, 1)
+                else:
+                    xd = (xq.astype(np.float32).reshape(pairs, k // ag, ag) * xs[..., None]).reshape(pairs, k)
+                deq_cache2: Dict[int, np.ndarray] = {}
+                out_ref = np.zeros((out_rows, h_dim), dtype=np.float32)
+                if fused_reduce:
+                    for mm in range(m):
+                        acc = np.zeros(h_dim, dtype=np.float32)
+                        for s in range(top_k):
+                            mk = mm * top_k + s
+                            eid = int(ids_flat[mk])
+                            if eid not in deq_cache2:
+                                deq_cache2[eid] = _nvfp4_dequant_expert(wp[eid], ws[eid], outer[eid])
+                            acc += (xd[mk] @ deq_cache2[eid].T) * float(wts[mm, s])
+                        out_ref[mm] = _bf16_to_f32(_bf16_bytes(acc))
+                else:
+                    for mk in range(pairs):
+                        eid = int(ids_flat[mk])
+                        if eid not in deq_cache2:
+                            deq_cache2[eid] = _nvfp4_dequant_expert(wp[eid], ws[eid], outer[eid])
+                        out_ref[mk] = _bf16_to_f32(_bf16_bytes(xd[mk] @ deq_cache2[eid].T))
+                check_fn = _make_check_float(out_ref, "bf16", 0.9998, 0.02)
+            else:
+                w_desc = {"bytes": w_bytes, "fill_byte": 0x97, "ring": ring}
+                ws_desc = {"bytes": ws_bytes, "fill_byte": 0x38, "ring": ring}
+                outer_desc = {"bytes": outer_bytes, "fill_byte": 0x3b, "ring": ring}
+                check_fn = _make_anchor_checker(golden_dir, "nvfp4_w2")
+            out_p = out_dir / "out.bin"
+            spec = {
+                "bytes_per_call": float(active_e * (h_dim * (k // 2) + h_dim * (k // 16))),
+                "flops_per_call": float(pairs * 2.0 * h_dim * k),
+                "buffers": [
+                    {"name": "xq", "bytes": xq_packed.nbytes, "file": _write_arr(golden_dir / "xq.bin", xq_packed)},
+                    {"name": "xs", "bytes": xs.nbytes, "file": _write_arr(golden_dir / "xs.bin", xs)},
+                    {"name": "ids", "bytes": topk_ids.nbytes, "file": _write_arr(golden_dir / "ids.bin", topk_ids)},
+                    {"name": "wts", "bytes": wts.nbytes, "file": _write_arr(golden_dir / "wts.bin", wts)},
+                    {"name": "w2", **w_desc},
+                    {"name": "ws2", **ws_desc},
+                    {"name": "o2", **outer_desc},
+                    {"name": "out", "bytes": out_rows * h_dim * 2, "zero": True},
+                ],
+                "launches": [{"dll_slot": 0, "args": [
+                    {"kind": "ptr", "buffer": "xq"}, {"kind": "ptr", "buffer": "xs"},
+                    {"kind": "ptr", "buffer": "ids"}, {"kind": "ptr", "buffer": "wts"},
+                    {"kind": "ptr", "buffer": "w2"}, {"kind": "ptr", "buffer": "ws2"},
+                    {"kind": "ptr", "buffer": "o2"}, {"kind": "ptr", "buffer": "out"},
+                    {"kind": "i32", "val": m}, {"kind": "i32", "val": top_k},
+                    {"kind": "i32", "val": h_dim}, {"kind": "i32", "val": k},
+                    {"kind": "i32", "val": 32}, {"kind": "i32", "val": e},
+                    {"kind": "stream"},
+                ]}],
+                "outputs": [{"buffer": "out", "file": str(out_p)}],
+            }
+            return spec, check_fn, []
+
+        # Inkling INT8 w2 reduce GEMV.
+        xq_i8 = rng.integers(-120, 121, size=(pairs, k), dtype=np.int8)
+        xq_packed = _pack_i8x4(xq_i8)
+        xs = (0.01 + 0.002 * rng.random((pairs,))).astype(np.float32)
+        if use_real:
+            w_i8 = rng.integers(-120, 121, size=(e, h_dim, k), dtype=np.int8)
+            wp = _pack_i8x4(w_i8)
+            ws = (0.01 + 0.002 * rng.random((e, h_dim))).astype(np.float16)
+            w_desc = {"bytes": w_bytes, "file": _write_arr(golden_dir / "w2.bin", wp), "ring": ring}
+            ws_desc = {"bytes": ws_bytes, "file": _write_arr(golden_dir / "ws2.bin", ws), "ring": ring}
+            out_ref = np.zeros((m, h_dim), dtype=np.float32)
+            wt_cache: Dict[int, np.ndarray] = {}
+            for mm in range(m):
+                acc = np.zeros(h_dim, dtype=np.float32)
+                for s in range(top_k):
+                    mk = mm * top_k + s
+                    eid = int(ids_flat[mk])
+                    if eid not in wt_cache:
+                        wt_cache[eid] = w_i8[eid].astype(np.int64).T.copy()  # [K, H]
+                    dots = (xq_i8[mk].astype(np.int64) @ wt_cache[eid]).astype(np.float32)
+                    rw = float(wts[mm, s]) * float(xs[mk])
+                    acc += dots * rw * ws[eid].astype(np.float32)
+                out_ref[mm] = _bf16_to_f32(_bf16_bytes(acc))
+            check_fn = _make_check_float(out_ref, "bf16", 0.9995, 0.02)
+        else:
+            w_desc = {"bytes": w_bytes, "fill_byte": 0x01, "ring": ring}
+            ws_desc = {"bytes": ws_bytes, "fill_byte": 0x28, "ring": ring}
+            check_fn = _make_anchor_checker(golden_dir, "inkling_i8_w2")
+        out_p = out_dir / "out.bin"
+        spec = {
+            "bytes_per_call": float(active_e * (h_dim * k + h_dim * 2)),
+            "flops_per_call": float(pairs * 2.0 * h_dim * k),
+            "buffers": [
+                {"name": "xq", "bytes": xq_packed.nbytes, "file": _write_arr(golden_dir / "xq.bin", xq_packed)},
+                {"name": "xs", "bytes": xs.nbytes, "file": _write_arr(golden_dir / "xs.bin", xs)},
+                {"name": "ids", "bytes": topk_ids.nbytes, "file": _write_arr(golden_dir / "ids.bin", topk_ids)},
+                {"name": "wts", "bytes": wts.nbytes, "file": _write_arr(golden_dir / "wts.bin", wts)},
+                {"name": "w2", **w_desc},
+                {"name": "ws2", **ws_desc},
+                {"name": "out", "bytes": m * h_dim * 2, "zero": True},
+            ],
+            "launches": [{"dll_slot": 0, "args": [
+                {"kind": "ptr", "buffer": "xq"}, {"kind": "ptr", "buffer": "xs"},
+                {"kind": "ptr", "buffer": "ids"}, {"kind": "ptr", "buffer": "wts"},
+                {"kind": "ptr", "buffer": "w2"}, {"kind": "ptr", "buffer": "ws2"},
+                {"kind": "ptr", "buffer": "out"},
+                {"kind": "i32", "val": m}, {"kind": "i32", "val": top_k},
+                {"kind": "i32", "val": h_dim}, {"kind": "i32", "val": k},
+                {"kind": "i32", "val": e}, {"kind": "stream"},
+            ]}],
+            "outputs": [{"buffer": "out", "file": str(out_p)}],
+        }
+        return spec, check_fn, []
 
     if fac in ("linear_i8_w8a8_gemv", "linear_i8_w8a8_smallk"):
         m, n, k = wl["m"], wl["n"], wl["k"]
