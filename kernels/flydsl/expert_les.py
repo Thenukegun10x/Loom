@@ -72,13 +72,14 @@ def make_les_tap_launcher(dtype_str: str = "fp32"):
 
         n_iters = fx.Int32(arith.shrui((n_words + fx.Int32(31)).ir_value(), fx.Int32(5).ir_value()))
         _scf_for_void(z, n_iters, _copy_step)
+        # Mapped-pinned writes must be flushed system-scope even for taps that do
+        # not ring the doorbell; otherwise the CPU worker can read stale taps.
+        fllvm.memory_fence(
+            syncscope=fllvm.SyncScope.System,
+            ordering=fllvm.AtomicOrdering.Release,
+        )
 
         def _ring():
-            fllvm.memory_fence(
-                syncscope=fllvm.SyncScope.System,
-                ordering=fllvm.AtomicOrdering.Release,
-            )
-
             def _t0():
                 cur_seq = fllvm.generic_load(
                     SEQ_IN,
@@ -187,12 +188,25 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
             _store_s(freq_base + e, nf)
 
         # 0. System-scope handshake with CPU async H2D prefetch worker.
-        cur_seq = fx.Int32(fllvm.generic_load(
-            SEQ_IN,
-            dtype=fx.Int32,
-            memory_order=fllvm.AtomicOrdering.Acquire,
-            syncscope=fllvm.SyncScope.System,
-        ))
+        # All PF_META fields shared with the CPU worker use system-scope atomics
+        # so GPU caches cannot serve stale prefetch IDs/slots across steps.
+        def _sys_ld(ptr):
+            return fx.Int32(fllvm.generic_load(
+                ptr,
+                dtype=fx.Int32,
+                memory_order=fllvm.AtomicOrdering.Acquire,
+                syncscope=fllvm.SyncScope.System,
+            ))
+
+        def _sys_st(ptr, val):
+            fllvm.generic_store(
+                ptr,
+                val,
+                memory_order=fllvm.AtomicOrdering.Release,
+                syncscope=fllvm.SyncScope.System,
+            )
+
+        cur_seq = _sys_ld(SEQ_IN)
         fllvm.generic_store(
             PF_META,  # pf_enter = PF_META[0]
             cur_seq,
@@ -200,12 +214,7 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
             syncscope=fllvm.SyncScope.System,
         )
         done_ptr = PF_META + one
-        done0 = fx.Int32(fllvm.generic_load(
-            done_ptr,
-            dtype=fx.Int32,
-            memory_order=fllvm.AtomicOrdering.Acquire,
-            syncscope=fllvm.SyncScope.System,
-        ))
+        done0 = _sys_ld(done_ptr)
         def _mark_early():
             PF_META[pf_early_idx] = PF_META[pf_early_idx] + one
 
@@ -232,12 +241,7 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
 
         _scf_if_else(done0 >= cur_seq, _mark_early, _wait_pf)
 
-        pf_ok_seq = fx.Int32(fllvm.generic_load(
-            done_ptr,
-            dtype=fx.Int32,
-            memory_order=fllvm.AtomicOrdering.Acquire,
-            syncscope=fllvm.SyncScope.System,
-        )) >= cur_seq
+        pf_ok_seq = _sys_ld(done_ptr) >= cur_seq
 
         _scf_for_void(z, pf_k, lambda p: _store_s(pf_used_base + p, z))
 
@@ -291,10 +295,11 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
                     def _dup_pf():
                         def _find_pf(p, acc):
                             found_s = acc[0]
-                            pid = PF_META[pf_ids_base + p]
-                            pseq = PF_META[pf_seq_base + p]
+                            pid = _sys_ld(PF_META + pf_ids_base + p)
+                            pseq = _sys_ld(PF_META + pf_seq_base + p)
                             hit = pf_ok_seq & (pseq == cur_seq) & (pid == e)
-                            return [hit.select(PF_META[pf_slots_base + p], found_s)]
+                            pslot = _sys_ld(PF_META + pf_slots_base + p)
+                            return [hit.select(pslot, found_s)]
                         fs = _scf_for(z, pf_k, one, [z], _find_pf)[0]
                         _store_slot(r, fs)
 
@@ -315,19 +320,28 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
                     def _on_not_perm():
                         def _find_pf(p, acc):
                             found_p = acc[0]
-                            pid = PF_META[pf_ids_base + p]
-                            pseq = PF_META[pf_seq_base + p]
+                            pid = _sys_ld(PF_META + pf_ids_base + p)
+                            pseq = _sys_ld(PF_META + pf_seq_base + p)
                             hit = pf_ok_seq & (pseq == cur_seq) & (pid == e) & (found_p < z)
                             return [hit.select(p, found_p)]
 
                         hp = _scf_for(z, pf_k, one, [neg1], _find_pf)[0]
 
                         def _on_pf_hit():
-                            pslot = PF_META[pf_slots_base + hp]
+                            pslot = _sys_ld(PF_META + pf_slots_base + hp)
+                            old_ow = STATE[own_base + pslot]
+                            _scf_if(old_ow >= z, lambda: _store_s(loc_base + old_ow, neg1))
                             _store_s(pf_used_base + hp, one)
                             _store_s(act_base + e, cur_gen)
+                            _store_s(own_base + pslot, e)
+                            _store_s(loc_base + e, pslot)
+                            _store_s(role_base + pslot, z)
+                            clk = STATE[clk_idx] + one
+                            _store_s(clk_idx, clk)
+                            _store_s(st_base + pslot, clk)
                             _bump_freq(e)
                             PF_META[pf_hit_idx] = PF_META[pf_hit_idx] + one
+                            PF_META[pf_swap_idx] = PF_META[pf_swap_idx] + one
                             _store_slot(r, pslot)
 
                         def _on_miss_mark():
@@ -344,20 +358,26 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
         _scf_for_void(z, n_req, _pass1)
 
         def _pick_perm_victim():
+            # Flexible cache: an unused prefetch-role slot is preferred over any
+            # perm slot (so failed predictions never shrink the effective cache);
+            # otherwise pick the hLFU (freq, stamp) victim among unpinned slots.
+            neg2 = fx.Int32(-2)
+
             def _scan(cand, sc):
                 v_best = sc[0]
                 f_best = sc[1]
                 o_best = sc[2]
-                is_perm = STATE[role_base + cand] == z
+                is_pf = STATE[role_base + cand] != z
                 ow = STATE[own_base + cand]
                 st = STATE[st_base + cand]
                 is_empty = ow < z
                 safe_ow = is_empty.select(z, ow)
                 ow_pinned = (~is_empty) & (STATE[act_base + safe_ow] == cur_gen)
                 cf = is_empty.select(neg1, STATE[freq_base + safe_ow])
+                cf = is_pf.select(neg2, cf)
                 cs = is_empty.select(neg1, st)
                 better = (cf < f_best) | ((cf == f_best) & (cs < o_best))
-                take = is_perm & (~ow_pinned) & better
+                take = (~ow_pinned) & better
                 return [
                     take.select(cand, v_best),
                     take.select(cf, f_best),
@@ -366,7 +386,7 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
 
             return _scf_for(z, n_total, one, [neg1, inf_val, inf_val], _scan)[0]
 
-        # 3. Pass 2: resolve unique demand misses strictly within perm slots.
+        # 3. Pass 2: resolve unique demand misses across all unpinned slots.
         def _pass2(r, acc):
             cur_m = acc[0]
             existing = SLOT_IDS[r]
@@ -388,6 +408,7 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
                         _scf_if(old_e >= z, lambda: _store_s(loc_base + old_e, neg1))
                         _store_s(loc_base + e, victim_slot)
                         _store_s(own_base + victim_slot, e)
+                        _store_s(role_base + victim_slot, z)
                         _store_s(act_base + e, cur_gen)
                         clk = STATE[clk_idx] + one
                         _store_s(clk_idx, clk)
@@ -416,34 +437,63 @@ def make_expert_page_plan_les_launcher(dtype_str: str = "int32"):
         n_miss = _scf_for(z, n_req, one, [z], _pass2)[0]
         _scf_for_void(n_miss, max_moves, lambda m: OP_IDX.__setitem__(m * three, neg1))
 
-        # 4. Pass 3: promote hit prefetch slots into perm via zero-copy slot swap.
-        def _promote_pf(p):
-            used = STATE[pf_used_base + p] != z
+        # 4. Pass 3: normalize to exactly pf_k prefetch-role slots for the next
+        # CPU prefetch. Promoted hits already became perm in Pass 1; reclaim
+        # lowest-value unpinned perm slots as future prefetch targets.
+        n_pf = _scf_for(
+            z,
+            n_total,
+            one,
+            [z],
+            lambda cand, acc: [acc[0] + (STATE[role_base + cand] == one).select(one, z)],
+        )[0]
+        deficit = pf_k - n_pf
 
-            def _do_swap():
-                e = PF_META[pf_ids_base + p]
-                s_pf = PF_META[pf_slots_base + p]
-                s_vic = _pick_perm_victim()
+        def _pick_demote_victim():
+            def _scan(cand, sc):
+                v_best = sc[0]
+                f_best = sc[1]
+                o_best = sc[2]
+                is_perm = STATE[role_base + cand] == z
+                ow = STATE[own_base + cand]
+                st = STATE[st_base + cand]
+                is_empty = ow < z
+                safe_ow = is_empty.select(z, ow)
+                ow_pinned = (~is_empty) & (STATE[act_base + safe_ow] == cur_gen)
+                cf = is_empty.select(neg1, STATE[freq_base + safe_ow])
+                cs = is_empty.select(neg1, st)
+                better = (cf < f_best) | ((cf == f_best) & (cs < o_best))
+                take = is_perm & (~ow_pinned) & better
+                return [
+                    take.select(cand, v_best),
+                    take.select(cf, f_best),
+                    take.select(cs, o_best),
+                ]
 
-                def _swap_ok():
-                    old_e = STATE[own_base + s_vic]
-                    _scf_if(old_e >= z, lambda: _store_s(loc_base + old_e, neg1))
-                    _store_s(own_base + s_pf, e)
-                    _store_s(loc_base + e, s_pf)
-                    clk = STATE[clk_idx] + one
-                    _store_s(clk_idx, clk)
-                    _store_s(st_base + s_pf, clk)
-                    _store_s(role_base + s_pf, z)
-                    _store_s(own_base + s_vic, neg1)
-                    _store_s(role_base + s_vic, one)
-                    PF_META[pf_slots_base + p] = s_vic
-                    PF_META[pf_swap_idx] = PF_META[pf_swap_idx] + one
+            return _scf_for(z, n_total, one, [neg1, inf_val, inf_val], _scan)[0]
 
-                _scf_if(s_vic >= z, _swap_ok)
+        def _demote_one(_it):
+            s = _pick_demote_victim()
 
-            _scf_if(used, _do_swap)
+            def _do():
+                old_e = STATE[own_base + s]
+                _scf_if(old_e >= z, lambda: _store_s(loc_base + old_e, neg1))
+                _store_s(own_base + s, neg1)
+                _store_s(role_base + s, one)
 
-        _scf_for_void(z, pf_k, _promote_pf)
+            _scf_if(s >= z, _do)
+
+        _scf_for_void(z, deficit, _demote_one)
+
+        # Publish the pf_k prefetch slot IDs for the CPU worker's next step.
+        def _emit_pf(cand, acc):
+            idx = acc[0]
+            is_pf = STATE[role_base + cand] == one
+            take = is_pf & (idx < pf_k)
+            _scf_if(take, lambda: _sys_st(PF_META + pf_slots_base + idx, cand))
+            return [take.select(idx + one, idx)]
+
+        _scf_for(z, n_total, one, [z], _emit_pf)
 
         # Ensure updated pf_slots are visible to the CPU worker on next token.
         fllvm.memory_fence(
