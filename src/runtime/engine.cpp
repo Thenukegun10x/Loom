@@ -124,6 +124,29 @@ void build_rope_tables_bf16(uint32_t max_seq, uint32_t head_dim, double theta,
     }
 }
 
+void build_rope_tables_lfm3(uint32_t max_seq, uint32_t head_dim, double theta, double partial_factor,
+                            std::vector<uint16_t>& cos_out, std::vector<uint16_t>& sin_out) {
+    const uint32_t half_d = head_dim / 2u;
+    uint32_t active_pairs = static_cast<uint32_t>(std::floor(std::max(0.0, std::min(1.0, partial_factor)) *
+                                                    static_cast<double>(head_dim))) / 2u;
+    if (active_pairs > half_d) active_pairs = half_d;
+    cos_out.resize(static_cast<size_t>(max_seq) * half_d);
+    sin_out.resize(static_cast<size_t>(max_seq) * half_d);
+    std::vector<double> inv_freq(half_d, 0.0);
+    for (uint32_t i = 0; i < active_pairs; ++i) {
+        const double exp_v = static_cast<double>(2u * i) / static_cast<double>(head_dim);
+        inv_freq[i] = 1.0 / std::pow(theta, exp_v);
+    }
+    for (uint32_t p = 0; p < max_seq; ++p) {
+        const size_t base = static_cast<size_t>(p) * half_d;
+        for (uint32_t i = 0; i < half_d; ++i) {
+            const double ang = static_cast<double>(p) * inv_freq[i];
+            cos_out[base + i] = f32_to_bf16_rn(static_cast<float>(std::cos(ang)));
+            sin_out[base + i] = f32_to_bf16_rn(static_cast<float>(std::sin(ang)));
+        }
+    }
+}
+
 void build_rope_tables_bf16_partial(uint32_t max_seq, uint32_t rotary_dim, double theta,
                                      std::vector<uint16_t>& cos_out, std::vector<uint16_t>& sin_out) {
     const uint32_t half_r = rotary_dim / 2u;
@@ -935,6 +958,259 @@ Status build_decoder_graph(const OpsetRegistry& opset,
     return gb.finalize(out_graph);
 }
 
+
+Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
+                                 const WeightStore& weights, void* hidden_ptr,
+                                 Graph& out_graph, std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    auto bind_w = [&](const std::string& name, uint32_t& tid) -> Status {
+        const WeightTensor* wt = weights.find(name);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing LFM3 lm-head weight: " + name);
+        return bind_in(name, wt->desc, wt->device_ptr, tid);
+    };
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    uint32_t h = 0, w_norm = 0, w_lm = 0;
+    // d_h_last is a single hidden row; this graph always runs M=1.
+    if (Status st = bind_in("hidden", TensorDesc::make_dense(DType::BF16, {1, H}),
+                            hidden_ptr, h); !st) return st;
+    if (Status st = bind_w("model.embedding_norm.weight", w_norm); !st) return st;
+    AttrMap na;
+    na.set("eps", cfg.rms_norm_eps);
+    std::vector<uint32_t> tmp;
+    if (Status st = gb.add_node("core", "rmsnorm", {h, w_norm}, 1, na, {}, tmp); !st) return st;
+    const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
+    if (Status st = bind_w(lm_name, w_lm); !st) return st;
+    AttrMap la;
+    la.set("trans_b", true);
+    std::vector<uint32_t> lo;
+    if (Status st = gb.add_node("core", "linear", {tmp[0], w_lm}, 1, la, {}, lo); !st) return st;
+    if (Status st = gb.mark_output(lo[0], "logits"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
+                                const WeightStore& weights, KvCache& kv, uint32_t M,
+                                bool emit_lm_head, void* d_tok_ids,
+                                void* d_cos_full, void* d_sin_full,
+                                void* d_cos_slide, void* d_sin_slide,
+                                const std::vector<void*>& conv_states,
+                                Graph& out_graph, std::vector<InputBind>& out_binds,
+                                void* d_greedy_tok = nullptr, void* d_emb_in = nullptr) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    auto bind_w = [&](const std::string& name, uint32_t& tid) -> Status {
+        const WeightTensor* wt = weights.find(name);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing LFM3 weight: " + name);
+        if (wt->desc.dtype != DType::BF16) {
+            return Status::error(StatusCode::Unsupported, "LFM3 runtime currently requires BF16 weight: " + name);
+        }
+        return bind_in(name, wt->desc, wt->device_ptr, tid);
+    };
+    if (M == 0 || cfg.num_hidden_layers == 0 || cfg.head_dim != 128 ||
+        cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
+        (cfg.conv_cache_size != 0 && cfg.conv_cache_size != 7)) {
+        return Status::error(StatusCode::Unsupported, "unsupported LFM3 dimensions (expects head_dim=128, K=7 conv)");
+    }
+    const int64_t Mi = static_cast<int64_t>(M);
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    const int64_t HQ = static_cast<int64_t>(cfg.num_attention_heads);
+    const int64_t HKV = static_cast<int64_t>(cfg.num_key_value_heads);
+    const int64_t D = static_cast<int64_t>(cfg.head_dim);
+    const int64_t QDIM = HQ * D;
+    const uint32_t max_seq = kv.config().max_seq_len;
+
+    uint32_t pos_tid = 0, seq_tid = 0;
+    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), kv.pos_ids_ptr(), pos_tid); !st) return st;
+    if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_tid); !st) return st;
+    uint32_t cos_full = 0, sin_full = 0, cos_slide = 0, sin_slide = 0;
+    if (Status st = bind_in("cos_full", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_cos_full, cos_full); !st) return st;
+    if (Status st = bind_in("sin_full", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_sin_full, sin_full); !st) return st;
+    if (Status st = bind_in("cos_slide", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_cos_slide, cos_slide); !st) return st;
+    if (Status st = bind_in("sin_slide", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_sin_slide, sin_slide); !st) return st;
+
+    uint32_t h = 0;
+    if (d_emb_in) {
+        if (Status st = bind_in("emb_in", TensorDesc::make_dense(DType::BF16, {Mi, H}), d_emb_in, h); !st) return st;
+    } else {
+        uint32_t tok_tid = 0, w_emb = 0;
+        if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_tid); !st) return st;
+        if (Status st = bind_w("model.embed_tokens.weight", w_emb); !st) return st;
+        std::vector<uint32_t> eo;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, eo); !st) return st;
+        h = eo[0];
+    }
+
+    AttrMap norm_attrs;
+    norm_attrs.set("eps", cfg.rms_norm_eps);
+    AttrMap lin_attrs;
+    lin_attrs.set("trans_b", true);
+    AttrMap rope_attrs;
+    rope_attrs.set("head_dim", D);
+    rope_attrs.set("interleaved", false);
+
+    auto rmsnorm = [&](uint32_t x, const std::string& wn, uint32_t& out) -> Status {
+        uint32_t w = 0;
+        if (Status st = bind_w(wn, w); !st) return st;
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "rmsnorm", {x, w}, 1, norm_attrs, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+    auto linear = [&](uint32_t x, const std::string& wn, uint32_t& out) -> Status {
+        uint32_t w = 0;
+        if (Status st = bind_w(wn, w); !st) return st;
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "linear", {x, w}, 1, lin_attrs, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+    auto reshape = [&](uint32_t x, const std::vector<int64_t>& sh, uint32_t& out) -> Status {
+        AttrMap a;
+        a.set("shape", sh);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "reshape", {x}, 1, a, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+    auto add = [&](uint32_t a_tid, uint32_t b_tid, uint32_t& out) -> Status {
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "add", {a_tid, b_tid}, 1, AttrMap{}, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+    auto mul = [&](uint32_t a_tid, uint32_t b_tid, uint32_t& out) -> Status {
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "mul", {a_tid, b_tid}, 1, AttrMap{}, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+
+    const TensorDesc kv_desc = kv.kv_desc();
+    uint32_t w_conv_in = 0;
+    (void)w_conv_in;
+
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        const uint8_t kind = cfg.lfm3_layer_kind(l);
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        uint32_t op_norm = 0;
+        if (Status st = rmsnorm(h, p + "operator_norm.weight", op_norm); !st) return st;
+        uint32_t op_out = 0;
+        if (kind == 0) {
+            uint32_t in_proj = 0;
+            if (Status st = linear(op_norm, p + "conv.in_proj.weight", in_proj); !st) return st;
+            AttrMap sa;
+            sa.set("axis", static_cast<int64_t>(1));
+            sa.set("sizes", std::vector<int64_t>{H, H, H});
+            std::vector<uint32_t> sp;
+            if (Status st = gb.add_node("core", "split_axis", {in_proj}, 3, sa, {}, sp); !st) return st;
+            uint32_t bx = 0;
+            if (Status st = mul(sp[0], sp[2], bx); !st) return st;
+            if (l >= conv_states.size() || !conv_states[l]) {
+                return Status::error(StatusCode::Internal, "LFM3 missing conv state buffer for layer " + std::to_string(l));
+            }
+            uint32_t w_conv = 0, st_tid = 0;
+            if (Status st = bind_w(p + "conv.conv.weight", w_conv); !st) return st;
+            const std::string sname = "conv_state_l" + std::to_string(l);
+            if (Status st = bind_in(sname, TensorDesc::make_dense(DType::BF16, {6, H}), conv_states[l], st_tid); !st) return st;
+            std::vector<uint32_t> co;
+            if (Status st = gb.add_node("core", "lfm3_shortconv", {bx, w_conv, st_tid, pos_tid}, 1, AttrMap{}, {}, co); !st) return st;
+            uint32_t y = 0;
+            if (Status st = mul(sp[1], co[0], y); !st) return st;
+            if (Status st = linear(y, p + "conv.out_proj.weight", op_out); !st) return st;
+        } else {
+            uint32_t q_lin = 0, k_lin = 0, v_lin = 0, g_lin = 0;
+            if (Status st = linear(op_norm, p + "self_attn.q_proj.weight", q_lin); !st) return st;
+            if (Status st = linear(op_norm, p + "self_attn.k_proj.weight", k_lin); !st) return st;
+            if (Status st = linear(op_norm, p + "self_attn.v_proj.weight", v_lin); !st) return st;
+            if (Status st = linear(op_norm, p + "self_attn.gate_proj.weight", g_lin); !st) return st;
+            uint32_t q3 = 0, k3 = 0, v3 = 0;
+            if (Status st = reshape(q_lin, {Mi, HQ, D}, q3); !st) return st;
+            if (Status st = reshape(k_lin, {Mi, HKV, D}, k3); !st) return st;
+            if (Status st = reshape(v_lin, {Mi, HKV, D}, v3); !st) return st;
+            uint32_t q_n = 0, k_n = 0;
+            if (Status st = rmsnorm(q3, p + "self_attn.q_norm.weight", q_n); !st) return st;
+            if (Status st = rmsnorm(k3, p + "self_attn.k_norm.weight", k_n); !st) return st;
+            uint32_t kc = 0, vc = 0;
+            const std::string kn = "l" + std::to_string(l) + ".k_cache";
+            const std::string vn = "l" + std::to_string(l) + ".v_cache";
+            if (Status st = bind_in(kn, kv_desc, kv.layer_k(l), kc); !st) return st;
+            if (Status st = bind_in(vn, kv_desc, kv.layer_v(l), vc); !st) return st;
+            const bool is_slide = (kind == 2);
+            std::vector<uint32_t> q_rot;
+            if (Status st = gb.add_node("core", "rope_kv_append",
+                                        {q_n, k_n, v3, is_slide ? cos_slide : cos_full,
+                                         is_slide ? sin_slide : sin_full, pos_tid, kc, vc},
+                                        1, rope_attrs, {}, q_rot); !st) return st;
+            AttrMap sdpa_attrs;
+            sdpa_attrs.set("scale", 0.0);
+            sdpa_attrs.set("causal", true);
+            sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
+            std::vector<uint32_t> so;
+            if (Status st = gb.add_node("core", "sdpa_kv", {q_rot[0], kc, vc, seq_tid}, 1, sdpa_attrs, {}, so); !st) return st;
+            uint32_t gate3 = 0, gated = 0, flat = 0;
+            if (Status st = reshape(g_lin, {Mi, HQ, 1}, gate3); !st) return st;
+            std::vector<uint32_t> gm;
+            if (Status st = gb.add_node("core", "sigmoid_mul", {so[0], gate3}, 1, AttrMap{}, {}, gm); !st) return st;
+            gated = gm[0];
+            if (Status st = reshape(gated, {Mi, QDIM}, flat); !st) return st;
+            if (Status st = linear(flat, p + "self_attn.o_proj.weight", op_out); !st) return st;
+        }
+        if (cfg.use_sandwich_norm) {
+            uint32_t normed = 0;
+            if (Status st = rmsnorm(op_out, p + "post_operator_norm.weight", normed); !st) return st;
+            op_out = normed;
+        }
+        if (Status st = add(h, op_out, h); !st) return st;
+
+        uint32_t ffn_in = 0;
+        if (Status st = rmsnorm(h, p + "ffn_norm.weight", ffn_in); !st) return st;
+        uint32_t gate = 0, up = 0, ffn_mid = 0, ffn_out = 0;
+        if (Status st = linear(ffn_in, p + "feed_forward.w1.weight", gate); !st) return st;
+        if (Status st = linear(ffn_in, p + "feed_forward.w3.weight", up); !st) return st;
+        std::vector<uint32_t> sm;
+        if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm); !st) return st;
+        ffn_mid = sm[0];
+        if (Status st = linear(ffn_mid, p + "feed_forward.w2.weight", ffn_out); !st) return st;
+        if (cfg.use_sandwich_norm) {
+            uint32_t normed = 0;
+            if (Status st = rmsnorm(ffn_out, p + "post_ffn_norm.weight", normed); !st) return st;
+            ffn_out = normed;
+        }
+        if (Status st = add(h, ffn_out, h); !st) return st;
+    }
+
+    if (!emit_lm_head) {
+        if (Status st = gb.mark_output(h, "hidden"); !st) return st;
+        return gb.finalize(out_graph);
+    }
+    uint32_t final_h = 0;
+    if (Status st = rmsnorm(h, "model.embedding_norm.weight", final_h); !st) return st;
+    uint32_t w_lm = 0;
+    const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
+    if (Status st = bind_w(lm_name, w_lm); !st) return st;
+    std::vector<uint32_t> lo;
+    if (Status st = gb.add_node("core", "linear", {final_h, w_lm}, 1, lin_attrs, {}, lo); !st) return st;
+    if (Status st = gb.mark_output(lo[0], "logits"); !st) return st;
+    if (d_greedy_tok != nullptr) {
+        std::vector<uint32_t> amax;
+        if (Status st = gb.add_node("core", "argmax", {lo[0]}, 1, AttrMap{}, {}, amax); !st) return st;
+        if (Status st = gb.mark_output(amax[0], "greedy_tok"); !st) return st;
+    }
+    return gb.finalize(out_graph);
+}
 
 Status build_zaya_decoder_graph(const OpsetRegistry& opset,
                                 const ModelConfig& cfg,
@@ -3397,6 +3673,13 @@ struct LoomEngine::Impl {
     bool use_zaya = false;
     bool use_inkling = false;
     bool use_inkling_kv_i8 = false;
+    bool use_lfm3 = false;
+    std::vector<void*> lfm3_conv;
+    size_t lfm3_conv_bytes = 0;
+    void* d_lfm3_cos_full = nullptr;
+    void* d_lfm3_sin_full = nullptr;
+    void* d_lfm3_cos_slide = nullptr;
+    void* d_lfm3_sin_slide = nullptr;
     std::vector<void*> inkling_kv_k;
     std::vector<void*> inkling_kv_v;
     std::vector<void*> inkling_kv_ks;
@@ -3580,6 +3863,11 @@ struct LoomEngine::Impl {
         if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
         if (d_zaya_state_conv) (void)hipFree(d_zaya_state_conv);
         if (d_zaya_state_v) (void)hipFree(d_zaya_state_v);
+        for (void* p : lfm3_conv) { if (p) (void)hipFree(p); }
+        if (d_lfm3_cos_full) (void)hipFree(d_lfm3_cos_full);
+        if (d_lfm3_sin_full) (void)hipFree(d_lfm3_sin_full);
+        if (d_lfm3_cos_slide) (void)hipFree(d_lfm3_cos_slide);
+        if (d_lfm3_sin_slide) (void)hipFree(d_lfm3_sin_slide);
         for (void* p : inkling_kv_k) { if (p) (void)hipFree(p); }
         for (void* p : inkling_kv_v) { if (p) (void)hipFree(p); }
         for (void* p : inkling_kv_ks) { if (p) (void)hipFree(p); }
@@ -3889,6 +4177,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     }
     s.use_zaya = s.cfg.is_zaya();
     s.use_inkling = s.cfg.is_inkling2_loop();
+    s.use_lfm3 = s.cfg.is_lfm3();
     const auto t_load1 = std::chrono::steady_clock::now();
     s.load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
@@ -4059,6 +4348,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     }
 
     KvCacheConfig kv_cfg;
+    if (s.use_lfm3 && (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8")) {
+        return Status::error(StatusCode::Unsupported, "LFM3 currently requires --kv-dtype bf16");
+    }
+    if (s.use_lfm3 && s.cfg.head_dim != 128) {
+        return Status::error(StatusCode::Unsupported, "LFM3 currently requires head_dim=128");
+    }
     if (s.use_inkling) {
         if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
             s.use_inkling_kv_i8 = true;
@@ -4143,6 +4438,23 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         hipMemcpy(s.d_sin, h_sin.data(), cs_bytes, hipMemcpyHostToDevice) != hipSuccess) {
         return Status::error(StatusCode::OutOfMemory, "failed allocating core target buffers");
     }
+    if (s.use_lfm3) {
+        std::vector<uint16_t> cf, sf, cs, ss;
+        build_rope_tables_lfm3(s.kv_seq_cap, s.cfg.head_dim, s.cfg.rope_theta,
+                               s.cfg.partial_rotary_factor, cf, sf);
+        build_rope_tables_lfm3(s.kv_seq_cap, s.cfg.head_dim, s.cfg.rope_theta_sliding, 1.0, cs, ss);
+        const size_t fb = cf.size() * sizeof(uint16_t);
+        if (hipMalloc(&s.d_lfm3_cos_full, fb) != hipSuccess ||
+            hipMalloc(&s.d_lfm3_sin_full, fb) != hipSuccess ||
+            hipMalloc(&s.d_lfm3_cos_slide, fb) != hipSuccess ||
+            hipMalloc(&s.d_lfm3_sin_slide, fb) != hipSuccess ||
+            hipMemcpy(s.d_lfm3_cos_full, cf.data(), fb, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(s.d_lfm3_sin_full, sf.data(), fb, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(s.d_lfm3_cos_slide, cs.data(), fb, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(s.d_lfm3_sin_slide, ss.data(), fb, hipMemcpyHostToDevice) != hipSuccess) {
+            return Status::error(StatusCode::OutOfMemory, "failed allocating LFM3 RoPE tables");
+        }
+    }
     if (s.use_zaya) {
         const uint32_t zc = (s.cfg.num_attention_heads + s.cfg.num_key_value_heads) * s.cfg.head_dim;
         const uint32_t zkvhalf = s.cfg.num_key_value_heads * s.cfg.head_dim / 2u;
@@ -4206,6 +4518,24 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 s.inkling_conv[static_cast<size_t>(slot) * 4u + ci] = cp;
                 s.inkling_conv_bytes += cb;
             }
+        }
+    }
+    if (s.use_lfm3) {
+        const uint32_t K = s.cfg.conv_cache_size ? s.cfg.conv_cache_size : 7u;
+        if (K != 7u) {
+            return Status::error(StatusCode::Unsupported, "LFM3 currently requires conv_L_cache=7");
+        }
+        const size_t st_bytes = static_cast<size_t>(K - 1u) * static_cast<size_t>(s.cfg.hidden_size) *
+                                sizeof(uint16_t);
+        s.lfm3_conv.assign(s.cfg.num_hidden_layers, nullptr);
+        for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+            if (s.cfg.lfm3_layer_kind(l) != 0u) continue;
+            void* p = nullptr;
+            if (hipMalloc(&p, st_bytes) != hipSuccess || hipMemset(p, 0, st_bytes) != hipSuccess) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating LFM3 conv state");
+            }
+            s.lfm3_conv[l] = p;
+            s.lfm3_conv_bytes += st_bytes;
         }
     }
     if (s.use_chunked) {
@@ -4544,6 +4874,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                               has_tier ? s.expert_tier.get() : nullptr,
                                               false, true, InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_1, nullptr,
                                               s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
+        } else if (s.use_lfm3) {
+            bst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.kv, 1u, true,
+                                           s.d_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                           s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                           s.lfm3_conv, g, binds, greedy_out, s.d_emb_1);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
@@ -4914,6 +5249,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                    nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
                                                    InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
                                                    s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
+            } else if (s.use_lfm3) {
+                pbst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.kv, s.chunk_size, false,
+                                                s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                                s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                                s.lfm3_conv, pg, pbinds, nullptr, s.d_emb_chunk);
             } else {
                 pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                            s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
@@ -4928,6 +5268,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (s.use_inkling) {
                 if (Status st = build_inkling_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                             s.d_h_last, lg, lbinds); !st) return st;
+            } else if (s.use_lfm3) {
+                if (Status st = build_lfm3_lm_head_graph(s.opset, s.cfg, *s.weights,
+                                                         s.d_h_last, lg, lbinds); !st) return st;
             } else {
                 if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                                     s.d_h_last, lg, lbinds); !st) return st;
@@ -5228,6 +5571,16 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     if (s.expert_tier && s.expert_tier->active()) {
         s.expert_tier->reset_stats();
     }
+    if (s.use_lfm3) {
+        const size_t st_bytes = 6ull * static_cast<size_t>(s.cfg.hidden_size) * sizeof(uint16_t);
+        for (void* p : s.lfm3_conv) {
+            if (!p) continue;
+            if (!hip_ok(hipMemsetAsync(p, 0, st_bytes, s.stream), "lfm3 conv reset")) {
+                s.clear_prefix_cache_unlocked();
+                return Status::error(StatusCode::BackendError, "failed resetting LFM3 conv state");
+            }
+        }
+    }
     s.last_prompt_ids = req.prompt_ids;
     out.prompt_tokens = req.prompt_ids.size();
     out.used_draft = run_draft;
@@ -5250,7 +5603,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     std::string err;
 
     // 1. Optional disk prefix cache load.
-    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3) {
         int64_t loaded_draft_ctx = 0;
         if (prefix_cache_load(req.prefix_cache_path, s.kv, s.cfg,
                               run_companion ? &s.draft_kv : nullptr,
@@ -5275,7 +5628,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         : 0;
 
     // 2. In-VRAM longest-common-prefix reuse (when disk cache didn't hit).
-    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya && !s.use_inkling) {
+    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3) {
         size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
         // Always execute at least the last prompt token so h_logits is freshly computed.
         if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
@@ -6159,7 +6512,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     const auto t_pf1 = std::chrono::steady_clock::now();
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3) {
         out.prefix_cache_disk_saved = prefix_cache_save(
             req.prefix_cache_path, s.kv, s.cfg,
             run_companion ? &s.draft_kv : nullptr,

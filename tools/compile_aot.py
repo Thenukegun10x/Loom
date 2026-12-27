@@ -3993,10 +3993,11 @@ static Status launch_flydsl_sdpa_kv_bf16(void* const* bufs, const LaunchContext&
     const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
                                          : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
     const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
+    const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
     const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
     const int32_t rc = {sym("flydsl_sdpa_kv_bf16")}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi],
-        M, KV_CAP, HQ, HKV, scale, causal, ctx.stream);
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "sdpa_kv failed");
     return Status::ok();
 }}
@@ -4679,6 +4680,60 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
     return "\n".join(parts)
 
 
+def _emit_lfm3_cpp(entry_ids: set, arch: str) -> str:
+    if "flydsl_lfm3_shortconv_bf16" not in entry_ids:
+        return ""
+    sym = f"loom_aot_flydsl_lfm3_shortconv_bf16_{arch}"
+    return f"""
+static Status launch_flydsl_lfm3_shortconv_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t C = static_cast<int32_t>(x.dims[1]);
+    if (M <= 0 || C <= 0) return Status::ok();
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi], M, C, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "lfm3_shortconv failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+
+
+def _emit_lfm3_reg(entry_ids: set, arch: str) -> str:
+    if "flydsl_lfm3_shortconv_bf16" not in entry_ids:
+        return ""
+    return f"""    if (const OpSchema* s = opset.resolve("core", "lfm3_shortconv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_lfm3_shortconv_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            const TensorDesc& w = (*q.inputs)[1];
+            const TensorDesc& st = (*q.inputs)[2];
+            const TensorDesc& pos = (*q.inputs)[3];
+            if (x.dtype != DType::BF16 || w.dtype != DType::BF16 || st.dtype != DType::BF16) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (x.rank != 2 || w.rank != 3 || st.rank != 2 || pos.rank != 1 || pos.dtype != DType::INT32) return false;
+            return x.dims[0] == pos.dims[0] && x.dims[1] > 0 && st.dims[0] == 6 && st.dims[1] == x.dims[1] && w.dims[0] == x.dims[1];
+        }};
+        ke.launch = launch_flydsl_lfm3_shortconv_bf16;
+        ke.init_module = init_flydsl_lfm3_shortconv_bf16;
+        ke.unload_module = unload_flydsl_lfm3_shortconv_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+"""
+
+
 def _emit_registration(entries: List[Dict[str, Any]], arch: str, out_dir: Path) -> None:
     hpp = out_dir / f"register_kernels_{arch}.hpp"
     cpp = out_dir / f"register_kernels_{arch}.cpp"
@@ -4974,6 +5029,7 @@ static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContex
         ke.predicate = [](const KernelMatchQuery& q) {{
             if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
             if (!q.attrs || !q.attrs->get_bool("causal", false)) return false;
+            if (q.attrs->get_i64("sliding_window", 0) != 0) return false;
             const TensorDesc& qd = (*q.inputs)[0];
             const TensorDesc& kd = (*q.inputs)[1];
             const TensorDesc& vd = (*q.inputs)[2];
@@ -5177,6 +5233,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_linear_i8_w8a8_cpp(entry_ids, arch)
         + _emit_moe_v2_cpp(entry_ids, arch)
         + _emit_zaya_cpp(entry_ids, arch)
+        + _emit_lfm3_cpp(entry_ids, arch)
         + "\n} // namespace\n\n"
         + f"Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry& kernels) {{\n"
         + "\n".join(reg_lines)
@@ -5194,6 +5251,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_moe_v2_reg(entry_ids, arch)
         + "\n"
         + _emit_zaya_reg(entry_ids, arch)
+        + "\n"
+        + _emit_lfm3_reg(entry_ids, arch)
         + "\n"
         + reshape_reg
         + "\n    return Status::ok();\n}\n\n} // namespace loom\n"
@@ -5282,6 +5341,8 @@ def main() -> int:
     inkling_kv_i8_file = inkling_kv_i8_file.resolve() if inkling_kv_i8_file.is_file() else None
     inkling_dec_opt_file = kernels_dir / "inkling_decode_opt.py"
     inkling_dec_opt_file = inkling_dec_opt_file.resolve() if inkling_dec_opt_file.is_file() else None
+    lfm3_file = kernels_dir / "lfm3.py"
+    lfm3_file = lfm3_file.resolve() if lfm3_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -5400,6 +5461,8 @@ def main() -> int:
             extra_deps.append(inkling_file)
             if nvfp4_file:
                 extra_deps.append(nvfp4_file)
+        if lfm3_file and e.get("factory") == "lfm3_shortconv":
+            extra_deps.append(lfm3_file)
         entry_deps = dep_files + extra_deps
         digest = _sha256_files(entry_deps, sig)
 

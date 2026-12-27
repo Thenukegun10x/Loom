@@ -1634,6 +1634,20 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     cfg.loop_num_passes = static_cast<uint32_t>(meta_u64("model.loop_num_passes", 1));
     cfg.loop_gate_rank = static_cast<uint32_t>(meta_u64("model.loop_gate_rank", 64));
     cfg.nvfp4_layer_end = static_cast<uint32_t>(meta_u64("model.nvfp4_layer_end", 0));
+    cfg.conv_cache_size = static_cast<uint32_t>(meta_u64("model.conv_L_cache", 0));
+    cfg.conv_bias = meta_bool("model.conv_bias", false);
+    cfg.use_sandwich_norm = meta_bool("model.use_sandwich_norm", false);
+    cfg.rope_theta_sliding = meta_f64("model.rope_theta_sliding", 10000.0);
+    cfg.layer_kinds.clear();
+    if (const LoomMetaValue* lt = find_meta("model.layer_types");
+        lt && lt->type == LoomMetaType::Array && lt->array_elem_type == LoomMetaType::String) {
+        for (const LoomMetaValue& lv : lt->array) {
+            const std::string& s = std::get<std::string>(lv.scalar);
+            if (s == "full_attention") cfg.layer_kinds.push_back(1u);
+            else if (s == "sliding_attention") cfg.layer_kinds.push_back(2u);
+            else cfg.layer_kinds.push_back(0u);
+        }
+    }
     if (meta_u64("model.rotary_dim", 0) > 0) {
         cfg.rotary_dim = static_cast<uint32_t>(meta_u64("model.rotary_dim", 0));
     } else if (cfg.partial_rotary_factor > 0.0 && cfg.partial_rotary_factor < 1.0 && cfg.head_dim > 0) {
@@ -1645,6 +1659,10 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     if (cfg.hidden_size == 0 || (cfg.intermediate_size == 0 && cfg.moe_intermediate_size == 0) ||
         cfg.num_hidden_layers == 0 || cfg.num_attention_heads == 0 || cfg.vocab_size == 0) {
         return Status::error(StatusCode::VerifyFailed, "loom META missing required model dimensions");
+    }
+    if (cfg.is_lfm3() && cfg.layer_kinds.size() != cfg.num_hidden_layers) {
+        return Status::error(StatusCode::VerifyFailed,
+                             "loom META lfm3 requires model.layer_types matching model.num_layers");
     }
     if (cfg.head_dim == 0) {
         if ((cfg.hidden_size % cfg.num_attention_heads) != 0) {

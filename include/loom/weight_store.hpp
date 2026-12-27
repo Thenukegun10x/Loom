@@ -61,12 +61,22 @@ struct ModelConfig {
     uint32_t loop_num_passes = 1;
     uint32_t loop_gate_rank = 64;
     uint32_t nvfp4_layer_end = 0;
+    // LFM3 tri-hybrid text backbone (conv / full_attention / sliding_attention).
+    std::vector<uint8_t> layer_kinds; // 0=conv, 1=full_attention, 2=sliding_attention
+    uint32_t conv_cache_size = 0;
+    bool conv_bias = false;
+    bool use_sandwich_norm = false;
+    double rope_theta_sliding = 10000.0;
     int32_t bos_token_id = 0;
     std::vector<int32_t> eos_token_ids;
     DType dtype = DType::BF16;
 
     bool is_zaya() const { return model_type == "zaya"; }
     bool is_inkling2_loop() const { return model_type == "inkling2_loop"; }
+    bool is_lfm3() const { return model_type == "lfm3"; }
+    uint8_t lfm3_layer_kind(uint32_t l) const {
+        return l < layer_kinds.size() ? layer_kinds[l] : static_cast<uint8_t>(0);
+    }
     bool is_inkling_local_layer(uint32_t l) const {
         for (uint32_t id : local_layer_ids) {
             if (id == l) return true;

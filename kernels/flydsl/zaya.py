@@ -584,6 +584,7 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
         Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
         HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
+        sliding_w: fx.Int32,
     ):
         m = fx.block_idx.x
         hq = fx.block_idx.y
@@ -595,6 +596,10 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         kv_start = fx.max(s_clamped - M, fx.Int32(0)) if causal != 0 else fx.Int32(0)
         q_abs = kv_start + m
         valid_kv = fx.min(q_abs + fx.Int32(1), s_clamped) if causal != 0 else s_clamped
+        lo_kv = fx.Int32(0)
+        if causal != 0:
+            lo_kv = (sliding_w > fx.Int32(0)).select(
+                fx.max(fx.Int32(0), q_abs - sliding_w + fx.Int32(1)), fx.Int32(0))
 
         ebits = 16
         atom_q = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), ebits)
@@ -620,7 +625,7 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         l_prev = fx.Float32(0.0)
         scale_l2 = scale * fx.Float32(_LOG2E)
 
-        for j in fx.range(0, valid_kv, 1):
+        for j in fx.range(lo_kv, valid_kv, 1):
             kv_vidx = (j * HKV + hkv) * 32 + lane
             kv = fx.make_rmem_tensor(4, fx.BFloat16)
             fx.copy(atom_kv, fx.slice(k_div, (None, kv_vidx)), kv)
@@ -652,10 +657,11 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
         Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
         HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
+        sliding_w: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         _sdpa_kv_kernel(
-            Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal
+            Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal, sliding_w
         ).launch(grid=(fx.max(M, fx.Int32(1)), HQ, 1), block=(32, 1, 1), stream=stream)
 
     def sample_args():
@@ -666,7 +672,7 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
             flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
             flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
             fx.Int32(1), fx.Int32(4096), fx.Int32(8), fx.Int32(2),
-            fx.Float32(0.0883883476), fx.Int32(1), fx.Stream(None),
+            fx.Float32(0.0883883476), fx.Int32(1), fx.Int32(0), fx.Stream(None),
         )
 
     return launch, sample_args

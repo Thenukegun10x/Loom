@@ -315,6 +315,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_inkling_shortconv_m1_nc_static_bf16
     flydsl_inkling_shortconv_m1_nc_dyn_bf16
     flydsl_inkling_router_m1_bf16
+    flydsl_lfm3_shortconv_bf16
   )
 
   if(WIN32)
@@ -381,6 +382,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_sdpa.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_kv_i8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_decode_opt.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/lfm3.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM

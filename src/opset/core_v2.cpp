@@ -3201,7 +3201,8 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                     {"seq_len", dtype_bit(DType::INT32), false, false}};
         s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
         s.attrs = {{"scale", AttrKind::F64, false, true, 0.0},
-                   {"causal", AttrKind::Bool, false, true, true}};
+                   {"causal", AttrKind::Bool, false, true, true},
+                   {"sliding_window", AttrKind::I64, false, true, static_cast<int64_t>(0)}};
         s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
         s.verify = [](const OpCallView& c) {
             const TensorDesc& q = c.inputs[0];
@@ -3702,6 +3703,50 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             return Status::ok();
         };
         if (Status st = registry.register_op(std::move(mples)); !st) return st;
+    }
+
+    {
+        OpSchema s;
+        s.domain = "core";
+        s.name = "lfm3_shortconv";
+        s.since_version = 2;
+        s.min_inputs = 4;
+        s.max_inputs = 4;
+        s.min_outputs = 1;
+        s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"w", dtype_bit(DType::BF16), false, false},
+            {"state", dtype_bit(DType::BF16), false, true},
+            {"pos", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& st = c.inputs[2];
+            const TensorDesc& pos = c.inputs[3];
+            if (x.rank != 2 || w.rank != 3 || st.rank != 2 || pos.rank != 1 || pos.dtype != DType::INT32 ||
+                pos.dims[0] != x.dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv@v2: rank mismatch");
+            }
+            if (x.dims[1] <= 0 || w.dims[0] != x.dims[1] || w.dims[1] != 1 || w.dims[2] != 7 ||
+                st.dims[0] != 6 || st.dims[1] != x.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv@v2: shape mismatch");
+            }
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {x.dims[0], x.dims[1]}).same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
 
     return registry.register_op(std::move(mred));
