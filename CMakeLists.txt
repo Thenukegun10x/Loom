@@ -317,6 +317,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_inkling_shortconv_m1_nc_dyn_bf16
     flydsl_inkling_router_m1_bf16
     flydsl_lfm3_shortconv_bf16
+    flydsl_dflash2_dconv_bf16
   )
 
   if(WIN32)
@@ -384,6 +385,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_kv_i8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_decode_opt.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/lfm3.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dflash2.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -627,6 +629,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_dflash_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_dflash_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_dflash_gpu COMMAND test_dflash_gpu)
+
+    add_executable(test_dflash2_gpu tests/unit/test_dflash2_gpu.cpp)
+    target_link_libraries(test_dflash2_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_dflash2_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_dflash2_gpu COMMAND test_dflash2_gpu)
 
     add_executable(test_nvfp4 tests/unit/test_nvfp4.cpp)
     target_link_libraries(test_nvfp4 PRIVATE loom_flydsl_kernels loom_core hip::host)

@@ -54,6 +54,7 @@ struct EngineConfig {
 struct DraftInfo {
     bool loaded = false;
     bool single_forward = false;
+    bool dflash2 = false;
     std::string arch;
     int64_t num_layers = 0;
     int64_t hidden_size = 0;
@@ -61,6 +62,8 @@ struct DraftInfo {
     int64_t draft_steps = 0;
     size_t num_taps = 0;
     int64_t markov_rank = 0;
+    int64_t selector_rank = 0;
+    int64_t selector_top_k = 0;
     bool own_embed = false;
     bool own_lm_head = false;
     int64_t window_tokens = 0;

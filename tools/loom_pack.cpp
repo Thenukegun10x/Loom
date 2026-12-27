@@ -168,6 +168,7 @@ struct PackQuantArgs {
 
 struct DraftInfo {
     bool is_dspark = false;
+    bool is_dflash2 = false;
     std::string arch;
     uint32_t hidden_size = 0;
     uint32_t intermediate_size = 0;
@@ -191,6 +192,13 @@ struct DraftInfo {
     std::vector<uint64_t> target_layer_ids;
     std::string fc_tensor;
     uint32_t fc_split = 0;
+    // DFlash2 drafter fields (block-local dynamic conv + top-K candidate path selector).
+    uint32_t conv_kernel_size = 0;
+    uint32_t conv_group_size = 0;
+    uint32_t selector_rank = 0;
+    uint32_t selector_top_k = 0;
+    uint32_t prediction_tokens = 0;
+    uint32_t verified_anchor_tokens = 0;
 };
 
 struct SourceSlice {
@@ -476,7 +484,10 @@ bool should_quantize(const std::string& name, const std::vector<int64_t>& shape,
             return true;
         }
         static const char* const kDraftPatterns[] = {
-            "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+            "q_proj", "k_proj", "v_proj", "o_proj", "out_proj",
+            "gate_proj", "up_proj", "down_proj",
+            // DFlash2 LFM3 checkpoint naming: MLP w1/w2/w3 and dynamic-conv projections.
+            "mlp.w1", "mlp.w2", "mlp.w3", "kernel_projection",
         };
         if (name.find("layers.") == std::string::npos || !ends_with(name, ".weight")) return false;
         for (const char* p : kDraftPatterns) {
@@ -525,6 +536,15 @@ void append_draft_meta(std::vector<std::pair<std::string, LoomMetaValue>>& meta,
     meta.emplace_back("draft.target_layer_ids", MV::make_string(ids));
     meta.emplace_back("draft.fc_tensor", MV::make_string(d.fc_tensor));
     meta.emplace_back("draft.fc_split", MV::make_u64(d.fc_split));
+    if (d.is_dflash2) {
+        meta.emplace_back("draft.dflash2", MV::make_bool(true));
+        meta.emplace_back("draft.conv_kernel_size", MV::make_u64(d.conv_kernel_size));
+        meta.emplace_back("draft.conv_group_size", MV::make_u64(d.conv_group_size));
+        meta.emplace_back("draft.selector_rank", MV::make_u64(d.selector_rank));
+        meta.emplace_back("draft.selector_top_k", MV::make_u64(d.selector_top_k));
+        meta.emplace_back("draft.prediction_tokens", MV::make_u64(d.prediction_tokens));
+        meta.emplace_back("draft.verified_anchor_tokens", MV::make_u64(d.verified_anchor_tokens));
+    }
 }
 
 bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
@@ -566,9 +586,15 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
     const bool named_dflash = d.arch.find("DFlash") != std::string::npos ||
                               d.arch.find("Dflash") != std::string::npos ||
                               d.arch.find("dflash") != std::string::npos;
-    d.is_dspark = named_dspark || named_dflash || has_targets ||
+    const bool dflash2_keys = find("conv_kernel_size") != nullptr &&
+                              find("selector_rank") != nullptr &&
+                              find("selector_top_k") != nullptr;
+    d.is_dspark = named_dspark || named_dflash || dflash2_keys || has_targets ||
                   (has_block && find("markov_rank") != nullptr);
     if (!d.is_dspark) return false;
+    d.is_dflash2 = dflash2_keys ||
+                   d.arch.find("DFlash2") != std::string::npos ||
+                   d.arch.find("dflash2") != std::string::npos;
 
     (void)io_internal::get_u32(obj, "hidden_size", d.hidden_size);
     (void)io_internal::get_u32(obj, "intermediate_size", d.intermediate_size);
@@ -584,6 +610,9 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
     if (!io_internal::get_u32(obj, "block_size", d.block_size)) d.block_size = 7;
     if (const io_internal::JsonValue* mv = find("mask_token_id"); mv && mv->is_number()) {
         d.mask_token_id = static_cast<uint32_t>(std::get<double>(mv->v));
+    } else if (d.is_dflash2) {
+        // LFM3 DFlash2 checkpoints use the target tokenizer's <|pad|> as the mask token.
+        d.mask_token_id = 124893;
     } else {
         d.mask_token_id = 5;
     }
@@ -603,6 +632,8 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
     (void)io_internal::get_u32(obj, "num_target_layers", d.num_target_layers);
     if (const io_internal::JsonValue* v = find("rms_norm_eps"); v && v->is_number()) {
         d.rms_norm_eps = std::get<double>(v->v);
+    } else if (const io_internal::JsonValue* v2 = find("norm_eps"); v2 && v2->is_number()) {
+        d.rms_norm_eps = std::get<double>(v2->v);
     }
     if (const io_internal::JsonValue* rp = find("rope_parameters"); rp && rp->is_object()) {
         const auto& ro = std::get<io_internal::JsonObject>(rp->v);
@@ -633,6 +664,28 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
             }
         }
     }
+    if (const io_internal::JsonValue* v = find("conv_kernel_size"); v && v->is_number()) {
+        d.conv_kernel_size = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const io_internal::JsonValue* v = find("conv_group_size"); v && v->is_number()) {
+        d.conv_group_size = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const io_internal::JsonValue* v = find("selector_rank"); v && v->is_number()) {
+        d.selector_rank = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const io_internal::JsonValue* v = find("selector_top_k"); v && v->is_number()) {
+        d.selector_top_k = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const io_internal::JsonValue* v = find("prediction_tokens"); v && v->is_number()) {
+        d.prediction_tokens = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const io_internal::JsonValue* v = find("verified_anchor_tokens"); v && v->is_number()) {
+        d.verified_anchor_tokens = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (d.is_dflash2 && d.prediction_tokens == 0 && d.block_size > 1) {
+        d.prediction_tokens = d.block_size - 1;
+    }
+    if (d.is_dflash2 && d.verified_anchor_tokens == 0) d.verified_anchor_tokens = 1;
     return true;
 }
 

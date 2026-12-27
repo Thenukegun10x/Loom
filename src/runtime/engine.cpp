@@ -2915,6 +2915,13 @@ struct DSparkConfig {
     std::vector<int32_t> target_layer_ids;
     std::string fc_tensor;
     int64_t fc_split = 0;
+    bool dflash2 = false;
+    int64_t conv_kernel_size = 0;
+    int64_t conv_group_size = 0;
+    int64_t selector_rank = 0;
+    int64_t selector_top_k = 0;
+    int64_t prediction_tokens = 0;
+    int64_t verified_anchor_tokens = 0;
 };
 
 Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
@@ -2939,6 +2946,17 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
     d.sample_from_anchor = c.meta_bool("draft.sample_from_anchor", true);
     d.fc_tensor = c.meta_string("draft.fc_tensor", "");
     d.fc_split = static_cast<int64_t>(c.meta_u64("draft.fc_split", 0));
+    d.dflash2 = c.meta_bool("draft.dflash2", false);
+    if (!d.dflash2) {
+        const std::string& a = d.arch;
+        d.dflash2 = a.find("DFlash2") != std::string::npos || a.find("dflash2") != std::string::npos;
+    }
+    d.conv_kernel_size = static_cast<int64_t>(c.meta_u64("draft.conv_kernel_size", 0));
+    d.conv_group_size = static_cast<int64_t>(c.meta_u64("draft.conv_group_size", 0));
+    d.selector_rank = static_cast<int64_t>(c.meta_u64("draft.selector_rank", 0));
+    d.selector_top_k = static_cast<int64_t>(c.meta_u64("draft.selector_top_k", 0));
+    d.prediction_tokens = static_cast<int64_t>(c.meta_u64("draft.prediction_tokens", 0));
+    d.verified_anchor_tokens = static_cast<int64_t>(c.meta_u64("draft.verified_anchor_tokens", 0));
     d.target_layer_ids.clear();
     const std::string ids = c.meta_string("draft.target_layer_ids", "");
     size_t pos = 0;
@@ -2957,7 +2975,20 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
     if (d.fc_split != static_cast<int64_t>(d.target_layer_ids.size())) {
         return Status::error(StatusCode::VerifyFailed, "draft.fc_split must equal len(draft.target_layer_ids)");
     }
-    if (d.markov_rank > 0) {
+    if (d.dflash2) {
+        if (d.conv_kernel_size != 2) {
+            return Status::error(StatusCode::Unsupported, "DFlash2 draft requires conv_kernel_size=2");
+        }
+        if (d.conv_group_size != 16) {
+            return Status::error(StatusCode::Unsupported, "DFlash2 draft requires conv_group_size=16");
+        }
+        if (d.selector_rank <= 0 || d.selector_top_k <= 0) {
+            return Status::error(StatusCode::VerifyFailed, "DFlash2 draft missing selector metadata");
+        }
+        if (d.prediction_tokens <= 0 || d.prediction_tokens >= d.block_size) {
+            return Status::error(StatusCode::VerifyFailed, "DFlash2 draft invalid prediction_tokens");
+        }
+    } else if (d.markov_rank > 0) {
         if (d.markov_head_type != "vanilla") {
             return Status::error(StatusCode::Unsupported,
                                  "DSpark markov_head_type '" + d.markov_head_type + "' not supported yet (vanilla only)");
@@ -4404,6 +4435,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = s.draft_loom->validate_companion(*s.loom_weights); !st) return st;
         }
         if (Status st = load_dspark_config(*s.draft_loom, s.dcfg); !st) return st;
+        if (s.dcfg.dflash2) {
+            return Status::error(StatusCode::Unsupported,
+                                 "DFlash2 draft companion packed and recognized, but the DFlash2 speculative runtime is not implemented yet");
+        }
         s.draft_weights = s.draft_loom.get();
         const bool draft_own_embed = find_weight_any(*s.draft_weights, "embed_tokens.weight") != nullptr;
         const bool draft_own_lm = find_weight_any(*s.draft_weights, "lm_head.weight") != nullptr;
@@ -4426,6 +4461,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         s.draft_info.block_size = s.dcfg.block_size;
         s.draft_info.num_taps = s.dcfg.target_layer_ids.size();
         s.draft_info.markov_rank = s.dcfg.markov_rank;
+        s.draft_info.dflash2 = s.dcfg.dflash2;
+        s.draft_info.selector_rank = s.dcfg.selector_rank;
+        s.draft_info.selector_top_k = s.dcfg.selector_top_k;
         s.draft_info.own_embed = draft_own_embed;
         s.draft_info.own_lm_head = draft_own_lm;
         s.draft_info.vram_bytes = s.draft_loom->vram_bytes();

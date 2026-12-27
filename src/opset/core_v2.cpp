@@ -3749,6 +3749,61 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
 
+    {
+        // Additive v2 op: DFlash2 block-local dynamic causal depthwise convolution (2 taps).
+        // y[m,c] = (base[side,0,c] + dyn[m,side,0,g])*x[m,c]
+        //        + (base[side,1,c] + dyn[m,side,1,g])*x[m-1,c], g = c / group_size.
+        OpSchema s;
+        s.domain = "core";
+        s.name = "dflash2_dconv";
+        s.since_version = 2;
+        s.min_inputs = 3;
+        s.max_inputs = 3;
+        s.min_outputs = 1;
+        s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"dyn", dtype_bit(DType::BF16), false, false},
+            {"base", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, static_cast<int64_t>(16)},
+            {"side", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& d = c.inputs[1];
+            const TensorDesc& b = c.inputs[2];
+            if (x.dtype != DType::BF16 || d.dtype != DType::BF16 || b.dtype != DType::BF16)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_dconv@v2: inputs must be BF16");
+            if (x.rank != 2 || d.rank != 2 || b.rank != 3)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_dconv@v2: ranks x[2], dyn[2], base[3]");
+            const int64_t M = x.dims[0], H = x.dims[1];
+            const int64_t gs = c.attrs.get_i64("group_size", 16);
+            const int64_t side = c.attrs.get_i64("side", 0);
+            if (M <= 0 || H <= 0 || gs <= 0 || (H % gs) != 0)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_dconv@v2: invalid group_size/H");
+            if (side != 0 && side != 1)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_dconv@v2: side must be 0 or 1");
+            if (b.dims[0] != 2 || b.dims[1] != 2 || b.dims[2] != H)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_dconv@v2: base must be [2,2,H]");
+            if (d.dims[0] != M || d.dims[1] != 4 * (H / gs))
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_dconv@v2: dyn must be [M, 4*(H/group_size)]");
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {M, H}).same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_dconv@v2: output must be BF16 [M,H]");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
     return registry.register_op(std::move(mred));
 }
 

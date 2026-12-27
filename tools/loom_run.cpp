@@ -19,6 +19,7 @@ std::string drafter_type_name(const DraftInfo& di) {
     std::string lower;
     lower.reserve(di.arch.size());
     for (unsigned char ch : di.arch) lower.push_back(static_cast<char>(std::tolower(ch)));
+    if (lower.find("dflash2") != std::string::npos) return "DFlash2";
     if (lower.find("dflash") != std::string::npos) return "DFlash";
     if (lower.find("dspark") != std::string::npos) return "DSpark";
     if (!di.arch.empty()) return di.arch;
