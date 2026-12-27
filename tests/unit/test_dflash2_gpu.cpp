@@ -321,6 +321,85 @@ void run_commit_case(const OpsetRegistry& opset, const KernelRegistry& kernels, 
     (void)hipFree(dB); (void)hipFree(dG); (void)hipFree(dN); (void)hipFree(dO);
 }
 
+void run_top2_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream) {
+    const int M = 4, N = 41;
+    std::vector<uint16_t> logits(static_cast<size_t>(M) * N);
+    for (int r = 0; r < M; ++r) {
+        for (int i = 0; i < N; ++i) {
+            const float v = 0.25f * static_cast<float>(((r * 11 + i * 7) % 23) - 11);
+            logits[static_cast<size_t>(r) * N + i] = f32_to_bf16_rn(v);
+        }
+    }
+    // Explicit tie for the maximum in row 0 (lowest index must win, margin 0).
+    logits[0 * N + 5] = f32_to_bf16_rn(4.0f);
+    logits[0 * N + 20] = f32_to_bf16_rn(4.0f);
+    std::vector<int32_t> ref_arg(static_cast<size_t>(M), 0);
+    std::vector<float> ref_margin(static_cast<size_t>(M), 0.0f);
+    for (int r = 0; r < M; ++r) {
+        int best_i = -1, second_i = -1;
+        float b1 = -3.402823466e38f, b2 = -3.402823466e38f;
+        for (int i = 0; i < N; ++i) {
+            const float v = bf16_to_f32(logits[static_cast<size_t>(r) * N + i]);
+            if (v > b1 || (v == b1 && i < best_i)) {
+                b2 = b1;
+                second_i = best_i;
+                b1 = v;
+                best_i = i;
+            } else if (v > b2) {
+                b2 = v;
+                second_i = i;
+            }
+        }
+        ref_arg[static_cast<size_t>(r)] = best_i;
+        ref_margin[static_cast<size_t>(r)] = b1 - b2;
+    }
+    void* d_lg = nullptr;
+    void* d_arg = nullptr;
+    void* d_margin = nullptr;
+    CHECK(hipMalloc(&d_lg, logits.size() * 2) == hipSuccess);
+    CHECK(hipMemcpy(d_lg, logits.data(), logits.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&d_arg, static_cast<size_t>(M) * 4) == hipSuccess);
+    CHECK(hipMalloc(&d_margin, static_cast<size_t>(M) * 4) == hipSuccess);
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tx = 0;
+    CHECK(gb.add_input("logits", TensorDesc::make_dense(DType::BF16, {M, N}), tx).is_ok());
+    std::vector<uint32_t> out;
+    CHECK(gb.add_node("core", "dflash2_top2", {tx}, 2, AttrMap{}, {}, out).is_ok());
+    CHECK(gb.mark_output(out[0], "argmax").is_ok());
+    CHECK(gb.mark_output(out[1], "margin").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    Executable ex;
+    Status st = Executable::compile(g, opset, kernels, opts, ex);
+    if (!st) std::fprintf(stderr, "[dflash2_top2] compile failed: %s\n", st.message.c_str());
+    CHECK(st.is_ok());
+    Bindings b(ex);
+    CHECK(b.set_input(0, d_lg).is_ok());
+    CHECK(b.set_output(0, d_arg).is_ok());
+    CHECK(b.set_output(1, d_margin).is_ok());
+    CHECK(ex.run(b, stream).is_ok());
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    std::vector<int32_t> got_arg(static_cast<size_t>(M));
+    std::vector<float> got_margin(static_cast<size_t>(M));
+    CHECK(hipMemcpy(got_arg.data(), d_arg, got_arg.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(got_margin.data(), d_margin, got_margin.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    int mism = 0;
+    float max_diff = 0.0f;
+    for (int r = 0; r < M; ++r) {
+        if (got_arg[static_cast<size_t>(r)] != ref_arg[static_cast<size_t>(r)]) ++mism;
+        max_diff = std::max(max_diff, std::fabs(got_margin[static_cast<size_t>(r)] - ref_margin[static_cast<size_t>(r)]));
+    }
+    std::fprintf(stderr, "  [dflash2_top2] mismatches=%d max_margin_diff=%.7f\n", mism, max_diff);
+    CHECK(mism == 0);
+    CHECK(max_diff < 1e-5f);
+    (void)hipFree(d_lg);
+    (void)hipFree(d_arg);
+    (void)hipFree(d_margin);
+}
+
 } // namespace
 
 int main() {
@@ -358,6 +437,7 @@ int main() {
     run_dflash2_dconv_case(opset, kernels, stream, 16, 256, 16, 0);
     run_dflash2_dconv_case(opset, kernels, stream, 16, 256, 16, 1);
     run_topk_case(opset, kernels, stream);
+    run_top2_case(opset, kernels, stream);
     run_lattice_case(opset, kernels, stream);
     run_commit_case(opset, kernels, stream);
 

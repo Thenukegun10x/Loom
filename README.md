@@ -381,8 +381,8 @@ Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify
 
 ### LFM3-Omni-2B alpha
 - **Text decoding:** tri-hybrid LFM3 text backbone with INT8 projections/lm_head, grouped INT8 WMMA MoE-free prefill, padded tail buckets, and BF16 KV only (`--kv-dtype bf16`).
-- **DFlash2 companion:** packer, AOT kernels (`dflash2_dconv`, `dflash2_topk`, `dflash2_lattice`, `lfm3_shortconv_commit`), drafter graphs, selector, and LFM3 verify/accept loop are implemented for the **greedy chain path** only. Tree verification and sampled speculative decoding are not implemented yet; sampled requests fall back to plain AR. See [docs/DFLASH2.md](docs/DFLASH2.md).
-- **DFlash2 target matching:** `LiquidAI/LFM3-VL-2B-DFlash2` is trained for `LFM3-VL-2B`, not `LFM3-Omni-2B`; with the Omni target the runtime is token-exact but acceptance is currently near zero. Use a drafter trained for the matching target for speedups.
+- **DFlash2 companion:** packer, AOT kernels (`dflash2_dconv`, `dflash2_topk`, `dflash2_top2`, `dflash2_lattice`, `lfm3_shortconv_commit`), drafter graphs, selector, and LFM3 verify/accept loop are implemented for the **greedy chain path** only. Greedy output matches plain AR token-for-token, including near-tie rows (exact M=1 snapshot/replay fallback). Tree verification and sampled speculative decoding are not implemented yet; sampled requests fall back to plain AR. See [docs/DFLASH2.md](docs/DFLASH2.md).
+- **DFlash2 target matching:** `LiquidAI/LFM3-VL-2B-DFlash2` is trained for `LFM3-VL-2B`, not `LFM3-Omni-2B`; with the Omni target the runtime is token-exact but acceptance is currently near zero. A matching `LFM3-VL-2B` target pack (`lfm3-vl-2b-i8.loom`) and relinked drafter (`lfm3-vl-2b-dflash2-vl-i8.loom`) were built for validation; use a drafter trained for the matching target for speedups.
 - **Modalities:** only the packed text backbone is decoded by `loom_run`; vision/audio companions (`.vloom`/`.aloom`) are inspectable/packable but multimodal decoding is not wired yet.
 
 ### General

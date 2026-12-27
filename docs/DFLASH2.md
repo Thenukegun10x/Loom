@@ -76,17 +76,44 @@ checkpoint's native `[side][tap][group]` coefficient layout.
    - Sampling requests currently fall back to plain AR (`--draft-mode ForceOn` returns
      `Unsupported`).
 
+5. **Greedy output parity with plain AR**
+   - M=16 verify rows use the same A8 quantizer variant as M=1 (`compile_aot.py`), the same
+     WMMA output scaling order as GEMV/fused kernels (`linear_i8_w8a8.py`), fused QKV/GU
+     paths for `M<=16`, and the base per-row SDPA kernel (`tiled=false` attr on `sdpa_kv`)
+     so verify hidden states match M=1 decode closely.
+   - `core.dflash2_top2@v2` / `flydsl_dflash2_top2_bf16` returns per-row argmax plus the
+     top1-top2 logit margin. If any row used by a speculative round has margin below `0.5`,
+     the round is discarded and the target state is restored from the last exact target
+     snapshot (`dflash2_kv_k/v_snap`, `dflash2_conv_snap`), the already-emitted tokens since
+     that snapshot are replayed with M=1 decode, and the anchor is decoded with one exact
+     M=1 step. The exact snapshot is then advanced to the current position. This fixes
+     near-tie divergence caused by M=16 vs M=1 kernel rounding without changing normal AR
+     output.
+
+## Packed artifacts for matching-target validation
+
+- Downloaded `LiquidAI/LFM3-VL-2B` to `G:\Models Hip Inference\LFM3-VL-2B` and packed
+  `lfm3-vl-2b-i8.loom` (441 tensors, 154 INT8 matrices, 2.12 GB) with
+  `loom_pack --model-dir ... --model ... --text-quant int8 --embed-tokenizer --no-checksums`.
+- Repacked `LFM3-VL-2B-DFlash2` linked to that target:
+  `G:\Models Hip Inference\LFM3-VL-2B-DFlash2\lfm3-vl-2b-dflash2-vl-i8.loom`
+  (UUID matches the VL-2B target; the earlier `lfm3-vl-2b-dflash2-i8.loom` remains linked
+  to the Omni-2B target).
+
 ## Current validation notes
 
-- On the provided pair (`LFM3-Omni-2B` target + `LFM3-VL-2B-DFlash2` companion), the runtime
-  loads, verifies, and produces token-identical greedy output to AR. Acceptance is currently
-  ~0% because the Omni text backbone weights differ from the VL-2B target the drafter was
-  trained on (this was confirmed by comparing target taps and running the reference DFlash2
-  math in Python with the real checkpoint). The draft model itself matches the reference math:
-  candidate top-16 sets and hidden states agree closely with a CPU PyTorch BF16 reference.
-  Use a DFlash2 companion trained for the matching target to measure acceptance speedups.
-- There is no LiquidAI Omni-2B DFlash2 release at the time of writing; `LFM3-1.7B-DFlash2`
-  and `LFM3-VL-2B-DFlash2` target different model weights.
+- On the matching pair (`LFM3-VL-2B` + `LFM3-VL-2B-DFlash2`), greedy output is token-identical
+  to plain AR for the tested prompts, including forced 64-token generation with
+  `--ignore-eos` (where M=16/M=1 near ties previously diverged at token 18). The chain
+  selector accepts multiple drafts per round (e.g. the short `The capital of France is`
+  prompt accepted 8 drafts in the first round and reproduced the AR token sequence).
+- On the mismatched pair (`LFM3-Omni-2B` target + `LFM3-VL-2B-DFlash2` companion), the runtime
+  still loads and produces token-identical greedy output to AR, but acceptance is ~0% because
+  the Omni text backbone weights differ from the VL-2B target the drafter was trained on
+  (confirmed by comparing target taps and running the reference DFlash2 math in Python with
+  the real checkpoint). There is no LiquidAI Omni-2B DFlash2 release at the time of writing.
+- Chain selection currently accepts fewer tokens per round than the reference tree selector;
+  tree verification + sampling remain the next performance/runtime milestones.
 
 ## Next steps
 

@@ -3237,13 +3237,14 @@ static int32_t linear_i8_w8a8_quant_pt(
     int32_t M, int32_t K, int32_t rot_block, int32_t rot_seed, void* stream) {{
     // Register-resident per-token quant variants cover the common decode K values;
     // they skip the unused XSUM reduction. Fall back to the LDS-cached kernel otherwise.
-    if (M == 1 && K <= 1024 && {int(has_reg4)}) {{
+    const bool m1_or_verify = (M == 1 || M == 16);
+    if (m1_or_verify && K <= 1024 && {int(has_reg4)}) {{
         return {reg4_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
     }}
-    if (M == 1 && K <= 2048 && {int(has_reg16)}) {{
+    if (m1_or_verify && K <= 2048 && {int(has_reg16)}) {{
         return {reg16_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
     }}
-    if (M == 1 && K <= 8192 && {int(has_reg32)}) {{
+    if (m1_or_verify && K <= 8192 && {int(has_reg32)}) {{
         return {reg32_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
     }}
     return {nosum_sym}_call(x, x_q, x_s, x_sum, M, K, K, rot_block, rot_seed, stream);
@@ -4619,6 +4620,7 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
             if ((*q.outputs)[0].dtype != DType::BF16) return false;
             if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
             if (qd.dims[0] < 16 || qd.dims[2] != 128 || !kd.same_shape(vd) || kd.dims[2] != 128) return false;
+            if (q.attrs && !q.attrs->get_bool("tiled", true)) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 4) == 0;
@@ -4831,6 +4833,21 @@ static Status launch_flydsl_dflash2_topk_bf16(void* const* bufs, const LaunchCon
     return Status::ok();
 }}
 """)
+    if "flydsl_dflash2_top2_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflash2_top2_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dflash2_top2_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& lg = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(lg.dims[0]);
+    const int32_t N = static_cast<int32_t>(lg.dims[1]);
+    if (M <= 0 || N <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], M, N, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dflash2_top2 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
     if "flydsl_dflash2_lattice_bf16" in entry_ids:
         sym = f"loom_aot_flydsl_dflash2_lattice_bf16_{arch}"
         parts.append(f"""
@@ -4923,6 +4940,30 @@ def _emit_dflash2_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_flydsl_dflash2_topk_bf16;
         ke.init_module = init_flydsl_dflash2_topk_bf16;
         ke.unload_module = unload_flydsl_dflash2_topk_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_dflash2_top2_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dflash2_top2", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_dflash2_top2_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16}};
+        ke.output_dtypes = {{DType::INT32, DType::FP32}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 1 || !q.outputs || q.outputs->size() != 2) return false;
+            const TensorDesc& lg = (*q.inputs)[0];
+            if (lg.dtype != DType::BF16 || lg.rank != 2) return false;
+            return (*q.outputs)[0].dtype == DType::INT32 && (*q.outputs)[1].dtype == DType::FP32;
+        }};
+        ke.launch = launch_flydsl_dflash2_top2_bf16;
+        ke.init_module = init_flydsl_dflash2_top2_bf16;
+        ke.unload_module = unload_flydsl_dflash2_top2_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
     if "flydsl_dflash2_lattice_bf16" in entry_ids:

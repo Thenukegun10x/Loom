@@ -1521,7 +1521,7 @@ def _emit_wmma_i8_tile(
                 out_v = acc_final[rm][rn]
                 for e in range_constexpr(8):
                     mr_g = mr_base + fx.Int32(e)
-                    Y[mr_g * N + nr_g] = (_i32_to_f32(out_v[e]) * (XS[mr_g] * wsv)).to(fx.BFloat16)
+                    Y[mr_g * N + nr_g] = (_i32_to_f32(out_v[e]) * XS[mr_g] * wsv).to(fx.BFloat16)
         scf.yield_([])
     with ir.InsertionPoint(if_ep.else_block):
         for rn in range_constexpr(reg_n):
@@ -1535,7 +1535,7 @@ def _emit_wmma_i8_tile(
                     guard = (mr_g < M) & (nr_g < N)
                     if_wr = scf.IfOp(guard.ir_value(), [], has_else=False)
                     with ir.InsertionPoint(if_wr.then_block):
-                        Y[mr_g * N + nr_g] = (_i32_to_f32(out_v[e]) * (XS[mr_g] * wsv)).to(fx.BFloat16)
+                        Y[mr_g * N + nr_g] = (_i32_to_f32(out_v[e]) * XS[mr_g] * wsv).to(fx.BFloat16)
                         scf.yield_([])
         scf.yield_([])
 

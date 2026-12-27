@@ -1843,6 +1843,7 @@ from lfm3 import make_lfm3_shortconv_launcher
 from dflash2 import (
     make_dflash2_dconv_launcher,
     make_dflash2_topk_launcher,
+    make_dflash2_top2_launcher,
     make_dflash2_lattice_launcher,
     make_lfm3_shortconv_commit_launcher,
 )
@@ -1923,6 +1924,7 @@ FACTORIES = {
     "lfm3_shortconv_commit": make_lfm3_shortconv_commit_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
     "dflash2_topk": make_dflash2_topk_launcher,
+    "dflash2_top2": make_dflash2_top2_launcher,
     "dflash2_lattice": make_dflash2_lattice_launcher,
     "cca": make_cca_launcher,
     "cca_state": make_cca_state_launcher,

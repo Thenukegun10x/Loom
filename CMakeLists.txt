@@ -319,6 +319,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_lfm3_shortconv_bf16
     flydsl_dflash2_dconv_bf16
     flydsl_dflash2_topk_bf16
+    flydsl_dflash2_top2_bf16
     flydsl_dflash2_lattice_bf16
     flydsl_lfm3_shortconv_commit_bf16
   )

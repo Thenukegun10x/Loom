@@ -3202,7 +3202,8 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
         s.attrs = {{"scale", AttrKind::F64, false, true, 0.0},
                    {"causal", AttrKind::Bool, false, true, true},
-                   {"sliding_window", AttrKind::I64, false, true, static_cast<int64_t>(0)}};
+                   {"sliding_window", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+                   {"tiled", AttrKind::Bool, false, true, true}};
         s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
         s.verify = [](const OpCallView& c) {
             const TensorDesc& q = c.inputs[0];
@@ -3839,6 +3840,36 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             out.clear();
             out.push_back(TensorDesc::make_dense(DType::INT32, {rows, k}));
             out.push_back(TensorDesc::make_dense(DType::FP32, {rows, k}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        // Per-row BF16 argmax plus top1-top2 margin (DFlash2 verify near-tie fallback).
+        OpSchema s;
+        s.domain = "core"; s.name = "dflash2_top2"; s.since_version = 2;
+        s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 2; s.max_outputs = 2;
+        s.inputs = {{"logits", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"argmax", dtype_bit(DType::INT32), false, false},
+                     {"margin", dtype_bit(DType::FP32), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& lg = c.inputs[0];
+            if (lg.dtype != DType::BF16 || lg.rank != 2 || lg.dims[0] <= 0 || lg.dims[1] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_top2@v2: logits must be BF16 [M>0, N>0]");
+            const int64_t M = lg.dims[0];
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 2 ||
+                    !TensorDesc::make_dense(DType::INT32, {M}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::FP32, {M}).same_shape_and_dtype(c.explicit_outputs[1]))
+                    return Status::error(StatusCode::VerifyFailed, "core.dflash2_top2@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::INT32, {c.inputs[0].dims[0]}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {c.inputs[0].dims[0]}));
             return Status::ok();
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;

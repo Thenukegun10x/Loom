@@ -280,6 +280,118 @@ def make_dflash2_lattice_launcher(dtype_str: str = "bf16", rank: int = 256, k: i
     return launch, sample_args
 
 
+def make_dflash2_top2_launcher(dtype_str: str = "bf16", warps: int = 16):
+    """Per-row BF16 argmax (lowest index tie) and top1-top2 margin.
+
+    Outputs ARG [M] INT32 and MARGIN [M] FP32. The margin is the gap between the
+    best logit and the best logit at any other index; ties therefore yield 0.
+    Used by LFM3 speculative verify to detect near-tie rows where M=16 WMMA
+    numerics can disagree with M=1 greedy decode.
+    """
+    assert dtype_str == "bf16"
+    block_size = warps * 32
+    neg_inf = fx.Float32(-3.402823466e38)
+    imax = fx.Int32(0x7FFFFFFF)
+
+    @fx.struct
+    class Top2Shared:
+        red_v: fx.Array[fx.Float32, warps]
+        red_i: fx.Array[fx.Int32, warps]
+        red_s: fx.Array[fx.Float32, warps]
+        win: fx.Array[fx.Int32, 1]
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _top2_kernel(
+        X: fx.Pointer,
+        ARG: fx.Pointer,
+        MARGIN: fx.Pointer,
+        M: fx.Int32,
+        N: fx.Int32,
+    ):
+        row = fx.block_idx.x
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        smem = fx.SharedAllocator().allocate(Top2Shared).peek()
+        rv_lds = smem.red_v
+        ri_lds = smem.red_i
+        rs_lds = smem.red_s
+        win_lds = smem.win
+        if row < M:
+            row_off = row * N
+
+            def _scan(iv, acc):
+                bv = acc[0]
+                bi = acc[1]
+                v = X[row_off + iv].to(fx.Float32)
+                take = (v > bv) | ((v == bv) & (iv < bi))
+                return [take.select(v, bv), take.select(iv, bi)]
+
+            bv, bi = _scf_for(tid, N, fx.Int32(block_size), [neg_inf, imax], _scan)
+            wv, wi = _wave_argmax_tie_low(bv, bi)
+            if lane == fx.Int32(0):
+                rv_lds.ptr[warp] = wv
+                ri_lds.ptr[warp] = wi
+            _wg_barrier()
+            if warp == fx.Int32(0):
+                lv = (lane < fx.Int32(warps)).select(rv_lds.ptr[lane], neg_inf)
+                li = (lane < fx.Int32(warps)).select(ri_lds.ptr[lane], imax)
+                _, gi = _wave_argmax_tie_low(lv, li)
+                if lane == fx.Int32(0):
+                    ARG[row] = gi
+                    win_lds.ptr[0] = gi
+            _wg_barrier()
+            win = win_lds.ptr[0]
+
+            def _scan2(iv, acc):
+                b = acc[0]
+                v = X[row_off + iv].to(fx.Float32)
+                v = (iv == win).select(neg_inf, v)
+                return [(v > b).select(v, b)]
+
+            b2, = _scf_for(tid, N, fx.Int32(block_size), [neg_inf], _scan2)
+            for d in (16, 8, 4, 2, 1):
+                o = fx.shuffle_xor(b2, d, width=32)
+                b2 = (o > b2).select(o, b2)
+            if lane == fx.Int32(0):
+                rs_lds.ptr[warp] = b2
+            _wg_barrier()
+            if warp == fx.Int32(0):
+                sec = (lane < fx.Int32(warps)).select(rs_lds.ptr[lane], neg_inf)
+                for d in (16, 8, 4, 2, 1):
+                    o = fx.shuffle_xor(sec, d, width=32)
+                    sec = (o > sec).select(o, sec)
+                if lane == fx.Int32(0):
+                    top1 = X[row_off + win].to(fx.Float32)
+                    MARGIN[row] = top1 - sec
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer,
+        ARG: fx.Pointer,
+        MARGIN: fx.Pointer,
+        M: fx.Int32,
+        N: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _top2_kernel(X, ARG, MARGIN, M, N).launch(
+            grid=(fx.max(M, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        return (
+            pb, pi, pf,
+            fx.Int32(16), fx.Int32(128000), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
 def make_dflash2_dconv_launcher(dtype_str: str = "bf16", block_size: int = 256):
     """Two-tap block-local dynamic causal depthwise convolution for DFlash2.
 
