@@ -835,11 +835,21 @@ def search_space_for_entry(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
         ]
     elif fac in ("linear_i8_w8a8_qkv", "linear_i8_w8a8_gu_silu"):
         mt = int((anchor or {}).get("m_tile", 7))
-        cands = [
-            {"m_tile": mt, "warps_per_block": w, "cache_mod": cm}
-            for w in (2, 4, 8)
-            for cm in (0, 1, 2, 3)
-        ]
+        if mt == 1:
+            cands = [
+                {"m_tile": 1, "warps_per_block": w, "cache_mod": cm, "rpw": r,
+                 "unroll_k": uk, "m1_coal": True}
+                for w in (4, 8)
+                for cm in (1, 2, 3)
+                for r in (1, 2)
+                for uk in (2, 4)
+            ]
+        else:
+            cands = [
+                {"m_tile": mt, "warps_per_block": w, "cache_mod": cm}
+                for w in (2, 4, 8)
+                for cm in (0, 1, 2, 3)
+            ]
     elif fac == "linear_i8_w8a8_qkv4":
         cands = [
             {"m_tile": 1, "warps_per_block": w, "cache_mod": cm}
