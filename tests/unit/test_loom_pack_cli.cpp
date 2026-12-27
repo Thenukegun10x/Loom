@@ -717,19 +717,19 @@ int main(int argc, char** argv) {
         st["model.language_model.embed_tokens.weight"] = make_tensor({32, 32}, 300);
         st["model.language_model.layers.0.conv.in_proj.weight"] = make_tensor({96, 32}, 301);
         st["model.language_model.layers.1.self_attn.q_proj.weight"] = make_tensor({32, 32}, 302);
-        st["model.vision_tower.patchifier.weight"] = make_tensor({16, 4}, 303);
-        st["model.vision_tower.layers.0.conv.conv.weight"] = make_tensor({16, 3}, 304);
-        st["model.multi_modal_projector.linear_1.weight"] = make_tensor({64, 32}, 305);
-        st["model.audio_encoder.downsample.conv_in.weight"] = make_tensor({8, 3}, 306);
-        st["model.audio_encoder.lfm.layers.0.conv.in_proj.weight"] = make_tensor({48, 16}, 307);
-        st["model.audio_projector.linear_1.weight"] = make_tensor({64, 16}, 308);
-        st["model.depth_decoder.depth_linear.weight"] = make_tensor({32, 16}, 309);
+        st["model.vision_tower.patchifier.weight"] = make_tensor({16, 3, 4, 4}, 303);
+        st["model.vision_tower.layers.0.conv.conv.weight"] = make_tensor({16, 1, 3}, 304);
+        st["model.multi_modal_projector.linear_1.weight"] = make_tensor({64, 128}, 305);
+        st["model.audio_encoder.downsample.conv_in.weight"] = make_tensor({8, 1, 3, 3}, 306);
+        st["model.audio_encoder.lfm.layers.0.conv.in_proj.weight"] = make_tensor({48, 128}, 307);
+        st["model.audio_projector.linear_1.weight"] = make_tensor({64, 128}, 308);
+        st["model.depth_decoder.depth_linear.weight"] = make_tensor({32, 128}, 309);
         st["model.depth_decoder.model.embedding_norm.weight"] = make_tensor({16}, 310);
         st["model.codebook_embedding.weight"] = make_tensor({8, 16}, 311);
         CHECK(write_safetensors(sdir / "model.safetensors", st));
         std::map<std::string, TensorDef> ct;
-        ct["decoder.lin.weight"] = make_tensor({8, 8}, 320);
-        ct["quantizer.project_in.weight"] = make_tensor({8, 8}, 321);
+        ct["decoder.lin.weight"] = make_tensor({8, 128}, 320);
+        ct["quantizer.project_in.weight"] = make_tensor({8, 128}, 321);
         CHECK(write_safetensors(adir / "model.safetensors", ct));
 
         const std::filesystem::path base_out = root / "split_text.loom";
@@ -807,6 +807,50 @@ int main(int argc, char** argv) {
             CHECK(find_entry(aud, "decoder.lin.weight") != nullptr);
             CHECK(find_entry(aud, "model.embed_tokens.weight") == nullptr);
             CHECK(find_entry(aud, "model.vision_tower.patchifier.weight") == nullptr);
+            CHECK(aud.meta_string("audio.quant_mode") == "none");
+        }
+
+        // Quantized companions: vision INT8, audio INT4, with companion-only invocation.
+        const std::filesystem::path qvis_out = root / "split_vision_i8.vloom";
+        const std::filesystem::path qaud_out = root / "split_audio_i4.aloom";
+        const std::vector<std::string> qargs = {
+            "--model-dir", sdir.string(),
+            "--vision", qvis_out.string(), "--audio", qaud_out.string(),
+            "--companion-of", base_out.string(),
+            "--vision-quant", "int8", "--audio-quant", "int4", "--no-checksums",
+        };
+        CHECK(run_packer(packer_exe, qargs) == 0);
+        LoomContainer qv, qa;
+        const Status qvs = LoomContainer::open_file(qvis_out.string(), qv);
+        const Status qas = LoomContainer::open_file(qaud_out.string(), qa);
+        CHECK(qvs.is_ok());
+        CHECK(qas.is_ok());
+        if (qvs.is_ok()) {
+            CHECK(qv.is_companion_only());
+            CHECK(qv.is_vision_tower());
+            CHECK(qv.validate_companion(base).is_ok());
+            CHECK(has_section(qv, kLoomTagQmet));
+            CHECK(qv.meta_string("vision.quant_mode") == "int8");
+            CHECK(qv.meta_u64("vision.quant_entries") > 0u);
+            const LoomTensorEntry* w = find_entry(qv, "model.multi_modal_projector.linear_1.weight");
+            CHECK(w && w->raw_dtype == static_cast<uint32_t>(DType::INT8));
+            CHECK(qv.find_quant_for_tensor("model.multi_modal_projector.linear_1.weight") != nullptr);
+            CHECK(find_entry(qv, "model.multi_modal_projector.linear_1.weight.scales") != nullptr);
+        }
+        if (qas.is_ok()) {
+            CHECK(qa.is_companion_only());
+            CHECK(qa.is_audio_tower());
+            CHECK(qa.validate_companion(base).is_ok());
+            CHECK(has_section(qa, kLoomTagQmet));
+            CHECK(qa.meta_string("audio.quant_mode") == "int4");
+            CHECK(qa.meta_u64("audio.quant_entries") > 0u);
+            const LoomTensorEntry* aw = find_entry(qa, "model.depth_decoder.depth_linear.weight");
+            CHECK(aw && aw->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+            CHECK(qa.find_quant_for_tensor("model.depth_decoder.depth_linear.weight") != nullptr);
+            const LoomTensorEntry* cw = find_entry(qa, "decoder.lin.weight");
+            CHECK(cw && cw->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+            const LoomTensorEntry* emb = find_entry(qa, "model.codebook_embedding.weight");
+            CHECK(emb && emb->raw_dtype == static_cast<uint32_t>(DType::BF16));
         }
     }
 

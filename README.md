@@ -289,11 +289,11 @@ One multimodal Hugging Face checkpoint can be split into a text backbone plus UU
   --name "LFM3-Omni-2B" --embed-tokenizer --no-checksums
 ```
 
-- `--model` writes the text backbone (`model.language_model.*` normalized to `model.*`) and records companion basenames in `split.companions`.
-- `--vision` writes `vision_tower` + multimodal projector tensors to `.vloom` (`role=vision`, `VISION_TOWER`).
-- `--audio` writes audio encoder/projector/depth/codebook tensors plus `audio_tokenizer/model.safetensors` codec weights to `.aloom` (`role=audio`, `AUDIO_TOWER`).
-- Both companions carry `split.companion_uuid` matching the text `.loom`; validate with `loom_inspect <text.loom> --verify --check-companion <companion>`.
-- Split mode is currently dense BF16 (`--quant none`/`auto` only); per-component quantization is not wired yet. The legacy single-output `--out` path is unchanged (`.aloom` is also inferred as role `audio`).
+- `--model` writes the text backbone (`model.language_model.*` normalized to `model.*`) and records companion basenames in `split.companions`; the text backbone is dense BF16 for now.
+- `--vision` writes `vision_tower` + multimodal projector tensors to `.vloom` (`role=vision`, `VISION_TOWER`); `--vision-quant <none|int8|int4|auto>` optionally quantizes eligible 2-D `.weight` tensors (norms, biases, embeddings, convs, and odd-K projections stay BF16).
+- `--audio` writes audio encoder/projector/depth/codebook tensors plus `audio_tokenizer/model.safetensors` codec weights to `.aloom` (`role=audio`, `AUDIO_TOWER`); `--audio-quant <none|int8|int4|auto>` optionally quantizes eligible 2-D `.weight` tensors (embeddings/codebooks, norms, convs, and odd-K codec projections stay BF16).
+- Quantized companions embed `QMET` descriptors and FP16 `.scales` tensors just like other `.loom` packs; `auto` maps to INT8. Both companions carry `split.companion_uuid` matching the text `.loom`; validate with `loom_inspect <text.loom> --verify --check-companion <companion>`.
+- Packer quantization tuning flags (`--group-size`, `--rot-block`, `--rot-seed`, `--qmin`, `--mse-clip`) apply to the selected companion quantizer. The legacy single-output `--out` path is unchanged (`.aloom` is also inferred as role `audio`).
 
 ---
 

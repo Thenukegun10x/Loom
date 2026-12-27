@@ -283,7 +283,8 @@ Optional self-contained tokenizer bundle:
 
 - Same binary format/magic as `.loom` / `.vloom`; uses `header_flags |= companion_only | audio_tower` (bits 2 and 4), `split.role = "audio"`, and `split.companion_uuid = U_TEXT`.
 - Carries audio-side weights: encoder/projector, depth decoder/codebook embeddings, and optional codec weights (e.g. Liquid Codec from `audio_tokenizer/model.safetensors`) plus `audio.*` metadata, `TNDX`, and `DATA`.
-- Packer: `loom_pack --model-dir <dir> --model text.loom --vision vision.vloom --audio audio.aloom` splits one multimodal checkpoint into text/vision/audio companions in one pass (dense BF16), and auto-records companion basenames in the backbone's `split.companions`.
+- Packer: `loom_pack --model-dir <dir> --model text.loom --vision vision.vloom --audio audio.aloom` splits one multimodal checkpoint into text/vision/audio companions in one pass (text dense BF16), and auto-records companion basenames in the backbone's `split.companions`.
+- `--vision-quant` / `--audio-quant` (`none|int8|int4|auto`) quantize eligible 2-D companion weights independently; quantized companions add standard `QMET` descriptors and `.scales` tensors while keeping norms, embeddings/codebooks, convs, and odd-K projections BF16.
 - Runtime loads both independently (text-only users never map or allocate VRAM for the vision tower!).
 
 ---

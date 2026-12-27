@@ -160,6 +160,10 @@ struct PackQuantArgs {
     uint32_t fp8_block_n = 128;
     uint32_t fp8_block_k = 128;
     bool convert_dense_to_bf16 = false;
+    // Split companion packing (.vloom/.aloom): quantize eligible 2-D dense weights
+    // in a single component without touching the text backbone.
+    bool component_mode = false;
+    std::string component_dtype = "none"; // "none"/"bf16"/"int8"/"int4"
 };
 
 struct DraftInfo {
@@ -741,6 +745,25 @@ bool py_should_quantize(const std::string& name, const std::vector<int64_t>& sha
 
 PyQuantTarget py_target_dtype(const std::string& name, const std::vector<int64_t>& shape,
                               bool quant_lm_head, const PackQuantArgs& qa) {
+    if (qa.component_mode) {
+        if (qa.component_dtype != "int8" && qa.component_dtype != "int4") return PyQuantTarget::Dense;
+        if (shape.size() != 2u || !ends_with(name, ".weight")) return PyQuantTarget::Dense;
+        // Keep embedding/codebook tables and odd-sized projections dense.
+        if (name == "lm_head.weight" || name.find("embed") != std::string::npos ||
+            name.find("codebook") != std::string::npos) {
+            return PyQuantTarget::Dense;
+        }
+        const int64_t k = shape[1];
+        if (k <= 0) return PyQuantTarget::Dense;
+        if (qa.component_dtype == "int8") {
+            if ((k % 128) != 0) return PyQuantTarget::Dense;
+            return PyQuantTarget::Int8;
+        }
+        const int64_t k_req = qa.rot_block == 128u ? 128 : 32;
+        const int64_t eff_g = qa.group_size == 0u ? k : static_cast<int64_t>(qa.group_size);
+        if (eff_g <= 0 || (k % k_req) != 0 || (k % eff_g) != 0) return PyQuantTarget::Dense;
+        return PyQuantTarget::Int4;
+    }
     if (shape.size() == 3u &&
         (ends_with(name, ".mlp.experts.gate_up_proj") || ends_with(name, ".mlp.experts.down_proj"))) {
         return qa.dense_dtype == "bf16" ? PyQuantTarget::Dense : PyQuantTarget::Int8;
@@ -2555,9 +2578,11 @@ void print_usage() {
         "  --input <file.safetensors>    Pack only this safetensors file instead of model*.safetensors\n"
         "  --name <model_name>\n"
         "  --role <all|text|vision|projector|audio|draft|adapter>\n"
-        "  --model <out.loom>            Split mode: text backbone output (role=text)\n"
+        "  --model <out.loom>            Split mode: text backbone output (role=text, dense BF16)\n"
         "  --vision <out.vloom>          Split mode: vision tower + projector companion (role=vision)\n"
         "  --audio <out.aloom>           Split mode: audio encoder/depth/codec companion (role=audio)\n"
+        "  --vision-quant <none|int8|int4|auto>  Quantize eligible vision 2-D weights (default none)\n"
+        "  --audio-quant <none|int8|int4|auto>   Quantize eligible audio 2-D weights (default none)\n"
         "  --align <pow2>=256 (default 256)\n"
         "  --companion-of <base.loom>   (marks companion_only and binds companion_uuid)\n"
         "  --companions <a.vloom,...>   (records split.companions basenames)\n"
@@ -2847,6 +2872,117 @@ bool write_dense_container(const std::string& out_path,
     return true;
 }
 
+bool write_plan_container(const std::string& out_path,
+                          const std::vector<std::pair<std::string, LoomMetaValue>>& meta,
+                          const std::array<uint8_t, 16>& file_uuid,
+                          uint32_t extra_header_flags,
+                          uint32_t tensor_align,
+                          bool do_crc,
+                          const QuantPlan& plan,
+                          const PackQuantArgs& qa) {
+    if (plan.tndx.empty()) {
+        std::fprintf(stderr, "[loom_pack] refusing to write empty container: %s\n", out_path.c_str());
+        return false;
+    }
+    std::vector<uint8_t> meta_bytes, tndx_bytes;
+    if (Status st = encode_loom_meta(meta, meta_bytes); !st) {
+        std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+        return false;
+    }
+    if (Status st = encode_loom_tndx(plan.tndx, tndx_bytes); !st) {
+        std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+        return false;
+    }
+    std::string qmet_json = "{\"schema_version\": 1, \"entries\": [";
+    for (size_t i = 0; i < plan.qmet_entries.size(); ++i) {
+        if (i != 0) qmet_json += ", ";
+        qmet_json += plan.qmet_entries[i];
+    }
+    qmet_json += "]}";
+    const std::vector<uint8_t> qmet_bytes(qmet_json.begin(), qmet_json.end());
+
+    const std::string tmp_path = out_path + ".tmp";
+    TempFileGuard tmp_guard(tmp_path);
+    const std::filesystem::path out_parent = std::filesystem::path(out_path).parent_path();
+    if (!out_parent.empty()) std::filesystem::create_directories(out_parent);
+
+    std::vector<char> out_buf(16u * 1024u * 1024u);
+    std::ofstream out;
+    out.rdbuf()->pubsetbuf(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+    out.open(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        std::fprintf(stderr, "[loom_pack] failed creating %s\n", tmp_path.c_str());
+        return false;
+    }
+
+    const uint32_t section_count = 4u;
+    std::vector<LoomSectionEntry> dir(section_count);
+    LoomFileHeader hdr{};
+    std::memcpy(hdr.magic, kLoomMagic.data(), kLoomMagic.size());
+    hdr.version_major = kLoomVersionMajor;
+    hdr.version_minor = kLoomVersionMinor;
+    hdr.header_flags = (do_crc ? kLoomFlagHasChecksums : 0u) | extra_header_flags;
+    hdr.section_count = section_count;
+    hdr.tensor_align = tensor_align;
+    std::memcpy(hdr.model_uuid, file_uuid.data(), 16u);
+    hdr.dir_offset = sizeof(LoomFileHeader);
+    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char*>(dir.data()),
+              static_cast<std::streamsize>(dir.size() * sizeof(LoomSectionEntry)));
+
+    size_t si = 0;
+    if (!write_section(out, kLoomTagMeta, 16u, meta_bytes, do_crc, dir[si++]) ||
+        !write_section(out, kLoomTagTndx, 16u, tndx_bytes, do_crc, dir[si++]) ||
+        !write_section(out, kLoomTagQmet, 16u, qmet_bytes, do_crc, dir[si++])) {
+        std::fprintf(stderr, "[loom_pack] failed writing META/TNDX/QMET for %s\n", out_path.c_str());
+        return false;
+    }
+
+    const uint64_t cur = static_cast<uint64_t>(out.tellp());
+    const uint64_t data_start = align_up(static_cast<size_t>(cur), tensor_align);
+    uint64_t written = 0;
+    uint32_t data_crc = 0;
+    if (data_start > cur) {
+        uint32_t dummy = 0;
+        if (!write_zeros(out, data_start - cur, dummy, false)) return false;
+    }
+    if (Status st = execute_quant_plan(out, plan, qa, do_crc, written, data_crc); !st) {
+        std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+        return false;
+    }
+    if (written != plan.data_bytes) {
+        std::fprintf(stderr, "[loom_pack] DATA size mismatch for %s\n", out_path.c_str());
+        return false;
+    }
+    dir[si].tag = kLoomTagData;
+    dir[si].flags = 0;
+    dir[si].offset = data_start;
+    dir[si].byte_size = written;
+    dir[si].crc32c = do_crc ? data_crc : 0u;
+    ++si;
+
+    const uint64_t total_size = static_cast<uint64_t>(out.tellp());
+    hdr.file_size = total_size;
+    hdr.header_crc32c = do_crc ? loom_crc32c(&hdr, 56u) : 0u;
+    out.seekp(0, std::ios::beg);
+    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char*>(dir.data()),
+              static_cast<std::streamsize>(dir.size() * sizeof(LoomSectionEntry)));
+    out.close();
+    if (!out) {
+        std::fprintf(stderr, "[loom_pack] failed finalizing %s\n", tmp_path.c_str());
+        return false;
+    }
+    if (!rename_output(tmp_path, out_path)) return false;
+    tmp_guard.commit();
+    std::printf("[loom_pack] wrote %s (%zu tensors, %llu quantized, %.2f GB, uuid=%s)\n",
+                out_path.c_str(), plan.tndx.size(),
+                static_cast<unsigned long long>(plan.q_count),
+                static_cast<double>(total_size) / (1024.0 * 1024.0 * 1024.0),
+                loom_uuid_to_string(file_uuid.data()).c_str());
+    return true;
+}
+
 bool build_split_ttok_bytes(const std::filesystem::path& model_dir, uint32_t bos, uint32_t eos,
                             uint32_t pad, const std::vector<uint32_t>& extra_eos,
                             std::vector<uint8_t>& out) {
@@ -2893,7 +3029,10 @@ int run_split_pack(const std::string& model_dir,
                    const std::string& created_by_arg,
                    bool embed_tokenizer,
                    bool do_crc,
-                   uint32_t tensor_align) {
+                   uint32_t tensor_align,
+                   const PackQuantArgs& base_qa,
+                   const std::string& vision_quant_arg,
+                   const std::string& audio_quant_arg) {
     namespace fs = std::filesystem;
     if (model_out.empty() && vision_out.empty() && audio_out.empty()) {
         std::fprintf(stderr, "[loom_pack] split mode requires at least one of --model/--vision/--audio\n");
@@ -3093,6 +3232,53 @@ int run_split_pack(const std::string& model_dir,
         }
     }
 
+    auto normalize_component_quant = [](const std::string& s) -> std::string {
+        if (s == "auto") return "int8";
+        if (s == "bf16") return "none";
+        return s;
+    };
+    auto write_component = [&](const std::string& out_path,
+                               const std::vector<SafetensorsFileEntry>& entries,
+                               const std::vector<std::pair<std::string, LoomMetaValue>>& base_meta,
+                               const std::string& prefix,
+                               const std::string& quant_arg,
+                               uint32_t extra_flags,
+                               const std::array<uint8_t, 16>& file_uuid) -> bool {
+        const std::string q = normalize_component_quant(quant_arg);
+        std::vector<std::pair<std::string, LoomMetaValue>> out_meta = base_meta;
+        if (q == "none") {
+            out_meta.emplace_back(prefix + ".quant_mode", LoomMetaValue::make_string("none"));
+            out_meta.emplace_back(prefix + ".quant_entries", LoomMetaValue::make_u64(0));
+            return write_dense_container(out_path, entries, out_meta, file_uuid, extra_flags,
+                                         tensor_align, do_crc, {});
+        }
+        PackQuantArgs qc = base_qa;
+        qc.align = tensor_align;
+        qc.python_mode = true;
+        qc.component_mode = true;
+        qc.component_dtype = q;
+        qc.stack_experts = false;
+        qc.quant_lm_head = false;
+        qc.convert_dense_to_bf16 = false;
+        qc.align = tensor_align;
+        qc.int8_mode = false;
+        qc.draft_mode = false;
+        QuantPlan plan;
+        if (Status st = build_python_plan(entries, qc, plan); !st) {
+            std::fprintf(stderr, "[loom_pack] %s companion quant plan failed: %s\n", prefix.c_str(), st.message.c_str());
+            return false;
+        }
+        if (plan.q_count == 0) {
+            out_meta.emplace_back(prefix + ".quant_mode", LoomMetaValue::make_string("none"));
+            out_meta.emplace_back(prefix + ".quant_entries", LoomMetaValue::make_u64(0));
+            return write_dense_container(out_path, entries, out_meta, file_uuid, extra_flags,
+                                         tensor_align, do_crc, {});
+        }
+        out_meta.emplace_back(prefix + ".quant_mode", LoomMetaValue::make_string(q));
+        out_meta.emplace_back(prefix + ".quant_entries", LoomMetaValue::make_u64(plan.q_count));
+        return write_plan_container(out_path, out_meta, file_uuid, extra_flags, tensor_align, do_crc, plan, qc);
+    };
+
     if (!vision_out.empty()) {
         std::vector<SafetensorsFileEntry> entries;
         for (const auto& fe : source_entries) {
@@ -3147,9 +3333,8 @@ int run_split_pack(const std::string& model_dir,
         meta.emplace_back("build.source_format", LoomMetaValue::make_string("safetensors"));
         meta.emplace_back("build.created_by", LoomMetaValue::make_string(created_by));
         const auto fuuid = loom_generate_uuid_v4();
-        if (!write_dense_container(vision_out, entries, meta, fuuid,
-                                   kLoomFlagCompanionOnly | kLoomFlagVisionTower,
-                                   tensor_align, do_crc, {})) {
+        if (!write_component(vision_out, entries, meta, "vision", vision_quant_arg,
+                             kLoomFlagCompanionOnly | kLoomFlagVisionTower, fuuid)) {
             return 1;
         }
     }
@@ -3233,9 +3418,8 @@ int run_split_pack(const std::string& model_dir,
         meta.emplace_back("build.source_format", LoomMetaValue::make_string("safetensors"));
         meta.emplace_back("build.created_by", LoomMetaValue::make_string(created_by));
         const auto fuuid = loom_generate_uuid_v4();
-        if (!write_dense_container(audio_out, entries, meta, fuuid,
-                                   kLoomFlagCompanionOnly | kLoomFlagAudioTower,
-                                   tensor_align, do_crc, {})) {
+        if (!write_component(audio_out, entries, meta, "audio", audio_quant_arg,
+                             kLoomFlagCompanionOnly | kLoomFlagAudioTower, fuuid)) {
             return 1;
         }
     }
@@ -3267,6 +3451,8 @@ int main(int argc, char** argv) {
     std::string attn_dtype_arg = "auto";
     std::string dense_dtype_arg = "auto";
     std::string lm_head_dtype_arg = "auto";
+    std::string vision_quant_arg = "none";
+    std::string audio_quant_arg = "none";
     std::string uuid_arg;
     std::string created_by_arg;
     PackQuantArgs qa{};
@@ -3301,6 +3487,8 @@ int main(int argc, char** argv) {
             else if (a == "--attn-dtype" && i + 1 < argc) attn_dtype_arg = argv[++i];
             else if (a == "--dense-dtype" && i + 1 < argc) dense_dtype_arg = argv[++i];
             else if (a == "--lm-head-dtype" && i + 1 < argc) lm_head_dtype_arg = argv[++i];
+            else if (a == "--vision-quant" && i + 1 < argc) vision_quant_arg = argv[++i];
+            else if (a == "--audio-quant" && i + 1 < argc) audio_quant_arg = argv[++i];
             else if (a == "--uuid" && i + 1 < argc) uuid_arg = argv[++i];
             else if (a == "--created-by" && i + 1 < argc) created_by_arg = argv[++i];
             else if (a == "--group-size" && i + 1 < argc) {
@@ -3338,6 +3526,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[loom_pack] dtype flags must be auto|int4|int8|bf16\n");
         return 2;
     }
+    auto valid_component_quant = [](const std::string& s) {
+        return s == "none" || s == "bf16" || s == "int8" || s == "int4" || s == "auto";
+    };
+    if (!valid_component_quant(vision_quant_arg) || !valid_component_quant(audio_quant_arg)) {
+        std::fprintf(stderr, "[loom_pack] --vision-quant/--audio-quant must be none|bf16|int8|int4|auto\n");
+        return 2;
+    }
     if (qa.rot_block != 0u && qa.rot_block != 128u) {
         std::fprintf(stderr, "[loom_pack] --rot-block must be 0 or 128\n");
         return 2;
@@ -3358,12 +3553,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (split_mode && (quant_mode != "auto" && quant_mode != "none")) {
-        std::fprintf(stderr, "[loom_pack] split packing (--model/--vision/--audio) currently writes dense BF16; use --quant none/auto\n");
+        std::fprintf(stderr, "[loom_pack] split packing text backbone is dense BF16; use --vision-quant/--audio-quant for companions\n");
         return 2;
     }
     if (split_mode && (attn_dtype_arg != "auto" || dense_dtype_arg != "auto" ||
                        lm_head_dtype_arg != "auto" || qa.quant_lm_head)) {
-        std::fprintf(stderr, "[loom_pack] split packing does not accept quantization dtype flags yet\n");
+        std::fprintf(stderr, "[loom_pack] split packing does not accept global dtype flags yet; use --vision-quant/--audio-quant\n");
         return 2;
     }
     if (tensor_align < 256u || !is_pow2(tensor_align)) {
@@ -3416,7 +3611,8 @@ int main(int argc, char** argv) {
     if (split_mode) {
         return run_split_pack(model_dir, st_entries, model_out, vision_out, audio_out,
                               model_name, companion_of, uuid_arg, created_by_arg,
-                              embed_tokenizer, do_crc, tensor_align);
+                              embed_tokenizer, do_crc, tensor_align, qa,
+                              vision_quant_arg, audio_quant_arg);
     }
 
     // 2. Load ModelConfig if present (required for non-companion text/all packs).
