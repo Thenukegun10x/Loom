@@ -3804,6 +3804,123 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
 
+    {
+        // DFlash2 per-row exact top-k over BF16 logits.
+        OpSchema s;
+        s.domain = "core"; s.name = "dflash2_topk"; s.since_version = 2;
+        s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 2; s.max_outputs = 2;
+        s.inputs = {{"logits", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"cand", dtype_bit(DType::INT32), false, false},
+                     {"unary", dtype_bit(DType::FP32), false, false}};
+        s.attrs = {{"start_row", AttrKind::I64, false, true, static_cast<int64_t>(1)},
+                   {"top_k", AttrKind::I64, false, true, static_cast<int64_t>(16)}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& lg = c.inputs[0];
+            if (lg.dtype != DType::BF16 || lg.rank != 2 || lg.dims[0] <= 1 || lg.dims[1] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_topk@v2: logits must be BF16 [M>1, V]");
+            const int64_t sr = c.attrs.get_i64("start_row", 1);
+            const int64_t k = c.attrs.get_i64("top_k", 16);
+            if (sr < 0 || sr >= lg.dims[0] || k != 16 || k > lg.dims[1])
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_topk@v2: unsupported start_row/top_k");
+            const int64_t rows = lg.dims[0] - sr;
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 2 ||
+                    !TensorDesc::make_dense(DType::INT32, {rows, k}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::FP32, {rows, k}).same_shape_and_dtype(c.explicit_outputs[1]))
+                    return Status::error(StatusCode::VerifyFailed, "core.dflash2_topk@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const int64_t sr = c.attrs.get_i64("start_row", 1);
+            const int64_t k = c.attrs.get_i64("top_k", 16);
+            const int64_t rows = c.inputs[0].dims[0] - sr;
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::INT32, {rows, k}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {rows, k}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        // DFlash2 candidate-selector transition lattice (rank-256 codebooks).
+        OpSchema s;
+        s.domain = "core"; s.name = "dflash2_lattice"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"predecessor_codebook", dtype_bit(DType::BF16), false, false},
+            {"successor_codebook", dtype_bit(DType::BF16), false, false},
+            {"hidden_proj", dtype_bit(DType::BF16), false, false},
+            {"cand", dtype_bit(DType::INT32), false, false},
+            {"unary", dtype_bit(DType::FP32), false, false},
+            {"anchor_token", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"scores", dtype_bit(DType::FP32), false, false}};
+        s.attrs = {{"start_row", AttrKind::I64, false, true, static_cast<int64_t>(1)}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& p = c.inputs[0];
+            const TensorDesc& s = c.inputs[1];
+            const TensorDesc& hp = c.inputs[2];
+            const TensorDesc& cand = c.inputs[3];
+            const TensorDesc& un = c.inputs[4];
+            const TensorDesc& anc = c.inputs[5];
+            if (p.dtype != DType::BF16 || s.dtype != DType::BF16 || hp.dtype != DType::BF16 ||
+                p.rank != 2 || s.rank != 2 || hp.rank != 2 || cand.rank != 2 || un.rank != 2 ||
+                anc.rank != 1 || anc.dims[0] != 1 || cand.dtype != DType::INT32 || un.dtype != DType::FP32 ||
+                anc.dtype != DType::INT32)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_lattice@v2: invalid dtypes/ranks");
+            const int64_t V = p.dims[0], R = p.dims[1];
+            const int64_t sr = c.attrs.get_i64("start_row", 1);
+            if (V <= 0 || R != 256 || s.dims[0] != V || s.dims[1] != R || hp.dims[1] != R ||
+                sr < 0 || sr >= hp.dims[0] || cand.dims[1] != 16 || un.dims[1] != 16 ||
+                cand.dims[0] != hp.dims[0] - sr || un.dims[0] != cand.dims[0])
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_lattice@v2: shape mismatch (rank 256, top_k 16)");
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::FP32, {cand.dims[0], 16, 16}).same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_lattice@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::FP32, {c.inputs[3].dims[0], 16, 16}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        // LFM3 short-conv verify commit: state_out = last 6 of (backup_state, gated[0..n)).
+        OpSchema s;
+        s.domain = "core"; s.name = "lfm3_shortconv_commit"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"state_backup", dtype_bit(DType::BF16), false, false},
+            {"gated", dtype_bit(DType::BF16), false, false},
+            {"count", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"state_out", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& b = c.inputs[0];
+            const TensorDesc& g = c.inputs[1];
+            const TensorDesc& cnt = c.inputs[2];
+            if (b.dtype != DType::BF16 || g.dtype != DType::BF16 || b.rank != 2 || b.dims[0] != 6 ||
+                g.rank != 2 || g.dims[1] != b.dims[1] || g.dims[0] <= 0 ||
+                cnt.dtype != DType::INT32 || cnt.rank != 1 || cnt.dims[0] != 1)
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_commit@v2: shape mismatch");
+            if (!c.explicit_outputs.empty() && !b.same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_commit@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(c.inputs[0]);
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
     return registry.register_op(std::move(mred));
 }
 

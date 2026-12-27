@@ -125,6 +125,202 @@ void run_dflash2_dconv_case(const OpsetRegistry& opset, const KernelRegistry& ke
     (void)hipFree(d_y);
 }
 
+void run_topk_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream) {
+    const int rows = 3, V = 37, start_row = 1;
+    const int M = rows + start_row;
+    std::mt19937 rng(4321);
+    std::uniform_int_distribution<int> dist(0, 15);
+    std::vector<uint16_t> logits(static_cast<size_t>(M) * V);
+    for (auto& v : logits) v = f32_to_bf16_rn(static_cast<float>(dist(rng)) * 0.25f - 2.0f);
+    std::vector<int32_t> ref_c(static_cast<size_t>(rows) * 16);
+    std::vector<float> ref_u(static_cast<size_t>(rows) * 16);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<std::pair<float, int>> vals;
+        for (int v = 0; v < V; ++v) {
+            vals.push_back({bf16_to_f32(logits[static_cast<size_t>(r + start_row) * V + v]), v});
+        }
+        std::sort(vals.begin(), vals.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        for (int k = 0; k < 16; ++k) {
+            ref_u[static_cast<size_t>(r) * 16 + k] = vals[static_cast<size_t>(k)].first;
+            ref_c[static_cast<size_t>(r) * 16 + k] = vals[static_cast<size_t>(k)].second;
+        }
+    }
+    void* d_lg = nullptr; void* d_c = nullptr; void* d_u = nullptr;
+    CHECK(hipMalloc(&d_lg, logits.size() * 2) == hipSuccess);
+    CHECK(hipMemcpy(d_lg, logits.data(), logits.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&d_c, ref_c.size() * 4) == hipSuccess);
+    CHECK(hipMalloc(&d_u, ref_u.size() * 4) == hipSuccess);
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tx = 0;
+    CHECK(gb.add_input("logits", TensorDesc::make_dense(DType::BF16, {M, V}), tx).is_ok());
+    AttrMap a; a.set("start_row", static_cast<int64_t>(start_row)); a.set("top_k", static_cast<int64_t>(16));
+    std::vector<uint32_t> out;
+    CHECK(gb.add_node("core", "dflash2_topk", {tx}, 2, a, {}, out).is_ok());
+    CHECK(gb.mark_output(out[0], "cand").is_ok());
+    CHECK(gb.mark_output(out[1], "unary").is_ok());
+    Graph g; CHECK(gb.finalize(g).is_ok());
+    CompileOptions opts; opts.device = DeviceType::Hip; opts.target_arch = "gfx1201";
+    Executable ex; Status st = Executable::compile(g, opset, kernels, opts, ex);
+    if (!st) std::fprintf(stderr, "[dflash2_topk] compile failed: %s\n", st.message.c_str());
+    CHECK(st.is_ok());
+    Bindings b(ex); CHECK(b.set_input(0, d_lg).is_ok());
+    CHECK(b.set_output(0, d_c).is_ok()); CHECK(b.set_output(1, d_u).is_ok());
+    CHECK(ex.run(b, stream).is_ok()); CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    std::vector<int32_t> gc(ref_c.size()); std::vector<float> gu(ref_u.size());
+    CHECK(hipMemcpy(gc.data(), d_c, gc.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(gu.data(), d_u, gu.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    int mism = 0; float maxdiff = 0.0f;
+    for (size_t i = 0; i < ref_c.size(); ++i) {
+        if (gc[i] != ref_c[i]) ++mism;
+        maxdiff = std::max(maxdiff, std::fabs(gu[i] - ref_u[i]));
+    }
+    std::fprintf(stderr, "  [dflash2_topk] mismatches=%d max_diff=%.7f\n", mism, maxdiff);
+    CHECK(mism == 0); CHECK(maxdiff < 1e-5f);
+    (void)hipFree(d_lg); (void)hipFree(d_c); (void)hipFree(d_u);
+}
+
+void run_lattice_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream) {
+    const int V = 32, R = 256, start_row = 1, rows = 3, M = rows + start_row;
+    std::mt19937 rng(999);
+    std::normal_distribution<float> nd(0.0f, 0.3f);
+    auto fill_bf = [&](size_t n) {
+        std::vector<uint16_t> v(n);
+        for (auto& x : v) x = f32_to_bf16_rn(nd(rng));
+        return v;
+    };
+    std::vector<uint16_t> P = fill_bf(static_cast<size_t>(V) * R);
+    std::vector<uint16_t> S = fill_bf(static_cast<size_t>(V) * R);
+    std::vector<uint16_t> HP = fill_bf(static_cast<size_t>(M) * R);
+    std::vector<int32_t> cand(static_cast<size_t>(rows) * 16);
+    for (auto& c : cand) c = static_cast<int32_t>(rng() % V);
+    std::vector<float> unary(static_cast<size_t>(rows) * 16);
+    for (auto& u : unary) u = nd(rng);
+    int32_t anchor = 5;
+    std::vector<float> ref(static_cast<size_t>(rows) * 256, 0.0f);
+    for (int t = 0; t < rows; ++t) {
+        for (int p = 0; p < 16; ++p) {
+            if (t == 0 && p != 0) continue;
+            const int pred = (t == 0) ? anchor : cand[static_cast<size_t>(t - 1) * 16 + p];
+            double dot = 0.0;
+            for (int r = 0; r < R; ++r) {
+                dot += static_cast<double>(bf16_to_f32(P[static_cast<size_t>(pred) * R + r])) *
+                       bf16_to_f32(HP[static_cast<size_t>(t + start_row) * R + r]);
+            }
+            for (int cc = 0; cc < 16; ++cc) {
+                const int succ = cand[static_cast<size_t>(t) * 16 + cc];
+                double d2 = 0.0;
+                for (int r = 0; r < R; ++r) {
+                    const double a = static_cast<double>(bf16_to_f32(P[static_cast<size_t>(pred) * R + r])) *
+                                     bf16_to_f32(HP[static_cast<size_t>(t + start_row) * R + r]);
+                    d2 += a * bf16_to_f32(S[static_cast<size_t>(succ) * R + r]);
+                }
+                ref[(static_cast<size_t>(t) * 16 + p) * 16 + cc] =
+                    static_cast<float>(d2) + unary[static_cast<size_t>(t) * 16 + cc];
+            }
+        }
+    }
+    auto dev = [](const std::vector<uint16_t>& v) {
+        void* p = nullptr; CHECK(hipMalloc(&p, v.size() * 2) == hipSuccess);
+        CHECK(hipMemcpy(p, v.data(), v.size() * 2, hipMemcpyHostToDevice) == hipSuccess); return p;
+    };
+    void* dP = dev(P); void* dS = dev(S); void* dHP = dev(HP);
+    void* dC = nullptr; void* dU = nullptr; void* dA = nullptr; void* dO = nullptr;
+    CHECK(hipMalloc(&dC, cand.size() * 4) == hipSuccess);
+    CHECK(hipMemcpy(dC, cand.data(), cand.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&dU, unary.size() * 4) == hipSuccess);
+    CHECK(hipMemcpy(dU, unary.data(), unary.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&dA, 4) == hipSuccess);
+    CHECK(hipMemcpy(dA, &anchor, 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&dO, ref.size() * 4) == hipSuccess);
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tP = 0, tS = 0, tHP = 0, tC = 0, tU = 0, tA = 0;
+    CHECK(gb.add_input("p", TensorDesc::make_dense(DType::BF16, {V, R}), tP).is_ok());
+    CHECK(gb.add_input("s", TensorDesc::make_dense(DType::BF16, {V, R}), tS).is_ok());
+    CHECK(gb.add_input("hp", TensorDesc::make_dense(DType::BF16, {M, R}), tHP).is_ok());
+    CHECK(gb.add_input("cand", TensorDesc::make_dense(DType::INT32, {rows, 16}), tC).is_ok());
+    CHECK(gb.add_input("unary", TensorDesc::make_dense(DType::FP32, {rows, 16}), tU).is_ok());
+    CHECK(gb.add_input("anchor", TensorDesc::make_dense(DType::INT32, {1}), tA).is_ok());
+    AttrMap a; a.set("start_row", static_cast<int64_t>(start_row));
+    std::vector<uint32_t> o;
+    CHECK(gb.add_node("core", "dflash2_lattice", {tP, tS, tHP, tC, tU, tA}, 1, a, {}, o).is_ok());
+    CHECK(gb.mark_output(o[0], "scores").is_ok());
+    Graph g; CHECK(gb.finalize(g).is_ok());
+    CompileOptions opts; opts.device = DeviceType::Hip; opts.target_arch = "gfx1201";
+    Executable ex; Status st = Executable::compile(g, opset, kernels, opts, ex);
+    if (!st) std::fprintf(stderr, "[dflash2_lattice] compile failed: %s\n", st.message.c_str());
+    CHECK(st.is_ok());
+    Bindings b(ex);
+    CHECK(b.set_input(0, dP).is_ok()); CHECK(b.set_input(1, dS).is_ok()); CHECK(b.set_input(2, dHP).is_ok());
+    CHECK(b.set_input(3, dC).is_ok()); CHECK(b.set_input(4, dU).is_ok()); CHECK(b.set_input(5, dA).is_ok());
+    CHECK(b.set_output(0, dO).is_ok());
+    CHECK(ex.run(b, stream).is_ok()); CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    std::vector<float> got(ref.size());
+    CHECK(hipMemcpy(got.data(), dO, got.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    double err2 = 0.0, den = 0.0, maxa = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double e = got[i] - ref[i];
+        err2 += e * e; den += static_cast<double>(ref[i]) * ref[i];
+        maxa = std::max(maxa, std::fabs(e));
+    }
+    const double rel = std::sqrt(err2) / (std::sqrt(den) + 1e-12);
+    std::fprintf(stderr, "  [dflash2_lattice] relL2=%.6f max_abs=%.6f\n", rel, maxa);
+    CHECK(rel < 0.002);
+    (void)hipFree(dP); (void)hipFree(dS); (void)hipFree(dHP);
+    (void)hipFree(dC); (void)hipFree(dU); (void)hipFree(dA); (void)hipFree(dO);
+}
+
+void run_commit_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream) {
+    const int H = 32, M = 16, n = 5;
+    std::mt19937 rng(555);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> bak(6 * H), gat(M * H), ref(6 * H);
+    for (auto& v : bak) v = f32_to_bf16_rn(nd(rng));
+    for (auto& v : gat) v = f32_to_bf16_rn(nd(rng));
+    for (int j = 0; j < 6; ++j) {
+        const int idx = n + j;
+        for (int c = 0; c < H; ++c) {
+            ref[static_cast<size_t>(j) * H + c] =
+                idx < 6 ? bak[static_cast<size_t>(idx) * H + c] : gat[static_cast<size_t>(idx - 6) * H + c];
+        }
+    }
+    auto dev = [](const std::vector<uint16_t>& v) {
+        void* p = nullptr; CHECK(hipMalloc(&p, v.size() * 2) == hipSuccess);
+        CHECK(hipMemcpy(p, v.data(), v.size() * 2, hipMemcpyHostToDevice) == hipSuccess); return p;
+    };
+    void* dB = dev(bak); void* dG = dev(gat);
+    int32_t cnt = n; void* dN = nullptr; void* dO = nullptr;
+    CHECK(hipMalloc(&dN, 4) == hipSuccess);
+    CHECK(hipMemcpy(dN, &cnt, 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&dO, ref.size() * 2) == hipSuccess);
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tB = 0, tG = 0, tN = 0;
+    CHECK(gb.add_input("b", TensorDesc::make_dense(DType::BF16, {6, H}), tB).is_ok());
+    CHECK(gb.add_input("g", TensorDesc::make_dense(DType::BF16, {M, H}), tG).is_ok());
+    CHECK(gb.add_input("n", TensorDesc::make_dense(DType::INT32, {1}), tN).is_ok());
+    std::vector<uint32_t> o;
+    CHECK(gb.add_node("core", "lfm3_shortconv_commit", {tB, tG, tN}, 1, AttrMap{}, {}, o).is_ok());
+    CHECK(gb.mark_output(o[0], "state").is_ok());
+    Graph g; CHECK(gb.finalize(g).is_ok());
+    CompileOptions opts; opts.device = DeviceType::Hip; opts.target_arch = "gfx1201";
+    Executable ex; Status st = Executable::compile(g, opset, kernels, opts, ex);
+    if (!st) std::fprintf(stderr, "[lfm3_shortconv_commit] compile failed: %s\n", st.message.c_str());
+    CHECK(st.is_ok());
+    Bindings b(ex);
+    CHECK(b.set_input(0, dB).is_ok()); CHECK(b.set_input(1, dG).is_ok()); CHECK(b.set_input(2, dN).is_ok());
+    CHECK(b.set_output(0, dO).is_ok());
+    CHECK(ex.run(b, stream).is_ok()); CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    std::vector<uint16_t> got(ref.size());
+    CHECK(hipMemcpy(got.data(), dO, got.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+    int mism = 0;
+    for (size_t i = 0; i < ref.size(); ++i) if (got[i] != ref[i]) ++mism;
+    std::fprintf(stderr, "  [lfm3_shortconv_commit] mismatches=%d\n", mism);
+    CHECK(mism == 0);
+    (void)hipFree(dB); (void)hipFree(dG); (void)hipFree(dN); (void)hipFree(dO);
+}
+
 } // namespace
 
 int main() {
@@ -161,6 +357,9 @@ int main() {
     run_dflash2_dconv_case(opset, kernels, stream, 1, 64, 16, 0);
     run_dflash2_dconv_case(opset, kernels, stream, 16, 256, 16, 0);
     run_dflash2_dconv_case(opset, kernels, stream, 16, 256, 16, 1);
+    run_topk_case(opset, kernels, stream);
+    run_lattice_case(opset, kernels, stream);
+    run_commit_case(opset, kernels, stream);
 
     (void)hipStreamDestroy(stream);
     kernels.unload_modules();

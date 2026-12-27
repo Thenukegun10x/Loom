@@ -31,8 +31,9 @@
 | **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht.loom` (~16.5 GiB; ~11.8 GB resident, experts/embed offloaded) | AR only | Tested (16 GB VRAM w/ offload + INT8 KV) |
 | **MiniCPM5-15B-A2.5B** | Generic Llama-style MoE decoder (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-15b-a2.5b-i4.loom` (~8.7 GiB) + `minicpm5-15b-a2.5b-dspark-i8.loom` (~441 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 | **MiniCPM5-2B** | Generic Llama-style dense transformer (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-2b-i8.loom` (~2.6 GiB) + `minicpm5-2b-dspark-i8.loom` (~341 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
+| **LFM3-Omni-2B** | LFM3 tri-hybrid text backbone (13 conv / 6 full / 5 sliding attention, sandwich norms, tied 128k embeddings) | `lfm3-omni-2b-i8.loom` (~2.1 GiB) + optional splitting `.vloom` / `.aloom` | Optional DFlash2 companion (`--draft`, greedy chain verify) | Tested (AR + INT8; DFlash2 runtime exact, matching-target acceptance pending) |
 
-Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the four models above are validated.
+Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the five models above are validated.
 
 ---
 
@@ -377,6 +378,12 @@ Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify
 - **Validation:** matches Hugging Face on a synthetic Zaya reference model; the real checkpoint has coherent-output checks, not a full logit-parity/eval suite yet.
 - **Tool calling:** Zaya-specific tool output parsing is not fully wired; generic chat/tool rendering exists.
 - **Platform:** tested on Windows x64 + ROCm 7.2 + `gfx1201` only.
+
+### LFM3-Omni-2B alpha
+- **Text decoding:** tri-hybrid LFM3 text backbone with INT8 projections/lm_head, grouped INT8 WMMA MoE-free prefill, padded tail buckets, and BF16 KV only (`--kv-dtype bf16`).
+- **DFlash2 companion:** packer, AOT kernels (`dflash2_dconv`, `dflash2_topk`, `dflash2_lattice`, `lfm3_shortconv_commit`), drafter graphs, selector, and LFM3 verify/accept loop are implemented for the **greedy chain path** only. Tree verification and sampled speculative decoding are not implemented yet; sampled requests fall back to plain AR. See [docs/DFLASH2.md](docs/DFLASH2.md).
+- **DFlash2 target matching:** `LiquidAI/LFM3-VL-2B-DFlash2` is trained for `LFM3-VL-2B`, not `LFM3-Omni-2B`; with the Omni target the runtime is token-exact but acceptance is currently near zero. Use a drafter trained for the matching target for speedups.
+- **Modalities:** only the packed text backbone is decoded by `loom_run`; vision/audio companions (`.vloom`/`.aloom`) are inspectable/packable but multimodal decoding is not wired yet.
 
 ### General
 - `.loom` packing uses streaming CPU quantization; large INT8 packs take tens of seconds.

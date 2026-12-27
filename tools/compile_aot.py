@@ -4789,10 +4789,10 @@ def _emit_lfm3_reg(entry_ids: set, arch: str) -> str:
 
 
 def _emit_dflash2_cpp(entry_ids: set, arch: str) -> str:
-    if "flydsl_dflash2_dconv_bf16" not in entry_ids:
-        return ""
-    sym = f"loom_aot_flydsl_dflash2_dconv_bf16_{arch}"
-    return f"""
+    parts = []
+    if "flydsl_dflash2_dconv_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflash2_dconv_bf16_{arch}"
+        parts.append(f"""
 static Status launch_flydsl_dflash2_dconv_bf16(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& xd = ctx.inputs[0];
     if (xd.rank != 2) return Status::error(StatusCode::InvalidArg, "dflash2_dconv: x must be rank 2");
@@ -4810,13 +4810,64 @@ static Status launch_flydsl_dflash2_dconv_bf16(void* const* bufs, const LaunchCo
     }}
     return Status::ok();
 }}
-"""
+""")
+    if "flydsl_dflash2_topk_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflash2_topk_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dflash2_topk_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& lg = ctx.inputs[0];
+    const int32_t sr = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("start_row", 1) : 1);
+    const int32_t M = static_cast<int32_t>(lg.dims[0]);
+    const int32_t V = static_cast<int32_t>(lg.dims[1]);
+    const int32_t rows = M - sr;
+    if (rows <= 0 || V <= 0) return Status::ok();
+    if (!ctx.workspace || ctx.workspace_bytes < static_cast<size_t>(rows) * static_cast<size_t>(V) * sizeof(uint16_t)) {{
+        return Status::error(StatusCode::OutOfMemory, "dflash2_topk workspace too small");
+    }}
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], ctx.workspace, rows, V, sr, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dflash2_topk failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_dflash2_lattice_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflash2_lattice_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dflash2_lattice_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& pd = ctx.inputs[0];
+    const TensorDesc& cand = ctx.inputs[3];
+    const int32_t sr = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("start_row", 1) : 1);
+    const int32_t rows = static_cast<int32_t>(cand.dims[0]);
+    const int32_t R = static_cast<int32_t>(pd.dims[1]);
+    if (rows <= 0 || R != 256) return Status::error(StatusCode::InvalidArg, "dflash2_lattice: rank must be 256");
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], rows, R, sr, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dflash2_lattice failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_lfm3_shortconv_commit_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_lfm3_shortconv_commit_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_lfm3_shortconv_commit_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t H = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    if (H <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "lfm3_shortconv_commit failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    return "\n".join(parts)
 
 
 def _emit_dflash2_reg(entry_ids: set, arch: str) -> str:
-    if "flydsl_dflash2_dconv_bf16" not in entry_ids:
-        return ""
-    return f"""    if (const OpSchema* s = opset.resolve("core", "dflash2_dconv", 2)) {{
+    parts = []
+    if "flydsl_dflash2_dconv_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dflash2_dconv", 2)) {{
         KernelEntry ke;
         ke.op_id = s->id;
         ke.op_qualified_name = s->qualified_name();
@@ -4842,8 +4893,90 @@ def _emit_dflash2_reg(entry_ids: set, arch: str) -> str:
         ke.init_module = init_flydsl_dflash2_dconv_bf16;
         ke.unload_module = unload_flydsl_dflash2_dconv_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
-    }}
-"""
+    }}""")
+    if "flydsl_dflash2_topk_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dflash2_topk", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_dflash2_topk_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16}};
+        ke.output_dtypes = {{DType::INT32, DType::FP32}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 1 || !q.outputs || q.outputs->size() != 2) return false;
+            const TensorDesc& lg = (*q.inputs)[0];
+            if (lg.dtype != DType::BF16 || lg.rank != 2) return false;
+            return (*q.outputs)[0].dtype == DType::INT32 && (*q.outputs)[1].dtype == DType::FP32;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() != 1 || !q.outputs || q.outputs->empty()) return 0;
+            const int64_t rows = (*q.outputs)[0].dims[0];
+            const int64_t V = (*q.inputs)[0].dims[1];
+            const size_t need = static_cast<size_t>(rows) * static_cast<size_t>(V) * sizeof(uint16_t);
+            return (need + 255u) & ~size_t{{255u}};
+        }};
+        ke.launch = launch_flydsl_dflash2_topk_bf16;
+        ke.init_module = init_flydsl_dflash2_topk_bf16;
+        ke.unload_module = unload_flydsl_dflash2_topk_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_dflash2_lattice_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dflash2_lattice", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_dflash2_lattice_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32, DType::FP32, DType::INT32}};
+        ke.output_dtypes = {{DType::FP32}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 6 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& p = (*q.inputs)[0];
+            const TensorDesc& hp = (*q.inputs)[2];
+            const TensorDesc& cand = (*q.inputs)[3];
+            if (p.dtype != DType::BF16 || hp.dtype != DType::BF16 || p.rank != 2 || p.dims[1] != 256) return false;
+            if (cand.dtype != DType::INT32 || cand.rank != 2 || cand.dims[1] != 16) return false;
+            return (*q.outputs)[0].dtype == DType::FP32 && (*q.outputs)[0].rank == 3;
+        }};
+        ke.launch = launch_flydsl_dflash2_lattice_bf16;
+        ke.init_module = init_flydsl_dflash2_lattice_bf16;
+        ke.unload_module = unload_flydsl_dflash2_lattice_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_lfm3_shortconv_commit_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "lfm3_shortconv_commit", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_lfm3_shortconv_commit_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 3 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& b = (*q.inputs)[0];
+            const TensorDesc& g = (*q.inputs)[1];
+            return b.dtype == DType::BF16 && g.dtype == DType::BF16 && b.rank == 2 && b.dims[0] == 6;
+        }};
+        ke.launch = launch_flydsl_lfm3_shortconv_commit_bf16;
+        ke.init_module = init_flydsl_lfm3_shortconv_commit_bf16;
+        ke.unload_module = unload_flydsl_lfm3_shortconv_commit_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    return "\n".join(parts)
 
 
 def _emit_registration(entries: List[Dict[str, Any]], arch: str, out_dir: Path) -> None:
@@ -5580,7 +5713,8 @@ def main() -> int:
                 extra_deps.append(nvfp4_file)
         if lfm3_file and e.get("factory") == "lfm3_shortconv":
             extra_deps.append(lfm3_file)
-        if dflash2_file and e.get("factory") == "dflash2_dconv":
+        if dflash2_file and (str(e.get("factory", "")).startswith("dflash2_") or
+                             e.get("factory") == "lfm3_shortconv_commit"):
             extra_deps.append(dflash2_file)
         entry_deps = dep_files + extra_deps
         digest = _sha256_files(entry_deps, sig)

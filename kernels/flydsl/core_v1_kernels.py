@@ -1840,7 +1840,12 @@ from inkling import (
     make_inkling_softcap_launcher,
 )
 from lfm3 import make_lfm3_shortconv_launcher
-from dflash2 import make_dflash2_dconv_launcher
+from dflash2 import (
+    make_dflash2_dconv_launcher,
+    make_dflash2_topk_launcher,
+    make_dflash2_lattice_launcher,
+    make_lfm3_shortconv_commit_launcher,
+)
 from moe_v2 import (
     make_argmax_launcher,
     make_moe_align_sort_launcher,
@@ -1915,7 +1920,10 @@ FACTORIES = {
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
     "sdpa_kv_sf_wmma": make_sdpa_kv_sf_wmma_launcher,
     "lfm3_shortconv": make_lfm3_shortconv_launcher,
+    "lfm3_shortconv_commit": make_lfm3_shortconv_commit_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
+    "dflash2_topk": make_dflash2_topk_launcher,
+    "dflash2_lattice": make_dflash2_lattice_launcher,
     "cca": make_cca_launcher,
     "cca_state": make_cca_state_launcher,
     "zaya_router": make_router_launcher,

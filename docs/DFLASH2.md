@@ -1,20 +1,24 @@
-# DFlash2 draft companion support (in progress)
+# DFlash2 draft companion support
 
 Reference checkpoint: `LiquidAI/LFM3-VL-2B-DFlash2` (also usable as a draft candidate for
 `LiquidAI/LFM3-Omni-2B`: both share the same 24-layer LFM3 text backbone configuration).
+Runtime reference: `Liquid4All/lfm3-metal` (`lfm.mm` / `lfm.metal` and `lfm.py`).
+The drafter weights are exported from the Hugging Face checkpoint directly; no
+`tile8` conv-projection row permutation is needed because Loom's `dflash2_dconv` uses the
+checkpoint's native `[side][tap][group]` coefficient layout.
 
 ## What DFlash2 is
 
 - A 5-layer **block-diffusion drafter** conditioned on hidden states from target layers
   `[2, 6, 10, 18, 22]` (`fc.weight` is `[H, 5*H]`, split into `fc.weight.0..4` at pack time).
 - Block size 16 = 1 verified anchor + 15 predicted positions.
-- Each layer: LFM3-style attention (Q/K/V, per-head RMSNorm, full RoPE, GQA 16/4),
+- Each layer: LFM3-style full attention (Q/K/V, per-head RMSNorm, interleaved RoPE, GQA 16/4),
   SwiGLU MLP (`mlp.w1/w2/w3`), and **two-tap grouped dynamic causal convolutions**
   (`attention_conv`, `mlp_conv`) around the attention and MLP sublayers.
 - Output: `lm_head` is shared with the target (token embeddings/output head are not in the
   draft checkpoint). `candidate_selector` keeps top-16 candidates per drafted position and
   scores adjacent transitions with rank-256 predecessor/successor codebooks plus a hidden
-  projection, yielding a draft tree instead of independent top-1 tokens.
+  projection, yielding a draft path/tree instead of independent top-1 tokens.
 
 ## Done
 
@@ -31,41 +35,65 @@ Reference checkpoint: `LiquidAI/LFM3-VL-2B-DFlash2` (also usable as a draft cand
      `G:\Models Hip Inference\LFM3-VL-2B-DFlash2\lfm3-vl-2b-dflash2-i8.loom`
      (135 tensors, 50 INT8 matrices, 0.38 GB).
 
-2. **Runtime metadata recognition** (`src/runtime/engine.cpp`, `include/loom/engine.hpp`)
-   - Parses the new `draft.*` fields into `DSparkConfig` / `DraftInfo`
-     (`dflash2`, selector rank/top-k).
-   - Validates `conv_kernel_size=2`, `conv_group_size=16`, valid selector and prediction fields.
-   - Currently returns a clear `Unsupported` error when a DFlash2 companion is supplied to
-     `loom_run`; the speculative runtime loop is the next milestone.
-
-3. **Dynamic causal conv primitive**
-   - New op `core.dflash2_dconv@v2` + AOT kernel `flydsl_dflash2_dconv_bf16`
-     (`kernels/flydsl/dflash2.py`).
-   - Semantics:
+2. **DFlash2 AOT kernels** (`kernels/flydsl/dflash2.py`, `manifest.json`)
+   - `core.dflash2_dconv@v2` / `flydsl_dflash2_dconv_bf16`: block-local dynamic causal conv
      `y[m,c] = (base[side,0,c] + dyn[m,side,0,g]) * x[m,c]
-             + (base[side,1,c] + dyn[m,side,1,g]) * x[m-1,c]`,
-     `g = c / group_size`, row 0 has no predecessor.
-   - Exact BF16 parity tested by `tests/unit/test_dflash2_gpu.cpp`.
+             + (base[side,1,c] + dyn[m,side,1,g]) * x[m-1,c]`, `g = c / group_size`.
+   - `core.dflash2_topk@v2` / `flydsl_dflash2_topk_bf16`: exact per-row top-16 BF16 logits
+     (ties: lower token id), returning candidate ids and unary logits.
+   - `core.dflash2_lattice@v2` / `flydsl_dflash2_lattice_bf16`: rank-256 predecessor/successor
+     transition scores across candidate paths.
+   - `core.lfm3_shortconv_commit@v2` / `flydsl_lfm3_shortconv_commit_bf16`: rebuilds LFM3 conv
+     state from a pre-verify backup plus the accepted gated prefix after speculative verify.
+   - Exact/near-exact parity tests in `tests/unit/test_dflash2_gpu.cpp` (`test_dflash2_gpu`).
+
+3. **Runtime graph builders** (`src/runtime/engine.cpp`)
+   - `build_dflash2_ctx_graph`: concatenates target taps via `fc.weight.{0..4}` + add,
+     `hidden_norm`, per-layer context K/V projection with `k_layernorm` + interleaved RoPE.
+     Context K/V is written at absolute positions; invalid/padded positions are masked by
+     `rope_kv_append` via `-1` positions.
+   - `build_dflash2_block_graph`: embeds `[anchor, mask x 15]` from the target embedding,
+     runs 5 layers with the DFlash2 attention/MLP dynamic convolutions, full bidirectional
+     block attention over context + block KV, and final `norm.weight`.
+   - `build_dflash2_head_graph`: shared target INT8/BF16 LM head on block hidden rows 1..15,
+     `candidate_selector.hidden_projection`, `dflash2_topk`, and `dflash2_lattice` anchored
+     at the current anchor token.
+   - `build_dflash2_commit_graph`: commits LFM3 short-conv state for the accepted verify rows.
+   - `build_lfm3_decoder_graph` can emit target hidden taps and per-conv-layer gated inputs;
+     `build_lfm3_lm_head_m_graph` runs `embedding_norm` + INT8/BF16 lm_head + argmax over
+     verify rows.
+
+4. **LFM3 speculative loop (greedy chain path)**
+   - Prefill/context: context K/V graphs run after every prefill chunk/tail bucket using the
+     target taps from the same prefill pass.
+   - Decode: drafter block + selector proposes the greedy chain through the 16-candidate
+     lattice; LFM3 verifies the 16-row chain (anchor + 15 drafts), accepts the longest matching
+     prefix, emits the target's next token, commits conv state and target/draft context K/V for
+     the accepted prefix.
+   - Outputs are exact with respect to the target model (speculative verify only; rejected
+     drafts are discarded). Supports `--draft-cap`, `--no-draft`, and `--raw-prompt` like
+     other draft paths.
+   - Sampling requests currently fall back to plain AR (`--draft-mode ForceOn` returns
+     `Unsupported`).
+
+## Current validation notes
+
+- On the provided pair (`LFM3-Omni-2B` target + `LFM3-VL-2B-DFlash2` companion), the runtime
+  loads, verifies, and produces token-identical greedy output to AR. Acceptance is currently
+  ~0% because the Omni text backbone weights differ from the VL-2B target the drafter was
+  trained on (this was confirmed by comparing target taps and running the reference DFlash2
+  math in Python with the real checkpoint). The draft model itself matches the reference math:
+  candidate top-16 sets and hidden states agree closely with a CPU PyTorch BF16 reference.
+  Use a DFlash2 companion trained for the matching target to measure acceptance speedups.
+- There is no LiquidAI Omni-2B DFlash2 release at the time of writing; `LFM3-1.7B-DFlash2`
+  and `LFM3-VL-2B-DFlash2` target different model weights.
 
 ## Next steps
 
-1. Drafter context/block graph (`build_dflash2_...` / extend draft graph builders):
-   - Context: split target tap tensors via `fc.weight.{0..4}`, add, `hidden_norm`,
-     project context K/V per layer with `k_layernorm` and full RoPE.
-   - Block: embed `[anchor, mask x (B-1)]` from target embeddings, run 5 layers:
-     `input_layernorm -> attention_conv(side0) -> QKV -> q/k norm + RoPE -> attention
-     (context K/V + block K/V, bidirectional block) -> o_proj -> attention_conv(side1)
-     -> add residual -> post_attention_layernorm -> mlp_conv(side0) -> SwiGLU -> w2 ->
-     mlp_conv(side1) -> add residual`, then `norm.weight`.
-   - Attention needs a variant that attends block queries to context+block keys with the
-     DFlash2 mask; evaluate reusing `rope`/`kv_append`/`sdpa` or adding a dedicated
-     `dflash2_attn` kernel.
-2. Selector kernels: per-row top-16 over draft logits (LM head shared), rank-256 lattice
-   scoring, and best-first tree construction (`df2_top`/`df2_lattice`/`df2_tree` reference in
-   `Liquid4All/lfm3-metal/lfm.metal`).
-3. Target verification integration for LFM3:
-   - Expose target hidden taps `[2,6,10,18,22]` from LFM3 decode/prefill/verify graphs.
-   - Add a tree-verify graph for LFM3 (anchor + tree nodes as rows, per-row KV slots, causal
-     tree mask) and speculative acceptance loop in `LoomEngine::generate`.
-4. Prefill/context KV management for the drafter and prefix reuse; benchmark acceptance
-   length and draft latency (target: LFM3-Omni-2B decode >2x).
+1. Full DFlash2 tree selection (`df2_tree`) + LFM3 tree verification (per-row tree KV slots,
+   tree attention mask, per-row depth RoPE, conv tree commit, KV/tap compaction) to turn the
+   current greedy chain into the intended tree path.
+2. Sampling verification for DFlash2 (target logits already produced by the verify LM-head
+   graph; wire rejection sampling like Zaya single-forward).
+3. Prefill context overlap/chunk optimization and benchmark acceptance on a matching target +
+   drafter pair (target: LFM3 decode >2x with high acceptance).

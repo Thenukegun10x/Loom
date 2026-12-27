@@ -2,6 +2,282 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr import const_expr, range_constexpr
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith, gpu, scf
+
+
+def _wg_barrier():
+    gpu.barrier(address_spaces=ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")]))
+
+
+def _scf_for(start, stop, step, inits, body_fn):
+    """Explicit scf.for carrying a list of Int32/Float32 expression values."""
+    idx_ty = ir.IndexType.get()
+    lb = arith.index_cast(idx_ty, start.ir_value())
+    ub = arith.index_cast(idx_ty, stop.ir_value())
+    st = arith.index_cast(idx_ty, step.ir_value())
+    init_irs = [v.ir_value() for v in inits]
+    for_op = scf.ForOp(lb, ub, st, init_irs)
+    with ir.InsertionPoint(for_op.body):
+        iv = fx.Int32(arith.index_cast(ir.IntegerType.get_signless(32), for_op.induction_variable))
+        args = []
+        for k, init in enumerate(inits):
+            if isinstance(init, fx.Float32):
+                args.append(fx.Float32(for_op.inner_iter_args[k]))
+            else:
+                args.append(fx.Int32(for_op.inner_iter_args[k]))
+        nxt = body_fn(iv, args)
+        scf.yield_([v.ir_value() for v in nxt])
+    out = []
+    for k, init in enumerate(inits):
+        if isinstance(init, fx.Float32):
+            out.append(fx.Float32(for_op.results[k]))
+        else:
+            out.append(fx.Int32(for_op.results[k]))
+    return out
+
+
+def _argmax_pair(va, ia, vb, ib):
+    take_b = (vb > va) | ((vb == va) & (ib < ia))
+    return take_b.select(vb, va), take_b.select(ib, ia)
+
+
+def _wave_argmax_tie_low(val, idx):
+    bv, bi = val, idx
+    for d in (16, 8, 4, 2, 1):
+        ov = fx.shuffle_xor(bv, d, width=32)
+        oi = fx.shuffle_xor(bi, d, width=32)
+        bv, bi = _argmax_pair(bv, bi, ov, oi)
+    return bv, bi
+
+
+def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int = 256):
+    """Commit the accepted prefix of verify-row gated inputs into LFM3 conv state.
+
+    STATE_OUT[j, c] = last 6 of concat(STATE_BACKUP[0..6), GATED[0..n)) for n = COUNT[0].
+    """
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+
+    @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
+    def _commit_kernel(
+        STATE_BACKUP: fx.Pointer,
+        GATED: fx.Pointer,
+        COUNT: fx.Pointer,
+        STATE_OUT: fx.Pointer,
+        H: fx.Int32,
+    ):
+        c = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        if c < H:
+            n = COUNT[0]
+            for j in range_constexpr(6):
+                idx = n + fx.Int32(j)
+                from_bak = idx < fx.Int32(6)
+                b_idx = fx.min(idx, fx.Int32(5))
+                g_idx = fx.max(idx - fx.Int32(6), fx.Int32(0))
+                vb = STATE_BACKUP[b_idx * H + c]
+                vg = GATED[g_idx * H + c]
+                STATE_OUT[fx.Int32(j) * H + c] = from_bak.select(vb, vg)
+
+    @flyc.jit
+    def launch(
+        STATE_BACKUP: fx.Pointer,
+        GATED: fx.Pointer,
+        COUNT: fx.Pointer,
+        STATE_OUT: fx.Pointer,
+        H: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (H + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _commit_kernel(STATE_BACKUP, GATED, COUNT, STATE_OUT, H).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (pb, pb, pi, pb, fx.Int32(2048), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int = 32):
+    """Per-row exact top-k over BF16 logits [rows+start_row, V] (ties: lower id).
+
+    Writes CAND [rows, k] INT32, UNARY [rows, k] FP32 (raw logit values). Uses a
+    BF16 workspace copy [rows, V] and masks selected entries between passes.
+    """
+    assert dtype_str == "bf16"
+    assert k == 16 and warps == 32
+    block_size = warps * 32
+    neg_inf = fx.Float32(-3.402823466e38)
+    imax = fx.Int32(0x7FFFFFFF)
+    mask_bf = neg_inf.to(fx.BFloat16)
+
+    @fx.struct
+    class TopkShared:
+        red_v: fx.Array[fx.Float32, warps, 16]
+        red_i: fx.Array[fx.Int32, warps, 16]
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _topk_kernel(
+        LOGITS: fx.Pointer,
+        CAND: fx.Pointer,
+        UNARY: fx.Pointer,
+        WS: fx.Pointer,
+        ROWS: fx.Int32,
+        V: fx.Int32,
+        START_ROW: fx.Int32,
+    ):
+        row = fx.block_idx.x
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        smem = fx.SharedAllocator().allocate(TopkShared).peek()
+        rv_lds = smem.red_v
+        ri_lds = smem.red_i
+        if row < ROWS:
+            src_base = (row + START_ROW) * V
+            dst_base = row * V
+            for i in fx.range(tid, V, fx.Int32(block_size)):
+                WS[dst_base + i] = LOGITS[src_base + i]
+            _wg_barrier()
+
+            def _scan(iv, acc):
+                bv = acc[0]
+                bi = acc[1]
+                v = WS[dst_base + iv].to(fx.Float32)
+                take = (v > bv) | ((v == bv) & (iv < bi))
+                return [take.select(v, bv), take.select(iv, bi)]
+
+            for p in range_constexpr(k):
+                bv, bi = _scf_for(tid, V, fx.Int32(block_size), [neg_inf, imax], _scan)
+                wv, wi = _wave_argmax_tie_low(bv, bi)
+                if lane == fx.Int32(0):
+                    rv_lds.ptr[warp] = wv
+                    ri_lds.ptr[warp] = wi
+                _wg_barrier()
+                if warp == fx.Int32(0):
+                    lv = rv_lds.ptr[lane]
+                    li = ri_lds.ptr[lane]
+                    gv, gi = _wave_argmax_tie_low(lv, li)
+                    if lane == fx.Int32(0):
+                        CAND[row * fx.Int32(k) + fx.Int32(p)] = gi
+                        UNARY[row * fx.Int32(k) + fx.Int32(p)] = gv
+                        WS[dst_base + gi] = mask_bf
+                _wg_barrier()
+
+    @flyc.jit
+    def launch(
+        LOGITS: fx.Pointer,
+        CAND: fx.Pointer,
+        UNARY: fx.Pointer,
+        WS: fx.Pointer,
+        ROWS: fx.Int32,
+        V: fx.Int32,
+        START_ROW: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _topk_kernel(LOGITS, CAND, UNARY, WS, ROWS, V, START_ROW).launch(
+            grid=(fx.max(ROWS, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        return (
+            pb, pi, pf, pb,
+            fx.Int32(15), fx.Int32(128000), fx.Int32(1), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_dflash2_lattice_launcher(dtype_str: str = "bf16", rank: int = 256, k: int = 16):
+    """Transition scores for one draft row and one predecessor candidate.
+
+    SCORES[t, p, c] = UNARY[t, c] + <P[pred] * HP[t], S[CAND[t, c]]>, rank=256.
+    For t == 0, pred is ANCHOR[0] (only p == 0 is used); for t > 0 pred is
+    CAND[t - 1, p]. Grid (ROWS, 16), one warp per (row, pred).
+    """
+    assert dtype_str == "bf16" and rank == 256 and k == 16
+
+    @flyc.kernel
+    def _lattice_kernel(
+        P: fx.Pointer,
+        S: fx.Pointer,
+        HP: fx.Pointer,
+        CAND: fx.Pointer,
+        UNARY: fx.Pointer,
+        ANCHOR: fx.Pointer,
+        SCORES: fx.Pointer,
+        ROWS: fx.Int32,
+        R: fx.Int32,
+        START_ROW: fx.Int32,
+    ):
+        t = fx.block_idx.x
+        p = fx.block_idx.y
+        lane = fx.thread_idx.x
+        active = (t < ROWS) & ((t > fx.Int32(0)) | (p == fx.Int32(0)))
+        if active:
+            prev_t = fx.max(t - fx.Int32(1), fx.Int32(0))
+            pred = (t == fx.Int32(0)).select(ANCHOR[0], CAND[prev_t * fx.Int32(k) + p])
+            hp_base = (t + START_ROW) * R
+            p_base = pred * R
+            a = []
+            for j in range_constexpr(rank // 32):
+                rr = lane + fx.Int32(j * 32)
+                pv = P[p_base + rr].to(fx.Float32)
+                hv = HP[hp_base + rr].to(fx.Float32)
+                a.append(pv * hv)
+            for c in range_constexpr(k):
+                succ = CAND[t * fx.Int32(k) + fx.Int32(c)]
+                s_base = succ * R
+                acc = fx.Float32(0.0)
+                for j in range_constexpr(rank // 32):
+                    rr = lane + fx.Int32(j * 32)
+                    sv = S[s_base + rr].to(fx.Float32)
+                    acc = acc + a[j] * sv
+                total = fx.coop.warp_sum(acc, width=32) + UNARY[t * fx.Int32(k) + fx.Int32(c)]
+                if lane == fx.Int32(0):
+                    SCORES[(t * fx.Int32(k) + p) * fx.Int32(k) + fx.Int32(c)] = total
+
+    @flyc.jit
+    def launch(
+        P: fx.Pointer,
+        S: fx.Pointer,
+        HP: fx.Pointer,
+        CAND: fx.Pointer,
+        UNARY: fx.Pointer,
+        ANCHOR: fx.Pointer,
+        SCORES: fx.Pointer,
+        ROWS: fx.Int32,
+        R: fx.Int32,
+        START_ROW: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _lattice_kernel(P, S, HP, CAND, UNARY, ANCHOR, SCORES, ROWS, R, START_ROW).launch(
+            grid=(fx.max(ROWS, fx.Int32(1)), k, 1),
+            block=(32, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        return (
+            pb, pb, pb, pi, pf, pi, pf,
+            fx.Int32(15), fx.Int32(256), fx.Int32(1), fx.Stream(None),
+        )
+
+    return launch, sample_args
 
 
 def make_dflash2_dconv_launcher(dtype_str: str = "bf16", block_size: int = 256):

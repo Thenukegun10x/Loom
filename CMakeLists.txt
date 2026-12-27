@@ -318,6 +318,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_inkling_router_m1_bf16
     flydsl_lfm3_shortconv_bf16
     flydsl_dflash2_dconv_bf16
+    flydsl_dflash2_topk_bf16
+    flydsl_dflash2_lattice_bf16
+    flydsl_lfm3_shortconv_commit_bf16
   )
 
   if(WIN32)
