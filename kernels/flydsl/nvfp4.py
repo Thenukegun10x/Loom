@@ -23,6 +23,7 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, llvm, rocdl, scf
 
 from linear_i4_w4a8 import _LOG2E, _i32_to_f32, _load_vec, _scf_for, _sdot4_i32, _shrui_i32, _silu
+from nvfp4_scale import load_packed_scale_word, packed_scale_offsets
 
 
 _LO_HI = 0x0C080604  # {4, 6, 8, 12}
@@ -134,6 +135,7 @@ def make_nvfp4_moe_w13_silu_launcher(
     cache_mod: int = 3,
     ilp: int = 2,
     use_act_g: int = 0,  # 0 = per-token (1 xs/token), 32/128 = per-group
+    packed: int = 0,
 ):
     """Fused MoE NVFP4 W4A8 w13 (interleaved gate/up) + SoftcappedSwiGLU -> BF16 [M, top_k, I].
 
@@ -215,6 +217,9 @@ def make_nvfp4_moe_w13_silu_launcher(
             k_chunks = _shrui_i32(K, 5)     # K / 32 (72 for K=2304)
             w_e_row0 = (e * N + row_base) * k_chunks
             ws_e_row0 = (e * N + row_base) * k_s_u32
+            ws_row_e0 = e * N + row_base
+            if const_expr(packed != 0):
+                ws_base_w, ws_offs_w, ws_data_w = packed_scale_offsets(WS13)
             x_row_u4 = m * (k_chunks * fx.Int32(2))
             step = fx.Int32(lane_group)
             xs_row = m * (K // act_g) if const_expr(use_act_g != 0) else m
@@ -233,7 +238,12 @@ def make_nvfp4_moe_w13_silu_launcher(
                 ws_list = []
                 for r in range_constexpr(rows_per_group):
                     wv_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, w_e_row0 + fx.Int32(r) * k_chunks + g))
-                    ws_word = WS13[ws_e_row0 + fx.Int32(r) * k_s_u32 + _shrui_i32(g, 1)]
+                    if const_expr(packed != 0):
+                        ws_word = load_packed_scale_word(
+                            WS13, ws_base_w, ws_offs_w, ws_data_w,
+                            ws_row_e0 + fx.Int32(r), _shrui_i32(g, 1))
+                    else:
+                        ws_word = WS13[ws_e_row0 + fx.Int32(r) * k_s_u32 + _shrui_i32(g, 1)]
                     ws_list.append(ws_word)
 
                 is_hi = (g & fx.Int32(1)) != fx.Int32(0)
@@ -266,8 +276,16 @@ def make_nvfp4_moe_w13_silu_launcher(
                     wsb = ws_e_row0 + fx.Int32(r) * k_s_u32
                     wa_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, rb + g))
                     wb_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, rb + g2))
-                    wsa_list.append(WS13[wsb + _shrui_i32(g, 1)])
-                    wsb_list.append(WS13[wsb + _shrui_i32(g2, 1)])
+                    if const_expr(packed != 0):
+                        wsa_list.append(load_packed_scale_word(
+                            WS13, ws_base_w, ws_offs_w, ws_data_w,
+                            ws_row_e0 + fx.Int32(r), _shrui_i32(g, 1)))
+                        wsb_list.append(load_packed_scale_word(
+                            WS13, ws_base_w, ws_offs_w, ws_data_w,
+                            ws_row_e0 + fx.Int32(r), _shrui_i32(g2, 1)))
+                    else:
+                        wsa_list.append(WS13[wsb + _shrui_i32(g, 1)])
+                        wsb_list.append(WS13[wsb + _shrui_i32(g2, 1)])
 
                 ae0, ao0 = _deinterleave_x2(xa0[0], xa0[1])
                 ae1, ao1 = _deinterleave_x2(xa0[2], xa0[3])
@@ -375,6 +393,7 @@ def make_nvfp4_moe_w2_launcher(
     ilp: int = 2,
     use_act_g: int = 0,
     fused_reduce: int = 0,
+    packed: int = 0,
 ):
     """NVFP4 W4A8 w2 projection:
       - fused_reduce=0: writes [M*top_k, H] BF16 (grid.y = M*top_k; max occupancy!)
@@ -444,6 +463,9 @@ def make_nvfp4_moe_w2_launcher(
                     outer_v = outer_v * rw
                 w_e_row0 = (e * H + row_base) * k_chunks
                 ws_e_row0 = (e * H + row_base) * k_s_u32
+                ws_row_e0 = e * H + row_base
+                if const_expr(packed != 0):
+                    ws_base_w, ws_offs_w, ws_data_w = packed_scale_offsets(WS2)
                 x_row_u4 = mk_i * (k_chunks * fx.Int32(2))
                 xs_row = mk_i * (K // act_g) if const_expr(use_act_g != 0) else mk_i
 
@@ -453,7 +475,12 @@ def make_nvfp4_moe_w2_launcher(
                     wv_list, ws_list = [], []
                     for r in range_constexpr(rows_per_group):
                         wv_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, w_e_row0 + fx.Int32(r) * k_chunks + g))
-                        ws_list.append(WS2[ws_e_row0 + fx.Int32(r) * k_s_u32 + _shrui_i32(g, 1)])
+                        if const_expr(packed != 0):
+                            ws_list.append(load_packed_scale_word(
+                                WS2, ws_base_w, ws_offs_w, ws_data_w,
+                                ws_row_e0 + fx.Int32(r), _shrui_i32(g, 1)))
+                        else:
+                            ws_list.append(WS2[ws_e_row0 + fx.Int32(r) * k_s_u32 + _shrui_i32(g, 1)])
                     xe0, xo0 = _deinterleave_x2(xg0[0], xg0[1])
                     xe1, xo1 = _deinterleave_x2(xg0[2], xg0[3])
                     xe2, xo2 = _deinterleave_x2(xg1[0], xg1[1])
@@ -487,8 +514,16 @@ def make_nvfp4_moe_w2_launcher(
                         wsb = ws_e_row0 + fx.Int32(r) * k_s_u32
                         wa_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, rb + g))
                         wb_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, rb + g2))
-                        wsa_list.append(WS2[wsb + _shrui_i32(g, 1)])
-                        wsb_list.append(WS2[wsb + _shrui_i32(g2, 1)])
+                        if const_expr(packed != 0):
+                            wsa_list.append(load_packed_scale_word(
+                                WS2, ws_base_w, ws_offs_w, ws_data_w,
+                                ws_row_e0 + fx.Int32(r), _shrui_i32(g, 1)))
+                            wsb_list.append(load_packed_scale_word(
+                                WS2, ws_base_w, ws_offs_w, ws_data_w,
+                                ws_row_e0 + fx.Int32(r), _shrui_i32(g2, 1)))
+                        else:
+                            wsa_list.append(WS2[wsb + _shrui_i32(g, 1)])
+                            wsb_list.append(WS2[wsb + _shrui_i32(g2, 1)])
                     ae0, ao0 = _deinterleave_x2(xa0[0], xa0[1])
                     ae1, ao1 = _deinterleave_x2(xa0[2], xa0[3])
                     ae2, ao2 = _deinterleave_x2(xa1[0], xa1[1])

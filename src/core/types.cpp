@@ -123,6 +123,19 @@ void TensorDesc::fill_contiguous_strides() {
     }
 }
 
+TensorDesc TensorDesc::make_packed_fp8_scale(const std::vector<int64_t>& logical_shape, uint32_t align) {
+    TensorDesc d;
+    d.dtype = DType::FP8_E4M3;
+    d.layout = LayoutKind::PackedFP8RowDelta;
+    d.align_bytes = align == 0 ? static_cast<uint32_t>(kDefaultAlignment) : align;
+    d.rank = static_cast<uint32_t>(std::min<size_t>(logical_shape.size(), kMaxRank));
+    for (uint32_t i = 0; i < d.rank; ++i) {
+        d.dims[i] = logical_shape[i];
+        d.strides[i] = 1;
+    }
+    return d;
+}
+
 bool TensorDesc::is_valid() const {
     if (rank > kMaxRank) return false;
     if (ext != nullptr) return false; // Reserved for future opsets.
@@ -142,6 +155,13 @@ bool TensorDesc::is_valid() const {
             if (dims[i] <= 0) return false;
         }
         return (dims[rank - 1] % 16) == 0;
+    }
+    if (dtype == DType::FP8_E4M3 && layout == LayoutKind::PackedFP8RowDelta) {
+        if (rank != 3) return false;
+        for (uint32_t i = 0; i < rank; ++i) {
+            if (dims[i] <= 0) return false;
+        }
+        return (dims[2] % 4) == 0;
     }
     if (dtype_size_bytes(dtype) == 0) return false;
     if (layout != LayoutKind::DenseContiguous && layout != LayoutKind::Strided) return false;

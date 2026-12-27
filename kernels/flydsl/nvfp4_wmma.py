@@ -33,6 +33,7 @@ from flydsl._mlir.dialects import arith, gpu, llvm, rocdl, scf, vector
 
 from linear_i4_w4a8 import _load_vec, _shrui_i32
 from nvfp4 import _cvt_fp8_f32, _perm_b32, _softcap_swiglu
+from nvfp4_scale import load_packed_scale_word, packed_scale_offsets
 
 # Exact normal E4M3FN byte LUT for 2 * E2M1 magnitudes {0, 1, 2, 3, 4, 6, 8, 12}:
 # Matches nvfp4.py's pre-folded OUTER[e] = 0.5 * amax[e] / denom without extra * 2.0.
@@ -103,7 +104,8 @@ def _check_cfg(bm: int, bn: int, bk: int, rm: int, rn: int, wm: int, wn: int) ->
 
 
 def _bf16_nvfp4_tile_pass(
-    X_BF, W_e, WS_e, IDX_LDS, smem,
+    X_BF, W_e, WS_SCALE, ws_row_base, ws_base_w, ws_offs_w, ws_data_w, packed,
+    IDX_LDS, smem,
     M_x, K,
     BM, BN, BK, REG_M, REG_N, WAVES_M, WAVES_N, NTHR,
     sched_ki: bool, wm_skip: bool, pad: int, swz: bool, t_cnt,
@@ -210,17 +212,25 @@ def _bf16_nvfp4_tile_pass(
                 ag.append(fx.Vector(if_al.results[0]))
         bg, wsg = [], []
         ws_half = _shrui_i32(b_c4_idx, 1)
+        ws_word_j = kt if BK == 64 else (kt * fx.Int32(2) + ws_half)
+
+        def _ld_scale_word(row):
+            if const_expr(packed != 0):
+                return load_packed_scale_word(
+                    WS_SCALE, ws_base_w, ws_offs_w, ws_data_w,
+                    ws_row_base + row, ws_word_j)
+            return WS_SCALE[(ws_row_base + row) * k_ws + ws_word_j]
+
         for it in range_constexpr(B_LOADS):
             row = b_r0 + fx.Int32(it * B_ROWS_IT)
-            ws_idx = row * k_ws + (kt if BK == 64 else (kt * fx.Int32(2) + ws_half))
             if const_expr(B_LOADS * NTHR == B_TOTAL):
                 bg.append(_load_vec(w_atom, 4, fx.Int32, w_d, row * k_bv4 + b_c4_idx + dv_b))
-                wsg.append(WS_e[ws_idx])
+                wsg.append(_ld_scale_word(row))
             else:
                 if_bl = scf.IfOp((row < fx.Int32(BN)).ir_value(), [zero_i4.ir_value().type, z.ir_value().type], has_else=True)
                 with ir.InsertionPoint(if_bl.then_block):
                     bv = _load_vec(w_atom, 4, fx.Int32, w_d, row * k_bv4 + b_c4_idx + dv_b)
-                    wv = WS_e[ws_idx]
+                    wv = _ld_scale_word(row)
                     scf.yield_([bv.ir_value(), wv.ir_value()])
                 with ir.InsertionPoint(if_bl.else_block):
                     scf.yield_([zero_i4.ir_value(), z.ir_value()])
@@ -427,6 +437,7 @@ def make_nvfp4_moe_w13_silu_bf16_wmma_launcher(
     pad: int = 4,
     swz: int = 0,
     double_lds: int = 0,
+    packed: int = 0,
 ):
     assert dtype_str == "bf16"
     assert bn % 2 == 0
@@ -489,9 +500,14 @@ def make_nvfp4_moe_w13_silu_bf16_wmma_launcher(
             p_end = EXPERT_OFFSETS[e_idx + fx.Int32(1)]
             outer_e = OUTER[e_idx]
             k_bw4 = _shrui_i32(K, 3)
-            k_ws = _shrui_i32(K, 6)
             W_e = W13 + (e_idx * N + col_base) * k_bw4
-            WS_e = WS13 + (e_idx * N + col_base) * k_ws
+            ws_row0 = e_idx * N + col_base
+            if const_expr(packed != 0):
+                ws_base_w, ws_offs_w, ws_data_w = packed_scale_offsets(WS13)
+            else:
+                ws_base_w = fx.Int32(0)
+                ws_offs_w = fx.Int32(0)
+                ws_data_w = fx.Int32(0)
             wm_off = wave_m * fx.Int32(REG_M * 16)
             wn_off = wave_n * fx.Int32(REG_N * 16)
             t_cnt = fx.min(p_end - base, fx.Int32(BM))
@@ -505,7 +521,8 @@ def make_nvfp4_moe_w13_silu_bf16_wmma_launcher(
             _wg_barrier()
 
             acc = _bf16_nvfp4_tile_pass(
-                X_BF, W_e, WS_e, tok_lds, smem,
+                X_BF, W_e, WS13, ws_row0, ws_base_w, ws_offs_w, ws_data_w, packed,
+                tok_lds, smem,
                 M, K, BM, BN, BK, REG_M, REG_N, WAVES_M, WAVES_N, NTHR,
                 bool(sched_ki), bool(wm_skip), int(pad), use_swz, t_cnt, use_db,
             )
@@ -573,6 +590,7 @@ def make_nvfp4_moe_w2_bf16_wmma_launcher(
     pad: int = 0,
     swz: int = 1,
     double_lds: int = 0,
+    packed: int = 0,
 ):
     assert dtype_str == "bf16"
     BM, BN, BK = int(bm), int(bn), int(bk)
@@ -632,9 +650,14 @@ def make_nvfp4_moe_w2_bf16_wmma_launcher(
             p_end = EXPERT_OFFSETS[e_idx + fx.Int32(1)]
             outer_e = OUTER[e_idx]
             k_bw4 = _shrui_i32(K, 3)
-            k_ws = _shrui_i32(K, 6)
             W_e = W2 + (e_idx * H_DIM + col_base) * k_bw4
-            WS_e = WS2 + (e_idx * H_DIM + col_base) * k_ws
+            ws_row0 = e_idx * H_DIM + col_base
+            if const_expr(packed != 0):
+                ws_base_w, ws_offs_w, ws_data_w = packed_scale_offsets(WS2)
+            else:
+                ws_base_w = fx.Int32(0)
+                ws_offs_w = fx.Int32(0)
+                ws_data_w = fx.Int32(0)
             M_pairs = M * top_k
             wm_off = wave_m * fx.Int32(REG_M * 16)
             wn_off = wave_n * fx.Int32(REG_N * 16)
@@ -645,7 +668,8 @@ def make_nvfp4_moe_w2_bf16_wmma_launcher(
 
             # MID_BF is stored in contiguous sorted-position order by w13 (no indirect gather in K-loop).
             acc = _bf16_nvfp4_tile_pass(
-                MID_BF, W_e, WS_e, None, smem,
+                MID_BF, W_e, WS2, ws_row0, ws_base_w, ws_offs_w, ws_data_w, packed,
+                None, smem,
                 M_pairs, K, BM, BN, BK, REG_M, REG_N, WAVES_M, WAVES_N, NTHR,
                 bool(sched_ki), bool(wm_skip), int(pad), use_swz, (base, p_end - fx.Int32(1), t_cnt), use_db,
             )

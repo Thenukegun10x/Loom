@@ -266,6 +266,118 @@ LoomTensorEntry make_entry(const std::string& name, DType dt, LayoutKind layout,
     return e;
 }
 
+constexpr uint32_t kPackedScaleMagic = 0x31534346u;  // "FCS1" little-endian
+
+uint64_t align_up_u64(uint64_t v, uint64_t a) { return (v + a - 1u) & ~(a - 1u); }
+
+bool pack_fp8_row_delta(const std::vector<uint8_t>& raw, const std::vector<int64_t>& shape,
+                        std::vector<uint8_t>& out, uint64_t* out_raw_bytes,
+                        uint64_t* out_rows4, uint64_t* out_rows6, uint64_t* out_rows8) {
+    if (shape.size() != 3 || shape[0] <= 0 || shape[1] <= 0 || shape[2] <= 0) return false;
+    if ((shape[2] % 4) != 0) return false;
+    const size_t rows = static_cast<size_t>(shape[0]) * static_cast<size_t>(shape[1]);
+    const size_t rowlen = static_cast<size_t>(shape[2]);
+    if (raw.size() != rows * rowlen) return false;
+    if (rows > 0xFFFFFFFFu || rowlen > 0xFFFFFFFFu) return false;
+
+    const uint64_t base_off = 64u;
+    const uint64_t offs_off = base_off + align_up_u64(rows, 4u);
+    const uint64_t data_off = align_up_u64(offs_off + 4u * rows, 256u);
+
+    std::vector<uint8_t> bases(rows, 0);
+    std::vector<uint32_t> offs(rows, 0);
+    std::vector<uint8_t> data;
+    data.reserve(rows * ((rowlen * 5u) / 8u + 4u));
+    uint64_t n4 = 0, n6 = 0, n8 = 0;
+
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t* row = raw.data() + r * rowlen;
+        uint8_t mn = 255, mx = 0;
+        for (size_t i = 0; i < rowlen; ++i) {
+            if (row[i] < mn) mn = row[i];
+            if (row[i] > mx) mx = row[i];
+        }
+        const uint32_t range = static_cast<uint32_t>(mx) - static_cast<uint32_t>(mn);
+        const uint32_t code = (range <= 15u) ? 0u : ((range <= 63u) ? 1u : 2u);
+        const size_t nbytes = (code == 0u) ? (rowlen / 2u)
+                                           : (code == 1u ? ((rowlen * 6u + 7u) / 8u) : rowlen);
+        const size_t stride = align_up_u64(nbytes, 4u);
+        const uint64_t off = data.size();
+        if (off > 0x3FFFFFFFu || (off & 3u) != 0) return false;
+        offs[r] = static_cast<uint32_t>(off) | code;
+        bases[r] = mn;
+        data.resize(static_cast<size_t>(off + stride), 0u);
+        uint8_t* dst = data.data() + off;
+        if (code == 0u) {
+            ++n4;
+            for (size_t i = 0; i < rowlen; ++i) {
+                const uint8_t d = static_cast<uint8_t>(row[i] - mn);
+                if (d > 15u) return false;
+                dst[i >> 1] = static_cast<uint8_t>(dst[i >> 1] | (d << ((i & 1u) * 4u)));
+            }
+        } else if (code == 1u) {
+            ++n6;
+            uint32_t acc = 0;
+            int nbits = 0;
+            size_t o = 0;
+            for (size_t i = 0; i < rowlen; ++i) {
+                const uint8_t d = static_cast<uint8_t>(row[i] - mn);
+                if (d > 63u) return false;
+                acc |= static_cast<uint32_t>(d) << nbits;
+                nbits += 6;
+                while (nbits >= 8) {
+                    dst[o++] = static_cast<uint8_t>(acc & 0xFFu);
+                    acc >>= 8;
+                    nbits -= 8;
+                }
+            }
+            if (nbits > 0) dst[o++] = static_cast<uint8_t>(acc & 0xFFu);
+            if (o != nbytes) return false;
+        } else {
+            ++n8;
+            std::memcpy(dst, row, rowlen);
+        }
+        // Decode back the packed row and verify exact equality before emitting.
+        for (size_t i = 0; i < rowlen; ++i) {
+            uint32_t d = 0;
+            if (code == 0u) {
+                d = (dst[i >> 1] >> ((i & 1u) * 4u)) & 15u;
+            } else if (code == 1u) {
+                const size_t bitpos = i * 6u;
+                const size_t bi = bitpos >> 3;
+                const uint32_t sh = static_cast<uint32_t>(bitpos & 7u);
+                uint32_t v = dst[bi];
+                if (bi + 1u < stride && sh > 2u) v |= static_cast<uint32_t>(dst[bi + 1u]) << 8;
+                d = (v >> sh) & 63u;
+            } else {
+                d = row[i] - mn;
+            }
+            if (code != 2u && static_cast<uint8_t>(mn + d) != row[i]) return false;
+        }
+    }
+
+    const uint64_t total = align_up_u64(data_off + data.size() + 8u, 4u);
+    out.assign(static_cast<size_t>(total), 0u);
+    uint32_t hdr[16] = {};
+    hdr[0] = kPackedScaleMagic;
+    hdr[1] = 1u;
+    hdr[2] = static_cast<uint32_t>(rows);
+    hdr[3] = static_cast<uint32_t>(rowlen);
+    hdr[4] = static_cast<uint32_t>(base_off / 4u);
+    hdr[5] = static_cast<uint32_t>(offs_off / 4u);
+    hdr[6] = static_cast<uint32_t>(data_off / 4u);
+    hdr[7] = static_cast<uint32_t>(total);
+    std::memcpy(out.data(), hdr, sizeof(hdr));
+    std::memcpy(out.data() + base_off, bases.data(), rows);
+    std::memcpy(out.data() + offs_off, offs.data(), offs.size() * sizeof(uint32_t));
+    std::memcpy(out.data() + data_off, data.data(), data.size());
+    if (out_raw_bytes) *out_raw_bytes = rows * rowlen;
+    if (out_rows4) *out_rows4 = n4;
+    if (out_rows6) *out_rows6 = n6;
+    if (out_rows8) *out_rows8 = n8;
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -578,9 +690,39 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (name.ends_with("_weight_scale")) {
-                    if (!emit_stream(make_entry(name, DType::FP8_E4M3, LayoutKind::DenseContiguous,
-                                                info.shape, info.byte_size),
-                                     info.offset, info.byte_size)) {
+                    if ((info.byte_size % 4u) != 0u || info.shape.size() != 3) {
+                        if (!emit_stream(make_entry(name, DType::FP8_E4M3, LayoutKind::DenseContiguous,
+                                                    info.shape, info.byte_size),
+                                         info.offset, info.byte_size)) {
+                            return 1;
+                        }
+                        continue;
+                    }
+                    std::vector<uint8_t> raw(static_cast<size_t>(info.byte_size));
+                    std::vector<uint8_t> packed;
+                    uint64_t raw_bytes = 0, n4 = 0, n6 = 0, n8 = 0;
+                    if (!read_slice(st_in, info.offset, raw.data(), raw.size()) ||
+                        !pack_fp8_row_delta(raw, info.shape, packed, &raw_bytes, &n4, &n6, &n8)) {
+                        std::fprintf(stderr, "failed packing scale tensor %s\n", name.c_str());
+                        return 1;
+                    }
+                    if (packed.size() < raw.size()) {
+                        std::printf("[SCALE-PACK] L%02d %s %llu -> %llu B (%.1f%% saved; rows 4b=%llu 6b=%llu 8b=%llu)\n",
+                                    li, name.c_str(),
+                                    static_cast<unsigned long long>(raw.size()),
+                                    static_cast<unsigned long long>(packed.size()),
+                                    100.0 * (1.0 - static_cast<double>(packed.size()) / static_cast<double>(raw.size())),
+                                    static_cast<unsigned long long>(n4),
+                                    static_cast<unsigned long long>(n6),
+                                    static_cast<unsigned long long>(n8));
+                        if (!emit_bytes(make_entry(name, DType::FP8_E4M3, LayoutKind::PackedFP8RowDelta,
+                                                   info.shape, packed.size()),
+                                        packed.data(), packed.size())) {
+                            return 1;
+                        }
+                    } else if (!emit_bytes(make_entry(name, DType::FP8_E4M3, LayoutKind::DenseContiguous,
+                                                      info.shape, info.byte_size),
+                                           raw.data(), raw.size())) {
                         return 1;
                     }
                     continue;

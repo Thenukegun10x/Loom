@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -569,6 +570,281 @@ void run_nvfp4_bf16_wmma_case(OpsetRegistry& opset, KernelRegistry& kernels, hip
     (void)hipFree(d_out);
 }
 
+bool pack_scale_test(const std::vector<uint8_t>& raw, const std::vector<int64_t>& shape,
+                     std::vector<uint8_t>& out) {
+    if (shape.size() != 3 || shape[2] <= 0 || (shape[2] % 4) != 0) return false;
+    const size_t rows = static_cast<size_t>(shape[0]) * static_cast<size_t>(shape[1]);
+    const size_t rowlen = static_cast<size_t>(shape[2]);
+    if (raw.size() != rows * rowlen) return false;
+    auto align_up = [](uint64_t v, uint64_t a) { return (v + a - 1u) & ~(a - 1u); };
+    const uint64_t base_off = 64u;
+    const uint64_t offs_off = base_off + align_up(rows, 4u);
+    const uint64_t data_off = align_up(offs_off + 4u * rows, 256u);
+    std::vector<uint8_t> bases(rows, 0), data;
+    std::vector<uint32_t> offs(rows, 0);
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t* row = raw.data() + r * rowlen;
+        uint8_t mn = 255, mx = 0;
+        for (size_t i = 0; i < rowlen; ++i) {
+            mn = std::min(mn, row[i]);
+            mx = std::max(mx, row[i]);
+        }
+        const uint32_t range = static_cast<uint32_t>(mx) - static_cast<uint32_t>(mn);
+        const uint32_t code = range <= 15u ? 0u : (range <= 63u ? 1u : 2u);
+        const size_t nbytes = code == 0u ? rowlen / 2u : (code == 1u ? (rowlen * 6u + 7u) / 8u : rowlen);
+        const size_t stride = static_cast<size_t>(align_up(nbytes, 4u));
+        const uint64_t off = data.size();
+        if (off > 0x3FFFFFFFull || (off & 3u) != 0) return false;
+        offs[r] = static_cast<uint32_t>(off) | code;
+        bases[r] = mn;
+        data.resize(static_cast<size_t>(off + stride), 0u);
+        uint8_t* dst = data.data() + off;
+        if (code == 0u) {
+            for (size_t i = 0; i < rowlen; ++i) {
+                const uint8_t d = static_cast<uint8_t>(row[i] - mn);
+                dst[i >> 1] = static_cast<uint8_t>(dst[i >> 1] | (d << ((i & 1u) * 4u)));
+            }
+        } else if (code == 1u) {
+            uint32_t acc = 0;
+            int nbits = 0;
+            size_t o = 0;
+            for (size_t i = 0; i < rowlen; ++i) {
+                acc |= static_cast<uint32_t>(row[i] - mn) << nbits;
+                nbits += 6;
+                while (nbits >= 8) {
+                    dst[o++] = static_cast<uint8_t>(acc & 0xFFu);
+                    acc >>= 8;
+                    nbits -= 8;
+                }
+            }
+            if (nbits > 0) dst[o++] = static_cast<uint8_t>(acc & 0xFFu);
+        } else {
+            std::memcpy(dst, row, rowlen);
+        }
+    }
+    const uint64_t total = align_up(data_off + data.size() + 8u, 4u);
+    out.assign(static_cast<size_t>(total), 0u);
+    uint32_t hdr[16] = {};
+    hdr[0] = 0x31534346u;
+    hdr[1] = 1u;
+    hdr[2] = static_cast<uint32_t>(rows);
+    hdr[3] = static_cast<uint32_t>(rowlen);
+    hdr[4] = static_cast<uint32_t>(base_off / 4u);
+    hdr[5] = static_cast<uint32_t>(offs_off / 4u);
+    hdr[6] = static_cast<uint32_t>(data_off / 4u);
+    hdr[7] = static_cast<uint32_t>(total);
+    std::memcpy(out.data(), hdr, sizeof(hdr));
+    std::memcpy(out.data() + base_off, bases.data(), rows);
+    std::memcpy(out.data() + offs_off, offs.data(), offs.size() * sizeof(uint32_t));
+    std::memcpy(out.data() + data_off, data.data(), data.size());
+    return true;
+}
+
+bool run_decode_parity(OpsetRegistry& opset, KernelRegistry& kernels, hipStream_t stream,
+                      bool w13, int E, int H, int I, int M, int top_k,
+                      double gcap, double ucap) {
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    opts.enable_hip_graph = true;
+    std::mt19937 rng(4242 + (w13 ? 1 : 2) + M * 13 + H);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint8_t> w13_p, ws13, w2_p, ws2;
+    std::vector<float> o13, w13_f, o2, w2_f;
+    build_random_nvfp4(rng, E, 2 * I, H, false, w13_p, ws13, o13, w13_f);
+    build_random_nvfp4(rng, E, H, I, false, w2_p, ws2, o2, w2_f);
+    std::vector<uint8_t> ws13_packed, ws2_packed;
+    if (!pack_scale_test(ws13, {E, 2 * I, H / 16}, ws13_packed) ||
+        !pack_scale_test(ws2, {E, H, I / 16}, ws2_packed)) return false;
+    auto run = [&](bool packed, std::vector<uint16_t>& out) -> bool {
+        if (w13) {
+            std::vector<int32_t> xq(static_cast<size_t>(M) * (H / 4), 0);
+            std::vector<float> xs(static_cast<size_t>(M) * (H / 32), 1.0f);
+            std::vector<int32_t> ids(static_cast<size_t>(M) * top_k);
+            for (int m = 0; m < M; ++m) for (int s = 0; s < top_k; ++s)
+                ids[static_cast<size_t>(m) * top_k + s] = (m * 3 + s) % E;
+            auto* d_xq = upload(xq);
+            auto* d_xs = upload(xs);
+            auto* d_ids = upload(ids);
+            auto* d_w = upload(w13_p);
+            auto* d_ws = upload(packed ? ws13_packed : ws13);
+            auto* d_o = upload(o13);
+            out.assign(static_cast<size_t>(M) * top_k * I, 0);
+            auto* d_out = upload(out);
+            GraphBuilder gb(opset, "core", 2);
+            uint32_t ixq = 0, ixs = 0, iids = 0, iw = 0, iws = 0, io = 0;
+            bool ok = gb.add_input("xq", TensorDesc::make_dense(DType::INT32, {M, H / 4}), ixq).is_ok() &&
+                      gb.add_input("xs", TensorDesc::make_dense(DType::FP32, {M, H / 32}), ixs).is_ok() &&
+                      gb.add_input("ids", TensorDesc::make_dense(DType::INT32, {M, top_k}), iids).is_ok() &&
+                      gb.add_input("w13", TensorDesc::make_packed_nvfp4({E, 2 * I, H}), iw).is_ok() &&
+                      gb.add_input("ws13", packed ? TensorDesc::make_packed_fp8_scale({E, 2 * I, H / 16})
+                                                   : TensorDesc::make_dense(DType::FP8_E4M3, {E, 2 * I, H / 16}), iws).is_ok() &&
+                      gb.add_input("o13", TensorDesc::make_dense(DType::FP32, {E}), io).is_ok();
+            AttrMap a;
+            a.set("act_group_size", static_cast<int64_t>(32));
+            a.set("gate_softcap", gcap);
+            a.set("up_softcap", ucap);
+            std::vector<uint32_t> o;
+            ok = ok && gb.add_node("core", "moe_nvfp4_w13_silu", {ixq, ixs, iids, iw, iws, io}, 1, a, {}, o).is_ok();
+            ok = ok && gb.mark_output(o[0], "out").is_ok();
+            Graph g;
+            ok = ok && gb.finalize(g).is_ok();
+            Executable exec;
+            ok = ok && Executable::compile(g, opset, kernels, opts, exec).is_ok();
+            Bindings b(exec);
+            ok = ok && b.set_input(0, d_xq).is_ok() && b.set_input(1, d_xs).is_ok() && b.set_input(2, d_ids).is_ok() &&
+                 b.set_input(3, d_w).is_ok() && b.set_input(4, d_ws).is_ok() && b.set_input(5, d_o).is_ok() &&
+                 b.set_output(0, d_out).is_ok() && exec.capture(b, stream).is_ok() && exec.run(b, stream).is_ok();
+            if (ok) {
+                ok = hipMemcpyAsync(out.data(), d_out, out.size() * 2, hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                     hipStreamSynchronize(stream) == hipSuccess;
+            }
+            (void)hipFree(d_xq); (void)hipFree(d_xs); (void)hipFree(d_ids);
+            (void)hipFree(d_w); (void)hipFree(d_ws); (void)hipFree(d_o); (void)hipFree(d_out);
+            return ok;
+        } else {
+            std::vector<int32_t> mid_q(static_cast<size_t>(M) * top_k * (I / 4), 0);
+            std::vector<float> mid_s(static_cast<size_t>(M) * top_k * (I / 32), 1.0f);
+            std::vector<int32_t> ids(static_cast<size_t>(M) * top_k);
+            std::vector<float> wts(static_cast<size_t>(M) * top_k, 1.0f / static_cast<float>(top_k));
+            for (int m = 0; m < M; ++m) for (int s = 0; s < top_k; ++s)
+                ids[static_cast<size_t>(m) * top_k + s] = (m * 3 + s) % E;
+            auto* d_mq = upload(mid_q);
+            auto* d_ms = upload(mid_s);
+            auto* d_ids = upload(ids);
+            auto* d_wts = upload(wts);
+            auto* d_w = upload(w2_p);
+            auto* d_ws = upload(packed ? ws2_packed : ws2);
+            auto* d_o = upload(o2);
+            out.assign(static_cast<size_t>(M) * H, 0);
+            auto* d_out = upload(out);
+            GraphBuilder gb(opset, "core", 2);
+            uint32_t imq = 0, ims = 0, iids = 0, iwts = 0, iw = 0, iws = 0, io = 0;
+            bool ok = gb.add_input("xq", TensorDesc::make_dense(DType::INT32, {M, top_k, I / 4}), imq).is_ok() &&
+                      gb.add_input("xs", TensorDesc::make_dense(DType::FP32, {M, top_k, I / 32}), ims).is_ok() &&
+                      gb.add_input("ids", TensorDesc::make_dense(DType::INT32, {M, top_k}), iids).is_ok() &&
+                      gb.add_input("wts", TensorDesc::make_dense(DType::FP32, {M, top_k}), iwts).is_ok() &&
+                      gb.add_input("w2", TensorDesc::make_packed_nvfp4({E, H, I}), iw).is_ok() &&
+                      gb.add_input("ws2", packed ? TensorDesc::make_packed_fp8_scale({E, H, I / 16})
+                                                 : TensorDesc::make_dense(DType::FP8_E4M3, {E, H, I / 16}), iws).is_ok() &&
+                      gb.add_input("o2", TensorDesc::make_dense(DType::FP32, {E}), io).is_ok();
+            AttrMap a;
+            a.set("act_group_size", static_cast<int64_t>(32));
+            std::vector<uint32_t> o;
+            ok = ok && gb.add_node("core", "moe_nvfp4_w2_reduce", {imq, ims, iids, iwts, iw, iws, io}, 1, a, {}, o).is_ok();
+            ok = ok && gb.mark_output(o[0], "out").is_ok();
+            Graph g;
+            ok = ok && gb.finalize(g).is_ok();
+            Executable exec;
+            ok = ok && Executable::compile(g, opset, kernels, opts, exec).is_ok();
+            Bindings b(exec);
+            ok = ok && b.set_input(0, d_mq).is_ok() && b.set_input(1, d_ms).is_ok() && b.set_input(2, d_ids).is_ok() &&
+                 b.set_input(3, d_wts).is_ok() && b.set_input(4, d_w).is_ok() && b.set_input(5, d_ws).is_ok() &&
+                 b.set_input(6, d_o).is_ok() && b.set_output(0, d_out).is_ok() && exec.capture(b, stream).is_ok() &&
+                 exec.run(b, stream).is_ok();
+            if (ok) {
+                ok = hipMemcpyAsync(out.data(), d_out, out.size() * 2, hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                     hipStreamSynchronize(stream) == hipSuccess;
+            }
+            (void)hipFree(d_mq); (void)hipFree(d_ms); (void)hipFree(d_ids); (void)hipFree(d_wts);
+            (void)hipFree(d_w); (void)hipFree(d_ws); (void)hipFree(d_o); (void)hipFree(d_out);
+            return ok;
+        }
+    };
+    std::vector<uint16_t> dense_out, packed_out;
+    if (!run(false, dense_out) || !run(true, packed_out)) return false;
+    const bool exact = dense_out.size() == packed_out.size() &&
+                       std::memcmp(dense_out.data(), packed_out.data(), dense_out.size() * 2) == 0;
+    std::printf("[%s] packed-scale %s bit-exact M=%d shape H=%d I=%d\n",
+                exact ? "PASS" : "FAIL", w13 ? "w13" : "w2", M, H, I);
+    return exact;
+}
+
+bool run_wmma_packed_parity(OpsetRegistry& opset, KernelRegistry& kernels, hipStream_t stream,
+                            int E, int H, int I, int M, int top_k, double gcap, double ucap) {
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    opts.enable_hip_graph = true;
+    std::mt19937 rng(9090 + M * 7 + H);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint8_t> w13_p, ws13, w2_p, ws2;
+    std::vector<float> o13, w13_f, o2, w2_f;
+    build_random_nvfp4(rng, E, 2 * I, H, false, w13_p, ws13, o13, w13_f);
+    build_random_nvfp4(rng, E, H, I, false, w2_p, ws2, o2, w2_f);
+    std::vector<uint8_t> ws13_packed, ws2_packed;
+    if (!pack_scale_test(ws13, {E, 2 * I, H / 16}, ws13_packed) ||
+        !pack_scale_test(ws2, {E, H, I / 16}, ws2_packed)) return false;
+    std::vector<uint16_t> hx(static_cast<size_t>(M) * H);
+    for (auto& v : hx) v = f32_to_bf16_rn(nd(rng));
+    std::vector<int32_t> ids(static_cast<size_t>(M) * top_k);
+    std::vector<float> wts(static_cast<size_t>(M) * top_k);
+    std::uniform_int_distribution<int> ed(0, E - 1);
+    for (int m = 0; m < M; ++m) {
+        for (int s = 0; s < top_k; ++s) {
+            ids[static_cast<size_t>(m) * top_k + s] = ed(rng);
+            wts[static_cast<size_t>(m) * top_k + s] = 1.0f / static_cast<float>(top_k);
+        }
+    }
+    auto run = [&](bool packed, std::vector<uint16_t>& out) -> bool {
+        auto* d_x = upload(hx);
+        auto* d_ids = upload(ids);
+        auto* d_wts = upload(wts);
+        auto* d_w13 = upload(w13_p);
+        auto* d_ws13 = upload(packed ? ws13_packed : ws13);
+        auto* d_o13 = upload(o13);
+        auto* d_w2 = upload(w2_p);
+        auto* d_ws2 = upload(packed ? ws2_packed : ws2);
+        auto* d_o2 = upload(o2);
+        out.assign(static_cast<size_t>(M) * H, 0);
+        auto* d_out = upload(out);
+        GraphBuilder gb(opset, "core", 2);
+        uint32_t ix = 0, iids = 0, iwts = 0, iw13 = 0, iws13 = 0, io13 = 0, iw2 = 0, iws2 = 0, io2 = 0;
+        bool ok = gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, H}), ix).is_ok() &&
+                  gb.add_input("ids", TensorDesc::make_dense(DType::INT32, {M, top_k}), iids).is_ok() &&
+                  gb.add_input("wts", TensorDesc::make_dense(DType::FP32, {M, top_k}), iwts).is_ok() &&
+                  gb.add_input("w13", TensorDesc::make_packed_nvfp4({E, 2 * I, H}), iw13).is_ok() &&
+                  gb.add_input("ws13", packed ? TensorDesc::make_packed_fp8_scale({E, 2 * I, H / 16})
+                                               : TensorDesc::make_dense(DType::FP8_E4M3, {E, 2 * I, H / 16}), iws13).is_ok() &&
+                  gb.add_input("o13", TensorDesc::make_dense(DType::FP32, {E}), io13).is_ok() &&
+                  gb.add_input("w2", TensorDesc::make_packed_nvfp4({E, H, I}), iw2).is_ok() &&
+                  gb.add_input("ws2", packed ? TensorDesc::make_packed_fp8_scale({E, H, I / 16})
+                                             : TensorDesc::make_dense(DType::FP8_E4M3, {E, H, I / 16}), iws2).is_ok() &&
+                  gb.add_input("o2", TensorDesc::make_dense(DType::FP32, {E}), io2).is_ok();
+        AttrMap a;
+        a.set("gate_softcap", gcap);
+        a.set("up_softcap", ucap);
+        std::vector<uint32_t> o;
+        ok = ok && gb.add_node("core", "moe_nvfp4_bf16_wmma",
+                               {ix, iids, iwts, iw13, iws13, io13, iw2, iws2, io2}, 1, a, {}, o).is_ok();
+        ok = ok && gb.mark_output(o[0], "out").is_ok();
+        Graph g;
+        ok = ok && gb.finalize(g).is_ok();
+        Executable exec;
+        ok = ok && Executable::compile(g, opset, kernels, opts, exec).is_ok();
+        Bindings b(exec);
+        ok = ok && b.set_input(0, d_x).is_ok() && b.set_input(1, d_ids).is_ok() && b.set_input(2, d_wts).is_ok() &&
+             b.set_input(3, d_w13).is_ok() && b.set_input(4, d_ws13).is_ok() && b.set_input(5, d_o13).is_ok() &&
+             b.set_input(6, d_w2).is_ok() && b.set_input(7, d_ws2).is_ok() && b.set_input(8, d_o2).is_ok() &&
+             b.set_output(0, d_out).is_ok() && exec.capture(b, stream).is_ok() && exec.run(b, stream).is_ok();
+        if (ok) {
+            ok = hipMemcpyAsync(out.data(), d_out, out.size() * 2, hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                 hipStreamSynchronize(stream) == hipSuccess;
+        }
+        (void)hipFree(d_x); (void)hipFree(d_ids); (void)hipFree(d_wts);
+        (void)hipFree(d_w13); (void)hipFree(d_ws13); (void)hipFree(d_o13);
+        (void)hipFree(d_w2); (void)hipFree(d_ws2); (void)hipFree(d_o2); (void)hipFree(d_out);
+        return ok;
+    };
+    std::vector<uint16_t> dense_out, packed_out;
+    if (!run(false, dense_out) || !run(true, packed_out)) return false;
+    const bool exact = dense_out.size() == packed_out.size() &&
+                       std::memcmp(dense_out.data(), packed_out.data(), dense_out.size() * 2) == 0;
+    std::printf("[%s] packed-scale wmma bit-exact M=%d shape H=%d I=%d\n",
+                exact ? "PASS" : "FAIL", M, H, I);
+    return exact;
+}
+
 } // namespace
 
 int main() {
@@ -606,6 +882,14 @@ int main() {
     run_nvfp4_bf16_wmma_case(opset, kernels, stream, "small_m73", 16, 256, 128, 73, 4, 4.0, 25.0);
     run_nvfp4_bf16_wmma_case(opset, kernels, stream, "large_m400", 16, 256, 128, 400, 4, 4.0, 25.0);
     run_nvfp4_bf16_wmma_case(opset, kernels, stream, "inkling_m64", 12, 2304, 1152, 64, 8, 4.0, 25.0);
+
+    // Packed-scale (LayoutKind::PackedFP8RowDelta) decode + WMMA vs dense bit-exact parity.
+    CHECK(run_decode_parity(opset, kernels, stream, true, 16, 256, 128, 1, 8, 4.0, 25.0));
+    CHECK(run_decode_parity(opset, kernels, stream, false, 16, 256, 128, 1, 8, 4.0, 25.0));
+    CHECK(run_decode_parity(opset, kernels, stream, true, 12, 2304, 1152, 1, 8, 4.0, 25.0));
+    CHECK(run_decode_parity(opset, kernels, stream, false, 12, 2304, 1152, 1, 8, 4.0, 25.0));
+    CHECK(run_wmma_packed_parity(opset, kernels, stream, 16, 256, 128, 73, 4, 4.0, 25.0));
+    CHECK(run_wmma_packed_parity(opset, kernels, stream, 16, 256, 128, 400, 4, 4.0, 25.0));
 
     (void)hipStreamDestroy(stream);
     TEST_MAIN_END();

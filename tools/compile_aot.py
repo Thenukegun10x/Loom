@@ -1588,11 +1588,18 @@ static Status launch_moe_page_remap_les(void* const* bufs, const LaunchContext& 
 }}""")
 
     # 4c. Native lossless NVFP4 MoE W4A8 kernels
-    if _has("flydsl_moe_nvfp4_w13_silu_bf16"):
+    if _has("flydsl_moe_nvfp4_w13_silu_bf16") and _has("flydsl_moe_nvfp4_w13_silu_packed_bf16"):
         sym = f"loom_aot_flydsl_moe_nvfp4_w13_silu_bf16_{arch}"
+        sym_p = f"loom_aot_flydsl_moe_nvfp4_w13_silu_packed_bf16_{arch}"
         parts.append(f"""
-static void init_moe_nvfp4_w13_silu() {{ init_flydsl_moe_nvfp4_w13_silu_bf16(); }}
-static void unload_moe_nvfp4_w13_silu() {{ unload_flydsl_moe_nvfp4_w13_silu_bf16(); }}
+static void init_moe_nvfp4_w13_silu() {{
+    init_flydsl_moe_nvfp4_w13_silu_bf16();
+    init_flydsl_moe_nvfp4_w13_silu_packed_bf16();
+}}
+static void unload_moe_nvfp4_w13_silu() {{
+    unload_flydsl_moe_nvfp4_w13_silu_packed_bf16();
+    unload_flydsl_moe_nvfp4_w13_silu_bf16();
+}}
 static Status launch_moe_nvfp4_w13_silu(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& xq = ctx.inputs[0];
     const TensorDesc& ids = ctx.inputs[2];
@@ -1608,17 +1615,31 @@ static Status launch_moe_nvfp4_w13_silu(void* const* bufs, const LaunchContext& 
     }}
     const float gcap = static_cast<float>(ctx.attrs->get_f64("gate_softcap", 0.0));
     const float ucap = static_cast<float>(ctx.attrs->get_f64("up_softcap", 0.0));
-    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
-        M, tk, I, K, ag, gcap, ucap, E, ctx.stream);
+    const bool packed = ctx.inputs[4].layout == LayoutKind::PackedFP8RowDelta;
+    int32_t rc = 0;
+    if (packed) {{
+        rc = {sym_p}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+            M, tk, I, K, ag, gcap, ucap, E, ctx.stream);
+    }} else {{
+        rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+            M, tk, I, K, ag, gcap, ucap, E, ctx.stream);
+    }}
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_w13_silu failed (rc=" + std::to_string(rc) + ")");
     return Status::ok();
 }}""")
 
-    if _has("flydsl_moe_nvfp4_w2_reduce_bf16"):
+    if _has("flydsl_moe_nvfp4_w2_reduce_bf16") and _has("flydsl_moe_nvfp4_w2_reduce_packed_bf16"):
         sym = f"loom_aot_flydsl_moe_nvfp4_w2_reduce_bf16_{arch}"
+        sym_p = f"loom_aot_flydsl_moe_nvfp4_w2_reduce_packed_bf16_{arch}"
         parts.append(f"""
-static void init_moe_nvfp4_w2_reduce() {{ init_flydsl_moe_nvfp4_w2_reduce_bf16(); }}
-static void unload_moe_nvfp4_w2_reduce() {{ unload_flydsl_moe_nvfp4_w2_reduce_bf16(); }}
+static void init_moe_nvfp4_w2_reduce() {{
+    init_flydsl_moe_nvfp4_w2_reduce_bf16();
+    init_flydsl_moe_nvfp4_w2_reduce_packed_bf16();
+}}
+static void unload_moe_nvfp4_w2_reduce() {{
+    unload_flydsl_moe_nvfp4_w2_reduce_packed_bf16();
+    unload_flydsl_moe_nvfp4_w2_reduce_bf16();
+}}
 static Status launch_moe_nvfp4_w2_reduce(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& xq = ctx.inputs[0];
     const TensorDesc& ids = ctx.inputs[2];
@@ -1632,8 +1653,15 @@ static Status launch_moe_nvfp4_w2_reduce(void* const* bufs, const LaunchContext&
     if (ag != 32) {{
         return Status::error(StatusCode::Unsupported, "moe_nvfp4_w2_reduce compiled kernel only supports act_group_size=32");
     }}
-    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
-        M, tk, H, K, ag, E, ctx.stream);
+    const bool packed = ctx.inputs[5].layout == LayoutKind::PackedFP8RowDelta;
+    int32_t rc = 0;
+    if (packed) {{
+        rc = {sym_p}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+            M, tk, H, K, ag, E, ctx.stream);
+    }} else {{
+        rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+            M, tk, H, K, ag, E, ctx.stream);
+    }}
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_w2_reduce failed (rc=" + std::to_string(rc) + ")");
     return Status::ok();
 }}""")
@@ -1641,13 +1669,21 @@ static Status launch_moe_nvfp4_w2_reduce(void* const* bufs, const LaunchContext&
     if (_has("flydsl_moe_align_sort_int32") and _has("flydsl_moe_build_tiles_int32") and
         _has("flydsl_moe_weighted_reduce_bf16") and
         _has("flydsl_moe_nvfp4_w13_silu_wmma_bf16") and _has("flydsl_moe_nvfp4_w13_silu_wmma_small_bf16") and
-        _has("flydsl_moe_nvfp4_w2_wmma_bf16") and _has("flydsl_moe_nvfp4_w2_wmma_small_bf16")):
+        _has("flydsl_moe_nvfp4_w2_wmma_bf16") and _has("flydsl_moe_nvfp4_w2_wmma_small_bf16") and
+        _has("flydsl_moe_nvfp4_w13_silu_wmma_packed_bf16") and
+        _has("flydsl_moe_nvfp4_w13_silu_wmma_small_packed_bf16") and
+        _has("flydsl_moe_nvfp4_w2_wmma_packed_bf16") and
+        _has("flydsl_moe_nvfp4_w2_wmma_small_packed_bf16")):
         s_sort = f"loom_aot_flydsl_moe_align_sort_int32_{arch}"
         s_bt = f"loom_aot_flydsl_moe_build_tiles_int32_{arch}"
         s_w13_l = f"loom_aot_flydsl_moe_nvfp4_w13_silu_wmma_bf16_{arch}"
         s_w13_s = f"loom_aot_flydsl_moe_nvfp4_w13_silu_wmma_small_bf16_{arch}"
         s_w2_l = f"loom_aot_flydsl_moe_nvfp4_w2_wmma_bf16_{arch}"
         s_w2_s = f"loom_aot_flydsl_moe_nvfp4_w2_wmma_small_bf16_{arch}"
+        s_w13_lp = f"loom_aot_flydsl_moe_nvfp4_w13_silu_wmma_packed_bf16_{arch}"
+        s_w13_sp = f"loom_aot_flydsl_moe_nvfp4_w13_silu_wmma_small_packed_bf16_{arch}"
+        s_w2_lp = f"loom_aot_flydsl_moe_nvfp4_w2_wmma_packed_bf16_{arch}"
+        s_w2_sp = f"loom_aot_flydsl_moe_nvfp4_w2_wmma_small_packed_bf16_{arch}"
         s_red = f"loom_aot_flydsl_moe_weighted_reduce_bf16_{arch}"
         parts.append(f"""
 static void init_moe_nvfp4_bf16_wmma() {{
@@ -1657,10 +1693,18 @@ static void init_moe_nvfp4_bf16_wmma() {{
     init_flydsl_moe_nvfp4_w13_silu_wmma_small_bf16();
     init_flydsl_moe_nvfp4_w2_wmma_bf16();
     init_flydsl_moe_nvfp4_w2_wmma_small_bf16();
+    init_flydsl_moe_nvfp4_w13_silu_wmma_packed_bf16();
+    init_flydsl_moe_nvfp4_w13_silu_wmma_small_packed_bf16();
+    init_flydsl_moe_nvfp4_w2_wmma_packed_bf16();
+    init_flydsl_moe_nvfp4_w2_wmma_small_packed_bf16();
     init_flydsl_moe_weighted_reduce_bf16();
 }}
 static void unload_moe_nvfp4_bf16_wmma() {{
     unload_flydsl_moe_weighted_reduce_bf16();
+    unload_flydsl_moe_nvfp4_w2_wmma_small_packed_bf16();
+    unload_flydsl_moe_nvfp4_w2_wmma_packed_bf16();
+    unload_flydsl_moe_nvfp4_w13_silu_wmma_small_packed_bf16();
+    unload_flydsl_moe_nvfp4_w13_silu_wmma_packed_bf16();
     unload_flydsl_moe_nvfp4_w2_wmma_small_bf16();
     unload_flydsl_moe_nvfp4_w2_wmma_bf16();
     unload_flydsl_moe_nvfp4_w13_silu_wmma_small_bf16();
@@ -1687,7 +1731,15 @@ static Status launch_moe_nvfp4_bf16_wmma(void* const* bufs, const LaunchContext&
     const TensorDesc& x = ctx.inputs[0];
     const TensorDesc& ids = ctx.inputs[1];
     const TensorDesc& w13 = ctx.inputs[3];
+    const TensorDesc& ws13 = ctx.inputs[4];
     const TensorDesc& w2 = ctx.inputs[6];
+    const TensorDesc& ws2 = ctx.inputs[7];
+    const bool p13 = ws13.layout == LayoutKind::PackedFP8RowDelta;
+    const bool p2 = ws2.layout == LayoutKind::PackedFP8RowDelta;
+    if (p13 != p2) {{
+        return Status::error(StatusCode::Unsupported, "moe_nvfp4_bf16_wmma mixed packed/dense scale layouts");
+    }}
+    const bool packed = p13;
     const int32_t M = static_cast<int32_t>(x.dims[0]);
     const int32_t K = static_cast<int32_t>(x.dims[1]);
     const int32_t tk = static_cast<int32_t>(ids.dims[1]);
@@ -1721,16 +1773,32 @@ static Status launch_moe_nvfp4_bf16_wmma(void* const* bufs, const LaunchContext&
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_bf16_wmma align_sort failed (rc=" + std::to_string(rc) + ")");
     rc = {s_bt}_call(p_off, p_te, p_tm, p_tcnt, E, bm, max_tiles, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_bf16_wmma build_tiles failed (rc=" + std::to_string(rc) + ")");
-    if (use_large) {{
-        rc = {s_w13_l}_call(bufs[0], p_slot, p_off, p_te, p_tm, p_tcnt, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+    if (packed) {{
+        if (use_large) {{
+            rc = {s_w13_lp}_call(bufs[0], p_slot, p_off, p_te, p_tm, p_tcnt, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+        }} else {{
+            rc = {s_w13_sp}_call(bufs[0], p_slot, p_off, p_te, p_tm, p_tcnt, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+        }}
     }} else {{
-        rc = {s_w13_s}_call(bufs[0], p_slot, p_off, p_te, p_tm, p_tcnt, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+        if (use_large) {{
+            rc = {s_w13_l}_call(bufs[0], p_slot, p_off, p_te, p_tm, p_tcnt, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+        }} else {{
+            rc = {s_w13_s}_call(bufs[0], p_slot, p_off, p_te, p_tm, p_tcnt, bufs[3], bufs[4], bufs[5], p_mid, M, tk, E, I, K, gcap, ucap, ctx.stream);
+        }}
     }}
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_bf16_wmma w13 failed (rc=" + std::to_string(rc) + ")");
-    if (use_large) {{
-        rc = {s_w2_l}_call(p_mid, p_slot, p_off, p_te, p_tm, p_tcnt, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
+    if (packed) {{
+        if (use_large) {{
+            rc = {s_w2_lp}_call(p_mid, p_slot, p_off, p_te, p_tm, p_tcnt, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
+        }} else {{
+            rc = {s_w2_sp}_call(p_mid, p_slot, p_off, p_te, p_tm, p_tcnt, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
+        }}
     }} else {{
-        rc = {s_w2_s}_call(p_mid, p_slot, p_off, p_te, p_tm, p_tcnt, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
+        if (use_large) {{
+            rc = {s_w2_l}_call(p_mid, p_slot, p_off, p_te, p_tm, p_tcnt, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
+        }} else {{
+            rc = {s_w2_s}_call(p_mid, p_slot, p_off, p_te, p_tm, p_tcnt, bufs[6], bufs[7], bufs[8], p_part, M, tk, E, H, I, ctx.stream);
+        }}
     }}
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "moe_nvfp4_bf16_wmma w2 failed (rc=" + std::to_string(rc) + ")");
     rc = {s_red}_call(p_part, bufs[2], bufs[9], M, tk, H, ctx.stream);
@@ -5200,6 +5268,8 @@ def main() -> int:
     nvfp4_file = nvfp4_file.resolve() if nvfp4_file.is_file() else None
     nvfp4_wmma_file = kernels_dir / "nvfp4_wmma.py"
     nvfp4_wmma_file = nvfp4_wmma_file.resolve() if nvfp4_wmma_file.is_file() else None
+    nvfp4_scale_file = kernels_dir / "nvfp4_scale.py"
+    nvfp4_scale_file = nvfp4_scale_file.resolve() if nvfp4_scale_file.is_file() else None
     inkling_file = kernels_dir / "inkling.py"
     inkling_file = inkling_file.resolve() if inkling_file.is_file() else None
     inkling_i8_wmma_file = kernels_dir / "inkling_i8_wmma.py"
@@ -5266,7 +5336,10 @@ def main() -> int:
         params = dict(e.get("params", {}))
         tuned = tuned_params_by_id.get(kid) or tuned_params_by_factory_dtype.get((e["factory"], e["dtype"]))
         if tuned:
+            explicit_packed = params.get("packed")
             params = dict(tuned)
+            if explicit_packed is not None:
+                params["packed"] = explicit_packed
         e["_active_params"] = params
         sym = f"loom_aot_{kid}_{args.arch}"
         obj_path = out_dir / f"{kid}{obj_suffix}"
@@ -5286,10 +5359,14 @@ def main() -> int:
                 extra_deps.append(expert_page_file)
         if nvfp4_file and e.get("factory") in ("nvfp4_moe_w13_silu", "nvfp4_moe_w2"):
             extra_deps.append(nvfp4_file)
+            if nvfp4_scale_file:
+                extra_deps.append(nvfp4_scale_file)
         if nvfp4_wmma_file and e.get("factory") in ("nvfp4_moe_w13_silu_bf16_wmma", "nvfp4_moe_w2_bf16_wmma"):
             extra_deps.append(nvfp4_wmma_file)
             if nvfp4_file:
                 extra_deps.append(nvfp4_file)
+            if nvfp4_scale_file:
+                extra_deps.append(nvfp4_scale_file)
         if inkling_sdpa_file and str(e.get("factory", "")).startswith("inkling_sdpa_"):
             extra_deps.append(inkling_sdpa_file)
         if inkling_kv_i8_file and str(e.get("factory", "")) in (

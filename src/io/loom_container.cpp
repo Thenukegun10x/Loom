@@ -1011,6 +1011,19 @@ Status LoomContainer::open_file(const std::string& path, LoomContainer& out,
             } else if (te.raw_dtype == static_cast<uint32_t>(DType::NVFP4)) {
                 return Status::error(StatusCode::VerifyFailed,
                                      "loom TNDX NVFP4 tensor requires PackedNVFP4K layout: " + te.name);
+            } else if (te.raw_dtype == static_cast<uint32_t>(DType::FP8_E4M3) &&
+                       te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedFP8RowDelta)) {
+                te.dtype = DType::FP8_E4M3;
+                std::vector<int64_t> dims_v(te.dims.begin(), te.dims.begin() + te.rank);
+                TensorDesc desc = TensorDesc::make_packed_fp8_scale(dims_v, hdr.tensor_align);
+                if (!desc.is_valid()) {
+                    return Status::error(StatusCode::VerifyFailed,
+                                         "loom TNDX invalid PackedFP8RowDelta shape: " + te.name);
+                }
+                if (te.byte_size < 64u) {
+                    return Status::error(StatusCode::VerifyFailed,
+                                         "loom TNDX PackedFP8RowDelta tensor too small: " + te.name);
+                }
             }
             if (te.quant_meta_idx != 0xFFFFFFFFu) {
                 tmp.tensor_quant_idx_[te.name] = te.quant_meta_idx;
@@ -1246,6 +1259,9 @@ Status LoomContainer::load_weights_if(const std::function<bool(std::string_view)
         } else if (te.raw_dtype == static_cast<uint32_t>(DType::NVFP4) &&
                    te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedNVFP4K)) {
             wt.desc = TensorDesc::make_packed_nvfp4(dims_v, header_.tensor_align);
+        } else if (te.raw_dtype == static_cast<uint32_t>(DType::FP8_E4M3) &&
+                   te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedFP8RowDelta)) {
+            wt.desc = TensorDesc::make_packed_fp8_scale(dims_v, header_.tensor_align);
         } else {
             const DType dt = te.dtype != DType::Invalid ? te.dtype : DType::INT8;
             wt.desc = TensorDesc::make_dense_vec(dt, dims_v, header_.tensor_align);
@@ -1544,6 +1560,9 @@ Status LoomContainer::load_weights() {
         } else if (te.raw_dtype == static_cast<uint32_t>(DType::NVFP4) &&
                    te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedNVFP4K)) {
             wt.desc = TensorDesc::make_packed_nvfp4(dims_v, header_.tensor_align);
+        } else if (te.raw_dtype == static_cast<uint32_t>(DType::FP8_E4M3) &&
+                   te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedFP8RowDelta)) {
+            wt.desc = TensorDesc::make_packed_fp8_scale(dims_v, header_.tensor_align);
         } else {
             const DType dt = te.dtype != DType::Invalid ? te.dtype : DType::INT8;
             wt.desc = TensorDesc::make_dense_vec(dt, dims_v, header_.tensor_align);

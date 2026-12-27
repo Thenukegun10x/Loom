@@ -87,6 +87,9 @@ enum class LayoutKind : uint32_t {
     PackedI4NibbleK = 100,
     // Two E2M1 nibbles/byte, plain row-major (low nibble = even k, high nibble = odd k).
     PackedNVFP4K = 101,
+    // Lossless per-row delta-bitpacked FP8 E4M3 scale tensor [E, N, K/16].
+    // Header + row bases + byte offsets|width + 4/6/8-bit packed rows (see nvfp4_scale.py).
+    PackedFP8RowDelta = 102,
 };
 
 enum class DeviceType : uint32_t {
@@ -120,6 +123,8 @@ struct TensorDesc {
                                      uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
     static TensorDesc make_packed_nvfp4(const std::vector<int64_t>& logical_shape,
                                         uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
+    static TensorDesc make_packed_fp8_scale(const std::vector<int64_t>& logical_shape,
+                                            uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
 
     void fill_contiguous_strides();
     bool is_valid() const;
