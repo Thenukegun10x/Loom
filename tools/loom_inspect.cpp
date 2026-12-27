@@ -20,6 +20,7 @@ std::string format_flags(uint32_t flags) {
     if (flags & kLoomFlagMultiShard) add("MULTI_SHARD");
     if (flags & kLoomFlagCompanionOnly) add("COMPANION_ONLY");
     if (flags & kLoomFlagVisionTower) add("VISION_TOWER");
+    if (flags & kLoomFlagAudioTower) add("AUDIO_TOWER");
     return out.empty() ? "NONE" : out;
 }
 
@@ -66,12 +67,12 @@ int main(int argc, char** argv) {
         else if (a == "--check-companion" && i + 1 < argc) check_companion = argv[++i];
         else if (path.empty()) path = a;
         else {
-            std::fprintf(stderr, "Usage: loom_inspect <file.loom|file.vloom> [--verify] [--tensors] [--dump-graph] [--check-companion <file.vloom>]\n");
+            std::fprintf(stderr, "Usage: loom_inspect <file.loom|file.vloom|file.aloom> [--verify] [--tensors] [--dump-graph] [--check-companion <file.vloom|file.aloom>]\n");
             return 2;
         }
     }
     if (path.empty()) {
-        std::fprintf(stderr, "Usage: loom_inspect <file.loom|file.vloom> [--verify] [--tensors] [--dump-graph] [--check-companion <file.vloom>]\n");
+        std::fprintf(stderr, "Usage: loom_inspect <file.loom|file.vloom|file.aloom> [--verify] [--tensors] [--dump-graph] [--check-companion <file.vloom|file.aloom>]\n");
         return 2;
     }
 
@@ -84,7 +85,9 @@ int main(int argc, char** argv) {
     const LoomFileHeader& h = c.header();
     std::printf("File:          %s\n", path.c_str());
     std::printf("Format:        Loom v%u.%u (%s)\n", h.version_major, h.version_minor,
-                c.is_vision_tower() ? ".vloom vision tower" : (c.is_companion_only() ? "companion" : ".loom backbone"));
+                c.is_vision_tower() ? ".vloom vision tower"
+                                    : (c.is_audio_tower() ? ".aloom audio companion"
+                                                          : (c.is_companion_only() ? "companion" : ".loom backbone")));
     std::printf("Flags:         0x%x (%s)\n", h.header_flags, format_flags(h.header_flags).c_str());
     std::printf("File size:     %llu bytes (%.2f MB)\n",
                 static_cast<unsigned long long>(h.file_size),
@@ -170,9 +173,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[COMPANION MISMATCH] %s\n", st.message.c_str());
             return 1;
         }
-        std::printf("\n[COMPANION OK] %s (role=%s, vision_tower=%d, tensors=%zu) matches %s\n",
+        std::printf("\n[COMPANION OK] %s (role=%s, vision_tower=%d, audio_tower=%d, tensors=%zu) matches %s\n",
                     check_companion.c_str(), comp.role().c_str(), comp.is_vision_tower() ? 1 : 0,
-                    comp.tensor_count(), c.model_uuid_string().c_str());
+                    comp.is_audio_tower() ? 1 : 0, comp.tensor_count(), c.model_uuid_string().c_str());
     }
     return 0;
 }

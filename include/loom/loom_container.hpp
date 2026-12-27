@@ -15,7 +15,7 @@
 
 namespace loom {
 
-// Magic: "LOOM\x00\x01\r\n" (8 bytes, shared by .loom and .vloom companions).
+// Magic: "LOOM\x00\x01\r\n" (8 bytes, shared by .loom, .vloom and .aloom companions).
 constexpr std::array<uint8_t, 8> kLoomMagic = {'L', 'O', 'O', 'M', 0x00, 0x01, '\r', '\n'};
 constexpr uint16_t kLoomVersionMajor = 0;
 constexpr uint16_t kLoomVersionMinor = 1;
@@ -26,6 +26,7 @@ constexpr uint32_t kLoomFlagHasChecksums = 1u << 0;
 constexpr uint32_t kLoomFlagMultiShard = 1u << 1;
 constexpr uint32_t kLoomFlagCompanionOnly = 1u << 2;
 constexpr uint32_t kLoomFlagVisionTower = 1u << 3;
+constexpr uint32_t kLoomFlagAudioTower = 1u << 4;
 
 // Section flags (LoomSectionEntry::flags).
 constexpr uint32_t kLoomSecFlagCompressed = 1u << 0;
@@ -256,6 +257,7 @@ public:
     bool is_multi_shard() const { return (header_.header_flags & kLoomFlagMultiShard) != 0; }
     bool is_companion_only() const { return (header_.header_flags & kLoomFlagCompanionOnly) != 0; }
     bool is_vision_tower() const { return (header_.header_flags & kLoomFlagVisionTower) != 0; }
+    bool is_audio_tower() const { return (header_.header_flags & kLoomFlagAudioTower) != 0; }
     std::string model_uuid_string() const { return loom_uuid_to_string(header_.model_uuid); }
 
     const LoomMetaValue* find_meta(std::string_view key) const;

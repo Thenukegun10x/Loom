@@ -2551,10 +2551,13 @@ void add_json_meta(const io_internal::JsonObject& obj, const std::string& prefix
 
 void print_usage() {
     std::fprintf(stderr,
-        "Usage: loom_pack --model-dir <dir> --out <file.loom|file.vloom> [options]\n"
+        "Usage: loom_pack --model-dir <dir> (--out <file.loom|file.vloom|file.aloom> | --model <file.loom> [--vision <file.vloom>] [--audio <file.aloom>]) [options]\n"
         "  --input <file.safetensors>    Pack only this safetensors file instead of model*.safetensors\n"
         "  --name <model_name>\n"
         "  --role <all|text|vision|projector|audio|draft|adapter>\n"
+        "  --model <out.loom>            Split mode: text backbone output (role=text)\n"
+        "  --vision <out.vloom>          Split mode: vision tower + projector companion (role=vision)\n"
+        "  --audio <out.aloom>           Split mode: audio encoder/depth/codec companion (role=audio)\n"
         "  --align <pow2>=256 (default 256)\n"
         "  --companion-of <base.loom>   (marks companion_only and binds companion_uuid)\n"
         "  --companions <a.vloom,...>   (records split.companions basenames)\n"
@@ -2610,6 +2613,635 @@ bool rename_output(const std::string& tmp_path, const std::string& out_path) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Split / companion packing (.loom + .vloom + .aloom)
+// ---------------------------------------------------------------------------
+
+bool starts_with_prefix(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+const io_internal::JsonValue* json_find(const io_internal::JsonObject& obj, std::string_view key) {
+    auto it = obj.find(std::string(key));
+    return it == obj.end() ? nullptr : &it->second;
+}
+
+std::string json_str(const io_internal::JsonObject& obj, std::string_view key, const std::string& fallback = "") {
+    const auto* v = json_find(obj, key);
+    return v && v->is_string() ? std::get<std::string>(v->v) : fallback;
+}
+
+int64_t json_i64(const io_internal::JsonObject& obj, std::string_view key, int64_t fallback = 0) {
+    const auto* v = json_find(obj, key);
+    return v && v->is_number() ? static_cast<int64_t>(std::get<double>(v->v)) : fallback;
+}
+
+double json_f64(const io_internal::JsonObject& obj, std::string_view key, double fallback = 0.0) {
+    const auto* v = json_find(obj, key);
+    return v && v->is_number() ? std::get<double>(v->v) : fallback;
+}
+
+bool json_bool(const io_internal::JsonObject& obj, std::string_view key, bool fallback = false) {
+    const auto* v = json_find(obj, key);
+    return v && v->is_bool() ? std::get<bool>(v->v) : fallback;
+}
+
+std::vector<std::string> json_str_array(const io_internal::JsonObject& obj, std::string_view key) {
+    std::vector<std::string> out;
+    const auto* v = json_find(obj, key);
+    if (!v || !v->is_array()) return out;
+    for (const auto& e : std::get<io_internal::JsonArray>(v->v)) {
+        if (e.is_string()) out.push_back(std::get<std::string>(e.v));
+    }
+    return out;
+}
+
+std::vector<uint32_t> json_eos_ids(const io_internal::JsonObject& obj) {
+    std::vector<uint32_t> out;
+    const auto* v = json_find(obj, "eos_token_id");
+    if (!v) return out;
+    if (v->is_number()) {
+        out.push_back(static_cast<uint32_t>(std::get<double>(v->v)));
+    } else if (v->is_array()) {
+        for (const auto& e : std::get<io_internal::JsonArray>(v->v)) {
+            if (e.is_number()) out.push_back(static_cast<uint32_t>(std::get<double>(e.v)));
+        }
+    }
+    return out;
+}
+
+bool split_is_vision_name(std::string_view n) {
+    return starts_with_prefix(n, "model.vision_tower.") ||
+           starts_with_prefix(n, "model.multi_modal_projector.") ||
+           starts_with_prefix(n, "vision_tower.") ||
+           starts_with_prefix(n, "multi_modal_projector.") ||
+           starts_with_prefix(n, "vision_model.") ||
+           starts_with_prefix(n, "visual.") ||
+           starts_with_prefix(n, "mm_projector.");
+}
+
+bool split_is_audio_name(std::string_view n) {
+    return starts_with_prefix(n, "model.audio_encoder.") ||
+           starts_with_prefix(n, "model.audio_projector.") ||
+           starts_with_prefix(n, "model.depth_decoder.") ||
+           starts_with_prefix(n, "model.codebook_embedding.") ||
+           starts_with_prefix(n, "model.audio.") ||
+           starts_with_prefix(n, "audio_encoder.") ||
+           starts_with_prefix(n, "audio_projector.") ||
+           starts_with_prefix(n, "depth_decoder.") ||
+           starts_with_prefix(n, "codebook_embedding.");
+}
+
+bool write_dense_container(const std::string& out_path,
+                           const std::vector<SafetensorsFileEntry>& entries,
+                           const std::vector<std::pair<std::string, LoomMetaValue>>& meta,
+                           const std::array<uint8_t, 16>& file_uuid,
+                           uint32_t extra_header_flags,
+                           uint32_t tensor_align,
+                           bool do_crc,
+                           const std::vector<uint8_t>& ttok_bytes) {
+    if (entries.empty()) {
+        std::fprintf(stderr, "[loom_pack] refusing to write empty container: %s\n", out_path.c_str());
+        return false;
+    }
+    std::vector<LoomTensorEntry> tndx_entries;
+    tndx_entries.reserve(entries.size());
+    uint64_t data_cursor = 0;
+    for (const SafetensorsFileEntry& fe : entries) {
+        data_cursor = align_up(static_cast<size_t>(data_cursor), tensor_align);
+        LoomTensorEntry te;
+        te.name = fe.name;
+        te.raw_dtype = static_cast<uint32_t>(fe.desc.dtype);
+        te.dtype = fe.desc.dtype;
+        te.layout_kind = 0;
+        te.rank = fe.desc.rank;
+        te.dims = fe.desc.dims;
+        te.quant_meta_idx = 0xFFFFFFFFu;
+        te.shard_index = 0;
+        te.data_offset = data_cursor;
+        te.byte_size = fe.byte_size;
+        data_cursor += fe.byte_size;
+        tndx_entries.push_back(std::move(te));
+    }
+    std::vector<uint8_t> meta_bytes, tndx_bytes;
+    if (Status st = encode_loom_meta(meta, meta_bytes); !st) {
+        std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+        return false;
+    }
+    if (Status st = encode_loom_tndx(tndx_entries, tndx_bytes); !st) {
+        std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+        return false;
+    }
+
+    const std::string tmp_path = out_path + ".tmp";
+    TempFileGuard tmp_guard(tmp_path);
+    const std::filesystem::path out_parent = std::filesystem::path(out_path).parent_path();
+    if (!out_parent.empty()) std::filesystem::create_directories(out_parent);
+
+    std::vector<char> out_buf(16u * 1024u * 1024u);
+    std::ofstream out;
+    out.rdbuf()->pubsetbuf(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+    out.open(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        std::fprintf(stderr, "[loom_pack] failed creating %s\n", tmp_path.c_str());
+        return false;
+    }
+
+    const uint32_t section_count = 3u + (!ttok_bytes.empty() ? 1u : 0u);
+    std::vector<LoomSectionEntry> dir(section_count);
+    LoomFileHeader hdr{};
+    std::memcpy(hdr.magic, kLoomMagic.data(), kLoomMagic.size());
+    hdr.version_major = kLoomVersionMajor;
+    hdr.version_minor = kLoomVersionMinor;
+    hdr.header_flags = (do_crc ? kLoomFlagHasChecksums : 0u) | extra_header_flags;
+    hdr.section_count = section_count;
+    hdr.tensor_align = tensor_align;
+    std::memcpy(hdr.model_uuid, file_uuid.data(), 16u);
+    hdr.dir_offset = sizeof(LoomFileHeader);
+    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char*>(dir.data()),
+              static_cast<std::streamsize>(dir.size() * sizeof(LoomSectionEntry)));
+
+    size_t si = 0;
+    if (!write_section(out, kLoomTagMeta, 16u, meta_bytes, do_crc, dir[si++]) ||
+        !write_section(out, kLoomTagTndx, 16u, tndx_bytes, do_crc, dir[si++])) {
+        std::fprintf(stderr, "[loom_pack] failed writing META/TNDX for %s\n", out_path.c_str());
+        return false;
+    }
+    if (!ttok_bytes.empty() && !write_section(out, kLoomTagTtok, 16u, ttok_bytes, do_crc, dir[si++])) {
+        std::fprintf(stderr, "[loom_pack] failed writing TTOK for %s\n", out_path.c_str());
+        return false;
+    }
+
+    const uint64_t cur = static_cast<uint64_t>(out.tellp());
+    const uint64_t data_start = align_up(static_cast<size_t>(cur), tensor_align);
+    uint32_t data_crc = 0;
+    if (data_start > cur) {
+        uint32_t dummy = 0;
+        if (!write_zeros(out, data_start - cur, dummy, false)) return false;
+    }
+
+    std::vector<uint8_t> bounce(kStreamBufBytes);
+    uint64_t written = 0;
+    std::string cached_shard;
+    std::ifstream shard_in;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const SafetensorsFileEntry& fe = entries[i];
+        const LoomTensorEntry& te = tndx_entries[i];
+        if (te.data_offset > written) {
+            if (!write_zeros(out, te.data_offset - written, data_crc, do_crc)) {
+                std::fprintf(stderr, "[loom_pack] failed writing padding for %s\n", out_path.c_str());
+                return false;
+            }
+            written = te.data_offset;
+        }
+        if (fe.shard_path != cached_shard) {
+            shard_in.close();
+            shard_in.open(fe.shard_path, std::ios::binary);
+            if (!shard_in) {
+                std::fprintf(stderr, "[loom_pack] failed opening shard: %s\n", fe.shard_path.c_str());
+                return false;
+            }
+            cached_shard = fe.shard_path;
+        }
+        shard_in.seekg(static_cast<std::streamoff>(fe.file_offset), std::ios::beg);
+        uint64_t rem = fe.byte_size;
+        while (rem > 0) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, bounce.size()));
+            if (!shard_in.read(reinterpret_cast<char*>(bounce.data()), static_cast<std::streamsize>(n)) ||
+                !out.write(reinterpret_cast<const char*>(bounce.data()), static_cast<std::streamsize>(n))) {
+                std::fprintf(stderr, "[loom_pack] streaming error on tensor: %s\n", fe.name.c_str());
+                return false;
+            }
+            if (do_crc) data_crc = loom_crc32c_update(data_crc, bounce.data(), n);
+            rem -= n;
+            written += n;
+        }
+    }
+
+    dir[si].tag = kLoomTagData;
+    dir[si].flags = 0;
+    dir[si].offset = data_start;
+    dir[si].byte_size = written;
+    dir[si].crc32c = do_crc ? data_crc : 0u;
+    ++si;
+
+    const uint64_t total_size = static_cast<uint64_t>(out.tellp());
+    hdr.file_size = total_size;
+    hdr.header_crc32c = do_crc ? loom_crc32c(&hdr, 56u) : 0u;
+    out.seekp(0, std::ios::beg);
+    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char*>(dir.data()),
+              static_cast<std::streamsize>(dir.size() * sizeof(LoomSectionEntry)));
+    out.close();
+    if (!out) {
+        std::fprintf(stderr, "[loom_pack] failed finalizing %s\n", tmp_path.c_str());
+        return false;
+    }
+    if (!rename_output(tmp_path, out_path)) return false;
+    tmp_guard.commit();
+    std::printf("[loom_pack] wrote %s (%zu tensors, %.2f GB, uuid=%s)\n",
+                out_path.c_str(), entries.size(),
+                static_cast<double>(total_size) / (1024.0 * 1024.0 * 1024.0),
+                loom_uuid_to_string(file_uuid.data()).c_str());
+    return true;
+}
+
+bool build_split_ttok_bytes(const std::filesystem::path& model_dir, uint32_t bos, uint32_t eos,
+                            uint32_t pad, const std::vector<uint32_t>& extra_eos,
+                            std::vector<uint8_t>& out) {
+    LoomTokenizerBlob tok;
+    tok.format = 1;
+    tok.bos_id = bos;
+    tok.eos_id = eos;
+    tok.pad_id = pad;
+    tok.extra_eos_ids = extra_eos;
+    const std::filesystem::path tok_path = model_dir / "tokenizer.json";
+    if (!read_file_bytes(tok_path, tok.tokenizer_payload)) {
+        std::fprintf(stderr, "[loom_pack] failed reading tokenizer.json for split text pack\n");
+        return false;
+    }
+    const std::filesystem::path tpl_path = model_dir / "chat_template.jinja";
+    if (std::filesystem::exists(tpl_path)) {
+        std::vector<uint8_t> tpl_bytes;
+        if (read_file_bytes(tpl_path, tpl_bytes, 4u * 1024u * 1024u)) {
+            tok.chat_template.assign(reinterpret_cast<const char*>(tpl_bytes.data()), tpl_bytes.size());
+        }
+    }
+    if (Status st = encode_loom_ttok(tok, out); !st) {
+        std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+        return false;
+    }
+    return true;
+}
+
+void add_json_str_array_meta(const io_internal::JsonObject& obj, std::string_view key,
+                             const std::string& meta_key,
+                             std::vector<std::pair<std::string, LoomMetaValue>>& meta) {
+    const auto arr = json_str_array(obj, key);
+    if (!arr.empty()) meta.emplace_back(meta_key, LoomMetaValue::make_string_array(arr));
+}
+
+int run_split_pack(const std::string& model_dir,
+                   const std::vector<SafetensorsFileEntry>& source_entries,
+                   const std::string& model_out,
+                   const std::string& vision_out,
+                   const std::string& audio_out,
+                   const std::string& model_name,
+                   const std::string& companion_of,
+                   const std::string& uuid_arg,
+                   const std::string& created_by_arg,
+                   bool embed_tokenizer,
+                   bool do_crc,
+                   uint32_t tensor_align) {
+    namespace fs = std::filesystem;
+    if (model_out.empty() && vision_out.empty() && audio_out.empty()) {
+        std::fprintf(stderr, "[loom_pack] split mode requires at least one of --model/--vision/--audio\n");
+        return 2;
+    }
+    if (!vision_out.empty() && model_out.empty() && companion_of.empty()) {
+        std::fprintf(stderr, "[loom_pack] --vision without --model requires --companion-of <base.loom>\n");
+        return 2;
+    }
+    if (!audio_out.empty() && model_out.empty() && companion_of.empty()) {
+        std::fprintf(stderr, "[loom_pack] --audio without --model requires --companion-of <base.loom>\n");
+        return 2;
+    }
+    if (!model_out.empty() && !companion_of.empty()) {
+        std::fprintf(stderr, "[loom_pack] use either --model or --companion-of, not both\n");
+        return 2;
+    }
+
+    const fs::path cfg_path = fs::path(model_dir) / "config.json";
+    std::string cfg_text;
+    io_internal::JsonValue cfg_root;
+    if (!io_internal::read_file_text(cfg_path.string(), cfg_text, 8u * 1024u * 1024u)) {
+        std::fprintf(stderr, "[loom_pack] failed reading config.json: %s\n", cfg_path.string().c_str());
+        return 1;
+    }
+    if (Status st = io_internal::JsonParser(cfg_text).parse(cfg_root); !st || !cfg_root.is_object()) {
+        std::fprintf(stderr, "[loom_pack] invalid config.json\n");
+        return 1;
+    }
+    const auto& root_obj = std::get<io_internal::JsonObject>(cfg_root.v);
+    const io_internal::JsonObject* text_obj = &root_obj;
+    if (const auto* tc = json_find(root_obj, "text_config"); tc && tc->is_object()) {
+        text_obj = &std::get<io_internal::JsonObject>(tc->v);
+    }
+    const io_internal::JsonObject* vision_obj = nullptr;
+    if (const auto* vc = json_find(root_obj, "vision_config"); vc && vc->is_object()) {
+        vision_obj = &std::get<io_internal::JsonObject>(vc->v);
+    }
+    const io_internal::JsonObject* audio_enc_obj = nullptr;
+    if (const auto* ac = json_find(root_obj, "audio_encoder_config"); ac && ac->is_object()) {
+        audio_enc_obj = &std::get<io_internal::JsonObject>(ac->v);
+    }
+    const io_internal::JsonObject* depth_obj = nullptr;
+    if (const auto* dc = json_find(root_obj, "depth_config"); dc && dc->is_object()) {
+        depth_obj = &std::get<io_internal::JsonObject>(dc->v);
+    }
+
+    std::array<uint8_t, 16> base_uuid{};
+    std::string base_uuid_str;
+    if (!model_out.empty()) {
+        if (!uuid_arg.empty()) {
+            if (!loom_uuid_from_string(uuid_arg, base_uuid.data())) {
+                std::fprintf(stderr, "[loom_pack] invalid --uuid: %s\n", uuid_arg.c_str());
+                return 2;
+            }
+        } else {
+            base_uuid = loom_generate_uuid_v4();
+        }
+        base_uuid_str = loom_uuid_to_string(base_uuid.data());
+    } else {
+        LoomContainer base;
+        if (Status st = LoomContainer::open_file(companion_of, base); !st) {
+            std::fprintf(stderr, "[loom_pack] failed opening --companion-of: %s\n", st.message.c_str());
+            return 1;
+        }
+        base_uuid_str = base.model_uuid_string();
+        base_uuid = loom_generate_uuid_v4();
+    }
+
+    std::vector<std::string> companions;
+    auto add_companion_name = [&](const std::string& path) -> bool {
+        if (path.empty()) return true;
+        const std::string base = fs::path(path).filename().string();
+        if (!loom_is_safe_companion_name(base)) {
+            std::fprintf(stderr, "[loom_pack] unsafe companion filename: %s\n", base.c_str());
+            return false;
+        }
+        companions.push_back(base);
+        return true;
+    };
+    if (!add_companion_name(vision_out) || !add_companion_name(audio_out)) return 2;
+
+    const std::string created_by = created_by_arg.empty() ? "loom_pack 0.3" : created_by_arg;
+    const std::string base_name = model_name.empty() ? fs::path(model_dir).filename().string() : model_name;
+    std::string base_arch = json_str(*text_obj, "model_type", json_str(root_obj, "model_type", "llama"));
+    const std::string root_arch = json_str(root_obj, "model_type", base_arch);
+
+    if (!model_out.empty()) {
+        std::vector<SafetensorsFileEntry> text_entries;
+        text_entries.reserve(source_entries.size());
+        for (const auto& fe : source_entries) {
+            if (split_is_vision_name(fe.name) || split_is_audio_name(fe.name)) continue;
+            SafetensorsFileEntry out = fe;
+            const std::string prefix = "model.language_model.";
+            if (starts_with_prefix(fe.name, prefix)) {
+                out.name = "model." + fe.name.substr(prefix.size());
+            }
+            text_entries.push_back(std::move(out));
+        }
+        std::sort(text_entries.begin(), text_entries.end(),
+                  [](const SafetensorsFileEntry& a, const SafetensorsFileEntry& b) { return a.name < b.name; });
+        if (text_entries.empty()) {
+            std::fprintf(stderr, "[loom_pack] no text backbone tensors found for --model\n");
+            return 1;
+        }
+        std::vector<std::pair<std::string, LoomMetaValue>> meta;
+        meta.emplace_back("model.name", LoomMetaValue::make_string(base_name));
+        meta.emplace_back("model.arch", LoomMetaValue::make_string(base_arch));
+        meta.emplace_back("model.dtype", LoomMetaValue::make_string("bf16"));
+        if (root_arch != base_arch) {
+            meta.emplace_back("model.parent_arch", LoomMetaValue::make_string(root_arch));
+        }
+        const int64_t H = json_i64(*text_obj, "hidden_size", 0);
+        const int64_t I = json_i64(*text_obj, "intermediate_size", 0);
+        const int64_t NL = json_i64(*text_obj, "num_hidden_layers", 0);
+        const int64_t NH = json_i64(*text_obj, "num_attention_heads", 0);
+        const int64_t NKV = json_i64(*text_obj, "num_key_value_heads", NH);
+        int64_t HD = json_i64(*text_obj, "head_dim", 0);
+        if (HD <= 0 && NH > 0) HD = H / NH;
+        const int64_t V = json_i64(*text_obj, "vocab_size", json_i64(root_obj, "vocab_size", 0));
+        const int64_t CTX = json_i64(*text_obj, "max_position_embeddings",
+                                     json_i64(root_obj, "max_position_embeddings", 4096));
+        const double EPS = json_f64(*text_obj, "norm_eps", json_f64(*text_obj, "rms_norm_eps", 1e-5));
+        double rope_theta = json_f64(*text_obj, "rope_theta", 10000.0);
+        double partial_rot = json_f64(*text_obj, "partial_rotary_factor", 1.0);
+        double sliding_theta = 0.0;
+        if (const auto* rp = json_find(*text_obj, "rope_parameters"); rp && rp->is_object()) {
+            const auto& rp_obj = std::get<io_internal::JsonObject>(rp->v);
+            if (const auto* full = json_find(rp_obj, "full_attention"); full && full->is_object()) {
+                const auto& fo = std::get<io_internal::JsonObject>(full->v);
+                rope_theta = json_f64(fo, "rope_theta", rope_theta);
+                partial_rot = json_f64(fo, "partial_rotary_factor", partial_rot);
+            }
+            if (const auto* sl = json_find(rp_obj, "sliding_attention"); sl && sl->is_object()) {
+                const auto& so = std::get<io_internal::JsonObject>(sl->v);
+                sliding_theta = json_f64(so, "rope_theta", 0.0);
+            }
+        }
+        meta.emplace_back("model.context_length", LoomMetaValue::make_u64(static_cast<uint64_t>(std::max<int64_t>(0, CTX))));
+        meta.emplace_back("model.hidden_size", LoomMetaValue::make_u64(static_cast<uint64_t>(std::max<int64_t>(0, H))));
+        meta.emplace_back("model.intermediate_size", LoomMetaValue::make_u64(static_cast<uint64_t>(std::max<int64_t>(0, I))));
+        meta.emplace_back("model.num_layers", LoomMetaValue::make_u64(static_cast<uint64_t>(std::max<int64_t>(0, NL))));
+        meta.emplace_back("model.num_attention_heads", LoomMetaValue::make_u64(static_cast<uint64_t>(std::max<int64_t>(0, NH))));
+        meta.emplace_back("model.num_kv_heads", LoomMetaValue::make_u64(static_cast<uint64_t>(std::max<int64_t>(0, NKV))));
+        meta.emplace_back("model.head_dim", LoomMetaValue::make_u64(static_cast<uint64_t>(std::max<int64_t>(0, HD))));
+        meta.emplace_back("model.rms_norm_eps", LoomMetaValue::make_f64(EPS));
+        meta.emplace_back("model.rope_theta", LoomMetaValue::make_f64(rope_theta));
+        meta.emplace_back("model.vocab_size", LoomMetaValue::make_u64(static_cast<uint64_t>(std::max<int64_t>(0, V))));
+        meta.emplace_back("model.tie_word_embeddings", LoomMetaValue::make_bool(json_bool(*text_obj, "tie_word_embeddings", false)));
+        meta.emplace_back("model.bos_token_id", LoomMetaValue::make_u64(static_cast<uint64_t>(json_i64(*text_obj, "bos_token_id", json_i64(root_obj, "bos_token_id", 0)))));
+        const auto eos_ids = json_eos_ids(*text_obj);
+        std::vector<uint64_t> eos_u64;
+        for (uint32_t e : eos_ids) eos_u64.push_back(e);
+        meta.emplace_back("model.eos_token_ids", LoomMetaValue::make_u64_array(eos_u64));
+        if (partial_rot > 0.0 && partial_rot < 1.0) {
+            meta.emplace_back("model.partial_rotary_factor", LoomMetaValue::make_f64(partial_rot));
+            meta.emplace_back("model.rotary_dim", LoomMetaValue::make_u64(static_cast<uint64_t>(HD * partial_rot + 0.5)));
+        }
+        if (text_obj != &root_obj) {
+            add_json_str_array_meta(*text_obj, "layer_types", "model.layer_types", meta);
+        }
+        if (const auto* v = json_find(*text_obj, "conv_L_cache"); v && v->is_number()) {
+            meta.emplace_back("model.conv_L_cache", LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+        }
+        if (const auto* v = json_find(*text_obj, "conv_bias"); v && v->is_bool()) {
+            meta.emplace_back("model.conv_bias", LoomMetaValue::make_bool(std::get<bool>(v->v)));
+        }
+        if (const auto* v = json_find(*text_obj, "sliding_window"); v && v->is_number()) {
+            meta.emplace_back("model.sliding_window_size", LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+        }
+        if (sliding_theta > 0.0) {
+            meta.emplace_back("model.rope_theta_sliding", LoomMetaValue::make_f64(sliding_theta));
+        }
+        if (const auto* v = json_find(*text_obj, "use_sandwich_norm"); v && v->is_bool()) {
+            meta.emplace_back("model.use_sandwich_norm", LoomMetaValue::make_bool(std::get<bool>(v->v)));
+        }
+        meta.emplace_back("split.role", LoomMetaValue::make_string("text"));
+        meta.emplace_back("split.index", LoomMetaValue::make_u64(0));
+        meta.emplace_back("split.count", LoomMetaValue::make_u64(1));
+        if (!companions.empty()) {
+            meta.emplace_back("split.companions", LoomMetaValue::make_string_array(companions));
+        }
+        meta.emplace_back("build.source_format", LoomMetaValue::make_string("safetensors"));
+        meta.emplace_back("build.created_by", LoomMetaValue::make_string(created_by));
+
+        std::vector<uint8_t> ttok_bytes;
+        if (embed_tokenizer) {
+            const uint32_t bos = static_cast<uint32_t>(json_i64(*text_obj, "bos_token_id", json_i64(root_obj, "bos_token_id", 0)));
+            const uint32_t eos = eos_ids.empty() ? bos : eos_ids[0];
+            std::vector<uint32_t> extra(eos_ids.begin() + (eos_ids.empty() ? 0 : 1), eos_ids.end());
+            const uint32_t pad = static_cast<uint32_t>(json_i64(*text_obj, "pad_token_id",
+                                                                  json_i64(root_obj, "pad_token_id", eos)));
+            if (!build_split_ttok_bytes(fs::path(model_dir), bos, eos, pad, extra, ttok_bytes)) return 1;
+        }
+        if (!write_dense_container(model_out, text_entries, meta, base_uuid, 0u, tensor_align, do_crc, ttok_bytes)) {
+            return 1;
+        }
+    }
+
+    if (!vision_out.empty()) {
+        std::vector<SafetensorsFileEntry> entries;
+        for (const auto& fe : source_entries) {
+            if (split_is_vision_name(fe.name)) entries.push_back(fe);
+        }
+        if (entries.empty()) {
+            std::fprintf(stderr, "[loom_pack] no vision tensors found for --vision\n");
+            return 1;
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const SafetensorsFileEntry& a, const SafetensorsFileEntry& b) { return a.name < b.name; });
+        std::vector<std::pair<std::string, LoomMetaValue>> meta;
+        const std::string varch = vision_obj ? json_str(*vision_obj, "model_type", "vision") : std::string("vision");
+        meta.emplace_back("model.name", LoomMetaValue::make_string(base_name + "-vision"));
+        meta.emplace_back("model.arch", LoomMetaValue::make_string(varch));
+        meta.emplace_back("model.dtype", LoomMetaValue::make_string("bf16"));
+        meta.emplace_back("vision.arch", LoomMetaValue::make_string(varch));
+        if (vision_obj) {
+            add_json_meta(*vision_obj, "vision.", meta);
+            const int64_t vnl = json_i64(*vision_obj, "num_hidden_layers", 0);
+            if (vnl > 0 && !json_find(*vision_obj, "num_layers")) {
+                meta.emplace_back("vision.num_layers", LoomMetaValue::make_u64(static_cast<uint64_t>(vnl)));
+            }
+            if (json_find(*vision_obj, "in_channels") && !json_find(*vision_obj, "num_channels")) {
+                meta.emplace_back("vision.num_channels", LoomMetaValue::make_u64(
+                    static_cast<uint64_t>(json_i64(*vision_obj, "in_channels", 3))));
+            }
+            add_json_str_array_meta(*vision_obj, "layer_types", "vision.layer_types", meta);
+        }
+        if (const auto* v = json_find(root_obj, "projector_hidden_size"); v && v->is_number()) {
+            meta.emplace_back("vision.projector_hidden_size", LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+        }
+        if (const auto* v = json_find(root_obj, "projector_hidden_act"); v && v->is_string()) {
+            meta.emplace_back("vision.projector_hidden_act", LoomMetaValue::make_string(std::get<std::string>(v->v)));
+        }
+        if (const auto* v = json_find(root_obj, "projector_bias"); v && v->is_bool()) {
+            meta.emplace_back("vision.projector_bias", LoomMetaValue::make_bool(std::get<bool>(v->v)));
+        }
+        if (const auto* v = json_find(root_obj, "downsample_factor"); v && v->is_number()) {
+            meta.emplace_back("vision.downsample_factor", LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+        }
+        if (const auto* v = json_find(root_obj, "image_token_id"); v && v->is_number()) {
+            meta.emplace_back("vision.image_token_id", LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+        }
+        if (const auto* v = json_find(root_obj, "video_token_id"); v && v->is_number()) {
+            meta.emplace_back("vision.video_token_id", LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+        }
+        meta.emplace_back("split.role", LoomMetaValue::make_string("vision"));
+        meta.emplace_back("split.index", LoomMetaValue::make_u64(0));
+        meta.emplace_back("split.count", LoomMetaValue::make_u64(1));
+        meta.emplace_back("split.companion_uuid", LoomMetaValue::make_string(base_uuid_str));
+        meta.emplace_back("build.source_format", LoomMetaValue::make_string("safetensors"));
+        meta.emplace_back("build.created_by", LoomMetaValue::make_string(created_by));
+        const auto fuuid = loom_generate_uuid_v4();
+        if (!write_dense_container(vision_out, entries, meta, fuuid,
+                                   kLoomFlagCompanionOnly | kLoomFlagVisionTower,
+                                   tensor_align, do_crc, {})) {
+            return 1;
+        }
+    }
+
+    if (!audio_out.empty()) {
+        std::vector<SafetensorsFileEntry> entries;
+        for (const auto& fe : source_entries) {
+            if (split_is_audio_name(fe.name)) entries.push_back(fe);
+        }
+        const fs::path codec_path = fs::path(model_dir) / "audio_tokenizer" / "model.safetensors";
+        std::vector<SafetensorsFileEntry> codec_entries;
+        bool have_codec = false;
+        if (fs::exists(codec_path)) {
+            if (Status st = SafetensorsLoader::scan_file(codec_path.string(), codec_entries); !st) {
+                std::fprintf(stderr, "[loom_pack] failed scanning audio codec: %s\n", st.message.c_str());
+                return 1;
+            }
+            have_codec = !codec_entries.empty();
+            entries.insert(entries.end(), codec_entries.begin(), codec_entries.end());
+        }
+        if (entries.empty()) {
+            std::fprintf(stderr, "[loom_pack] no audio tensors found for --audio\n");
+            return 1;
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const SafetensorsFileEntry& a, const SafetensorsFileEntry& b) { return a.name < b.name; });
+        for (size_t i = 1; i < entries.size(); ++i) {
+            if (entries[i].name == entries[i - 1].name) {
+                std::fprintf(stderr, "[loom_pack] duplicate audio tensor name: %s\n", entries[i].name.c_str());
+                return 1;
+            }
+        }
+        std::vector<std::pair<std::string, LoomMetaValue>> meta;
+        meta.emplace_back("model.name", LoomMetaValue::make_string(base_name + "-audio"));
+        meta.emplace_back("model.arch", LoomMetaValue::make_string(root_arch + "_audio"));
+        meta.emplace_back("model.dtype", LoomMetaValue::make_string("bf16"));
+        meta.emplace_back("audio.arch", LoomMetaValue::make_string(root_arch + "_audio"));
+        add_json_meta(root_obj, "audio.", meta);
+        if (audio_enc_obj) {
+            add_json_meta(*audio_enc_obj, "audio.encoder.", meta);
+            const std::string aarch = json_str(*audio_enc_obj, "model_type", "");
+            if (!aarch.empty()) meta.emplace_back("audio.encoder.arch", LoomMetaValue::make_string(aarch));
+            if (const auto* atc = json_find(*audio_enc_obj, "text_config"); atc && atc->is_object()) {
+                const auto& at = std::get<io_internal::JsonObject>(atc->v);
+                add_json_meta(at, "audio.encoder.lfm.", meta);
+                add_json_str_array_meta(at, "layer_types", "audio.encoder.layer_types", meta);
+            }
+        }
+        if (depth_obj) {
+            add_json_meta(*depth_obj, "audio.depth.", meta);
+            const std::string darch = json_str(*depth_obj, "model_type", "");
+            if (!darch.empty()) meta.emplace_back("audio.depth.arch", LoomMetaValue::make_string(darch));
+            add_json_str_array_meta(*depth_obj, "layer_types", "audio.depth.layer_types", meta);
+        }
+        meta.emplace_back("audio.codec.present", LoomMetaValue::make_bool(have_codec));
+        if (have_codec) {
+            const fs::path codec_cfg_path = fs::path(model_dir) / "audio_tokenizer" / "config.json";
+            std::string ctext;
+            io_internal::JsonValue croot;
+            if (io_internal::read_file_text(codec_cfg_path.string(), ctext, 4u * 1024u * 1024u) &&
+                io_internal::JsonParser(ctext).parse(croot).is_ok() && croot.is_object()) {
+                const auto& co = std::get<io_internal::JsonObject>(croot.v);
+                add_json_meta(co, "audio.codec.", meta);
+                const std::string carch = json_str(co, "model_type", "");
+                if (!carch.empty()) meta.emplace_back("audio.codec.arch", LoomMetaValue::make_string(carch));
+                if (const auto* fl = json_find(co, "fsq_levels"); fl && fl->is_array()) {
+                    std::vector<uint64_t> vals;
+                    for (const auto& e : std::get<io_internal::JsonArray>(fl->v)) {
+                        if (e.is_number()) vals.push_back(static_cast<uint64_t>(std::get<double>(e.v)));
+                    }
+                    if (!vals.empty()) meta.emplace_back("audio.codec.fsq_levels", LoomMetaValue::make_u64_array(vals));
+                }
+            }
+            meta.emplace_back("audio.codec.source", LoomMetaValue::make_string("audio_tokenizer/model.safetensors"));
+            meta.emplace_back("audio.codec.tensors", LoomMetaValue::make_u64(codec_entries.size()));
+        }
+        meta.emplace_back("split.role", LoomMetaValue::make_string("audio"));
+        meta.emplace_back("split.index", LoomMetaValue::make_u64(0));
+        meta.emplace_back("split.count", LoomMetaValue::make_u64(1));
+        meta.emplace_back("split.companion_uuid", LoomMetaValue::make_string(base_uuid_str));
+        meta.emplace_back("build.source_format", LoomMetaValue::make_string("safetensors"));
+        meta.emplace_back("build.created_by", LoomMetaValue::make_string(created_by));
+        const auto fuuid = loom_generate_uuid_v4();
+        if (!write_dense_container(audio_out, entries, meta, fuuid,
+                                   kLoomFlagCompanionOnly | kLoomFlagAudioTower,
+                                   tensor_align, do_crc, {})) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2617,6 +3249,9 @@ int main(int argc, char** argv) {
     std::string model_dir;
     std::string input_file;
     std::string out_path;
+    std::string model_out;
+    std::string vision_out;
+    std::string audio_out;
     std::string model_name;
     std::string role;
     std::string companion_of;
@@ -2644,6 +3279,9 @@ int main(int argc, char** argv) {
             if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
             else if (a == "--input" && i + 1 < argc) input_file = argv[++i];
             else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
+            else if (a == "--model" && i + 1 < argc) model_out = argv[++i];
+            else if (a == "--vision" && i + 1 < argc) vision_out = argv[++i];
+            else if (a == "--audio" && i + 1 < argc) audio_out = argv[++i];
             else if (a == "--name" && i + 1 < argc) model_name = argv[++i];
             else if (a == "--role" && i + 1 < argc) role = argv[++i];
             else if (a == "--align" && i + 1 < argc) {
@@ -2710,8 +3348,22 @@ int main(int argc, char** argv) {
     }
     qa.align = tensor_align;
 
-    if (model_dir.empty() || out_path.empty()) {
+    const bool split_mode = !model_out.empty() || !vision_out.empty() || !audio_out.empty();
+    if (model_dir.empty() || (out_path.empty() && !split_mode)) {
         print_usage();
+        return 2;
+    }
+    if (split_mode && !out_path.empty()) {
+        std::fprintf(stderr, "[loom_pack] --out cannot be combined with --model/--vision/--audio\n");
+        return 2;
+    }
+    if (split_mode && (quant_mode != "auto" && quant_mode != "none")) {
+        std::fprintf(stderr, "[loom_pack] split packing (--model/--vision/--audio) currently writes dense BF16; use --quant none/auto\n");
+        return 2;
+    }
+    if (split_mode && (attn_dtype_arg != "auto" || dense_dtype_arg != "auto" ||
+                       lm_head_dtype_arg != "auto" || qa.quant_lm_head)) {
+        std::fprintf(stderr, "[loom_pack] split packing does not accept quantization dtype flags yet\n");
         return 2;
     }
     if (tensor_align < 256u || !is_pow2(tensor_align)) {
@@ -2720,10 +3372,12 @@ int main(int argc, char** argv) {
     }
 
     const bool out_is_vloom = ends_with(out_path, ".vloom");
-    if (role.empty()) role = out_is_vloom ? "vision" : "all";
+    const bool out_is_aloom = ends_with(out_path, ".aloom");
+    if (role.empty()) role = out_is_vloom ? "vision" : (out_is_aloom ? "audio" : "all");
     const bool is_vision_role = (role == "vision" || role == "projector" || out_is_vloom);
-    const bool is_companion = (!companion_of.empty() || is_vision_role ||
-                               role == "audio" || role == "draft" || role == "adapter");
+    const bool is_audio_role = (role == "audio" || out_is_aloom);
+    const bool is_companion = (!companion_of.empty() || is_vision_role || is_audio_role ||
+                               role == "draft" || role == "adapter");
 
     std::vector<std::string> companions;
     if (!companions_csv.empty()) {
@@ -2758,6 +3412,12 @@ int main(int argc, char** argv) {
               [](const SafetensorsFileEntry& a, const SafetensorsFileEntry& b) {
                   return a.name < b.name;
               });
+
+    if (split_mode) {
+        return run_split_pack(model_dir, st_entries, model_out, vision_out, audio_out,
+                              model_name, companion_of, uuid_arg, created_by_arg,
+                              embed_tokenizer, do_crc, tensor_align);
+    }
 
     // 2. Load ModelConfig if present (required for non-companion text/all packs).
     ModelConfig cfg;
@@ -3428,7 +4088,8 @@ int main(int argc, char** argv) {
         hdr.version_minor = kLoomVersionMinor;
         hdr.header_flags = (do_crc ? kLoomFlagHasChecksums : 0u) |
                            (is_companion ? kLoomFlagCompanionOnly : 0u) |
-                           (is_vision_role ? kLoomFlagVisionTower : 0u);
+                           (is_vision_role ? kLoomFlagVisionTower : 0u) |
+                           (is_audio_role ? kLoomFlagAudioTower : 0u);
         hdr.section_count = section_count;
         hdr.tensor_align = tensor_align;
         auto uuid = loom_generate_uuid_v4();
@@ -3504,7 +4165,9 @@ int main(int argc, char** argv) {
 
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::printf("[loom_pack] wrote %s (%s, %zu tensors, %.2f GB, align=%u, crc32c=%d, uuid=%s) in %.1f ms\n",
-                    out_path.c_str(), is_vision_role ? ".vloom" : ".loom", plan.tndx.size(),
+                    out_path.c_str(),
+                    is_vision_role ? ".vloom" : (is_audio_role ? ".aloom" : ".loom"),
+                    plan.tndx.size(),
                     static_cast<double>(total_size) / (1024.0 * 1024.0 * 1024.0), tensor_align,
                     do_crc ? 1 : 0, loom_uuid_to_string(hdr.model_uuid).c_str(), ms);
         const double bpw = plan.total_w_elems ? (8.0 * static_cast<double>(plan.total_w_bytes) /
@@ -3628,7 +4291,8 @@ int main(int argc, char** argv) {
     hdr.version_minor = kLoomVersionMinor;
     hdr.header_flags = (do_crc ? kLoomFlagHasChecksums : 0u) |
                        (is_companion ? kLoomFlagCompanionOnly : 0u) |
-                       (is_vision_role ? kLoomFlagVisionTower : 0u);
+                       (is_vision_role ? kLoomFlagVisionTower : 0u) |
+                       (is_audio_role ? kLoomFlagAudioTower : 0u);
     hdr.section_count = section_count;
     hdr.tensor_align = tensor_align;
     auto uuid = loom_generate_uuid_v4();
@@ -3734,7 +4398,7 @@ int main(int argc, char** argv) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[loom_pack] wrote %s (%s, %zu tensors, %.2f GB, align=%u, crc32c=%d, uuid=%s) in %.1f ms\n",
                 out_path.c_str(),
-                is_vision_role ? ".vloom" : ".loom",
+                is_vision_role ? ".vloom" : (is_audio_role ? ".aloom" : ".loom"),
                 tndx_entries.size(),
                 static_cast<double>(total_size) / (1024.0 * 1024.0 * 1024.0),
                 tensor_align,

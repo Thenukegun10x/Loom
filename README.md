@@ -276,6 +276,27 @@ MiniCPM5-2B runs on Loom's generic Llama-style dense decoder (`RMSNorm`, `RoPE`,
 
 ---
 
+## Packing split multimodal companions (`.loom` / `.vloom` / `.aloom`)
+
+One multimodal Hugging Face checkpoint can be split into a text backbone plus UUID-linked companion files in one dense BF16 pass:
+
+```powershell
+.\build\windows-release\loom_pack.exe `
+  --model-dir "G:\Models Hip Inference\LFM3-Omni-2B" `
+  --model  "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.loom" `
+  --vision "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.vloom" `
+  --audio  "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.aloom" `
+  --name "LFM3-Omni-2B" --embed-tokenizer --no-checksums
+```
+
+- `--model` writes the text backbone (`model.language_model.*` normalized to `model.*`) and records companion basenames in `split.companions`.
+- `--vision` writes `vision_tower` + multimodal projector tensors to `.vloom` (`role=vision`, `VISION_TOWER`).
+- `--audio` writes audio encoder/projector/depth/codebook tensors plus `audio_tokenizer/model.safetensors` codec weights to `.aloom` (`role=audio`, `AUDIO_TOWER`).
+- Both companions carry `split.companion_uuid` matching the text `.loom`; validate with `loom_inspect <text.loom> --verify --check-companion <companion>`.
+- Split mode is currently dense BF16 (`--quant none`/`auto` only); per-component quantization is not wired yet. The legacy single-output `--out` path is unchanged (`.aloom` is also inferred as role `audio`).
+
+---
+
 ## Measured performance
 
 RX 9070 XT (`gfx1201`), greedy (`--temperature 0`), sequential runs with no competing GPU processes.

@@ -679,6 +679,137 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --- 2d. Split LFM3-style pack: --model (text) + --vision (.vloom) + --audio (.aloom). ---
+    {
+        const std::filesystem::path sdir = root / "split_omni";
+        const std::filesystem::path adir = sdir / "audio_tokenizer";
+        CHECK(std::filesystem::create_directories(adir));
+        const std::string scfg =
+            "{"
+            "\"model_type\":\"lfm3_omni\","
+            "\"text_config\":{"
+            "\"model_type\":\"lfm3\",\"hidden_size\":32,\"intermediate_size\":64,"
+            "\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+            "\"head_dim\":8,\"vocab_size\":32,\"max_position_embeddings\":128,"
+            "\"norm_eps\":1e-05,\"tie_word_embeddings\":true,"
+            "\"layer_types\":[\"conv\",\"full_attention\"],\"conv_L_cache\":7,\"conv_bias\":false,"
+            "\"sliding_window\":256,\"use_sandwich_norm\":true,"
+            "\"rope_parameters\":{\"full_attention\":{\"rope_theta\":1000000.0,\"partial_rotary_factor\":0.5},"
+            "\"sliding_attention\":{\"rope_theta\":10000.0}},"
+            "\"bos_token_id\":1,\"eos_token_id\":2,\"pad_token_id\":0"
+            "},"
+            "\"vision_config\":{\"model_type\":\"lfm3_vl_vision\",\"hidden_size\":16,"
+            "\"intermediate_size\":32,\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+            "\"num_key_value_heads\":1,\"patch_size\":4,\"in_channels\":3,\"layer_types\":[\"conv\"]},"
+            "\"audio_encoder_config\":{\"model_type\":\"lfm3_omni_encoder\",\"hidden_size\":16,"
+            "\"conv_channels\":8,\"num_mel_bins\":4,\"sliding_window\":8},"
+            "\"depth_config\":{\"model_type\":\"lfm3\",\"hidden_size\":16,\"intermediate_size\":32,"
+            "\"num_hidden_layers\":1,\"layer_types\":[\"full_attention\"]},"
+            "\"num_codebooks\":2,\"codebook_size\":8,\"audio_token_id\":7,\"audio_out_token_id\":8,"
+            "\"projector_hidden_size\":64,\"downsample_factor\":2,\"image_token_id\":9"
+            "}";
+        CHECK(write_text(sdir / "config.json", scfg));
+        CHECK(write_text(sdir / "tokenizer.json", "{}"));
+        CHECK(write_text(sdir / "chat_template.jinja", "{{ messages }}"));
+        CHECK(write_text(adir / "config.json",
+            "{\"model_type\":\"liquid_codec\",\"n_q\":2,\"sample_rate\":24000,\"fsq_levels\":[8,7]}"));
+        std::map<std::string, TensorDef> st;
+        st["model.language_model.embed_tokens.weight"] = make_tensor({32, 32}, 300);
+        st["model.language_model.layers.0.conv.in_proj.weight"] = make_tensor({96, 32}, 301);
+        st["model.language_model.layers.1.self_attn.q_proj.weight"] = make_tensor({32, 32}, 302);
+        st["model.vision_tower.patchifier.weight"] = make_tensor({16, 4}, 303);
+        st["model.vision_tower.layers.0.conv.conv.weight"] = make_tensor({16, 3}, 304);
+        st["model.multi_modal_projector.linear_1.weight"] = make_tensor({64, 32}, 305);
+        st["model.audio_encoder.downsample.conv_in.weight"] = make_tensor({8, 3}, 306);
+        st["model.audio_encoder.lfm.layers.0.conv.in_proj.weight"] = make_tensor({48, 16}, 307);
+        st["model.audio_projector.linear_1.weight"] = make_tensor({64, 16}, 308);
+        st["model.depth_decoder.depth_linear.weight"] = make_tensor({32, 16}, 309);
+        st["model.depth_decoder.model.embedding_norm.weight"] = make_tensor({16}, 310);
+        st["model.codebook_embedding.weight"] = make_tensor({8, 16}, 311);
+        CHECK(write_safetensors(sdir / "model.safetensors", st));
+        std::map<std::string, TensorDef> ct;
+        ct["decoder.lin.weight"] = make_tensor({8, 8}, 320);
+        ct["quantizer.project_in.weight"] = make_tensor({8, 8}, 321);
+        CHECK(write_safetensors(adir / "model.safetensors", ct));
+
+        const std::filesystem::path base_out = root / "split_text.loom";
+        const std::filesystem::path vis_out = root / "split_vision.vloom";
+        const std::filesystem::path aud_out = root / "split_audio.aloom";
+        const std::vector<std::string> args = {
+            "--model-dir", sdir.string(),
+            "--model", base_out.string(), "--vision", vis_out.string(), "--audio", aud_out.string(),
+            "--name", "SplitOmni", "--embed-tokenizer", "--no-checksums",
+        };
+        CHECK(run_packer(packer_exe, args) == 0);
+
+        LoomContainer base;
+        Status bst = LoomContainer::open_file(base_out.string(), base);
+        CHECK(bst.is_ok());
+        if (bst.is_ok()) {
+            CHECK(!base.is_companion_only());
+            CHECK(!base.is_vision_tower());
+            CHECK(!base.is_audio_tower());
+            CHECK(base.role() == "text");
+            CHECK(base.meta_string("model.arch") == "lfm3");
+            CHECK(base.meta_string("model.parent_arch") == "lfm3_omni");
+            CHECK(base.meta_u64("model.hidden_size") == 32u);
+            CHECK(base.meta_u64("model.conv_L_cache") == 7u);
+            CHECK(base.meta_u64("model.sliding_window_size") == 256u);
+            CHECK_NEAR(base.meta_f64("model.partial_rotary_factor"), 0.5, 1e-9);
+            CHECK_NEAR(base.meta_f64("model.rope_theta_sliding"), 10000.0, 1e-9);
+            CHECK(base.meta_bool("model.use_sandwich_norm", false));
+            const auto comps = base.companions();
+            CHECK(comps.size() == 2u &&
+                  comps[0] == "split_vision.vloom" && comps[1] == "split_audio.aloom");
+            CHECK(base.tokenizer().present);
+            CHECK(base.tokenizer().bos_id == 1u && base.tokenizer().eos_id == 2u);
+            CHECK(find_entry(base, "model.embed_tokens.weight") != nullptr);
+            CHECK(find_entry(base, "model.language_model.embed_tokens.weight") == nullptr);
+            CHECK(find_entry(base, "model.layers.0.conv.in_proj.weight") != nullptr);
+            CHECK(find_entry(base, "model.vision_tower.patchifier.weight") == nullptr);
+            CHECK(find_entry(base, "model.audio_encoder.downsample.conv_in.weight") == nullptr);
+            CHECK(find_entry(base, "decoder.lin.weight") == nullptr);
+        }
+
+        LoomContainer vis;
+        Status vst = LoomContainer::open_file(vis_out.string(), vis);
+        CHECK(vst.is_ok());
+        if (vst.is_ok() && bst.is_ok()) {
+            CHECK(vis.is_companion_only());
+            CHECK(vis.is_vision_tower());
+            CHECK(!vis.is_audio_tower());
+            CHECK(vis.role() == "vision");
+            CHECK(vis.validate_companion(base).is_ok());
+            CHECK(vis.meta_string("vision.arch") == "lfm3_vl_vision");
+            CHECK(vis.meta_u64("vision.num_layers") == 1u);
+            CHECK(vis.meta_u64("vision.hidden_size") == 16u);
+            CHECK(find_entry(vis, "model.vision_tower.patchifier.weight") != nullptr);
+            CHECK(find_entry(vis, "model.multi_modal_projector.linear_1.weight") != nullptr);
+            CHECK(find_entry(vis, "model.embed_tokens.weight") == nullptr);
+            CHECK(find_entry(vis, "model.audio_encoder.downsample.conv_in.weight") == nullptr);
+        }
+
+        LoomContainer aud;
+        Status ast = LoomContainer::open_file(aud_out.string(), aud);
+        CHECK(ast.is_ok());
+        if (ast.is_ok() && bst.is_ok()) {
+            CHECK(aud.is_companion_only());
+            CHECK(aud.is_audio_tower());
+            CHECK(!aud.is_vision_tower());
+            CHECK(aud.role() == "audio");
+            CHECK(aud.validate_companion(base).is_ok());
+            CHECK(aud.meta_bool("audio.codec.present", false));
+            CHECK(aud.meta_u64("audio.codec.tensors") == 2u);
+            CHECK(aud.meta_string("audio.codec.arch") == "liquid_codec");
+            CHECK(aud.meta_u64("audio.audio_token_id") == 7u);
+            CHECK(find_entry(aud, "model.audio_encoder.downsample.conv_in.weight") != nullptr);
+            CHECK(find_entry(aud, "model.codebook_embedding.weight") != nullptr);
+            CHECK(find_entry(aud, "decoder.lin.weight") != nullptr);
+            CHECK(find_entry(aud, "model.embed_tokens.weight") == nullptr);
+            CHECK(find_entry(aud, "model.vision_tower.patchifier.weight") == nullptr);
+        }
+    }
+
     // --- 3. CLI validation and temp-file cleanup.
     {
         const std::filesystem::path out_bad_opt = root / "bad_opt.loom";

@@ -3,7 +3,7 @@
 > Status: Draft v0.1 (pre-implementation)  
 > Endianness: Little-endian throughout  
 > Default tensor alignment: `256` bytes (GPU buffer / DirectStorage friendly)  
-> Extensions: `.loom` (backbone / all-in-one / general shard), `.vloom` (vision tower / multimodal projector companion)
+> Extensions: `.loom` (backbone / all-in-one / general shard), `.vloom` (vision tower / multimodal projector companion), `.aloom` (audio encoder / depthformer / codec companion)
 
 ---
 
@@ -24,7 +24,7 @@
 | Magic + single-file KV metadata | No (header JSON only) | Yes | Yes |
 | Embedded tokenizer / chat template | External files | Yes | Yes (optional section) |
 | Split shards | External `index.json` | Yes (name convention) | Yes (UUID + role + index) |
-| Separate vision / projector file | External | Yes (`mmproj-*.gguf`) | Yes (`split.role="vision"/"projector"`, UUID-linked) |
+| Separate vision / projector / audio file | External | Partial (`mmproj-*.gguf`) | Yes (`split.role="vision"/"projector"/"audio"`, UUID-linked) |
 | **Embedded model DAG / graph IR** | No | No (hardcoded in C++) | **Yes (optional opset-versioned logical DAG)** |
 | **Guaranteed 256B/4K tensor alignment** | No (unaligned raw pack) | 32 B default | **256 B default (4096 B optional)** |
 | Grouped/packed quant + `RWHT` / `smooth_k` meta | Awkward (extra tensors) | Fixed enum types | **Explicit `QUANT_META` descriptors** |
@@ -63,7 +63,8 @@ struct LoomFileHeader {
     uint16_t version_minor;     // 1 (additive sections / KV types / codecs)
     uint32_t header_flags;      // bit 0: has_checksums (CRC32C), bit 1: multi_shard,
                                 // bit 2: companion_only (no text backbone; e.g. vision/lora/audio),
-                                // bit 3: vision_tower (identifies a .vloom vision/projector companion)
+                                // bit 3: vision_tower (identifies a .vloom vision/projector companion),
+                                // bit 4: audio_tower (identifies an .aloom audio companion)
     uint64_t file_size;         // Exact total byte length (validated on open)
     uint32_t section_count;     // Number of 32-byte entries immediately following header
     uint32_t tensor_align;      // Power of two, >= 256 (default 256; 4096 for DirectStorage)
@@ -149,6 +150,12 @@ Format:
 | `vision.num_layers` | u64 | Vision encoder layer count |
 | `vision.num_attention_heads` | u64 | Vision encoder head count |
 | `vision.projector_type` | string | Optional projector kind (e.g. `"mlp2x_gelu"`, `"resampler"`) |
+| `audio.arch` | string | Audio companion architecture (e.g. `"lfm3_omni_audio"`) |
+| `audio.encoder.*` | scalar | Audio encoder metadata (e.g. `model_type`, hidden size, layer count) |
+| `audio.depth.*` | scalar | Depthformer/codebook decoder metadata |
+| `audio.codec.present` | bool | Whether `.aloom` includes audio-codec weights (e.g. Liquid Codec) |
+| `audio.codec.source` | string | Original codec weights path (e.g. `"audio_tokenizer/model.safetensors"`) |
+| `audio.codec.tensors` | u64 | Number of codec tensors packed in the `.aloom` |
 | `build.source_format` | string | `"safetensors"` / `"gguf"` / `"quantized"` |
 | `build.created_by` | string | `"loom-pack 0.1"` |
 
@@ -271,6 +278,12 @@ Optional self-contained tokenizer bundle:
 - `model.loom`: `split.role = "text"`, `model_uuid = U_TEXT`, `split.companions = ["mmproj.vloom"]`.
 - `mmproj.vloom`: `header_flags |= companion_only | vision_tower` (bits 2 and 3), `split.role = "vision"` (or `"projector"`), `split.companion_uuid = U_TEXT`.
 - Contains its own `META` (`vision.*` keys: image size, patch size, hidden size, layers, projector type), optional `GRPH` (`"vision_encode"`), `TNDX`, and `DATA`.
+
+### Case D: Split Audio Companion (`.aloom`)
+
+- Same binary format/magic as `.loom` / `.vloom`; uses `header_flags |= companion_only | audio_tower` (bits 2 and 4), `split.role = "audio"`, and `split.companion_uuid = U_TEXT`.
+- Carries audio-side weights: encoder/projector, depth decoder/codebook embeddings, and optional codec weights (e.g. Liquid Codec from `audio_tokenizer/model.safetensors`) plus `audio.*` metadata, `TNDX`, and `DATA`.
+- Packer: `loom_pack --model-dir <dir> --model text.loom --vision vision.vloom --audio audio.aloom` splits one multimodal checkpoint into text/vision/audio companions in one pass (dense BF16), and auto-records companion basenames in the backbone's `split.companions`.
 - Runtime loads both independently (text-only users never map or allocate VRAM for the vision tower!).
 
 ---
