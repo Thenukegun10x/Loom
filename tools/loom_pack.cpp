@@ -749,7 +749,7 @@ PyQuantTarget py_target_dtype(const std::string& name, const std::vector<int64_t
         if (qa.component_dtype != "int8" && qa.component_dtype != "int4") return PyQuantTarget::Dense;
         if (shape.size() != 2u || !ends_with(name, ".weight")) return PyQuantTarget::Dense;
         // Keep embedding/codebook tables and odd-sized projections dense.
-        if (name == "lm_head.weight" || name.find("embed") != std::string::npos ||
+        if ((name == "lm_head.weight" && !qa.quant_lm_head) || name.find("embed") != std::string::npos ||
             name.find("codebook") != std::string::npos) {
             return PyQuantTarget::Dense;
         }
@@ -3154,7 +3154,7 @@ int run_split_pack(const std::string& model_dir,
         qc.component_mode = true;
         qc.component_dtype = q;
         qc.stack_experts = false;
-        qc.quant_lm_head = false;
+        qc.quant_lm_head = (prefix == "text");
         qc.convert_dense_to_bf16 = false;
         qc.align = tensor_align;
         qc.int8_mode = false;
@@ -3190,6 +3190,21 @@ int run_split_pack(const std::string& model_dir,
         }
         std::sort(text_entries.begin(), text_entries.end(),
                   [](const SafetensorsFileEntry& a, const SafetensorsFileEntry& b) { return a.name < b.name; });
+        if (normalize_component_quant(text_quant_arg) != "none") {
+            bool has_lm_head = false;
+            const SafetensorsFileEntry* emb = nullptr;
+            for (const auto& e : text_entries) {
+                if (e.name == "lm_head.weight") has_lm_head = true;
+                if (e.name == "model.embed_tokens.weight") emb = &e;
+            }
+            if (!has_lm_head && emb) {
+                SafetensorsFileEntry lm = *emb;
+                lm.name = "lm_head.weight";
+                text_entries.push_back(std::move(lm));
+                std::sort(text_entries.begin(), text_entries.end(),
+                          [](const SafetensorsFileEntry& a, const SafetensorsFileEntry& b) { return a.name < b.name; });
+            }
+        }
         if (text_entries.empty()) {
             std::fprintf(stderr, "[loom_pack] no text backbone tensors found for --model\n");
             return 1;

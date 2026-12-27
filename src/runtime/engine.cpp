@@ -960,7 +960,8 @@ Status build_decoder_graph(const OpsetRegistry& opset,
 
 
 Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
-                                 const WeightStore& weights, void* hidden_ptr,
+                                 const WeightStore& weights, const LoomContainer* loom_c,
+                                 void* hidden_ptr,
                                  Graph& out_graph, std::vector<InputBind>& out_binds) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
@@ -987,10 +988,29 @@ Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& c
     if (Status st = gb.add_node("core", "rmsnorm", {h, w_norm}, 1, na, {}, tmp); !st) return st;
     const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
     if (Status st = bind_w(lm_name, w_lm); !st) return st;
+    std::vector<uint32_t> lo;
     AttrMap la;
     la.set("trans_b", true);
-    std::vector<uint32_t> lo;
-    if (Status st = gb.add_node("core", "linear", {tmp[0], w_lm}, 1, la, {}, lo); !st) return st;
+    const WeightTensor* lm_wt = weights.find(lm_name);
+    if (lm_wt && lm_wt->desc.dtype == DType::INT8) {
+        if (!loom_c) return Status::error(StatusCode::VerifyFailed, "LFM3 INT8 lm_head requires .loom QMET");
+        const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(lm_name);
+        if (!qe || qe->scale_tensor.empty()) {
+            return Status::error(StatusCode::VerifyFailed, "missing QMET for LFM3 INT8 lm_head: " + lm_name);
+        }
+        const WeightTensor* ws = weights.find(qe->scale_tensor);
+        if (!ws) return Status::error(StatusCode::NotFound, "missing LFM3 lm_head scales: " + lm_name);
+        uint32_t ws_tid = 0;
+        if (Status st = bind_in(qe->scale_tensor, ws->desc, ws->device_ptr, ws_tid); !st) return st;
+        AttrMap qa;
+        qa.set("trans_b", true);
+        const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+        qa.set("rot_block", rb);
+        qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+        if (Status st = gb.add_node("core", "linear_i8_w8a8", {tmp[0], w_lm, ws_tid}, 1, qa, {}, lo); !st) return st;
+    } else if (Status st = gb.add_node("core", "linear", {tmp[0], w_lm}, 1, la, {}, lo); !st) {
+        return st;
+    }
     if (Status st = gb.mark_output(lo[0], "logits"); !st) return st;
     return gb.finalize(out_graph);
 }
@@ -1118,6 +1138,28 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
         return Status::ok();
     };
 
+    struct Lfm3I8Meta {
+        const LoomQuantEntry* qe = nullptr;
+        int64_t rb = 0;
+        int64_t seed = 1337;
+    };
+    auto get_i8_meta = [&](const std::string& wn, Lfm3I8Meta& m) -> bool {
+        const WeightTensor* wt = weights.find(wn);
+        if (!wt || wt->desc.dtype != DType::INT8 || wt->desc.rank != 2 || !loom_c) return false;
+        m.qe = loom_c->find_quant_for_tensor(wn);
+        if (!m.qe || m.qe->scale_tensor.empty()) return false;
+        const WeightTensor* ws = weights.find(m.qe->scale_tensor);
+        if (!ws || ws->desc.dtype != DType::FP16 || ws->desc.rank != 1 ||
+            ws->desc.dims[0] != wt->desc.dims[0]) return false;
+        m.rb = (m.qe->rot_kind == "rwht") ? static_cast<int64_t>(m.qe->rot_block) : 0;
+        if (m.rb != 0 && m.rb != 128) return false;
+        m.seed = static_cast<int64_t>(m.qe->rot_seed);
+        return true;
+    };
+    auto same_i8 = [](const Lfm3I8Meta& a, const Lfm3I8Meta& b) -> bool {
+        return a.rb == b.rb && a.seed == b.seed;
+    };
+
     const TensorDesc kv_desc = kv.kv_desc();
     uint32_t w_conv_in = 0;
     (void)w_conv_in;
@@ -1152,9 +1194,41 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
             if (Status st = linear(y, p + "conv.out_proj.weight", op_out); !st) return st;
         } else {
             uint32_t q_lin = 0, k_lin = 0, v_lin = 0, g_lin = 0;
-            if (Status st = linear(op_norm, p + "self_attn.q_proj.weight", q_lin); !st) return st;
-            if (Status st = linear(op_norm, p + "self_attn.k_proj.weight", k_lin); !st) return st;
-            if (Status st = linear(op_norm, p + "self_attn.v_proj.weight", v_lin); !st) return st;
+            bool fused_qkv = false;
+            if (M <= 8u) {
+                const std::string qn = p + "self_attn.q_proj.weight";
+                const std::string kn = p + "self_attn.k_proj.weight";
+                const std::string vn = p + "self_attn.v_proj.weight";
+                Lfm3I8Meta mq, mk, mv;
+                if (get_i8_meta(qn, mq) && get_i8_meta(kn, mk) && get_i8_meta(vn, mv) &&
+                    same_i8(mq, mk) && same_i8(mq, mv)) {
+                    uint32_t wq = 0, wsq = 0, wk = 0, wsk = 0, wv = 0, wsv = 0;
+                    auto bind_scale = [&](const std::string& sn, uint32_t& tid) -> Status {
+                        const WeightTensor* ws = weights.find(sn);
+                        if (!ws) return Status::error(StatusCode::NotFound, "missing LFM3 INT8 scales: " + sn);
+                        return bind_in(sn, ws->desc, ws->device_ptr, tid);
+                    };
+                    if (Status st = bind_w(qn, wq); !st) return st;
+                    if (Status st = bind_scale(mq.qe->scale_tensor, wsq); !st) return st;
+                    if (Status st = bind_w(kn, wk); !st) return st;
+                    if (Status st = bind_scale(mk.qe->scale_tensor, wsk); !st) return st;
+                    if (Status st = bind_w(vn, wv); !st) return st;
+                    if (Status st = bind_scale(mv.qe->scale_tensor, wsv); !st) return st;
+                    AttrMap qa;
+                    qa.set("rot_block", mq.rb);
+                    qa.set("rot_seed", mq.seed);
+                    std::vector<uint32_t> qo;
+                    if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv",
+                                                {op_norm, wq, wsq, wk, wsk, wv, wsv}, 3, qa, {}, qo); !st) return st;
+                    q_lin = qo[0]; k_lin = qo[1]; v_lin = qo[2];
+                    fused_qkv = true;
+                }
+            }
+            if (!fused_qkv) {
+                if (Status st = linear(op_norm, p + "self_attn.q_proj.weight", q_lin); !st) return st;
+                if (Status st = linear(op_norm, p + "self_attn.k_proj.weight", k_lin); !st) return st;
+                if (Status st = linear(op_norm, p + "self_attn.v_proj.weight", v_lin); !st) return st;
+            }
             if (Status st = linear(op_norm, p + "self_attn.gate_proj.weight", g_lin); !st) return st;
             uint32_t q3 = 0, k3 = 0, v3 = 0;
             if (Status st = reshape(q_lin, {Mi, HQ, D}, q3); !st) return st;
@@ -1198,11 +1272,39 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
         uint32_t ffn_in = 0;
         if (Status st = rmsnorm(h, p + "ffn_norm.weight", ffn_in); !st) return st;
         uint32_t gate = 0, up = 0, ffn_mid = 0, ffn_out = 0;
-        if (Status st = linear(ffn_in, p + "feed_forward.w1.weight", gate); !st) return st;
-        if (Status st = linear(ffn_in, p + "feed_forward.w3.weight", up); !st) return st;
-        std::vector<uint32_t> sm;
-        if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm); !st) return st;
-        ffn_mid = sm[0];
+        bool fused_gu = false;
+        if (M <= 8u) {
+            const std::string gwn = p + "feed_forward.w1.weight";
+            const std::string uwn = p + "feed_forward.w3.weight";
+            Lfm3I8Meta mg, mu;
+            if (get_i8_meta(gwn, mg) && get_i8_meta(uwn, mu) && same_i8(mg, mu)) {
+                uint32_t wg = 0, wsg = 0, wu = 0, wsu = 0;
+                auto bind_scale = [&](const std::string& sn, uint32_t& tid) -> Status {
+                    const WeightTensor* ws = weights.find(sn);
+                    if (!ws) return Status::error(StatusCode::NotFound, "missing LFM3 INT8 scales: " + sn);
+                    return bind_in(sn, ws->desc, ws->device_ptr, tid);
+                };
+                if (Status st = bind_w(gwn, wg); !st) return st;
+                if (Status st = bind_scale(mg.qe->scale_tensor, wsg); !st) return st;
+                if (Status st = bind_w(uwn, wu); !st) return st;
+                if (Status st = bind_scale(mu.qe->scale_tensor, wsu); !st) return st;
+                AttrMap ga;
+                ga.set("rot_block", mg.rb);
+                ga.set("rot_seed", mg.seed);
+                std::vector<uint32_t> gmo;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_gu_silu",
+                                            {ffn_in, wg, wsg, wu, wsu}, 1, ga, {}, gmo); !st) return st;
+                ffn_mid = gmo[0];
+                fused_gu = true;
+            }
+        }
+        if (!fused_gu) {
+            if (Status st = linear(ffn_in, p + "feed_forward.w1.weight", gate); !st) return st;
+            if (Status st = linear(ffn_in, p + "feed_forward.w3.weight", up); !st) return st;
+            std::vector<uint32_t> sm;
+            if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm); !st) return st;
+            ffn_mid = sm[0];
+        }
         if (Status st = linear(ffn_mid, p + "feed_forward.w2.weight", ffn_out); !st) return st;
         if (cfg.use_sandwich_norm) {
             uint32_t normed = 0;
@@ -1218,15 +1320,13 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
     }
     uint32_t final_h = 0;
     if (Status st = rmsnorm(h, "model.embedding_norm.weight", final_h); !st) return st;
-    uint32_t w_lm = 0;
+    uint32_t logits_tid = 0;
     const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
-    if (Status st = bind_w(lm_name, w_lm); !st) return st;
-    std::vector<uint32_t> lo;
-    if (Status st = gb.add_node("core", "linear", {final_h, w_lm}, 1, lin_attrs, {}, lo); !st) return st;
-    if (Status st = gb.mark_output(lo[0], "logits"); !st) return st;
+    if (Status st = linear(final_h, lm_name, logits_tid); !st) return st;
+    if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
     if (d_greedy_tok != nullptr) {
         std::vector<uint32_t> amax;
-        if (Status st = gb.add_node("core", "argmax", {lo[0]}, 1, AttrMap{}, {}, amax); !st) return st;
+        if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, amax); !st) return st;
         if (Status st = gb.mark_output(amax[0], "greedy_tok"); !st) return st;
     }
     return gb.finalize(out_graph);
@@ -5290,7 +5390,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                             s.d_h_last, lg, lbinds); !st) return st;
             } else if (s.use_lfm3) {
                 if (Status st = build_lfm3_lm_head_graph(s.opset, s.cfg, *s.weights,
-                                                         s.d_h_last, lg, lbinds); !st) return st;
+                                                         s.loom_weights.get(), s.d_h_last, lg, lbinds); !st) return st;
             } else {
                 if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                                     s.d_h_last, lg, lbinds); !st) return st;
