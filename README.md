@@ -2,7 +2,7 @@
 
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-> **Status: 0.0.2-alpha.** Current focus is Zaya-1.5-8B (AR + single-forward diffusion), Inkling-2-Mini (looped MoE transformer with NVFP4/INT8 offloading and INT8 KV), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+> **Status: 0.0.3-alpha.** Current focus is Zaya-1.5-8B (AR + single-forward diffusion), Inkling-2-Mini (looped MoE transformer with NVFP4/INT8 offloading and INT8 KV), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
 >
 > *Note: Loom is an independent project and is not affiliated with AMD's HRX ("Loom") compiler/IR stack.*
 
@@ -25,7 +25,7 @@
 
 ## Supported models
 
-| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.2-alpha`) |
+| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.3-alpha`) |
 |---|---|---|---|---|
 | **Zaya-1.5-8B** | Zaya decoder (CCA + router EDA + top-1 MoE) | `zaya-1.5-8b-mtp-i8.loom` (~10.0 GiB) or `zaya-1.5-8b-ar-i8.loom` (~9.3 GiB) | Built-in single-forward diffusion (16-row canvas, 8 verify rows) | Tested (AR + MTP) |
 | **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht.loom` (~16.5 GiB; ~11.8 GB resident, experts/embed offloaded) | AR only | Tested (16 GB VRAM w/ offload + INT8 KV) |
@@ -76,7 +76,7 @@ CMakeLists.txt         Build and AOT kernel codegen
 
 ## Requirements
 
-### Prebuilt binaries (`0.0.2-alpha`)
+### Prebuilt binaries (`0.0.3-alpha`)
 
 - Windows x64, AMD RDNA 4 (`gfx1201`, tested on RX 9070 XT; Radeon AI PRO R9700 32 GB uses the same `gfx1201` silicon and should be binary-compatible, no VRAM hard caps, untested on hardware)
 - AMD GPU driver installed; `amdhip64_7.dll` (from ROCm 7.2) bundled next to the `.exe`s or available on `PATH`
@@ -380,7 +380,8 @@ Parity scripts live in `tests/parity/`.
 
 ## Documentation
 
-- [docs/DESIGN.md](docs/DESIGN.md) — original architecture/design document (historical v0 draft; some sections predate current model/runtime work)
+- [RELEASE_NOTES.md](RELEASE_NOTES.md) - current release notes (`0.0.3-alpha`)
+- [docs/DESIGN.md](docs/DESIGN.md) - original architecture/design document (historical v0 draft; some sections predate current model/runtime work)
 - [docs/LOOM_CONTAINER_SPEC.md](docs/LOOM_CONTAINER_SPEC.md) — `.loom` binary container specification
 - [docs/SLOW_KERNELS_CHECKLIST.md](docs/SLOW_KERNELS_CHECKLIST.md) — performance notes and remaining kernel gaps
 
