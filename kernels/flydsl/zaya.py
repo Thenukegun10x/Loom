@@ -35,6 +35,12 @@ def _wg_barrier():
 def _fast_exp2(x: fx.Float32) -> fx.Float32:
     return fx.Float32(mmath.exp2(x.ir_value(), fastmath=_FMF_FAST))
 
+
+def _store_vec(copy_atom, vec_w: int, elem_ty, val, div_tensor, idx):
+    r = fx.make_rmem_tensor(vec_w, elem_ty)
+    fx.memref_store_vec(val, r)
+    fx.copy(copy_atom, r, fx.slice(div_tensor, (None, idx)))
+
 from linear_i4_w4a8 import (
     _fmix32_sign_flip,
     _fwht128_wave32,
@@ -677,6 +683,167 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
 
     return launch, sample_args
 
+
+
+def make_sdpa_kv_tiled_launcher(dtype_str: str = "bf16", tile_k: int = 16):
+    """4-wave LDS-tiled GQA SDPA over paged KV for prefill (M >= 16).
+
+    Each CTA covers 4 query heads sharing one KV head (requires GQA group % 4 == 0),
+    stages K/V tiles into LDS once, and applies causal + optional sliding-window masks
+    against device SEQ_LEN. D is fixed at 128.
+    """
+    assert dtype_str == "bf16"
+    assert tile_k >= 8 and (tile_k % 8) == 0
+    elem_ty = fx.BFloat16
+    ebits = 16
+    lds_elems = tile_k * 128
+
+    @fx.struct
+    class TiledKvShared:
+        s_k: fx.Array[elem_ty, lds_elems, 16]
+        s_v: fx.Array[elem_ty, lds_elems, 16]
+
+    @flyc.kernel
+    def _kernel(
+        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
+        HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
+        sliding_w: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        kv_grp_blk = fx.block_idx.y
+        tid = fx.thread_idx.x
+        warp = tid // 32
+        lane = tid % 32
+
+        group = HQ // HKV
+        blocks_per_kv = group // 4
+        hkv = kv_grp_blk // blocks_per_kv
+        g_off = (kv_grp_blk % blocks_per_kv) * 4
+        hq = hkv * group + g_off + warp
+
+        S_k = SEQ_LEN[0]
+        s_clamped = fx.min(fx.max(S_k, fx.Int32(0)), KV_CAP)
+        kv_start = fx.max(s_clamped - M, fx.Int32(0)) if causal != 0 else fx.Int32(0)
+        q_abs = kv_start + m
+        valid_kv = fx.min(q_abs + fx.Int32(1), s_clamped) if causal != 0 else s_clamped
+        lo_kv = fx.Int32(0)
+        if causal != 0:
+            lo_kv = (sliding_w > fx.Int32(0)).select(
+                fx.max(fx.Int32(0), q_abs - sliding_w + fx.Int32(1)), fx.Int32(0))
+
+        smem = fx.SharedAllocator().allocate(TiledKvShared).peek()
+        sk_v = fx.make_view(smem.s_k.ptr, fx.make_layout(lds_elems, 1))
+        sv_v = fx.make_view(smem.s_v.ptr, fx.make_layout(lds_elems, 1))
+        sk_div = fx.logical_divide(sk_v, fx.make_layout(8, 1))
+        sv_div = fx.logical_divide(sv_v, fx.make_layout(8, 1))
+        sk_div4 = fx.logical_divide(sk_v, fx.make_layout(4, 1))
+        sv_div4 = fx.logical_divide(sv_v, fx.make_layout(4, 1))
+
+        q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(M * HQ * 128, 1)))
+        k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(KV_CAP * HKV * 128, 1)))
+        v_t = fx.rocdl.make_buffer_tensor(fx.make_view(V, fx.make_layout(KV_CAP * HKV * 128, 1)))
+        y_t = fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * HQ * 128, 1)))
+        q_div = fx.logical_divide(q_t, fx.make_layout(4, 1))
+        k_div = fx.logical_divide(k_t, fx.make_layout(8, 1))
+        v_div = fx.logical_divide(v_t, fx.make_layout(8, 1))
+        y_div = fx.logical_divide(y_t, fx.make_layout(4, 1))
+
+        g_atom128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
+        q_atom64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), ebits)
+        uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), elem_ty)
+
+        q_vidx = (m * HQ + hq) * 32 + lane
+        qf = _load_vec(q_atom64, 4, elem_ty, q_div, q_vidx).to(fx.Float32)
+
+        scale_l2 = scale * fx.Float32(_LOG2E)
+        o0 = fx.Float32(0.0)
+        o1 = fx.Float32(0.0)
+        o2 = fx.Float32(0.0)
+        o3 = fx.Float32(0.0)
+        m_prev = fx.Float32(-1e30)
+        l_prev = fx.Float32(0.0)
+
+        load_row = tid // 16
+        load_c8 = tid % 16
+        t0 = (lo_kv // fx.Int32(tile_k)) * fx.Int32(tile_k)
+
+        for t_base in fx.range(t0, valid_kv, tile_k):
+            for st in range_constexpr(tile_k // 8):
+                tk_idx = st * 8 + load_row
+                row = t_base + tk_idx
+                dst_vidx = tk_idx * 16 + load_c8
+                if row < valid_kv:
+                    src_vidx = (row * HKV + hkv) * 16 + load_c8
+                    kv_vec = _load_vec(g_atom128, 8, elem_ty, k_div, src_vidx)
+                    vv_vec = _load_vec(g_atom128, 8, elem_ty, v_div, src_vidx)
+                    _store_vec(uni128, 8, elem_ty, kv_vec, sk_div, dst_vidx)
+                    _store_vec(uni128, 8, elem_ty, vv_vec, sv_div, dst_vidx)
+                else:
+                    z8 = fx.Vector.from_elements([fx.Float32(0.0)] * 8, fx.Float32).to(elem_ty)
+                    _store_vec(uni128, 8, elem_ty, z8, sk_div, dst_vidx)
+                    _store_vec(uni128, 8, elem_ty, z8, sv_div, dst_vidx)
+            _wg_barrier()
+            rem = valid_kv - t_base
+            k_count = (rem < fx.Int32(tile_k)).select(rem, fx.Int32(tile_k))
+            for tk2 in fx.range(0, k_count, 2):
+                j0 = t_base + tk2
+                j1 = j0 + fx.Int32(1)
+                has1 = (tk2 + fx.Int32(1)) < k_count
+                kf0 = _load_vec(uni128, 4, elem_ty, sk_div4, tk2 * 32 + lane).to(fx.Float32)
+                kf1 = _load_vec(uni128, 4, elem_ty, sk_div4, (tk2 + fx.Int32(1)) * 32 + lane).to(fx.Float32)
+                d0 = (qf * kf0).reduce(ReductionOp.ADD)
+                d1 = (qf * kf1).reduce(ReductionOp.ADD)
+                s0 = fx.coop.warp_sum(d0, width=32) * scale_l2
+                s1 = fx.coop.warp_sum(d1, width=32) * scale_l2
+                in0 = j0 >= lo_kv
+                in1 = has1 & (j1 >= lo_kv)
+                s0 = in0.select(s0, fx.Float32(-1e30))
+                s1 = in1.select(s1, fx.Float32(-1e30))
+                mc = (s0 > s1).select(s0, s1)
+                m_new = (mc > m_prev).select(mc, m_prev)
+                alpha = fmath.exp2(m_prev - m_new)
+                p0 = in0.select(fmath.exp2(s0 - m_new), fx.Float32(0.0))
+                p1 = in1.select(fmath.exp2(s1 - m_new), fx.Float32(0.0))
+                l_prev = l_prev * alpha + (p0 + p1)
+                m_prev = m_new
+                vf0 = _load_vec(uni128, 4, elem_ty, sv_div4, tk2 * 32 + lane).to(fx.Float32)
+                vf1 = _load_vec(uni128, 4, elem_ty, sv_div4, (tk2 + fx.Int32(1)) * 32 + lane).to(fx.Float32)
+                o0 = o0 * alpha + p0 * vf0[0] + p1 * vf1[0]
+                o1 = o1 * alpha + p0 * vf0[1] + p1 * vf1[1]
+                o2 = o2 * alpha + p0 * vf0[2] + p1 * vf1[2]
+                o3 = o3 * alpha + p0 * vf0[3] + p1 * vf1[3]
+            _wg_barrier()
+
+        inv_l = fx.Float32(1.0) / l_prev
+        out_f = fx.Vector.from_elements([o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l], fx.Float32)
+        _store_vec(q_atom64, 4, elem_ty, out_f.to(elem_ty), y_div, q_vidx)
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
+        HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
+        sliding_w: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        grid_y = HQ // 4
+        _kernel(Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal, sliding_w).launch(
+            grid=(fx.max(M, fx.Int32(1)), grid_y, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (
+            pb, pb, pb, pi, pb,
+            fx.Int32(64), fx.Int32(4096), fx.Int32(16), fx.Int32(4),
+            fx.Float32(0.0883883476), fx.Int32(1), fx.Int32(0), fx.Stream(None),
+        )
+
+    return launch, sample_args
 
 
 def make_sdpa_kv_sf_launcher(dtype_str: str = "bf16"):

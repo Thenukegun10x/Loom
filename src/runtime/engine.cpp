@@ -996,7 +996,7 @@ Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& c
 }
 
 Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
-                                const WeightStore& weights, KvCache& kv, uint32_t M,
+                                const WeightStore& weights, const LoomContainer* loom_c, KvCache& kv, uint32_t M,
                                 bool emit_lm_head, void* d_tok_ids,
                                 void* d_cos_full, void* d_sin_full,
                                 void* d_cos_slide, void* d_sin_slide,
@@ -1014,8 +1014,8 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
     auto bind_w = [&](const std::string& name, uint32_t& tid) -> Status {
         const WeightTensor* wt = weights.find(name);
         if (!wt) return Status::error(StatusCode::NotFound, "missing LFM3 weight: " + name);
-        if (wt->desc.dtype != DType::BF16) {
-            return Status::error(StatusCode::Unsupported, "LFM3 runtime currently requires BF16 weight: " + name);
+        if (wt->desc.dtype != DType::BF16 && wt->desc.dtype != DType::INT8) {
+            return Status::error(StatusCode::Unsupported, "LFM3 weight dtype must be BF16 or INT8: " + name);
         }
         return bind_in(name, wt->desc, wt->device_ptr, tid);
     };
@@ -1070,10 +1070,30 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
         return Status::ok();
     };
     auto linear = [&](uint32_t x, const std::string& wn, uint32_t& out) -> Status {
+        const WeightTensor* wt = weights.find(wn);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing LFM3 weight: " + wn);
         uint32_t w = 0;
         if (Status st = bind_w(wn, w); !st) return st;
         std::vector<uint32_t> o;
-        if (Status st = gb.add_node("core", "linear", {x, w}, 1, lin_attrs, {}, o); !st) return st;
+        if (wt->desc.dtype == DType::INT8) {
+            if (!loom_c) return Status::error(StatusCode::VerifyFailed, "LFM3 INT8 weight requires .loom QMET: " + wn);
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+            if (!qe || qe->scale_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET for LFM3 INT8 weight: " + wn);
+            }
+            const WeightTensor* ws = weights.find(qe->scale_tensor);
+            if (!ws) return Status::error(StatusCode::NotFound, "missing LFM3 INT8 scales: " + wn);
+            uint32_t ws_tid = 0;
+            if (Status st = bind_in(qe->scale_tensor, ws->desc, ws->device_ptr, ws_tid); !st) return st;
+            AttrMap qa;
+            qa.set("trans_b", true);
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i8_w8a8", {x, w, ws_tid}, 1, qa, {}, o); !st) return st;
+        } else {
+            if (Status st = gb.add_node("core", "linear", {x, w}, 1, lin_attrs, {}, o); !st) return st;
+        }
         out = o[0];
         return Status::ok();
     };
@@ -4875,7 +4895,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                               false, true, InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_1, nullptr,
                                               s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
         } else if (s.use_lfm3) {
-            bst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.kv, 1u, true,
+            bst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, 1u, true,
                                            s.d_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
                                            s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
                                            s.lfm3_conv, g, binds, greedy_out, s.d_emb_1);
@@ -5250,7 +5270,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                    InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
                                                    s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
             } else if (s.use_lfm3) {
-                pbst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.kv, s.chunk_size, false,
+                pbst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, s.chunk_size, false,
                                                 s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
                                                 s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
                                                 s.lfm3_conv, pg, pbinds, nullptr, s.d_emb_chunk);
@@ -5278,9 +5298,14 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
             // Zaya/Inkling: keep smaller padded-tail prefill graphs so a large default
             // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
-            if ((s.use_zaya || s.use_inkling) && !s.use_draft) {
-                const uint32_t tier_ms[] = {64u, 256u, 512u};
-                for (uint32_t tm : tier_ms) {
+            if ((s.use_zaya || s.use_inkling || s.use_lfm3) && !s.use_draft) {
+                const uint32_t zaya_ms[] = {64u, 256u, 512u};
+                const uint32_t lfm3_ms[] = {16u, 32u, 64u, 256u, 512u};
+                const uint32_t* tier_ms = s.use_lfm3 ? lfm3_ms : zaya_ms;
+                const size_t n_tier_ms = s.use_lfm3 ? (sizeof(lfm3_ms) / sizeof(lfm3_ms[0]))
+                                                    : (sizeof(zaya_ms) / sizeof(zaya_ms[0]));
+                for (size_t ti = 0; ti < n_tier_ms; ++ti) {
+                    const uint32_t tm = tier_ms[ti];
                     if (tm >= s.chunk_size) continue;
                     Graph tg;
                     std::vector<InputBind> tbinds;
@@ -5292,6 +5317,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                            nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
                                                            InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
                                                            s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
+                    } else if (s.use_lfm3) {
+                        tbst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, tm, false,
+                                                        s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                                        s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                                        s.lfm3_conv, tg, tbinds, nullptr, s.d_emb_chunk);
                     } else {
                         tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                         s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
@@ -6327,7 +6357,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         const size_t kPaddedTailMinTokens = (s.expert_tier && s.expert_tier->active()) ? 16u : 32u;
         const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
         size_t tail_tier = s.pf_tails.size();
-        if ((s.use_zaya || (s.use_inkling && tail_tokens >= 16u)) && !s.use_draft && tail_tokens > 0) {
+        if ((s.use_zaya || (s.use_inkling && tail_tokens >= 16u) ||
+             (s.use_lfm3 && tail_tokens > 0u)) && !s.use_draft && tail_tokens > 0) {
             for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
                 if (static_cast<size_t>(s.pf_tails[ti].m) >= tail_tokens) {
                     tail_tier = ti;

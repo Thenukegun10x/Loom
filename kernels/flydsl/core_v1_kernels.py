@@ -1783,6 +1783,7 @@ from zaya import (
     make_router_down_launcher,
     make_router_launcher,
     make_sdpa_kv_launcher,
+    make_sdpa_kv_tiled_launcher,
     make_sdpa_kv_sf_launcher,
     make_sdpa_kv_sf_wmma_launcher,
 )
@@ -1909,6 +1910,7 @@ FACTORIES = {
     "residual_merge": make_residual_merge_launcher,
     "residual_rmsnorm_quant_a8": make_residual_rmsnorm_quant_a8_launcher,
     "sdpa_kv": make_sdpa_kv_launcher,
+    "sdpa_kv_tiled": make_sdpa_kv_tiled_launcher,
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
     "sdpa_kv_sf_wmma": make_sdpa_kv_sf_wmma_launcher,
     "lfm3_shortconv": make_lfm3_shortconv_launcher,
