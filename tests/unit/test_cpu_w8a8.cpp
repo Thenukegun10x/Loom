@@ -1,0 +1,201 @@
+#include "loom/cpu_w8a8.hpp"
+#include "test_framework.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using namespace loom;
+
+namespace {
+
+float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+uint16_t f32_to_bf16_rn(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+uint16_t f32_to_fp16_rn(float f) {
+    _Float16 h = static_cast<_Float16>(f);
+    uint16_t b = 0;
+    std::memcpy(&b, &h, 2);
+    return b;
+}
+
+float fp16_to_f32(uint16_t b) {
+    _Float16 h = 0;
+    std::memcpy(&h, &b, 2);
+    return static_cast<float>(h);
+}
+
+float fmix32_sign(uint32_t k, uint32_t seed) {
+    uint32_t x = seed ^ (k * 0x9E3779B1u);
+    x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+    x = x ^ (x >> 16);
+    return (x & 1u) ? -1.0f : 1.0f;
+}
+
+void fwht128_cpu(float* x) {
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += len * 2) {
+            for (int j = 0; j < len; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + len];
+                x[i + j] = a + b;
+                x[i + j + len] = a - b;
+            }
+        }
+    }
+    const float s = 1.0f / std::sqrt(128.0f);
+    for (int i = 0; i < 128; ++i) x[i] *= s;
+}
+
+int32_t roundeven_clamp_i8(float v) {
+    const float r = std::nearbyint(std::max(-127.0f, std::min(127.0f, v)));
+    return static_cast<int32_t>(r);
+}
+
+void run_case(CpuThreadPool& pool, int M, int N, int K,
+              int rot_block, uint32_t rot_seed) {
+    std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        const float v = std::sin(static_cast<float>(i * 13 + 7) * 0.037f) * 1.5f +
+                        ((i % 97 == 0) ? 12.0f : 0.0f);
+        h_x[i] = f32_to_bf16_rn(v);
+    }
+    std::vector<int8_t> h_w(static_cast<size_t>(N) * K);
+    std::vector<uint16_t> h_ws(static_cast<size_t>(N));
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            h_w[static_cast<size_t>(n) * K + k] =
+                static_cast<int8_t>(static_cast<int>((n * 31 + k * 17 + 5) % 255) - 127);
+        }
+        const float sc = 0.01f + 0.003f * static_cast<float>((n * 7) % 19);
+        h_ws[static_cast<size_t>(n)] = f32_to_fp16_rn(sc);
+    }
+
+    CpuW8A8Weights W;
+    CHECK(cpu_w8a8_pack_weights(h_w.data(), h_ws.data(),
+                                static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+                                W).is_ok());
+    CHECK(W.n_blocks == static_cast<uint32_t>((N + 15) / 16));
+    CHECK(W.packed.size() == static_cast<size_t>(W.n_blocks) * (K / 4) * 16);
+    CHECK(W.scales.size() == static_cast<size_t>(W.n_blocks) * 16);
+
+    CpuW8A8Act A;
+    CHECK(cpu_w8a8_quantize_act(h_x.data(), static_cast<uint32_t>(M),
+                                static_cast<uint32_t>(K),
+                                rot_block, rot_seed, A, nullptr).is_ok());
+    std::vector<uint16_t> got(static_cast<size_t>(M) * N);
+    CHECK(cpu_w8a8_linear_bf16(W, A, got.data(), nullptr).is_ok());
+
+    // Reference matching the GPU quantization math (double accumulation).
+    std::vector<float> row_tmp(K);
+    std::vector<int8_t> xq(static_cast<size_t>(M) * K);
+    std::vector<float> xs(static_cast<size_t>(M));
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            float v = bf16_to_f32(h_x[static_cast<size_t>(m) * K + k]);
+            if (rot_block == 128) v *= fmix32_sign(static_cast<uint32_t>(k), rot_seed);
+            row_tmp[k] = v;
+        }
+        if (rot_block == 128) {
+            for (int b = 0; b < K; b += 128) fwht128_cpu(&row_tmp[b]);
+        }
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            amax = std::max(amax, std::fabs(row_tmp[k]));
+        }
+        const float sc = amax / 127.0f;
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        xs[static_cast<size_t>(m)] = sc;
+        for (int k = 0; k < K; ++k) {
+            xq[static_cast<size_t>(m) * K + k] = static_cast<int8_t>(
+                roundeven_clamp_i8(row_tmp[k] * inv));
+        }
+    }
+    // Check quantized activations/scales/sums against the reference.
+    for (int m = 0; m < M; ++m) {
+        int32_t sum = 0;
+        for (int k = 0; k < K; ++k) {
+            CHECK(A.xq[static_cast<size_t>(m) * K + k] ==
+                  xq[static_cast<size_t>(m) * K + k]);
+            sum += xq[static_cast<size_t>(m) * K + k];
+        }
+        CHECK_NEAR(A.xs[static_cast<size_t>(m)], xs[static_cast<size_t>(m)], 1e-5);
+        CHECK(A.xsum[static_cast<size_t>(m)] == sum);
+    }
+
+    std::vector<float> ref(static_cast<size_t>(M) * N, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            double acc = 0.0;
+            const float wscale = fp16_to_f32(h_ws[static_cast<size_t>(n)]);
+            const float ascale = xs[static_cast<size_t>(m)];
+            for (int k = 0; k < K; ++k) {
+                acc += static_cast<double>(xq[static_cast<size_t>(m) * K + k]) * ascale *
+                       static_cast<double>(h_w[static_cast<size_t>(n) * K + k]) * wscale;
+            }
+            ref[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+        }
+    }
+
+    // Threaded result must be bit-identical to the single-thread result.
+    CpuW8A8Act A2;
+    CHECK(cpu_w8a8_quantize_act(h_x.data(), static_cast<uint32_t>(M),
+                                static_cast<uint32_t>(K),
+                                rot_block, rot_seed, A2, &pool).is_ok());
+    CHECK(A2.xq == A.xq);
+    CHECK(A2.xs == A.xs);
+    CHECK(A2.xsum == A.xsum);
+    std::vector<uint16_t> got2(static_cast<size_t>(M) * N);
+    CHECK(cpu_w8a8_linear_bf16(W, A2, got2.data(), &pool).is_ok());
+    CHECK(got2 == got);
+
+    double err2 = 0.0, na = 0.0, nb = 0.0, dot = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const float g = bf16_to_f32(got[i]);
+        const float r = ref[i];
+        const double d = static_cast<double>(g) - r;
+        err2 += d * d;
+        dot += static_cast<double>(g) * r;
+        na += static_cast<double>(g) * g;
+        nb += static_cast<double>(r) * r;
+    }
+    const double rel_l2 = std::sqrt(err2) / (std::sqrt(nb) + 1e-12);
+    const double cos = dot / (std::sqrt(na * nb) + 1e-12);
+    std::fprintf(stderr,
+                 "  [M=%2d N=%3d K=%4d rot=%3d] relL2=%.6f cos=%.7f\n",
+                 M, N, K, rot_block, rel_l2, cos);
+    CHECK(rel_l2 < 0.006);
+    CHECK(cos > 0.9999);
+}
+
+} // namespace
+
+int main() {
+    CpuThreadPool pool(4, false);
+    for (int rot : {0, 128}) {
+        run_case(pool, 8, 128, 256, rot, 1337u);
+        run_case(pool, 5, 70, 256, rot, 1337u);
+        run_case(pool, 9, 64, 256, rot, 1337u);
+        run_case(pool, 1, 64, 256, rot, 1337u);
+    }
+    // Actual Inkling MTP K sizes / RWHT-128 path.
+    run_case(pool, 8, 128, 2304, 0, 1337u);
+    run_case(pool, 8, 128, 2304, 128, 1337u);
+    run_case(pool, 8, 128, 1152, 0, 1337u);
+    TEST_MAIN_END();
+}

@@ -76,6 +76,7 @@ endif()
 add_library(loom_cpu STATIC
   src/cpu/cpu_thread_pool.cpp
   src/cpu/linear_i4_w4a8_avx512.cpp
+  src/cpu/linear_i8_w8a8_avx512.cpp
 )
 target_include_directories(loom_cpu
   PUBLIC
@@ -475,6 +476,14 @@ else()
   target_compile_options(bench_cpu_w4a8 PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_executable(bench_cpu_w8a8 tools/bench_cpu_w8a8.cpp)
+target_link_libraries(bench_cpu_w8a8 PRIVATE loom_cpu)
+if(MSVC)
+  target_compile_options(bench_cpu_w8a8 PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(bench_cpu_w8a8 PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(LOOM_HAS_HIP)
   add_library(loom_kv STATIC
     src/kv/kv_cache.cpp
@@ -559,6 +568,11 @@ if(LOOM_BUILD_TESTS)
   target_link_libraries(test_cpu_w4a8 PRIVATE loom_cpu)
   target_include_directories(test_cpu_w4a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
   add_test(NAME test_cpu_w4a8 COMMAND test_cpu_w4a8)
+
+  add_executable(test_cpu_w8a8 tests/unit/test_cpu_w8a8.cpp)
+  target_link_libraries(test_cpu_w8a8 PRIVATE loom_cpu)
+  target_include_directories(test_cpu_w8a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_cpu_w8a8 COMMAND test_cpu_w8a8)
 
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)

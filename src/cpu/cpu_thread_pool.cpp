@@ -1,4 +1,4 @@
-#include "loom/cpu_w4a8.hpp"
+#include "loom/cpu_aligned.hpp"
 
 #include <atomic>
 #include <condition_variable>
