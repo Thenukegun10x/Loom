@@ -54,7 +54,7 @@ LES eliminates part of that stall by **predicting layer `L+1`'s experts inside l
 3. **Shadow-overlapped H2D:** Predicted non-resident experts are queued on a dedicated `copy_stream_` *after* layer `L`'s demand copies, overlapping layer `L+1`'s PCIe transfer behind layer `L`'s GPU compute.
 4. **Self-calibrating auto-tune (RAM/PCIe aware):** Rather than hardcoding a fixed prefetch count, Loom measures real PCIe H2D bandwidth and adjacent-layer compute shadow during the first ~20 intervals (`raw_cap = 0.35 * est_shadow_ms * bw_h2d_gbps / expert_mb`, clamped `[0, 4]`), then adjusts the cap live over 128-prefetch windows based on observed precision (`< 0.42` / `< 0.55` / `>= 0.70`).
 
-**Current status:** LES runs on generic MoE CPU-hook decode (e.g., MiniCPM5-15B-A2.5B with `--gpu-paging off`). It is currently disabled on Inkling-2-Mini and bypassed under `gpu_paging=1` — see [Known limitations](#known-limitations). Offline causal ablations via `LOOM_TRACE_EXPERTS=<path>` showed that for Inkling's final four offloaded layers (`L20–23`), adjacent-layer shadow (`~0.185 ms`) is shorter than one `7.97 MB` INT8 expert DMA (`~0.295 ms` @ `27 GB/s`), whereas a causal `online_sgd` predictor over `L0–15` router logits feeding non-polluting prefetch slots during the `~5.4 ms` idle-PCIe window before `L20` can hide `~0.9–1.8 ms/tok` — planned as a future single-graph LES upgrade.
+**Current status:** LES runs on generic MoE CPU-hook decode (e.g., MiniCPM5-15B-A2.5B with `--gpu-paging off`). Host-hooked decode (`--gpu-paging off`) also works on Inkling-2-Mini now, but LES is disabled on Inkling and bypassed under `gpu_paging=1` — see [Known limitations](#known-limitations). Offline causal ablations via `LOOM_TRACE_EXPERTS=<path>` showed that for Inkling's final four offloaded layers (`L20–23`), adjacent-layer shadow (`~0.185 ms`) is shorter than one `7.97 MB` INT8 expert DMA (`~0.295 ms` @ `27 GB/s`), whereas a causal `online_sgd` predictor over `L0–15` router logits feeding non-polluting prefetch slots during the `~5.4 ms` idle-PCIe window before `L20` can hide `~0.9–1.8 ms/tok` — planned as a future single-graph LES upgrade.
 
 ---
 
@@ -206,6 +206,16 @@ With a packed `inkling-2-mini-nvfp4-rwht.loom` (~16.5 GiB: lossless NVFP4 `L0–
   --prompt-file "prompt.txt" --no-thinking --max-new 256 --temperature 0
 ```
 
+On a 32 GB card (e.g. Radeon AI PRO R9700) the same file can run fully resident: omit both `--expert-cache-gb` and `--offload-embeddings`, which loads all ~16.5 GiB of weights into VRAM and binds the L20–23 INT8 experts directly. Note that on Inkling any positive `--expert-cache-gb` enables expert offloading and also auto-pins the embedding table in RAM.
+
+```powershell
+# Fully resident on a 32 GB card (no offload flags)
+.\build\windows-release\loom_run.exe `
+  --model "G:\Models Hip Inference\Inkling-2-Mini\inkling-2-mini-nvfp4-rwht.loom" `
+  --kv-dtype int8 --max-seq 4096 --chunk-size 768 `
+  --prompt-file "prompt.txt" --no-thinking --max-new 256 --temperature 0
+```
+
 Useful flags for long-context / offloaded runs:
 - `--prompt-file <path>` — read a UTF-8 prompt directly from disk (avoids Windows CLI length limits)
 - `--kv-dtype int8` — `g32_fp16` INT8 KV cache (`136 B` vs `256 B` BF16 per head/token = `1.88×` smaller KV)
@@ -272,17 +282,21 @@ RX 9070 XT (`gfx1201`), greedy (`--temperature 0`), sequential runs with no comp
 
 ### Inkling-2-Mini (`inkling-2-mini-nvfp4-rwht.loom`, INT8 KV, `--offload-embeddings`)
 
-Measured on `main` (`55c2c83` for `2.6k`/short; `fc59b93` before decode fusions & `hLFU32` for `15k`/`30k`):
+Measured on `main` (`55c2c83` for `2.6k`/short; `fc59b93` before decode fusions & `hLFU32` for `15k`/`30k`; host-hooked `--gpu-paging off` rows measured on `6634214` + hook-filter fix, median of 3 runs):
 
 | Workload | Cache (`slots`) | Prefill | Decode | Hit rate / KV |
 |---|---|---:|---:|---:|
 | `APACHE-2.0.txt` (`2,631` tok, `ms=4096`, `c768`, 255 dec) | `0.42 GB` (`13`, `hLFU32`) | **3,639.0 tok/s** (723.0 ms) | **71.25 tok/s** (14.04 ms/tok) | **60.1%** (+5.8 pp vs LRU) / 174.5 MB |
 | C++20 SPSC prompt (`49` tok, `ms=4096`, `c768`, 255 dec) | `0.42 GB` (`13`, `hLFU32`) | 272.5 tok/s (179.8 ms) | **73.02 tok/s** (13.69 ms/tok) | **61.4%** (+3.5 pp vs LRU) / 174.5 MB |
 | C++20 SPSC prompt (`49` tok, LRU baseline, 255 dec) | `0.42 GB` (`13`, LRU) | 269.3 tok/s (181.9 ms) | 71.31 tok/s (14.02 ms/tok) | 57.9% / 174.5 MB |
+| `APACHE-2.0.txt` (`2,631` tok, `ms=4096`, `c768`, 255 dec, `--gpu-paging off`) | `0.42 GB` (`13`, host-hooked) | 3,661.7 tok/s (718.5 ms) | 64.51 tok/s (15.50 ms/tok) | 55.1% / 174.5 MB |
+| C++20 SPSC prompt (`56` tok, `ms=4096`, `c768`, 255 dec, `--gpu-paging off`) | `0.42 GB` (`13`, host-hooked) | 306.6 tok/s (182.6 ms) | 67.46 tok/s (14.82 ms/tok) | 59.8% / 174.5 MB |
 | Long ctx (`14,978` tok, `ms=16384`, `c768`, `fc59b93`, 23 dec) | `0.26 GB` (`8`, LRU) | **4,228.5 tok/s** (3,542.2 ms) | 56.06 tok/s (17.84 ms/tok) | 41.4% / 384.5 MB *(vs 699.5 MB BF16)* |
 | Ultra-long (`29,954` tok, `ms=32768`, `c512`, `fc59b93`, 23 dec) | `0.26 GB` (`8`, LRU) | 1,009.5 tok/s *(WDDM prefill spill)* | 51.62 tok/s (19.37 ms/tok) | 41.4% / 664.5 MB |
 
 On the `14,978`-token prompt, switching KV from BF16 to `g32_fp16` INT8 saved `315 MB` of VRAM and eliminated WDDM prefill spilling (`859.5 → 4,228.5 tok/s`, **4.92×** faster prefill). On `APACHE-2.0.txt`, `24/24` greedy tokens matched BF16 KV. Across both 255-token decode workloads, switching `gpu_paging=1` from pure LRU to `hLFU32` dropped H2D transfers by `3.77 GB` (`-12.7%`) on `APACHE-2.0.txt` and `2.34 GB` (`-8.5%`) on the C++20 prompt (`-0.33 ms/tok`).
+
+Host-hooked decode (`--gpu-paging off`, CPU slot resolution, `gpu_page=0`) uses the same layer-major group-staged prefill and is about **9% slower in decode** than GPU-managed `hLFU32` (`64.51` vs `71.25` tok/s on `APACHE-2.0.txt`; on the same 56-token SPSC prompt, fresh runs of default `hLFU32` measured `73.85–74.48` tok/s / `13.43–13.54 ms/tok`). Host-hooked H2D was `29.1 GB` (`APACHE-2.0.txt`) and `26.1 GB` (SPSC). Resident mode (omitting both offload flags) needs ~17 GiB VRAM and is not benchmarked on this 16 GB RX 9070 XT.
 
 ### Zaya-1.5-8B (`zaya-1.5-8b-mtp-i8.loom` / optional `zaya-1.5-8b-ar-i8.loom`, `0.0.1-alpha`, BF16 KV)
 
@@ -327,7 +341,7 @@ Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify
 ### Inkling-2-Mini alpha
 - **Decoding mode:** AR only (no companion draft / MTP head yet).
 - **LES status:** LES is currently disabled on Inkling (`tcfg.les_k = 0`) and bypassed under `gpu_paging=1`; the active decode cache optimization is GPU-side `hLFU32` eviction without speculative prefetching. Single-graph idle-bus prefetch (`online_sgd` over `L0–15` router logits into non-polluting prefetch slots) is not wired yet.
-- **CPU-hook fallback:** `--gpu-paging off` currently fails on Inkling with `ExpertTier hook count mismatch` (the `is_i8_layer` filter in `attach_tier_hooks` only runs in `FullStage`).
+- **Host-hooked paging (`--gpu-paging off`):** works on Inkling (hooks attach only to the offloaded INT8 `L20–23` routes, not the resident NVFP4 `L0–19` routes); it synchronizes per offloaded layer on the host and is slower than GPU-managed paging. LES remains disabled on Inkling.
 - **30k WDDM headroom:** At `29,954` tokens (`chunk=512`, `664.50 MB` INT8 KV) on Windows 16 GB cards, prefill sits at the WDDM spill boundary (`~1,010 tok/s`); `15k` tokens (`chunk=768`, `384.50 MB` INT8 KV) runs cleanly unspilled (`4,228.5 tok/s`).
 - **Validation:** Parity verified against standalone kernel references (INT8 KV, `qkv_m1`, `msg_gate`, `shortconv`, `router_bf16`) and `24/24` greedy match vs BF16 KV on `APACHE-2.0.txt`; full end-to-end eval suite vs Hugging Face is not automated.
 

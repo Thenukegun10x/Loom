@@ -4429,7 +4429,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         }
         for (uint32_t ni = 0; ni < static_cast<uint32_t>(nodes.size()); ++ni) {
             if (nodes[ni].qualified_name.find("moe_topk_route") == std::string::npos) continue;
-            if (s.use_inkling && mode == TierHookMode::FullStage) {
+            if (s.use_inkling) {
+                // Inkling graphs contain resident NVFP4 L0-19 routes and
+                // offloaded INT8 L20+ routes; only the latter exist in
+                // ExpertTier. Apply this for every tier mode, not just
+                // FullStage (DecodeRemap is used by --gpu-paging off).
                 bool is_i8_layer = false;
                 for (uint32_t nj = ni + 1u; nj < static_cast<uint32_t>(nodes.size()); ++nj) {
                     if (nodes[nj].qualified_name.find("moe_topk_route") != std::string::npos) break;
