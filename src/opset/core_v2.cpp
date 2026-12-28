@@ -4344,6 +4344,96 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
 
+    // Additive v2 ops for LFM3-VL / LFM3-Omni vision tower (and general LayerNorm / bias+GELU).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "layernorm"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"weight", dtype_bit(DType::BF16), false, false},
+            {"bias", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& b = c.inputs[2];
+            if (x.dtype != DType::BF16 || w.dtype != DType::BF16 || b.dtype != DType::BF16 ||
+                x.rank != 2 || w.rank != 1 || b.rank != 1 ||
+                w.dims[0] != x.dims[1] || b.dims[0] != x.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.layernorm@v2: expected BF16 [M,C], [C], [C]");
+            }
+            if (!c.explicit_outputs.empty() && !x.same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.layernorm@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(c.inputs[0]); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    for (const char* bname : {"bias_gelu", "bias_add"}) {
+        OpSchema s;
+        s.domain = "core"; s.name = bname; s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"bias", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& b = c.inputs[1];
+            if (x.dtype != DType::BF16 || b.dtype != DType::BF16 || x.rank != 2 || b.rank != 1 || b.dims[0] != x.dims[1])
+                return Status::error(StatusCode::VerifyFailed, "core.bias_*@v2: expected BF16 [M,C], [C]");
+            if (!c.explicit_outputs.empty() && !x.same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.bias_*@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(c.inputs[0]); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "lfm3_vision_conv2d"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"bg", dtype_bit(DType::BF16), false, false},
+            {"cg", dtype_bit(DType::BF16), false, false},
+            {"weight", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"height", AttrKind::I64, true, false, int64_t{0}},
+            {"width", AttrKind::I64, true, false, int64_t{0}},
+            {"merge_size", AttrKind::I64, false, true, int64_t{2}},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& bg = c.inputs[0];
+            const TensorDesc& cg = c.inputs[1];
+            const TensorDesc& w = c.inputs[2];
+            if (bg.dtype != DType::BF16 || cg.dtype != DType::BF16 || w.dtype != DType::BF16 ||
+                bg.rank != 2 || !bg.same_shape(cg) || w.rank != 4 ||
+                w.dims[0] != bg.dims[1] || w.dims[1] != 1 || w.dims[2] != 3 || w.dims[3] != 3) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_vision_conv2d@v2: expected BF16 [N,C], [N,C], [C,1,3,3]");
+            }
+            if (!c.explicit_outputs.empty() && !bg.same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_vision_conv2d@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(c.inputs[0]); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
     return registry.register_op(std::move(mred));
 }
 

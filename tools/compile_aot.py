@@ -5188,6 +5188,100 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
     return "\n".join(parts)
 
 
+def _emit_vision_cpp(entry_ids: set, arch: str) -> str:
+    parts = []
+    if "flydsl_layernorm_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_layernorm_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_layernorm_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t C = static_cast<int32_t>(x.dims[1]);
+    if (M <= 0 || C <= 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs ? ctx.attrs->get_f64("eps", 1e-6) : 1e-6);
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[ctx.num_inputs], M, C, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "layernorm failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
+    if "flydsl_bias_gelu_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_bias_gelu_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_bias_gelu_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t C = static_cast<int32_t>(x.dims[1]);
+    if (M <= 0 || C <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[ctx.num_inputs], M, C, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "bias_gelu failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
+    if "flydsl_bias_add_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_bias_add_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_bias_add_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t C = static_cast<int32_t>(x.dims[1]);
+    if (M <= 0 || C <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[ctx.num_inputs], M, C, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "bias_add failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
+    if "flydsl_lfm3_vision_conv2d_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_lfm3_vision_conv2d_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_lfm3_vision_conv2d_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& bg = ctx.inputs[0];
+    const int32_t N = static_cast<int32_t>(bg.dims[0]);
+    const int32_t C = static_cast<int32_t>(bg.dims[1]);
+    if (N <= 0 || C <= 0) return Status::ok();
+    const int32_t H = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("height", 0) : 0);
+    const int32_t W = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("width", 0) : 0);
+    const int32_t merge = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("merge_size", 2) : 2);
+    if (H <= 0 || W <= 0 || merge <= 0 || H * W != N) {{
+        return Status::error(StatusCode::InvalidArg, "lfm3_vision_conv2d: invalid height/width/merge_size");
+    }}
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[ctx.num_inputs], N, C, H, W, merge, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "lfm3_vision_conv2d failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
+    return "\n".join(parts)
+
+
+def _emit_vision_reg(entry_ids: set, arch: str) -> str:
+    parts = []
+    specs = [
+        ("flydsl_layernorm_bf16", "layernorm", "{DType::BF16, DType::BF16, DType::BF16}"),
+        ("flydsl_bias_gelu_bf16", "bias_gelu", "{DType::BF16, DType::BF16}"),
+        ("flydsl_bias_add_bf16", "bias_add", "{DType::BF16, DType::BF16}"),
+        ("flydsl_lfm3_vision_conv2d_bf16", "lfm3_vision_conv2d", "{DType::BF16, DType::BF16, DType::BF16}"),
+    ]
+    for kid, op_name, in_dt in specs:
+        if kid in entry_ids:
+            parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "{op_name}", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "{kid}";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {in_dt};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.launch = launch_{kid};
+        ke.init_module = init_{kid};
+        ke.unload_module = unload_{kid};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    return "\n".join(parts)
+
+
 def _emit_lfm3_cpp(entry_ids: set, arch: str) -> str:
     if "flydsl_lfm3_shortconv_bf16" not in entry_ids:
         return ""
@@ -6355,6 +6449,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_moe_v2_cpp(entry_ids, arch)
         + _emit_zaya_cpp(entry_ids, arch)
         + _emit_lfm3_cpp(entry_ids, arch)
+        + _emit_vision_cpp(entry_ids, arch)
         + _emit_dflash2_cpp(entry_ids, arch)
         + "\n} // namespace\n\n"
         + f"Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry& kernels) {{\n"
@@ -6375,6 +6470,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_zaya_reg(entry_ids, arch)
         + "\n"
         + _emit_lfm3_reg(entry_ids, arch)
+        + "\n"
+        + _emit_vision_reg(entry_ids, arch)
         + "\n"
         + _emit_dflash2_reg(entry_ids, arch)
         + "\n"
@@ -6441,6 +6538,9 @@ def main() -> int:
     zaya_file = kernels_dir / "zaya.py"
     if zaya_file.is_file():
         dep_files.append(zaya_file.resolve())
+    vision_file = kernels_dir / "vision_v2.py"
+    if vision_file.is_file():
+        dep_files.append(vision_file.resolve())
     expert_copy_file = kernels_dir / "expert_copy.py"
     expert_copy_file = expert_copy_file.resolve() if expert_copy_file.is_file() else None
     expert_page_file = kernels_dir / "expert_page.py"

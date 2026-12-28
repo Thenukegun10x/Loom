@@ -337,6 +337,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_dflash2_gather_rows_bf16
     flydsl_kv_tree_compact_bf16
     flydsl_lfm3_shortconv_commit_bf16
+    flydsl_layernorm_bf16
+    flydsl_bias_gelu_bf16
+    flydsl_bias_add_bf16
+    flydsl_lfm3_vision_conv2d_bf16
   )
 
   if(WIN32)
@@ -391,6 +395,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/linear_i8_w8a8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/moe_v2.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/zaya.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/vision_v2.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_copy.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_page.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_les.py"
@@ -654,6 +659,11 @@ if(LOOM_BUILD_TESTS)
     target_include_directories(test_dflash2_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_dflash2_gpu COMMAND test_dflash2_gpu)
 
+    add_executable(test_lfm3_vision tests/unit/test_lfm3_vision.cpp)
+    target_link_libraries(test_lfm3_vision PRIVATE loom_engine loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_lfm3_vision PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_lfm3_vision COMMAND test_lfm3_vision)
+
     add_executable(test_nvfp4 tests/unit/test_nvfp4.cpp)
     target_link_libraries(test_nvfp4 PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_nvfp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
@@ -667,6 +677,7 @@ if(LOOM_BUILD_TESTS)
     add_library(loom_engine STATIC
       src/runtime/engine.cpp
       src/runtime/expert_tier.cpp
+      src/runtime/lfm3_vision.cpp
     )
     target_include_directories(loom_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(loom_engine PUBLIC loom_text loom_io loom_kv loom_flydsl_kernels loom_core hip::host)

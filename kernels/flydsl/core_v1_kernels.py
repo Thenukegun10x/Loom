@@ -1794,6 +1794,12 @@ from zaya import (
     make_sdpa_kv_sf_launcher,
     make_sdpa_kv_sf_wmma_launcher,
 )
+from vision_v2 import (
+    make_bias_add_launcher,
+    make_bias_gelu_launcher,
+    make_layernorm_launcher,
+    make_lfm3_vision_conv2d_launcher,
+)
 from expert_copy import make_expert_copy_batch_launcher
 from expert_page import make_expert_page_plan_launcher
 from expert_les import make_expert_page_plan_les_launcher, make_les_tap_launcher
@@ -1933,6 +1939,10 @@ FACTORIES = {
     "sdpa_kv_tree_g4": make_sdpa_kv_tree_g4_launcher,
     "sdpa_kv_tree_splitk_g4": make_sdpa_kv_tree_splitk_g4_launcher,
     "sdpa_kv_splitk_g4": make_sdpa_kv_splitk_g4_launcher,
+    "layernorm": make_layernorm_launcher,
+    "bias_gelu": make_bias_gelu_launcher,
+    "bias_add": make_bias_add_launcher,
+    "lfm3_vision_conv2d": make_lfm3_vision_conv2d_launcher,
     "sdpa_kv_tiled": make_sdpa_kv_tiled_launcher,
     "sdpa_kv_wmma": make_sdpa_kv_wmma_launcher,
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
