@@ -3147,6 +3147,7 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
     has_qkv4_wmma = "flydsl_linear_i8_w8a8_qkv4_wmma_bf16" in entry_ids
     has_gu_m1 = "flydsl_linear_i8_w8a8_gu_silu_m1_bf16" in entry_ids
     has_gu_m8 = "flydsl_linear_i8_w8a8_gu_silu_m8_bf16" in entry_ids
+    has_gu_m16 = "flydsl_linear_i8_w8a8_gu_silu_m16_bf16" in entry_ids
     has_reg4 = "flydsl_act_rwht_quant_a8_pt_reg4_bf16" in entry_ids
     has_reg16 = "flydsl_act_rwht_quant_a8_pt_reg16_bf16" in entry_ids
     has_reg32 = "flydsl_act_rwht_quant_a8_pt_reg32_bf16" in entry_ids
@@ -3187,6 +3188,7 @@ def _emit_linear_i8_w8a8_cpp(entry_ids: set, arch: str) -> str:
     gu_base_sym = f"loom_aot_flydsl_linear_i8_w8a8_gu_silu_bf16_{arch}"
     gu_m1_sym = f"loom_aot_flydsl_linear_i8_w8a8_gu_silu_m1_bf16_{arch}" if has_gu_m1 else gu_base_sym
     gu_m8_sym = f"loom_aot_flydsl_linear_i8_w8a8_gu_silu_m8_bf16_{arch}" if has_gu_m8 else gu_base_sym
+    gu_m16_sym = f"loom_aot_flydsl_linear_i8_w8a8_gu_silu_m16_bf16_{arch}" if has_gu_m16 else gu_m8_sym
     qkv_wmma_sym = f"loom_aot_flydsl_linear_i8_w8a8_qkv_wmma_bf16_{arch}" if has_qkv_wmma else ""
     qkv4_sym = f"loom_aot_flydsl_linear_i8_w8a8_qkv4_bf16_{arch}" if has_qkv4 else ""
     qkv4_wmma_sym = f"loom_aot_flydsl_linear_i8_w8a8_qkv4_wmma_bf16_{arch}" if has_qkv4_wmma else ""
@@ -3486,9 +3488,11 @@ static void init_linear_i8_w8a8_gu_silu_pair_bf16() {{
     init_flydsl_linear_i8_w8a8_gu_silu_bf16();
 {"    init_flydsl_linear_i8_w8a8_gu_silu_m1_bf16();" if has_gu_m1 else ""}
 {"    init_flydsl_linear_i8_w8a8_gu_silu_m8_bf16();" if has_gu_m8 else ""}
+{"    init_flydsl_linear_i8_w8a8_gu_silu_m16_bf16();" if has_gu_m16 else ""}
 }}
 
 static void unload_linear_i8_w8a8_gu_silu_pair_bf16() {{
+{"    unload_flydsl_linear_i8_w8a8_gu_silu_m16_bf16();" if has_gu_m16 else ""}
 {"    unload_flydsl_linear_i8_w8a8_gu_silu_m8_bf16();" if has_gu_m8 else ""}
 {"    unload_flydsl_linear_i8_w8a8_gu_silu_m1_bf16();" if has_gu_m1 else ""}
     unload_flydsl_linear_i8_w8a8_gu_silu_bf16();
@@ -3532,6 +3536,9 @@ static Status launch_linear_i8_w8a8_gu_silu_bf16(void* const* bufs, const Launch
             x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, ctx.stream);
     }} else if (M == 7) {{
         rc = {gu_base_sym}_call(
+            x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, ctx.stream);
+    }} else if (M >= 12) {{
+        rc = {gu_m16_sym}_call(
             x_q, x_s, bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, N, K, ctx.stream);
     }} else {{
         rc = {gu_m8_sym}_call(
@@ -5552,6 +5559,7 @@ static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContex
         ke.predicate = [](const KernelMatchQuery& q) {{
             if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
             if (!q.attrs || !q.attrs->get_bool("causal", false)) return false;
+            if (!q.attrs->get_bool("tiled", true)) return false;
             if (q.attrs->get_i64("sliding_window", 0) != 0) return false;
             const TensorDesc& qd = (*q.inputs)[0];
             const TensorDesc& kd = (*q.inputs)[1];

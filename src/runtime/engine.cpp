@@ -4381,11 +4381,6 @@ struct LoomEngine::Impl {
     bool use_dflash2 = false;
     std::vector<void*> lfm3_conv_backup;
     std::vector<void*> dflash2_conv_gated;
-    std::vector<void*> dflash2_kv_k_snap;
-    std::vector<void*> dflash2_kv_v_snap;
-    std::vector<void*> dflash2_conv_snap;
-    int64_t dflash2_snap_pos = -1;
-    int64_t dflash2_snap_kv_rows = 0;
     void* d_dflash_cand = nullptr;
     void* d_dflash_scores = nullptr;
     void* d_spec_count = nullptr;
@@ -5363,25 +5358,6 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 !s.d_tree_path || !s.d_compact_status) {
                 return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 selector/tree buffers");
             }
-            const size_t kv_row_bytes = static_cast<size_t>(s.cfg.num_key_value_heads) *
-                                        static_cast<size_t>(s.cfg.head_dim) * sizeof(uint16_t);
-            const size_t kv_layer_bytes = static_cast<size_t>(s.kv_seq_cap) * kv_row_bytes;
-            s.dflash2_kv_k_snap.assign(s.cfg.num_hidden_layers, nullptr);
-            s.dflash2_kv_v_snap.assign(s.cfg.num_hidden_layers, nullptr);
-            s.dflash2_conv_snap.assign(s.cfg.num_hidden_layers, nullptr);
-            for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
-                s.dflash2_kv_k_snap[l] = draft_alloc(kv_layer_bytes);
-                s.dflash2_kv_v_snap[l] = draft_alloc(kv_layer_bytes);
-                if (!s.dflash2_kv_k_snap[l] || !s.dflash2_kv_v_snap[l]) {
-                    return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 KV snapshot buffers");
-                }
-                if (s.cfg.lfm3_layer_kind(l) == 0u) {
-                    s.dflash2_conv_snap[l] = draft_alloc(st_b);
-                    if (!s.dflash2_conv_snap[l]) {
-                        return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 conv snapshots");
-                    }
-                }
-            }
             if (hipHostMalloc(&s.h_dflash_cand, rows * 16u * sizeof(int32_t), 0) != hipSuccess ||
                 hipHostMalloc(&s.h_dflash_scores, rows * 16u * 16u * sizeof(float), 0) != hipSuccess) {
                 return Status::error(StatusCode::OutOfMemory, "failed allocating pinned DFlash2 selector host buffers");
@@ -5576,7 +5552,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                            s.d_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
                                            s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
                                            s.lfm3_conv, g, binds, greedy_out, s.d_emb_1,
-                                           s.use_dflash2 ? nullptr : tap_layers_ptr, false);
+                                           s.use_dflash2 ? nullptr : tap_layers_ptr, false, true);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
@@ -6207,8 +6183,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         std::vector<InputBind> vlbinds;
         if (Status st = build_lfm3_lm_head_m_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                    s.verify_M, s.d_verify_hidden, s.d_verify_logits,
-                                                   s.d_verify_argmax, s.d_verify_margin, vlg, vlbinds); !st) return st;
-        if (Status st = compile_capture(vlg, vlbinds, {s.d_verify_logits, s.d_verify_argmax, s.d_verify_margin},
+                                                   s.d_verify_argmax, nullptr, vlg, vlbinds); !st) return st;
+        if (Status st = compile_capture(vlg, vlbinds, {s.d_verify_logits, s.d_verify_argmax},
                                         s.dflash2_verify_lm_exec, s.dflash2_verify_lm_b); !st) return st;
 
         {
@@ -7363,32 +7339,6 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     const auto t_pf1 = std::chrono::steady_clock::now();
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-    if (run_dflash2) {
-        const int64_t snap_rows = static_cast<int64_t>(req.prompt_ids.size());
-        const size_t snap_row_bytes = static_cast<size_t>(s.cfg.num_key_value_heads) *
-                                      static_cast<size_t>(s.cfg.head_dim) * sizeof(uint16_t);
-        const size_t snap_bytes = static_cast<size_t>(snap_rows) * snap_row_bytes;
-        for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
-            if (!hip_ok(hipMemcpyAsync(s.dflash2_kv_k_snap[l], s.kv.layer_k(l), snap_bytes,
-                                       hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 kv snap K") ||
-                !hip_ok(hipMemcpyAsync(s.dflash2_kv_v_snap[l], s.kv.layer_v(l), snap_bytes,
-                                       hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 kv snap V")) {
-                s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "DFlash2 prefill KV snapshot failed");
-            }
-            if (s.cfg.lfm3_layer_kind(l) == 0u) {
-                const size_t st_bytes = 6ull * static_cast<size_t>(s.cfg.hidden_size) * sizeof(uint16_t);
-                if (!hip_ok(hipMemcpyAsync(s.dflash2_conv_snap[l], s.lfm3_conv[l], st_bytes,
-                                           hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 conv snap")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "DFlash2 prefill conv snapshot failed");
-                }
-            }
-        }
-        s.dflash2_snap_pos = snap_rows;
-        s.dflash2_snap_kv_rows = snap_rows;
-    }
-
     if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3) {
         out.prefix_cache_disk_saved = prefix_cache_save(
             req.prefix_cache_path, s.kv, s.cfg,
@@ -7496,8 +7446,6 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             std::vector<int32_t> dbg_depth, dbg_anc;
             if (df2_trace) { dbg_depth.resize(static_cast<size_t>(B)); dbg_anc.resize(static_cast<size_t>(B)); }
             int32_t* host_verify_argmax = s.h_verify_argmax ? s.h_verify_argmax : local_argmax.data();
-            std::vector<float> local_margin(static_cast<size_t>(s.verify_M), 0.0f);
-            float* host_verify_margin = s.h_verify_margin ? s.h_verify_margin : local_margin.data();
             std::vector<uint16_t> h_dflash_logits;
             if (sampling_req) h_dflash_logits.resize(static_cast<size_t>(B) * static_cast<size_t>(Vrow));
             int32_t p = pos;
@@ -7560,9 +7508,6 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 if (!hip_ok(hipMemcpyAsync(host_verify_argmax, s.d_verify_argmax,
                                            static_cast<size_t>(B) * sizeof(int32_t),
                                            hipMemcpyDeviceToHost, s.stream), "D2H dflash2 verify argmax") ||
-                    !hip_ok(hipMemcpyAsync(host_verify_margin, s.d_verify_margin,
-                                           static_cast<size_t>(B) * sizeof(float),
-                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 verify margin") ||
                     !hip_ok(hipMemcpyAsync(host_tree_tok, s.d_tree_tokens,
                                            static_cast<size_t>(B) * sizeof(int32_t),
                                            hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree tokens") ||
@@ -7592,7 +7537,6 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 std::vector<double> accepted_lps;
                 host_tree_path[0] = 0;
                 for (int64_t i = 1; i < B; ++i) host_tree_path[i] = 0;
-                bool near_tie = false;
                 if (!sampling_req) {
                     int row = 0;
                     while (true) {
@@ -7606,24 +7550,13 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                                 }
                             }
                         }
-                        if (child < 0 || (child > 1 && std::getenv("LOOM_DF2_ROW1"))) {
+                        if (child < 0) {
                             bonus = v;
                             break;
                         }
                         host_tree_path[++accepted_drafts] = child;
                         accepted_tokens.push_back(host_tree_tok[child]);
                         row = child;
-                    }
-                    const char* fbp = std::getenv("LOOM_DF2_FALLBACK_BEFORE");
-                    const bool force_fb = std::getenv("LOOM_DF2_FORCE_FALLBACK") ||
-                                          (fbp && p < static_cast<int32_t>(std::strtol(fbp, nullptr, 10)));
-                    const float kDf2NearTieMargin = force_fb ? 1e30f : 0.5f;
-                    for (int i = 0; i <= accepted_drafts; ++i) {
-                        const int r = host_tree_path[i];
-                        if (!(host_verify_margin[r] >= kDf2NearTieMargin)) {
-                            near_tie = true;
-                            break;
-                        }
                     }
                 } else {
                     std::vector<int32_t> sample_hist(penalty_history);
@@ -7662,116 +7595,31 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
 
                 int32_t accepted_rows = static_cast<int32_t>(accepted_drafts + 1);
                 if (df2_trace) {
-                    std::fprintf(stderr, "[df2] p=%d anchor=%d acc=%d near_tie=%d path:", p, anchor_tok,
-                                 accepted_drafts, near_tie ? 1 : 0);
+                    std::fprintf(stderr, "[df2] p=%d anchor=%d acc=%d path:", p, anchor_tok, accepted_drafts);
                     for (int i = 0; i <= accepted_drafts; ++i) {
                         const int r = host_tree_path[i];
-                        std::fprintf(stderr, " %d(tok=%d,d=%d,a=%x,m=%.3f)", r, host_tree_tok[r],
+                        std::fprintf(stderr, " %d(tok=%d,d=%d,a=%x)", r, host_tree_tok[r],
                                      dbg_depth.empty() ? 0 : dbg_depth[r],
-                                     dbg_anc.empty() ? 0 : dbg_anc[r],
-                                     (r < B) ? host_verify_margin[r] : 0.0f);
+                                     dbg_anc.empty() ? 0 : dbg_anc[r]);
                     }
                     std::fprintf(stderr, " root_arg=%d bonus=%d\n", host_verify_argmax[0], bonus);
                     std::fflush(stderr);
                 }
-                if (near_tie) {
-                    // Discard all proposals for this round. Restore the last exact target
-                    // snapshot, replay the already-emitted tokens with M=1 decode to reach
-                    // the current anchor, then take one exact M=1 greedy step.
-                    if (s.dflash2_snap_pos < 0 || s.dflash2_snap_pos > p) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, "DFlash2 snapshot state invalid");
-                    }
-                    const size_t snap_row_bytes = static_cast<size_t>(s.cfg.num_key_value_heads) *
-                                                  static_cast<size_t>(s.cfg.head_dim) * sizeof(uint16_t);
-                    const size_t restore_bytes = static_cast<size_t>(s.dflash2_snap_kv_rows) * snap_row_bytes;
-                    for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
-                        if (!hip_ok(hipMemcpyAsync(s.kv.layer_k(l), s.dflash2_kv_k_snap[l], restore_bytes,
-                                                   hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 restore K") ||
-                            !hip_ok(hipMemcpyAsync(s.kv.layer_v(l), s.dflash2_kv_v_snap[l], restore_bytes,
-                                                   hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 restore V")) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "DFlash2 snapshot KV restore failed");
-                        }
-                        if (s.cfg.lfm3_layer_kind(l) == 0u) {
-                            if (!hip_ok(hipMemcpyAsync(s.lfm3_conv[l], s.dflash2_conv_snap[l], st_bytes,
-                                                       hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 restore conv")) {
-                                s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "DFlash2 snapshot conv restore failed");
-                            }
-                        }
-                    }
-                    const int64_t prompt_len = static_cast<int64_t>(req.prompt_ids.size());
-                    for (int64_t rp = s.dflash2_snap_pos; rp < static_cast<int64_t>(p); ++rp) {
-                        const int64_t gi = rp - prompt_len;
-                        if (gi < 0 || gi >= static_cast<int64_t>(out.generated_ids.size())) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::Internal, "DFlash2 replay token index out of range");
-                        }
-                        if (!s.step_token(out.generated_ids[static_cast<size_t>(gi)], static_cast<int32_t>(rp),
-                                          false, err)) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, err);
-                        }
-                    }
-                    if (!s.step_token(anchor_tok, p, true, err)) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, err);
-                    }
-                    const int32_t bonus_exact =
-                        argmax_bf16_row(s.h_logits.data(), s.cfg.effective_vocab_size());
-                    const int64_t new_snap_rows = static_cast<int64_t>(p) + 1;
-                    const size_t save_bytes = static_cast<size_t>(new_snap_rows) * snap_row_bytes;
-                    for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
-                        if (!hip_ok(hipMemcpyAsync(s.dflash2_kv_k_snap[l], s.kv.layer_k(l), save_bytes,
-                                                   hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 save K") ||
-                            !hip_ok(hipMemcpyAsync(s.dflash2_kv_v_snap[l], s.kv.layer_v(l), save_bytes,
-                                                   hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 save V")) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "DFlash2 snapshot KV save failed");
-                        }
-                        if (s.cfg.lfm3_layer_kind(l) == 0u) {
-                            if (!hip_ok(hipMemcpyAsync(s.dflash2_conv_snap[l], s.lfm3_conv[l], st_bytes,
-                                                       hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 save conv")) {
-                                s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "DFlash2 snapshot conv save failed");
-                            }
-                        }
-                    }
-                    s.dflash2_snap_pos = new_snap_rows;
-                    s.dflash2_snap_kv_rows = new_snap_rows;
-                    accepted_drafts = 0;
-                    accepted_tokens.clear();
-                    accepted_lps.clear();
-                    accepted_rows = 1;
-                    bonus = bonus_exact;
-                    bonus_lp = 0.0;
-                    for (int64_t i = 0; i < B; ++i) host_tree_path[i] = 0;
-                } else {
-                    if (!hip_ok(hipMemcpyAsync(s.d_spec_count, &accepted_rows, sizeof(int32_t),
-                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 commit count") ||
-                        !hip_ok(hipMemcpyAsync(s.d_tree_path, host_tree_path,
-                                               static_cast<size_t>(B) * sizeof(int32_t),
-                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 tree path")) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, "DFlash2 commit/compact H2D failed");
-                    }
-                    if (Status st = s.dflash2_compact_exec.run(*s.dflash2_compact_b, s.stream); !st) {
-                        s.clear_prefix_cache_unlocked();
-                        return st;
-                    }
-                    if (Status st = s.dflash2_commit_exec.run(*s.dflash2_commit_b, s.stream); !st) {
-                        s.clear_prefix_cache_unlocked();
-                        return st;
-                    }
+                if (!hip_ok(hipMemcpyAsync(s.d_spec_count, &accepted_rows, sizeof(int32_t),
+                                           hipMemcpyHostToDevice, s.stream), "H2D dflash2 commit count") ||
+                    !hip_ok(hipMemcpyAsync(s.d_tree_path, host_tree_path,
+                                           static_cast<size_t>(B) * sizeof(int32_t),
+                                           hipMemcpyHostToDevice, s.stream), "H2D dflash2 tree path")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "DFlash2 commit/compact H2D failed");
                 }
-                if (near_tie) {
-                    if (!hip_ok(hipMemcpyAsync(s.d_tree_path, host_tree_path,
-                                               static_cast<size_t>(B) * sizeof(int32_t),
-                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 fallback ctx path")) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, "DFlash2 fallback ctx path H2D failed");
-                    }
+                if (Status st = s.dflash2_compact_exec.run(*s.dflash2_compact_b, s.stream); !st) {
+                    s.clear_prefix_cache_unlocked();
+                    return st;
+                }
+                if (Status st = s.dflash2_commit_exec.run(*s.dflash2_commit_b, s.stream); !st) {
+                    s.clear_prefix_cache_unlocked();
+                    return st;
                 }
                 for (int64_t i = 0; i < B; ++i) {
                     host_ctx_pos[i] = (i < accepted_rows) ? (p + static_cast<int32_t>(i)) : -1;
@@ -8672,7 +8520,49 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
             }
         }
     }
-    if (s.use_draft) {
+    if (s.use_dflash2) {
+        std::vector<int32_t> btok = make_profile_tokens(static_cast<size_t>(s.draft_B), s.cfg.vocab_size, 0xb10c);
+        std::vector<int32_t> bpos(static_cast<size_t>(s.draft_B), 0);
+        for (int64_t i = 0; i < s.draft_B; ++i) bpos[static_cast<size_t>(i)] = static_cast<int32_t>(prompt_len) + static_cast<int32_t>(i);
+        int32_t bseq = static_cast<int32_t>(prompt_len) + static_cast<int32_t>(s.draft_B);
+        int32_t anc = btok[0];
+        std::vector<int32_t> tpar(static_cast<size_t>(s.draft_B), 0), tdep(static_cast<size_t>(s.draft_B), 0), tanc(static_cast<size_t>(s.draft_B), 1);
+        tpar[0] = -1;
+        for (int64_t i = 1; i < s.draft_B; ++i) {
+            tpar[static_cast<size_t>(i)] = static_cast<int32_t>(i - 1);
+            tdep[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+            tanc[static_cast<size_t>(i)] = (1 << (i + 1)) - 1;
+        }
+        (void)hipMemcpyAsync(s.d_block_tok, btok.data(), btok.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_block_pos, bpos.data(), bpos.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_block_seq, &bseq, sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_prev_id, &anc, sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_tree_tokens, btok.data(), btok.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_tree_parent, tpar.data(), tpar.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_tree_depth, tdep.data(), tdep.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_tree_anc, tanc.data(), tanc.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_tree_path, tdep.data(), tdep.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)hipMemcpyAsync(s.d_ctx_pos_verify, bpos.data(), bpos.size() * sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        int32_t cnt = 4;
+        (void)hipMemcpyAsync(s.d_spec_count, &cnt, sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+        (void)s.kv.prepare_explicit(bpos.data(), static_cast<int32_t>(s.draft_B), bseq, s.stream);
+        auto run_prof = [&](const char* label, Executable& ex, Bindings& b, bool ablate) {
+            if (!section_enabled(label)) return;
+            std::vector<Executable::NodeProfile> prof;
+            double wall_ms = 0.0;
+            ex.set_profile_ablate(ablate);
+            if (Status st = ex.profile_nodes(b, s.stream, 10, prof, &wall_ms); st) {
+                dump_profile_section(label, prof, wall_ms, out);
+            }
+        };
+        run_prof("draft block", s.dflash2_block_exec, *s.dflash2_block_b, false);
+        run_prof("dflash2 head", s.dflash2_head_exec, *s.dflash2_head_b, false);
+        run_prof("target verify", s.dflash2_verify_exec, *s.dflash2_verify_b, true);
+        run_prof("dflash2 verify lm", s.dflash2_verify_lm_exec, *s.dflash2_verify_lm_b, false);
+        run_prof("dflash2 ctx", s.dflash2_ctx_verify_exec, *s.dflash2_ctx_verify_b, false);
+        run_prof("dflash2 commit", s.dflash2_commit_exec, *s.dflash2_commit_b, false);
+        if (s.dflash2_compact_b) run_prof("dflash2 compact", s.dflash2_compact_exec, *s.dflash2_compact_b, false);
+    } else if (s.use_draft) {
         if (section_enabled("draft block")) {
             if (s.d_emb_block) {
                 std::vector<int32_t> btok = make_profile_tokens(static_cast<size_t>(s.draft_B), s.cfg.vocab_size, 0xb10c);

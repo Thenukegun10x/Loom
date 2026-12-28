@@ -114,24 +114,70 @@ def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int
     return launch, sample_args
 
 
-def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int = 32):
-    """Per-row exact top-k over BF16 logits [rows+start_row, V] (ties: lower id).
+def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int = 16):
+    """Single-pass per-row exact top-k over BF16 logits [rows+start_row, V] (ties: lower id).
 
-    Writes CAND [rows, k] INT32, UNARY [rows, k] FP32 (raw logit values). Uses a
-    BF16 workspace copy [rows, V] and masks selected entries between passes.
+    Writes CAND [rows, k] INT32, UNARY [rows, k] FP32 (raw logit values), and
+    MASS [rows] FP32 (log of top-k softmax mass relative to full vocabulary).
+    Uses per-thread sorted top-16 registers + online softmax (zero workspace traffic).
+    Uses 128-bit BufferCopy128b loads when row base and V are multiples of 8 BF16.
     """
     assert dtype_str == "bf16"
-    assert k == 16 and warps == 32
+    assert k == 16 and warps in (16, 32)
     block_size = warps * 32
     neg_inf = fx.Float32(-3.402823466e38)
     imax = fx.Int32(0x7FFFFFFF)
-    mask_bf = neg_inf.to(fx.BFloat16)
+
+    def _scf_if(cond, inits, then_fn):
+        res_tys = [v.ir_value().type for v in inits]
+        if_op = scf.IfOp(cond.ir_value(), res_tys, has_else=True)
+        with ir.InsertionPoint(if_op.then_block):
+            nxt = then_fn(inits)
+            scf.yield_([v.ir_value() for v in nxt])
+        with ir.InsertionPoint(if_op.else_block):
+            scf.yield_([v.ir_value() for v in inits])
+        out = []
+        for idx, init in enumerate(inits):
+            if isinstance(init, fx.Float32):
+                out.append(fx.Float32(if_op.results[idx]))
+            else:
+                out.append(fx.Int32(if_op.results[idx]))
+        return out
+
+    def _insert_sorted(tv_ti, v, idx):
+        last_v = tv_ti[k - 1]
+        last_i = tv_ti[2 * k - 1]
+        take = (v > last_v) | ((v == last_v) & (idx < last_i))
+
+        def _do_insert(vals):
+            out_v = list(vals[:k])
+            out_i = list(vals[k:])
+            cv, ci = v, idx
+            for s in range_constexpr(k):
+                sv, si = out_v[s], out_i[s]
+                tk = (cv > sv) | ((cv == sv) & (ci < si))
+                out_v[s] = tk.select(cv, sv)
+                out_i[s] = tk.select(ci, si)
+                cv = tk.select(sv, cv)
+                ci = tk.select(si, ci)
+            return out_v + out_i
+
+        return _scf_if(take, tv_ti, _do_insert)
+
+    def _update_lse(m, l, v):
+        m_new = (v > m).select(v, m)
+        alpha = fmath.exp2((m - m_new) * fx.Float32(_LOG2E))
+        p = fmath.exp2((v - m_new) * fx.Float32(_LOG2E))
+        return m_new, l * alpha + p
 
     @fx.struct
     class TopkShared:
-        red_v: fx.Array[fx.Float32, warps, 16]
-        red_i: fx.Array[fx.Int32, warps, 16]
+        red_v: fx.Array[fx.Float32, warps]
+        red_i: fx.Array[fx.Int32, warps]
+        red_m: fx.Array[fx.Float32, warps]
         red_l: fx.Array[fx.Float32, warps]
+        win_i: fx.Array[fx.Int32, 1]
+        top1_s: fx.Array[fx.Float32, 1]
 
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _topk_kernel(
@@ -144,6 +190,7 @@ def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int 
         V: fx.Int32,
         START_ROW: fx.Int32,
     ):
+        (void_ws := WS)  # noqa: F841 (ABI compatibility; unused)
         row = fx.block_idx.x
         tid = fx.thread_idx.x
         warp = tid // fx.Int32(32)
@@ -151,45 +198,94 @@ def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int 
         smem = fx.SharedAllocator().allocate(TopkShared).peek()
         rv_lds = smem.red_v
         ri_lds = smem.red_i
+        rm_lds = smem.red_m
         rl_lds = smem.red_l
+        wi_lds = smem.win_i
+        t1_lds = smem.top1_s
         if row < ROWS:
             src_base = (row + START_ROW) * V
-            dst_base = row * V
-            for i in fx.range(tid, V, fx.Int32(block_size)):
-                WS[dst_base + i] = LOGITS[src_base + i]
+            init_state = (
+                [neg_inf for _ in range_constexpr(k)]
+                + [imax for _ in range_constexpr(k)]
+                + [neg_inf, fx.Float32(0.0)]
+            )
+
+            aligned = ((V & fx.Int32(7)) == fx.Int32(0)) & ((src_base & fx.Int32(7)) == fx.Int32(0))
+
+            def _vec_pass(state):
+                atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+                v_t = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(LOGITS + src_base, fx.make_layout(V, 1))
+                )
+                v_d = fx.logical_divide(v_t, fx.make_layout(8, 1))
+                n_vec = V // fx.Int32(8)
+
+                def _vbody(vi, st):
+                    r = fx.make_rmem_tensor(8, fx.BFloat16)
+                    fx.copy(atom, fx.slice(v_d, (None, vi)), r)
+                    vf = fx.memref_load_vec(r).to(fx.Float32)
+                    tv_ti = st[: 2 * k]
+                    mc, lc = st[2 * k], st[2 * k + 1]
+                    base_idx = vi * fx.Int32(8)
+                    for e in range_constexpr(8):
+                        val = vf[e]
+                        tv_ti = _insert_sorted(tv_ti, val, base_idx + fx.Int32(e))
+                        mc, lc = _update_lse(mc, lc, val)
+                    return tv_ti + [mc, lc]
+
+                return _scf_for(tid, n_vec, fx.Int32(block_size), state, _vbody)
+
+            def _scalar_pass(state):
+                def _sbody(iv, st):
+                    val = LOGITS[src_base + iv].to(fx.Float32)
+                    tv_ti = _insert_sorted(st[: 2 * k], val, iv)
+                    mc, lc = _update_lse(st[2 * k], st[2 * k + 1], val)
+                    return tv_ti + [mc, lc]
+
+                return _scf_for(tid, V, fx.Int32(block_size), state, _sbody)
+
+            res_tys = [v.ir_value().type for v in init_state]
+            if_al = scf.IfOp(aligned.ir_value(), res_tys, has_else=True)
+            with ir.InsertionPoint(if_al.then_block):
+                nv = _vec_pass(init_state)
+                scf.yield_([v.ir_value() for v in nv])
+            with ir.InsertionPoint(if_al.else_block):
+                ns = _scalar_pass(init_state)
+                scf.yield_([v.ir_value() for v in ns])
+            final_st = []
+            for idx, init in enumerate(init_state):
+                if isinstance(init, fx.Float32):
+                    final_st.append(fx.Float32(if_al.results[idx]))
+                else:
+                    final_st.append(fx.Int32(if_al.results[idx]))
+
+            tv = list(final_st[:k])
+            ti = list(final_st[k : 2 * k])
+            m_loc = final_st[2 * k]
+            l_loc = final_st[2 * k + 1]
+
+            # Reduce global max for online softmax rescaling.
+            wm = m_loc
+            for d in (16, 8, 4, 2, 1):
+                om = fx.shuffle_xor(wm, d, width=32)
+                wm = (om > wm).select(om, wm)
+            if lane == fx.Int32(0):
+                rm_lds.ptr[warp] = wm
             _wg_barrier()
-
-            def _scan(iv, acc):
-                bv = acc[0]
-                bi = acc[1]
-                v = WS[dst_base + iv].to(fx.Float32)
-                take = (v > bv) | ((v == bv) & (iv < bi))
-                return [take.select(v, bv), take.select(iv, bi)]
-
-            for p in range_constexpr(k):
-                bv, bi = _scf_for(tid, V, fx.Int32(block_size), [neg_inf, imax], _scan)
-                wv, wi = _wave_argmax_tie_low(bv, bi)
+            if warp == fx.Int32(0):
+                gm = (lane < fx.Int32(warps)).select(rm_lds.ptr[lane], neg_inf)
+                for d in (16, 8, 4, 2, 1):
+                    om = fx.shuffle_xor(gm, d, width=32)
+                    gm = (om > gm).select(om, gm)
                 if lane == fx.Int32(0):
-                    rv_lds.ptr[warp] = wv
-                    ri_lds.ptr[warp] = wi
-                _wg_barrier()
-                if warp == fx.Int32(0):
-                    lv = rv_lds.ptr[lane]
-                    li = ri_lds.ptr[lane]
-                    gv, gi = _wave_argmax_tie_low(lv, li)
-                    if lane == fx.Int32(0):
-                        CAND[row * fx.Int32(k) + fx.Int32(p)] = gi
-                        UNARY[row * fx.Int32(k) + fx.Int32(p)] = gv
-                        WS[dst_base + gi] = mask_bf
-                _wg_barrier()
-
-            # Log of the top-k softmax mass relative to the full vocabulary.
+                    t1_lds.ptr[0] = gm
             _wg_barrier()
-            top1 = UNARY[row * fx.Int32(k)]
-            def _sum_scan(iv, acc):
-                v = LOGITS[src_base + iv].to(fx.Float32)
-                return [acc[0] + fmath.exp2((v - top1) * fx.Float32(_LOG2E))]
-            lsum, = _scf_for(tid, V, fx.Int32(block_size), [fx.Float32(0.0)], _sum_scan)
+            top1 = t1_lds.ptr[0]
+
+            # Rescale local online softmax sums to global max and sum across CTA.
+            lsum = (l_loc > fx.Float32(0.0)).select(
+                l_loc * fmath.exp2((m_loc - top1) * fx.Float32(_LOG2E)), fx.Float32(0.0)
+            )
             for d in (16, 8, 4, 2, 1):
                 lsum = lsum + fx.shuffle_xor(lsum, d, width=32)
             if lane == fx.Int32(0):
@@ -200,11 +296,46 @@ def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int 
                 for d in (16, 8, 4, 2, 1):
                     tsum = tsum + fx.shuffle_xor(tsum, d, width=32)
                 if lane == fx.Int32(0):
+                    rl_lds.ptr[0] = tsum
+            _wg_barrier()
+
+            # Merge per-thread sorted top-16 lists (exact tie-break: lower index).
+            for p in range_constexpr(k):
+                wv, wi = _wave_argmax_tie_low(tv[0], ti[0])
+                if lane == fx.Int32(0):
+                    rv_lds.ptr[warp] = wv
+                    ri_lds.ptr[warp] = wi
+                _wg_barrier()
+                if warp == fx.Int32(0):
+                    lv = (lane < fx.Int32(warps)).select(rv_lds.ptr[lane], neg_inf)
+                    li = (lane < fx.Int32(warps)).select(ri_lds.ptr[lane], imax)
+                    gv, gi = _wave_argmax_tie_low(lv, li)
+                    if lane == fx.Int32(0):
+                        CAND[row * fx.Int32(k) + fx.Int32(p)] = gi
+                        UNARY[row * fx.Int32(k) + fx.Int32(p)] = gv
+                        wi_lds.ptr[0] = gi
+                _wg_barrier()
+                won = ti[0] == wi_lds.ptr[0]
+                if p < k - 1:
+                    new_tv = []
+                    new_ti = []
+                    for s in range_constexpr(k - 1):
+                        new_tv.append(won.select(tv[s + 1], tv[s]))
+                        new_ti.append(won.select(ti[s + 1], ti[s]))
+                    new_tv.append(won.select(neg_inf, tv[k - 1]))
+                    new_ti.append(won.select(imax, ti[k - 1]))
+                    tv = new_tv
+                    ti = new_ti
+
+            if warp == fx.Int32(0):
+                if lane == fx.Int32(0):
+                    tsum = rl_lds.ptr[0]
                     s16 = fx.Float32(0.0)
                     for p in range_constexpr(k):
-                        s16 = s16 + fmath.exp2((UNARY[row * fx.Int32(k) + fx.Int32(p)] - top1) * fx.Float32(_LOG2E))
-                    log_mass = (fmath.log2(s16) - fmath.log2(tsum)) * fx.Float32(_LN2)
-                    MASS[row] = log_mass
+                        s16 = s16 + fmath.exp2(
+                            (UNARY[row * fx.Int32(k) + fx.Int32(p)] - top1) * fx.Float32(_LOG2E)
+                        )
+                    MASS[row] = (fmath.log2(s16) - fmath.log2(tsum)) * fx.Float32(_LN2)
 
     @flyc.jit
     def launch(
