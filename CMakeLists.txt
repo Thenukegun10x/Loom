@@ -327,6 +327,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_lfm3_shortconv_tree_bf16
     flydsl_sdpa_kv_tree_bf16
     flydsl_sdpa_kv_tree_g4_bf16
+    flydsl_sdpa_kv_tree_splitk_g4_bf16
     flydsl_dflash2_dconv_bf16
     flydsl_dflash2_topk_bf16
     flydsl_dflash2_top2_bf16
