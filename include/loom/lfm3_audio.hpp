@@ -98,6 +98,7 @@ public:
     const Lfm3AudioConfig& config() const { return acfg_; }
     const std::string& summary() const { return summary_; }
     size_t tensor_count() const { return aloom_ ? aloom_->tensor_count() : 0u; }
+    const LoomContainer* container() const { return aloom_.get(); }
 
     Status encode_wav_bytes(
         const uint8_t* data, size_t size,

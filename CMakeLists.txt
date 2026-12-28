@@ -672,6 +672,11 @@ if(LOOM_BUILD_TESTS)
     target_include_directories(test_lfm3_audio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_lfm3_audio COMMAND test_lfm3_audio)
 
+    add_executable(test_lfm3_audio_out tests/unit/test_lfm3_audio_out.cpp)
+    target_link_libraries(test_lfm3_audio_out PRIVATE loom_engine loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_lfm3_audio_out PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_lfm3_audio_out COMMAND test_lfm3_audio_out)
+
     add_executable(test_nvfp4 tests/unit/test_nvfp4.cpp)
     target_link_libraries(test_nvfp4 PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_nvfp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
@@ -687,6 +692,7 @@ if(LOOM_BUILD_TESTS)
       src/runtime/expert_tier.cpp
       src/runtime/lfm3_vision.cpp
       src/runtime/lfm3_audio.cpp
+      src/runtime/lfm3_audio_out.cpp
     )
     target_include_directories(loom_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(loom_engine PUBLIC loom_text loom_io loom_kv loom_flydsl_kernels loom_core hip::host)

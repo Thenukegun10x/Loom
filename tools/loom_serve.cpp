@@ -548,6 +548,22 @@ struct ServerState {
     }
 };
 
+std::string base64_encode(const uint8_t* data, size_t len) {
+    static const char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2u) / 3u) * 4u);
+    for (size_t i = 0; i < len; i += 3u) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                           ((i + 1u < len) ? (static_cast<uint32_t>(data[i + 1u]) << 8) : 0u) |
+                           ((i + 2u < len) ? static_cast<uint32_t>(data[i + 2u]) : 0u);
+        out.push_back(kTab[(v >> 18) & 0x3Fu]);
+        out.push_back(kTab[(v >> 12) & 0x3Fu]);
+        out.push_back((i + 1u < len) ? kTab[(v >> 6) & 0x3Fu] : '=');
+        out.push_back((i + 2u < len) ? kTab[v & 0x3Fu] : '=');
+    }
+    return out;
+}
+
 std::string build_output_items_json(const std::string& reasoning_id, const std::string& reasoning_text,
                                     const std::string& message_id, const std::string& answer_text,
                                     const std::vector<ToolCallItem>& tool_calls,
@@ -860,15 +876,17 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
 
     std::vector<ChatMessage> messages;
     std::vector<MediaAttachment> request_media;
+    bool want_audio_output = false;
     if (const JsonValue* mv = root.get("modalities"); mv && mv->is_array()) {
         for (const JsonValue& m : std::get<JsonArray>(mv->v)) {
             if (m.is_string() && to_lower(std::get<std::string>(m.v)) == "audio") {
-                send_http_error(fd, 501, "Not Implemented",
-                                state.engine->has_audio()
-                                    ? "audio companion is loaded, but audio output generation is not yet implemented"
-                                    : "audio output modality requires --audio <path.aloom> and audio decoder execution (not yet implemented)",
-                                "invalid_request_error", "unsupported_modality", "modalities");
-                return;
+                if (!state.engine->has_audio()) {
+                    send_http_error(fd, 501, "Not Implemented",
+                                    "audio output modality requires --audio <path.aloom>",
+                                    "invalid_request_error", "unsupported_modality", "modalities");
+                    return;
+                }
+                want_audio_output = true;
             }
         }
     }
@@ -1293,6 +1311,32 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             }
         }
     };
+
+    if (want_audio_output) {
+        GenerateAudioResult ares;
+        const int max_frames = std::max(1, std::min(max_out, 250));
+        if (Status ast = state.engine->generate_audio(prompt_ids, max_frames, ares); !ast) {
+            send_http_error(fd, 500, "Internal Server Error", ast.message, "server_error", "audio_failed", "");
+            return;
+        }
+        const std::string wav_b64 = base64_encode(ares.wav_bytes.data(), ares.wav_bytes.size());
+        const std::string resp_id = state.make_id("resp");
+        std::string body;
+        body.append("{\"id\":"); body.append(json_quote(resp_id));
+        body.append(",\"object\":\"response\",\"status\":\"completed\",\"model\":");
+        body.append(json_quote(req_model));
+        body.append(",\"output\":[{\"type\":\"output_audio\",\"format\":\"wav\",\"sample_rate\":");
+        body.append(std::to_string(ares.sample_rate));
+        body.append(",\"data\":"); body.append(json_quote(wav_b64));
+        body.append("}],\"loom_audio_stats\":{\"frames\":");
+        body.append(std::to_string(ares.num_frames));
+        body.append(",\"prefill_ms\":"); body.append(std::to_string(ares.prefill_ms));
+        body.append(",\"decode_ms\":"); body.append(std::to_string(ares.decode_ms));
+        body.append(",\"codec_ms\":"); body.append(std::to_string(ares.codec_ms));
+        body.append("}}");
+        send_http_json(fd, 200, "OK", body);
+        return;
+    }
 
     GenerateRequest greq;
     greq.prompt_ids = prompt_ids;

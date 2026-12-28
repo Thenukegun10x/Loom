@@ -152,6 +152,16 @@ struct ProfileReport {
     std::vector<ProfileSection> sections;
 };
 
+struct GenerateAudioResult {
+    std::vector<uint8_t> wav_bytes;
+    int num_frames = 0;
+    int sample_rate = 24000;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double codec_ms = 0.0;
+    FinishReason finish_reason = FinishReason::Stop;
+};
+
 // Persistent, single-GPU inference engine with HIP Graph execution, optional
 // DSpark speculative drafting + GPU Markov chain, in-VRAM prefix reuse, and
 // serialized thread-safe `generate()` calls ready to back an HTTP/SSE server.
@@ -170,6 +180,9 @@ public:
     // multiple HTTP handler threads; requests serialize internally while
     // `req.cancel` can be set asynchronously from any thread.
     Status generate(const GenerateRequest& req, GenerateResult& out);
+
+    // Generates 24 kHz WAV speech audio using LFM3-Omni depth decoder + LiquidCodec.
+    Status generate_audio(const std::vector<int32_t>& prompt_ids, int max_frames, GenerateAudioResult& out);
 
     // Drops any cached in-VRAM KV prefix (forces full prefill on next request).
     void clear_prefix_cache();

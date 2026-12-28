@@ -1,6 +1,7 @@
 #include "loom/engine.hpp"
 #include "loom/lfm3_vision.hpp"
 #include "loom/lfm3_audio.hpp"
+#include "loom/lfm3_audio_out.hpp"
 #include "loom/expert_tier.hpp"
 #include "loom/graph.hpp"
 #include "loom/kv_cache.hpp"
@@ -4291,6 +4292,7 @@ struct LoomEngine::Impl {
     bool has_audio = false;
     std::unique_ptr<Lfm3VisionRunner> vision_runner;
     std::unique_ptr<Lfm3AudioRunner> audio_runner;
+    std::unique_ptr<Lfm3AudioOutputRunner> audio_out_runner;
     double load_ms = 0.0;
 
     std::unique_ptr<SafetensorsLoader> st_weights;
@@ -5580,6 +5582,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         }
         s.has_audio = true;
         s.audio_summary = s.audio_runner->summary();
+        if (s.audio_runner->container() && s.audio_runner->container()->find("model.depth_decoder.depth_linear.weight")) {
+            auto aor = std::make_unique<Lfm3AudioOutputRunner>();
+            if (Status st = aor->init(*s.audio_runner->container(), s.opset, s.kernels, s.eng_cfg.target_arch, s.dev_idx); st) {
+                s.audio_out_runner = std::move(aor);
+            }
+        }
     }
     if (s.use_lfm3 && s.loom_weights && !s.eng_cfg.vision_path.empty()) {
         s.vision_runner = std::make_unique<Lfm3VisionRunner>();
@@ -6527,6 +6535,210 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     }
 
     out = std::move(eng);
+    return Status::ok();
+}
+
+Status LoomEngine::generate_audio(const std::vector<int32_t>& prompt_ids, int max_frames, GenerateAudioResult& out) {
+    out = GenerateAudioResult{};
+    if (prompt_ids.empty()) return Status::error(StatusCode::InvalidArg, "empty prompt");
+    if (max_frames <= 0) max_frames = 125;  // ~10 seconds @ 12.5 Hz
+    if (!impl_->use_lfm3 || !impl_->audio_out_runner || !impl_->audio_out_runner->is_ready()) {
+        return Status::error(StatusCode::Unsupported, "audio output requires LFM3-Omni with loaded --audio <path.aloom>");
+    }
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    Impl& s = *impl_;
+    if (s.dev_idx >= 0) {
+        if (!hip_ok(hipSetDevice(s.dev_idx), "audio_out hipSetDevice")) {
+            return Status::error(StatusCode::BackendError, "failed selecting GPU device for audio output");
+        }
+    }
+    s.clear_prefix_cache_unlocked();
+    if (s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
+        if (!hip_ok(hipMemsetAsync(s.lfm3_conv_slab, 0, s.lfm3_conv_bytes, s.stream), "memset lfm3 conv audio_out")) {
+            return Status::error(StatusCode::BackendError, "failed resetting LFM3 conv state");
+        }
+    }
+
+    const int32_t kAudioStart = 125012;
+    std::vector<int32_t> pids = prompt_ids;
+    if (pids.back() != kAudioStart) pids.push_back(kAudioStart);
+    const size_t M = pids.size();
+    if (M + static_cast<size_t>(max_frames) > s.eng_cfg.max_seq) {
+        return Status::error(StatusCode::InvalidArg, "audio prompt + max_frames exceeds max_seq");
+    }
+
+    const int64_t H = static_cast<int64_t>(s.cfg.hidden_size);
+    const size_t row_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
+    const auto t_pf0 = std::chrono::steady_clock::now();
+
+    // 1. Prefill prompt -> get last hidden state [H] BF16 (via d_emb_in to match mm path).
+    const WeightTensor* emb_wt = s.weights ? s.weights->find("model.embed_tokens.weight") : nullptr;
+    if (!emb_wt || emb_wt->desc.dtype != DType::BF16 || emb_wt->desc.rank != 2) {
+        return Status::error(StatusCode::Unsupported, "audio output requires BF16 model.embed_tokens.weight");
+    }
+    const int64_t vocab = emb_wt->desc.dims[0];
+    std::vector<uint16_t> pf_emb(M * static_cast<size_t>(H));
+    for (size_t i = 0; i < M; ++i) {
+        const int32_t tid = pids[i];
+        if (tid < 0 || static_cast<int64_t>(tid) >= vocab) {
+            return Status::error(StatusCode::InvalidArg, "prompt token out of vocab range");
+        }
+        const uint8_t* src = static_cast<const uint8_t*>(emb_wt->device_ptr) + static_cast<size_t>(tid) * row_bytes;
+        if (hipMemcpy(pf_emb.data() + i * static_cast<size_t>(H), src, row_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+            return Status::error(StatusCode::BackendError, "failed reading prompt token embedding");
+        }
+    }
+    void* d_pf_emb = nullptr;
+    void* d_h_pf = nullptr;
+    if (hipMalloc(&d_pf_emb, M * row_bytes) != hipSuccess ||
+        hipMalloc(&d_h_pf, M * row_bytes) != hipSuccess ||
+        hipMemcpyAsync(d_pf_emb, pf_emb.data(), M * row_bytes, hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+        if (d_pf_emb) (void)hipFree(d_pf_emb);
+        if (d_h_pf) (void)hipFree(d_h_pf);
+        return Status::error(StatusCode::OutOfMemory, "failed allocating audio prefill buffers");
+    }
+    Graph pfg;
+    std::vector<InputBind> pfbinds;
+    if (Status st = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
+                                             static_cast<uint32_t>(M), false, nullptr,
+                                             s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                             s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                             s.lfm3_conv, pfg, pfbinds, nullptr, d_pf_emb,
+                                             nullptr, false); !st) {
+        (void)hipFree(d_pf_emb); (void)hipFree(d_h_pf);
+        return st;
+    }
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = s.eng_cfg.target_arch;
+    opts.enable_hip_graph = false;
+    Executable pf_exec;
+    if (Status st = Executable::compile(pfg, s.opset, s.kernels, opts, pf_exec); !st) {
+        (void)hipFree(d_pf_emb); (void)hipFree(d_h_pf);
+        return st;
+    }
+    Bindings pfb(pf_exec);
+    for (const auto& b : pfbinds) {
+        if (Status st = pfb.set_input(b.idx, b.ptr); !st) {
+            (void)hipFree(d_pf_emb); (void)hipFree(d_h_pf);
+            return st;
+        }
+    }
+    if (Status st = pfb.set_output(0u, d_h_pf); !st) {
+        (void)hipFree(d_pf_emb); (void)hipFree(d_h_pf);
+        return st;
+    }
+    if (Status st = s.kv.prepare_step(0, static_cast<int32_t>(M), static_cast<int32_t>(M), s.stream); !st) {
+        (void)hipFree(d_pf_emb); (void)hipFree(d_h_pf);
+        return st;
+    }
+    if (Status st = pf_exec.run(pfb, s.stream); !st) {
+        (void)hipFree(d_pf_emb); (void)hipFree(d_h_pf);
+        return st;
+    }
+    std::vector<uint16_t> h_last(static_cast<size_t>(H));
+    uint8_t* last_row = static_cast<uint8_t*>(d_h_pf) + (M - 1u) * row_bytes;
+    if (!hip_ok(hipMemcpyAsync(h_last.data(), last_row, row_bytes, hipMemcpyDeviceToHost, s.stream), "D2H audio h_last") ||
+        !hip_ok(hipStreamSynchronize(s.stream), "sync audio h_last")) {
+        (void)hipFree(d_pf_emb); (void)hipFree(d_h_pf);
+        return Status::error(StatusCode::BackendError, "failed copying audio prefill hidden state");
+    }
+    (void)hipFree(d_pf_emb);
+    (void)hipFree(d_h_pf);
+    const auto t_pf1 = std::chrono::steady_clock::now();
+    out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+
+    // 2. Compile reusable M=1 embedding-input step graph.
+    void *d_emb_1 = nullptr, *d_h_1 = nullptr;
+    if (hipMalloc(&d_emb_1, row_bytes) != hipSuccess || hipMalloc(&d_h_1, row_bytes) != hipSuccess) {
+        if (d_emb_1) (void)hipFree(d_emb_1);
+        if (d_h_1) (void)hipFree(d_h_1);
+        return Status::error(StatusCode::OutOfMemory, "failed allocating audio M=1 step buffers");
+    }
+    Graph d1g;
+    std::vector<InputBind> d1binds;
+    if (Status st = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
+                                             1u, false, nullptr,
+                                             s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                             s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                             s.lfm3_conv, d1g, d1binds, nullptr, d_emb_1,
+                                             nullptr, false); !st) {
+        (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+        return st;
+    }
+    Executable d1_exec;
+    if (Status st = Executable::compile(d1g, s.opset, s.kernels, opts, d1_exec); !st) {
+        (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+        return st;
+    }
+    Bindings d1b(d1_exec);
+    for (const auto& b : d1binds) {
+        if (Status st = d1b.set_input(b.idx, b.ptr); !st) {
+            (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+            return st;
+        }
+    }
+    if (Status st = d1b.set_output(0u, d_h_1); !st) {
+        (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+        return st;
+    }
+
+    // 3. Autoregressive audio frame loop.
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    const int eos_code = static_cast<int>(s.audio_out_runner->config().audio_eos_code);
+    std::vector<int32_t> all_codes;
+    std::vector<int32_t> frame_codes;
+    std::vector<uint16_t> frame_emb;
+    int n_frames = 0;
+    out.finish_reason = FinishReason::Length;
+    for (int f = 0; f < max_frames; ++f) {
+        if (Status st = s.audio_out_runner->sample_frame(
+                h_last.data(), frame_codes, /*greedy=*/false,
+                /*temperature=*/0.4f, /*top_k=*/64, /*repetition_penalty=*/1.2f,
+                all_codes.empty() ? nullptr : all_codes.data(), n_frames); !st) {
+            (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+            return st;
+        }
+        bool hit_eos = false;
+        for (int32_t c : frame_codes) if (c == eos_code) { hit_eos = true; break; }
+        if (hit_eos) {
+            out.finish_reason = FinishReason::Stop;
+            break;
+        }
+        all_codes.insert(all_codes.end(), frame_codes.begin(), frame_codes.end());
+        ++n_frames;
+        if (f + 1 >= max_frames) break;
+
+        if (Status st = s.audio_out_runner->embed_frame_codes(frame_codes.data(), frame_emb); !st) {
+            (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+            return st;
+        }
+        const int32_t pos = static_cast<int32_t>(M) + f;
+        if (!hip_ok(hipMemcpyAsync(d_emb_1, frame_emb.data(), row_bytes, hipMemcpyHostToDevice, s.stream), "H2D audio emb1") ||
+            !s.kv.prepare_step(pos, 1, 1, s.stream) ||
+            !d1_exec.run(d1b, s.stream) ||
+            !hip_ok(hipMemcpyAsync(h_last.data(), d_h_1, row_bytes, hipMemcpyDeviceToHost, s.stream), "D2H audio h1") ||
+            !hip_ok(hipStreamSynchronize(s.stream), "sync audio h1")) {
+            (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+            return Status::error(StatusCode::BackendError, "audio frame step failed");
+        }
+    }
+    (void)hipFree(d_emb_1);
+    (void)hipFree(d_h_1);
+    const auto t_dec1 = std::chrono::steady_clock::now();
+    out.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+    out.num_frames = n_frames;
+    out.sample_rate = static_cast<int>(s.audio_out_runner->config().codec_sample_rate);
+
+    // 4. Decode codes -> 24 kHz WAV via LiquidCodec.
+    const auto t_c0 = std::chrono::steady_clock::now();
+    if (n_frames > 0) {
+        if (Status st = s.audio_out_runner->decode_codes_to_wav(all_codes.data(), n_frames, out.wav_bytes); !st) {
+            return st;
+        }
+    }
+    const auto t_c1 = std::chrono::steady_clock::now();
+    out.codec_ms = std::chrono::duration<double, std::milli>(t_c1 - t_c0).count();
     return Status::ok();
 }
 
