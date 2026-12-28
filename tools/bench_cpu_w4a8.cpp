@@ -70,9 +70,11 @@ void run_case(CpuThreadPool& pool, const Case& c, int layers, int M, int iters, 
             std::vector<uint16_t> ws(static_cast<size_t>(N) * groups);
             for (size_t i = 0; i < ws.size(); ++i) {
                 const float v = 0.01f + 0.003f * static_cast<float>((i * 7) % 19);
-                _Float16 h = static_cast<_Float16>(v);
-                uint16_t b = 0; std::memcpy(&b, &h, 2);
-                ws[i] = b;
+                uint32_t x = 0; std::memcpy(&x, &v, 4);
+                const uint32_t sign = (x >> 16) & 0x8000u;
+                const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+                uint32_t mant = (x & 0x7FFFFFu) + 0x1000u;
+                ws[i] = static_cast<uint16_t>(exp <= 0 ? sign : (sign | (exp << 10) | (mant >> 13)));
             }
             BuiltLinear b;
             Status st = cpu_w4a8_pack_weights(words.data(), ws.data(), N, K, w_g, b.w);

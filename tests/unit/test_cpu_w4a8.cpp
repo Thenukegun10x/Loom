@@ -27,16 +27,43 @@ uint16_t f32_to_bf16_rn(float f) {
 }
 
 uint16_t f32_to_fp16_rn(float f) {
-    _Float16 h = static_cast<_Float16>(f);
-    uint16_t b = 0;
-    std::memcpy(&b, &h, 2);
-    return b;
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x200u : 0u));
+    mant += 0x1000u;
+    if (mant & 0x800000u) { mant = 0; return static_cast<uint16_t>(sign | ((exp + 1) << 10)); }
+    return static_cast<uint16_t>(sign | (exp << 10) | (mant >> 13));
 }
 
 float fp16_to_f32(uint16_t b) {
-    _Float16 h = 0;
-    std::memcpy(&h, &b, 2);
-    return static_cast<float>(h);
+    const uint32_t sign = (static_cast<uint32_t>(b) & 0x8000u) << 16;
+    uint32_t exp = (b >> 10) & 0x1Fu;
+    uint32_t mant = b & 0x3FFu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) { out = sign; }
+        else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+            mant &= 0x3FFu;
+            out = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, 4);
+    return f;
 }
 
 float fmix32_sign(uint32_t k, uint32_t seed) {
