@@ -1,5 +1,8 @@
 # Loom Inference Engine
 
+[![Kernel Speed Dashboard](https://img.shields.io/badge/Perf%20Dashboard-gfx1201-3b82f6?style=flat-square&logo=github)](https://thenukegun10x.github.io/Loom/)
+[![Latest Release](https://img.shields.io/github/v/release/Thenukegun10x/Loom?include_prereleases&style=flat-square)](https://github.com/Thenukegun10x/Loom/releases)
+
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
 > **Status: 0.0.3-alpha.** Current focus is **LFM3-Omni-2B** (end-to-end text, vision, audio input, and 24 kHz speech output), **LFM3-VL-2B** (AR + DFlash2 speculative decoding, BF16 & INT8 KV up to 128k+), Zaya-1.5-8B (AR + single-forward diffusion), Inkling-2-Mini (looped MoE transformer with NVFP4/INT8 offloading and INT8 KV), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
