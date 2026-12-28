@@ -7,7 +7,7 @@
 #include <vector>
 
 #if !defined(__AVX512F__) || !defined(__AVX512BW__) || !defined(__AVX512DQ__) || \
-    !defined(__AVX512VL__) || !defined(__AVX512VNNI__)
+    !defined(__AVX512VL__) || (!defined(__AVX512VNNI__) && !defined(_MSC_VER))
 #error "cpu_w8a8_avx512.cpp must be compiled with AVX-512 VNNI enabled"
 #endif
 

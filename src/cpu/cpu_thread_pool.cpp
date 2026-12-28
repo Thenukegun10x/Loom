@@ -1,5 +1,9 @@
 #include "loom/cpu_aligned.hpp"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <immintrin.h>
+#endif
+
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -112,7 +116,9 @@ struct CpuThreadPool::Impl {
     }
 
     static inline void _mm_pause_() {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         __builtin_ia32_pause();
 #endif
     }
