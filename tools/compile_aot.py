@@ -2567,12 +2567,13 @@ static void init_inkling_shortconv_res() {{ init_flydsl_inkling_shortconv_m1_res
 static void unload_inkling_shortconv_res() {{ unload_flydsl_inkling_shortconv_m1_res_bf16(); }}
 static Status launch_inkling_shortconv_res(void* const* bufs, const LaunchContext& ctx) {{
     const bool has_res = (ctx.num_inputs >= 5u);
+    const int32_t M = static_cast<int32_t>(ctx.inputs[0].dims[0]);
     const int32_t C = static_cast<int32_t>(ctx.inputs[0].dims[1]);
     const int32_t sw = static_cast<int32_t>(ctx.inputs[2].dims[0]);
     const int32_t rb = ctx.attrs->get_bool("round_bf16", false) ? 1 : 0;
     void* res_ptr = has_res ? bufs[4] : bufs[2];
     void* out_ptr = has_res ? bufs[5] : bufs[4];
-    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], res_ptr, out_ptr, C, sw, has_res ? 1 : 0, rb, ctx.stream);
+    int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], res_ptr, out_ptr, M, C, sw, has_res ? 1 : 0, rb, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_shortconv_res failed (rc=" + std::to_string(rc) + ")");
     return Status::ok();
 }}""")
@@ -2591,6 +2592,7 @@ static void unload_inkling_shortconv_nc() {{
 }}
 static Status launch_inkling_shortconv_nc(void* const* bufs, const LaunchContext& ctx) {{
     const bool dyn = ctx.attrs->get_bool("dynamic", false);
+    const int32_t M = static_cast<int32_t>(ctx.inputs[0].dims[0]);
     const int32_t KVH = static_cast<int32_t>(ctx.attrs->get_i64("n_heads", 8));
     const int32_t sw = static_cast<int32_t>(ctx.inputs[2].dims[0]);
     const int32_t mode = static_cast<int32_t>(ctx.attrs->get_i64("mode", 1));
@@ -2598,9 +2600,9 @@ static Status launch_inkling_shortconv_nc(void* const* bufs, const LaunchContext
     const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
     int32_t rc = 0;
     if (!dyn) {{
-        rc = {syms}_call(bufs[0], bufs[1], bufs[0], bufs[2], bufs[3], bufs[4], KVH, sw, mode, th, eps, ctx.stream);
+        rc = {syms}_call(bufs[0], bufs[1], bufs[0], bufs[2], bufs[3], bufs[4], M, KVH, sw, mode, th, eps, ctx.stream);
     }} else {{
-        rc = {symd}_call(bufs[0], bufs[1], bufs[4], bufs[2], bufs[3], bufs[5], KVH, sw, mode, th, eps, ctx.stream);
+        rc = {symd}_call(bufs[0], bufs[1], bufs[4], bufs[2], bufs[3], bufs[5], M, KVH, sw, mode, th, eps, ctx.stream);
     }}
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "inkling_shortconv_nc failed (rc=" + std::to_string(rc) + ")");
     return Status::ok();

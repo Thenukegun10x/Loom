@@ -387,12 +387,13 @@ def make_inkling_shortconv_m1_res_launcher(dtype_str: str = "bf16"):
 
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _sc_m1_res_kernel(
-        X: fx.Pointer,      # BF16 [1, C]
+        X: fx.Pointer,      # BF16 [M, C]
         W_STAT: fx.Pointer, # FP32 [C, 4]
         STATE: fx.Pointer,  # FP32 [state_w, C]
-        POS: fx.Pointer,    # INT32 [1]
-        RES: fx.Pointer,    # FP32 [1, C] (ignored when has_res==0)
-        Y: fx.Pointer,      # FP32 [1, C]
+        POS: fx.Pointer,    # INT32 [M]
+        RES: fx.Pointer,    # FP32 [M, C] (ignored when has_res==0)
+        Y: fx.Pointer,      # FP32 [M, C]
+        M: fx.Int32,
         C: fx.Int32,
         state_w: fx.Int32,
         has_res: fx.Int32,
@@ -401,38 +402,40 @@ def make_inkling_shortconv_m1_res_launcher(dtype_str: str = "bf16"):
         c = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
         if c < C:
             mask = state_w - fx.Int32(1)
-            pm = POS[0]
-            valid = pm >= fx.Int32(0)
-            p1 = pm - fx.Int32(1)
-            p2 = pm - fx.Int32(2)
-            p3 = pm - fx.Int32(3)
-            s1 = (p1 >= fx.Int32(0)).select(STATE[(fx.max(p1, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
-            s2 = (p2 >= fx.Int32(0)).select(STATE[(fx.max(p2, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
-            s3 = (p3 >= fx.Int32(0)).select(STATE[(fx.max(p3, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
             wb = c * fx.Int32(4)
             w3 = W_STAT[wb]
             w2 = W_STAT[wb + fx.Int32(1)]
             w1 = W_STAT[wb + fx.Int32(2)]
             w0 = W_STAT[wb + fx.Int32(3)]
-            xv = valid.select(X[c].to(fx.Float32), fx.Float32(0.0))
-            conv = xv * w0 + s1 * w1 + s2 * w2 + s3 * w3
-            sc_f = valid.select((conv + xv) * fx.Float32(inv_scale), fx.Float32(0.0))
-            # Match original shortconv BF16 output rounding bit-exactly.
-            sc_bf = sc_f.to(fx.BFloat16).to(fx.Float32)
-            out_v = (has_res != fx.Int32(0)).select(RES[c] + sc_bf, sc_bf)
-            out_v = (round_bf16 != fx.Int32(0)).select(out_v.to(fx.BFloat16).to(fx.Float32), out_v)
-            Y[c] = out_v
-            _scf_if_do(valid, lambda: STATE.__setitem__((pm & mask) * C + c, xv))
+            for m in fx.range(fx.Int32(0), M, fx.Int32(1)):
+                pm = POS[m]
+                valid = pm >= fx.Int32(0)
+                p1 = pm - fx.Int32(1)
+                p2 = pm - fx.Int32(2)
+                p3 = pm - fx.Int32(3)
+                s1 = (p1 >= fx.Int32(0)).select(STATE[(fx.max(p1, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
+                s2 = (p2 >= fx.Int32(0)).select(STATE[(fx.max(p2, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
+                s3 = (p3 >= fx.Int32(0)).select(STATE[(fx.max(p3, fx.Int32(0)) & mask) * C + c], fx.Float32(0.0))
+                mc = m * C + c
+                xv = valid.select(X[mc].to(fx.Float32), fx.Float32(0.0))
+                conv = xv * w0 + s1 * w1 + s2 * w2 + s3 * w3
+                sc_f = valid.select((conv + xv) * fx.Float32(inv_scale), fx.Float32(0.0))
+                # Match original shortconv BF16 output rounding bit-exactly.
+                sc_bf = sc_f.to(fx.BFloat16).to(fx.Float32)
+                out_v = (has_res != fx.Int32(0)).select(RES[mc] + sc_bf, sc_bf)
+                out_v = (round_bf16 != fx.Int32(0)).select(out_v.to(fx.BFloat16).to(fx.Float32), out_v)
+                Y[mc] = out_v
+                _scf_if_do(valid, lambda idx_s=(pm & mask) * C + c, x_v=xv: STATE.__setitem__(idx_s, x_v))
 
     @flyc.jit
     def launch(
         X: fx.Pointer, W_STAT: fx.Pointer, STATE: fx.Pointer, POS: fx.Pointer,
         RES: fx.Pointer, Y: fx.Pointer,
-        C: fx.Int32, state_w: fx.Int32, has_res: fx.Int32, round_bf16: fx.Int32,
+        M: fx.Int32, C: fx.Int32, state_w: fx.Int32, has_res: fx.Int32, round_bf16: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         gx = (C + fx.Int32(block_size - 1)) // fx.Int32(block_size)
-        _sc_m1_res_kernel(X, W_STAT, STATE, POS, RES, Y, C, state_w, has_res, round_bf16).launch(
+        _sc_m1_res_kernel(X, W_STAT, STATE, POS, RES, Y, M, C, state_w, has_res, round_bf16).launch(
             grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
         )
 
@@ -441,7 +444,7 @@ def make_inkling_shortconv_m1_res_launcher(dtype_str: str = "bf16"):
         pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
         pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
         return (pb, pf, pf, pi, pf, pf,
-                fx.Int32(2304), fx.Int32(16), fx.Int32(1), fx.Int32(0), fx.Stream(None))
+                fx.Int32(1), fx.Int32(2304), fx.Int32(16), fx.Int32(1), fx.Int32(0), fx.Stream(None))
 
     return launch, sample_args
 
@@ -457,12 +460,13 @@ def make_inkling_shortconv_m1_norm_clip_launcher(dtype_str: str = "bf16", dynami
 
     @flyc.kernel
     def _sc_m1_nc_kernel(
-        X: fx.Pointer,      # BF16 [1, KVH*128]
+        X: fx.Pointer,      # BF16 [M, KVH*128]
         W_STAT: fx.Pointer, # FP32 [C, 4] (static) or [4, C] (dynamic)
-        DYN_W: fx.Pointer,  # BF16 [1, KVH*4] (unused when dynamic==0)
+        DYN_W: fx.Pointer,  # BF16 [M, KVH*4] (unused when dynamic==0)
         STATE: fx.Pointer,  # FP32 [state_w, C]
-        POS: fx.Pointer,    # INT32 [1]
-        Y: fx.Pointer,      # BF16 [1, KVH, 128]
+        POS: fx.Pointer,    # INT32 [M]
+        Y: fx.Pointer,      # BF16 [M, KVH, 128]
+        M: fx.Int32,
         KVH: fx.Int32,
         state_w: fx.Int32,
         mode: fx.Int32,
@@ -474,63 +478,66 @@ def make_inkling_shortconv_m1_norm_clip_launcher(dtype_str: str = "bf16", dynami
         if h < KVH:
             C = KVH * fx.Int32(128)
             mask = state_w - fx.Int32(1)
-            pm = POS[0]
-            valid = pm >= fx.Int32(0)
-            p1 = pm - fx.Int32(1)
-            p2 = pm - fx.Int32(2)
-            p3 = pm - fx.Int32(3)
-            ok1 = p1 >= fx.Int32(0)
-            ok2 = p2 >= fx.Int32(0)
-            ok3 = p3 >= fx.Int32(0)
-            off1 = (fx.max(p1, fx.Int32(0)) & mask) * C
-            off2 = (fx.max(p2, fx.Int32(0)) & mask) * C
-            off3 = (fx.max(p3, fx.Int32(0)) & mask) * C
-            off_cur = (fx.max(pm, fx.Int32(0)) & mask) * C
             db = h * fx.Int32(4)
+            for m in fx.range(fx.Int32(0), M, fx.Int32(1)):
+                pm = POS[m]
+                valid = pm >= fx.Int32(0)
+                p1 = pm - fx.Int32(1)
+                p2 = pm - fx.Int32(2)
+                p3 = pm - fx.Int32(3)
+                ok1 = p1 >= fx.Int32(0)
+                ok2 = p2 >= fx.Int32(0)
+                ok3 = p3 >= fx.Int32(0)
+                off1 = (fx.max(p1, fx.Int32(0)) & mask) * C
+                off2 = (fx.max(p2, fx.Int32(0)) & mask) * C
+                off3 = (fx.max(p3, fx.Int32(0)) & mask) * C
+                off_cur = (fx.max(pm, fx.Int32(0)) & mask) * C
+                mC = m * C
+                mD = m * KVH * fx.Int32(4) + db
 
-            sc_vals = []
-            sq = fx.Float32(0.0)
-            for k in range_constexpr(4):
-                c = h * fx.Int32(128) + lane + fx.Int32(k * 32)
-                s1 = ok1.select(STATE[off1 + c], fx.Float32(0.0))
-                s2 = ok2.select(STATE[off2 + c], fx.Float32(0.0))
-                s3 = ok3.select(STATE[off3 + c], fx.Float32(0.0))
-                xv = valid.select(X[c].to(fx.Float32), fx.Float32(0.0))
-                if const_expr(dynamic == 0):
-                    wb = c * fx.Int32(4)
-                    w3 = W_STAT[wb]
-                    w2 = W_STAT[wb + fx.Int32(1)]
-                    w1 = W_STAT[wb + fx.Int32(2)]
-                    w0 = W_STAT[wb + fx.Int32(3)]
-                else:
-                    w0 = W_STAT[c] + DYN_W[db].to(fx.Float32)
-                    w1 = W_STAT[C + c] + DYN_W[db + fx.Int32(1)].to(fx.Float32)
-                    w2 = W_STAT[C * fx.Int32(2) + c] + DYN_W[db + fx.Int32(2)].to(fx.Float32)
-                    w3 = W_STAT[C * fx.Int32(3) + c] + DYN_W[db + fx.Int32(3)].to(fx.Float32)
-                conv = xv * w0 + s1 * w1 + s2 * w2 + s3 * w3
-                sc_f = valid.select((conv + xv) * fx.Float32(inv_scale), fx.Float32(0.0))
-                sc_bf = sc_f.to(fx.BFloat16).to(fx.Float32)
-                sc_vals.append(sc_bf)
-                sq = sq + sc_bf * sc_bf
-                _scf_if_do(valid, lambda idx_s=off_cur + c, x_v=xv: STATE.__setitem__(idx_s, x_v))
+                sc_vals = []
+                sq = fx.Float32(0.0)
+                for k in range_constexpr(4):
+                    c = h * fx.Int32(128) + lane + fx.Int32(k * 32)
+                    s1 = ok1.select(STATE[off1 + c], fx.Float32(0.0))
+                    s2 = ok2.select(STATE[off2 + c], fx.Float32(0.0))
+                    s3 = ok3.select(STATE[off3 + c], fx.Float32(0.0))
+                    xv = valid.select(X[mC + c].to(fx.Float32), fx.Float32(0.0))
+                    if const_expr(dynamic == 0):
+                        wb = c * fx.Int32(4)
+                        w3 = W_STAT[wb]
+                        w2 = W_STAT[wb + fx.Int32(1)]
+                        w1 = W_STAT[wb + fx.Int32(2)]
+                        w0 = W_STAT[wb + fx.Int32(3)]
+                    else:
+                        w0 = W_STAT[c] + DYN_W[mD].to(fx.Float32)
+                        w1 = W_STAT[C + c] + DYN_W[mD + fx.Int32(1)].to(fx.Float32)
+                        w2 = W_STAT[C * fx.Int32(2) + c] + DYN_W[mD + fx.Int32(2)].to(fx.Float32)
+                        w3 = W_STAT[C * fx.Int32(3) + c] + DYN_W[mD + fx.Int32(3)].to(fx.Float32)
+                    conv = xv * w0 + s1 * w1 + s2 * w2 + s3 * w3
+                    sc_f = valid.select((conv + xv) * fx.Float32(inv_scale), fx.Float32(0.0))
+                    sc_bf = sc_f.to(fx.BFloat16).to(fx.Float32)
+                    sc_vals.append(sc_bf)
+                    sq = sq + sc_bf * sc_bf
+                    _scf_if_do(valid, lambda idx_s=off_cur + c, x_v=xv: STATE.__setitem__(idx_s, x_v))
 
-            tot = _group_sum_f32(sq, 32)
-            rms_mul = fmath.rsqrt(tot / fx.Float32(128.0) + eps)
-            clip_mul = fx.min(fx.Float32(1.0), thresh / (fmath.sqrt(tot) + fx.Float32(1e-6)))
-            mul = (mode == fx.Int32(2)).select(rms_mul, clip_mul)
-            for k in range_constexpr(4):
-                c = h * fx.Int32(128) + lane + fx.Int32(k * 32)
-                Y[c] = (sc_vals[k] * mul).to(fx.BFloat16)
+                tot = _group_sum_f32(sq, 32)
+                rms_mul = fmath.rsqrt(tot / fx.Float32(128.0) + eps)
+                clip_mul = fx.min(fx.Float32(1.0), thresh / (fmath.sqrt(tot) + fx.Float32(1e-6)))
+                mul = (mode == fx.Int32(2)).select(rms_mul, clip_mul)
+                for k in range_constexpr(4):
+                    c = h * fx.Int32(128) + lane + fx.Int32(k * 32)
+                    Y[mC + c] = (sc_vals[k] * mul).to(fx.BFloat16)
 
     @flyc.jit
     def launch(
         X: fx.Pointer, W_STAT: fx.Pointer, DYN_W: fx.Pointer, STATE: fx.Pointer,
         POS: fx.Pointer, Y: fx.Pointer,
-        KVH: fx.Int32, state_w: fx.Int32, mode: fx.Int32,
+        M: fx.Int32, KVH: fx.Int32, state_w: fx.Int32, mode: fx.Int32,
         thresh: fx.Float32, eps: fx.Float32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        _sc_m1_nc_kernel(X, W_STAT, DYN_W, STATE, POS, Y, KVH, state_w, mode, thresh, eps).launch(
+        _sc_m1_nc_kernel(X, W_STAT, DYN_W, STATE, POS, Y, M, KVH, state_w, mode, thresh, eps).launch(
             grid=(fx.max(KVH, fx.Int32(1)), 1, 1), block=(32, 1, 1), stream=stream,
         )
 
@@ -539,7 +546,7 @@ def make_inkling_shortconv_m1_norm_clip_launcher(dtype_str: str = "bf16", dynami
         pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
         pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
         return (pb, pf, pb, pf, pi, pb,
-                fx.Int32(8), fx.Int32(16), fx.Int32(1),
+                fx.Int32(1), fx.Int32(8), fx.Int32(16), fx.Int32(1),
                 fx.Float32(22.627417), fx.Float32(1e-6), fx.Stream(None))
 
     return launch, sample_args

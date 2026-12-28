@@ -2512,12 +2512,13 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         s.flags = OpFlags::HipGraphSafe;
         s.verify = [](const OpCallView& c) {
-            if (c.inputs[0].rank != 2 || c.inputs[0].dims[0] != 1 || c.inputs[2].rank != 2 ||
-                c.inputs[2].dims[1] != c.inputs[0].dims[1] || c.inputs[3].rank != 1 || c.inputs[3].dims[0] != 1) {
+            if (c.inputs[0].rank != 2 || c.inputs[0].dims[0] < 1 || c.inputs[2].rank != 2 ||
+                c.inputs[2].dims[1] != c.inputs[0].dims[1] || c.inputs[3].rank != 1 ||
+                c.inputs[3].dims[0] != c.inputs[0].dims[0]) {
                 return Status::error(StatusCode::VerifyFailed, "core.inkling_shortconv_res@v2: shape mismatch");
             }
             if (c.inputs.size() >= 5u &&
-                (c.inputs[4].rank != 2 || c.inputs[4].dims[0] != 1 || c.inputs[4].dims[1] != c.inputs[0].dims[1])) {
+                (c.inputs[4].rank != 2 || c.inputs[4].dims[0] != c.inputs[0].dims[0] || c.inputs[4].dims[1] != c.inputs[0].dims[1])) {
                 return Status::error(StatusCode::VerifyFailed, "core.inkling_shortconv_res@v2: res shape mismatch");
             }
             return Status::ok();
@@ -2553,17 +2554,17 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             const bool dyn = c.attrs.get_bool("dynamic", false);
             const int64_t hd = c.attrs.get_i64("head_dim", 128);
             const int64_t nh = c.attrs.get_i64("n_heads", 8);
-            if (hd != 128 || nh <= 0 || c.inputs[0].rank != 2 || c.inputs[0].dims[0] != 1 ||
+            if (hd != 128 || nh <= 0 || c.inputs[0].rank != 2 || c.inputs[0].dims[0] < 1 ||
                 c.inputs[0].dims[1] != nh * hd || c.inputs[2].rank != 2 ||
                 c.inputs[2].dims[1] != c.inputs[0].dims[1] || c.inputs[3].rank != 1 ||
-                c.inputs[3].dims[0] != 1 || (dyn && c.inputs.size() < 5u)) {
+                c.inputs[3].dims[0] != c.inputs[0].dims[0] || (dyn && c.inputs.size() < 5u)) {
                 return Status::error(StatusCode::VerifyFailed, "core.inkling_shortconv_norm_clip@v2: shape mismatch");
             }
             return Status::ok();
         };
         s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
             const int64_t nh = c.attrs.get_i64("n_heads", 8);
-            out.assign({TensorDesc::make_dense(DType::BF16, {1, nh, 128})});
+            out.assign({TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], nh, 128})});
             return Status::ok();
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;

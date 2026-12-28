@@ -2450,7 +2450,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         if (!is_sliding) {
             if (Status st = linear_dense(kh, lp + "attn.k_sconv.weight_proj", k_dyn); !st) return st;
         }
-        if (M == 1u && D == 128) {
+        if (M <= 16u && D == 128) {
             uint32_t kw = 0, kst = 0;
             if (Status st = bind_w(lp + (is_sliding ? "attn.k_sconv.weight" : "attn.k_sconv.static_w"), kw); !st) return st;
             if (Status st = bind_in("ck" + stag, TensorDesc::make_dense(DType::FP32, {16, KVH * D}), conv_states[slot * 4u + 0u], kst); !st) return st;
@@ -2487,7 +2487,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         if (!is_sliding) {
             if (Status st = linear_dense(vh, lp + "attn.v_sconv.weight_proj", v_dyn); !st) return st;
         }
-        if (M == 1u && D == 128) {
+        if (M <= 16u && D == 128) {
             uint32_t vw = 0, vst = 0;
             if (Status st = bind_w(lp + (is_sliding ? "attn.v_sconv.weight" : "attn.v_sconv.static_w"), vw); !st) return st;
             if (Status st = bind_in("cv" + stag, TensorDesc::make_dense(DType::FP32, {16, KVH * D}), conv_states[slot * 4u + 1u], vst); !st) return st;
@@ -2588,7 +2588,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         if (Status st = linear_i8(sdpa_o, lp + "attn.wo_ud.weight", o_lin); !st) return st;
         std::vector<uint32_t> mlp_bs = bs_in;
         uint32_t res_f = 0;
-        if (M == 1u) {
+        if (M <= 16u) {
             uint32_t aw = 0, ast = 0;
             if (Status st = bind_w(lp + "attn_sconv.weight", aw); !st) return st;
             if (Status st = bind_in("ca" + stag, TensorDesc::make_dense(DType::FP32, {16, H}), conv_states[slot * 4u + 2u], ast); !st) return st;
@@ -2842,7 +2842,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             }
         }
 
-        if (M == 1u) {
+        if (M <= 16u) {
             uint32_t mw = 0, mst = 0;
             if (Status st = bind_w(lp + "mlp_sconv.weight", mw); !st) return st;
             if (Status st = bind_in("cm" + stag, TensorDesc::make_dense(DType::FP32, {16, H}), conv_states[slot * 4u + 3u], mst); !st) return st;
