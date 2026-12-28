@@ -1870,6 +1870,7 @@ from dflash2 import (
 from dflare import (
     make_dflare_fuse_norm_launcher,
     make_dflare_rnn_gates_launcher,
+    make_dflare_emb_i8_launcher,
 )
 from moe_v2 import (
     make_argmax_launcher,
@@ -1968,6 +1969,7 @@ FACTORIES = {
     "dflash2_gather_rows": make_dflash2_gather_rows_launcher,
     "dflare_fuse_norm": make_dflare_fuse_norm_launcher,
     "dflare_rnn_gates": make_dflare_rnn_gates_launcher,
+    "dflare_emb_i8": make_dflare_emb_i8_launcher,
     "kv_tree_compact": make_kv_tree_compact_launcher,
     "cca": make_cca_launcher,
     "cca_state": make_cca_state_launcher,

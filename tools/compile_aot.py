@@ -5286,6 +5286,17 @@ static Status launch_flydsl_dflare_rnn_gates_bf16(void* const* bufs, const Launc
     return Status::ok();
 }}
 """)
+    if "flydsl_dflare_emb_i8_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflare_emb_i8_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dflare_emb_i8_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t V = static_cast<int32_t>(ctx.inputs[0].dims[0]);
+    const int32_t R = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[ctx.num_inputs], V, R, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "dflare_emb_i8 failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
     if "flydsl_lfm3_audio_sdpa_bf16" in entry_ids:
         sym = f"loom_aot_flydsl_lfm3_audio_sdpa_bf16_{arch}"
         parts.append(f"""
@@ -5316,6 +5327,7 @@ def _emit_vision_reg(entry_ids: set, arch: str) -> str:
         ("flydsl_lfm3_audio_shortconv_bf16", "lfm3_audio_shortconv", "{DType::BF16, DType::BF16}"),
         ("flydsl_dflare_fuse_norm_bf16", "dflare_fuse_norm", "{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16}"),
         ("flydsl_dflare_rnn_gates_bf16", "dflare_rnn_gates", "{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16}"),
+        ("flydsl_dflare_emb_i8_bf16", "dflare_emb_i8", "{DType::INT8, DType::FP16, DType::INT32}"),
         ("flydsl_lfm3_audio_sdpa_bf16", "lfm3_audio_sdpa", "{DType::BF16, DType::BF16, DType::BF16}"),
     ]
     for kid, op_name, in_dt in specs:

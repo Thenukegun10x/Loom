@@ -346,6 +346,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_lfm3_audio_shortconv_bf16
     flydsl_dflare_fuse_norm_bf16
     flydsl_dflare_rnn_gates_bf16
+    flydsl_dflare_emb_i8_bf16
     flydsl_lfm3_audio_sdpa_bf16
   )
 

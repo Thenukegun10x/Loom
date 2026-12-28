@@ -202,3 +202,52 @@ def make_dflare_rnn_gates_launcher(dtype_str: str = "bf16", block_size: int = 12
         return (pb, pb, pb, pb, pb, pb, pb, fx.Int32(256), fx.Int32(2304), fx.Stream(None))
 
     return launch, sample_args
+
+
+def make_dflare_emb_i8_launcher(dtype_str: str = "bf16", block_size: int = 256):
+    """Single-row INT8 + FP16-scale embedding lookup -> BF16 [1, R].
+
+    OUT[j] = bf16(float(W1[idx, j]) * float(W1S[idx])) for 0 <= idx < V, else 0.
+    """
+    assert dtype_str == "bf16"
+    assert block_size == 256
+
+    @flyc.kernel
+    def _dflare_emb_i8_kernel(
+        W1: fx.Pointer,   # INT8 [V, R]
+        W1S: fx.Pointer,  # FP16 [V]
+        IDX: fx.Pointer,  # INT32 [1]
+        OUT: fx.Pointer,  # BF16 [1, R]
+        V: fx.Int32,
+        R: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        tok = IDX[fx.Int32(0)]
+        valid = (tok >= fx.Int32(0)) & (tok < V)
+        safe_tok = valid.select(tok, fx.Int32(0))
+        sc = valid.select(W1S[safe_tok].to(fx.Float32), fx.Float32(0.0))
+        row_base = safe_tok * R
+        for j in fx.range(tid, R, block_size):
+            OUT[j] = (W1[row_base + j].to(fx.Float32) * sc).to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        W1: fx.Pointer, W1S: fx.Pointer, IDX: fx.Pointer, OUT: fx.Pointer,
+        V: fx.Int32, R: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _dflare_emb_i8_kernel(W1, W1S, IDX, OUT, V, R).launch(
+            grid=(1, 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+        pf16 = flyc.from_c_void_p(fx.Float16, None, assumed_align=16)
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (pi8, pf16, pi32, pbf, fx.Int32(201024), fx.Int32(256), fx.Stream(None))
+
+    return launch, sample_args
+

@@ -3612,9 +3612,11 @@ Status build_dflare_context_graph(const OpsetRegistry& opset, const ModelConfig&
     return gb.finalize(out_graph);
 }
 
-Status build_dflare_markov_step_graph(const OpsetRegistry& opset, const DSparkConfig& dcfg,
+Status build_dflare_markov_step_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg,
+                                      const DSparkConfig& dcfg,
                                       const WeightStore& draft_w, const LoomContainer* draft_loom,
-                                      void* state_ptr, void* prev_emb_ptr,
+                                      const WeightStore& target_w, const LoomContainer* target_loom,
+                                      void* state_in_ptr, void* prev_id_ptr,
                                       void* hidden_row_ptr, void* ctx_row_ptr,
                                       Graph& out_graph, std::vector<InputBind>& out_binds) {
     GraphBuilder gb(opset, "core", 2);
@@ -3622,20 +3624,24 @@ Status build_dflare_markov_step_graph(const OpsetRegistry& opset, const DSparkCo
     DraftGraphIo io{gb, out_binds};
     const int64_t R = dcfg.markov_rank;
     const int64_t H = dcfg.hidden_size;
-    uint32_t st_tid = 0, emb_tid = 0, h_tid = 0, ctx_tid = 0;
-    if (Status st = io.bind_in("state", TensorDesc::make_dense(DType::BF16, {1, R}), state_ptr, st_tid); !st) return st;
-    if (Status st = io.bind_in("prev_emb", TensorDesc::make_dense(DType::BF16, {1, R}), prev_emb_ptr, emb_tid); !st) return st;
+    uint32_t st_tid = 0, pid_tid = 0, h_tid = 0, ctx_tid = 0;
+    if (Status st = io.bind_in("state", TensorDesc::make_dense(DType::BF16, {1, R}), state_in_ptr, st_tid); !st) return st;
+    if (Status st = io.bind_in("prev_id", TensorDesc::make_dense(DType::INT32, {1}), prev_id_ptr, pid_tid); !st) return st;
     if (Status st = io.bind_in("hidden_row", TensorDesc::make_dense(DType::BF16, {1, H}), hidden_row_ptr, h_tid); !st) return st;
     if (Status st = io.bind_in("ctx_row", TensorDesc::make_dense(DType::BF16, {1, H}), ctx_row_ptr, ctx_tid); !st) return st;
 
-    uint32_t rw_tid = 0, rb_tid = 0, ob_tid = 0;
+    uint32_t w1_tid = 0, w1s_tid = 0, rw_tid = 0, rb_tid = 0, ob_tid = 0;
+    if (Status st = io.bind_weight(draft_w, "markov_head.markov_w1.weight", w1_tid); !st) return st;
+    if (Status st = io.bind_weight(draft_w, "markov_head.markov_w1.weight.scales", w1s_tid); !st) return st;
     if (Status st = io.bind_weight(draft_w, "markov_head.rnn_proj.weight", rw_tid); !st) return st;
     if (Status st = io.bind_weight(draft_w, "markov_head.rnn_proj.bias", rb_tid); !st) return st;
     if (Status st = io.bind_weight(draft_w, "markov_head.hidden_out.bias", ob_tid); !st) return st;
 
+    std::vector<uint32_t> emb_out;
+    if (Status st = gb.add_node("core", "dflare_emb_i8", {w1_tid, w1s_tid, pid_tid}, 1, AttrMap{}, {}, emb_out); !st) return st;
     std::vector<uint32_t> gate_out;
     if (Status st = gb.add_node("core", "dflare_rnn_gates",
-                                {st_tid, emb_tid, h_tid, ctx_tid, rw_tid, rb_tid},
+                                {st_tid, emb_out[0], h_tid, ctx_tid, rw_tid, rb_tid},
                                 1, AttrMap{}, {}, gate_out); !st) return st;
     uint32_t proj = 0;
     if (Status st = io.linear(draft_w, draft_loom, gate_out[0], "markov_head.hidden_out.weight", proj); !st) return st;
@@ -3643,8 +3649,21 @@ Status build_dflare_markov_step_graph(const OpsetRegistry& opset, const DSparkCo
     if (Status st = gb.add_node("core", "bias_add", {proj, ob_tid}, 1, AttrMap{}, {}, proj_b); !st) return st;
     std::vector<uint32_t> h_out;
     if (Status st = gb.add_node("core", "add", {h_tid, proj_b[0]}, 1, AttrMap{}, {}, h_out); !st) return st;
+
+    const std::string lm_name = choose_lm_head_weight_name(target_cfg, target_w);
+    uint32_t lg_tid = 0;
+    if (Status st = io.linear(target_w, target_loom, h_out[0], lm_name, lg_tid); !st) return st;
+    if (target_cfg.is_inkling2_loop() && target_cfg.final_logit_softcapping > 0.0) {
+        AttrMap sca;
+        sca.set("cap", target_cfg.final_logit_softcapping);
+        std::vector<uint32_t> sc_o;
+        if (Status st = gb.add_node("core", "softcap", {lg_tid}, 1, sca, {}, sc_o); !st) return st;
+        lg_tid = sc_o[0];
+    }
+    std::vector<uint32_t> ao;
+    if (Status st = gb.add_node("core", "argmax", {lg_tid}, 1, AttrMap{}, {}, ao); !st) return st;
     if (Status st = gb.mark_output(gate_out[0], "next_state"); !st) return st;
-    if (Status st = gb.mark_output(h_out[0], "hidden_out"); !st) return st;
+    if (Status st = gb.mark_output(ao[0], "argmax"); !st) return st;
     return gb.finalize(out_graph);
 }
 
@@ -6709,45 +6728,27 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 s.draft_info.fast_markov_ws_bytes = s.markov_chain_execs[0].workspace_bytes();
             } else if (s.dcfg.dflare) {
                 const size_t B = static_cast<size_t>(s.draft_B);
-                s.markov_execs.resize(B);
-                s.markov_bs.resize(B);
-                for (size_t i = 0; i < B; ++i) {
+                const size_t n_steps = B > 1u ? (B - 1u) : 1u;
+                s.markov_execs.resize(n_steps);
+                s.markov_bs.resize(n_steps);
+                for (size_t i = 0; i < n_steps; ++i) {
                     Graph mg;
                     std::vector<InputBind> mbinds;
                     const size_t hr_idx = std::min<size_t>(i + 1u, B > 0 ? B - 1u : 0u);
                     void* hidden_row_ptr = static_cast<uint8_t*>(s.d_draft_hn_pad) +
                                            hr_idx * static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
-                    if (Status st = build_dflare_markov_step_graph(s.opset, s.dcfg, *s.draft_weights, s.draft_loom.get(),
-                                                                   s.d_dflare_state, s.d_dflare_prev_emb,
+                    void* state_in_ptr = ((i & 1u) == 0u) ? s.d_dflare_state : s.d_dflare_next_state;
+                    void* state_out_ptr = ((i & 1u) == 0u) ? s.d_dflare_next_state : s.d_dflare_state;
+                    void* prev_id_ptr = (i == 0u) ? s.d_prev_id
+                                                  : static_cast<int32_t*>(s.d_draft_tokens) + (i - 1u);
+                    void* tok_out_ptr = static_cast<int32_t*>(s.d_draft_tokens) + i;
+                    if (Status st = build_dflare_markov_step_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
+                                                                   *s.weights, s.loom_weights.get(),
+                                                                   state_in_ptr, prev_id_ptr,
                                                                    hidden_row_ptr, s.d_dflare_ctx_row,
                                                                    mg, mbinds); !st) return st;
-                    if (Status st = compile_capture(mg, mbinds, {s.d_dflare_next_state, s.d_dflare_hidden_out},
+                    if (Status st = compile_capture(mg, mbinds, {state_out_ptr, tok_out_ptr},
                                                     s.markov_execs[i], s.markov_bs[i]); !st) return st;
-                }
-                {
-                    Graph dlg1;
-                    GraphBuilder mgb(s.opset, "core", 2);
-                    std::vector<InputBind> lbinds;
-                    DraftGraphIo lio{mgb, lbinds};
-                    uint32_t h_tid = 0, lg_tid = 0;
-                    if (Status st = lio.bind_in("h_in", TensorDesc::make_dense(DType::BF16, {1, s.dcfg.hidden_size}),
-                                                s.d_dflare_hidden_out, h_tid); !st) return st;
-                    const std::string lm_name = choose_lm_head_weight_name(s.cfg, *s.weights);
-                    if (Status st = lio.linear(*s.weights, s.loom_weights.get(), h_tid, lm_name, lg_tid); !st) return st;
-                    if (s.cfg.is_inkling2_loop() && s.cfg.final_logit_softcapping > 0.0) {
-                        AttrMap sca;
-                        sca.set("cap", s.cfg.final_logit_softcapping);
-                        std::vector<uint32_t> sc_o;
-                        if (Status st = mgb.add_node("core", "softcap", {lg_tid}, 1, sca, {}, sc_o); !st) return st;
-                        lg_tid = sc_o[0];
-                    }
-                    std::vector<uint32_t> ao;
-                    if (Status st = mgb.add_node("core", "argmax", {lg_tid}, 1, AttrMap{}, {}, ao); !st) return st;
-                    if (Status st = mgb.mark_output(lg_tid, "logits"); !st) return st;
-                    if (Status st = mgb.mark_output(ao[0], "argmax"); !st) return st;
-                    if (Status st = mgb.finalize(dlg1); !st) return st;
-                    if (Status st = compile_capture(dlg1, lbinds, {s.d_markov_logits, s.d_draft_base_argmax},
-                                                    s.dflare_lm_exec, s.dflare_lm_b); !st) return st;
                 }
             } else {
                 const size_t B = static_cast<size_t>(s.draft_B);
@@ -9227,61 +9228,25 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         }
                     } else if (s.dcfg.dflare) {
                         proposed_count = cur_cap;
-                        if (!hip_ok(hipMemsetAsync(s.d_dflare_state, 0,
+                        *host_prev_id = anchor_tok;
+                        if (!hip_ok(hipMemcpyAsync(s.d_prev_id, host_prev_id, sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D prev_id") ||
+                            !hip_ok(hipMemsetAsync(s.d_dflare_state, 0,
                                                    static_cast<size_t>(s.dcfg.markov_rank) * sizeof(uint16_t), s.stream), "zero dflare state")) {
                             s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "zero dflare state failed");
+                            return Status::error(StatusCode::BackendError, "dflare markov setup failed");
                         }
                         for (int64_t i = 0; i < proposed_count; ++i) {
-                            const int32_t prev = (i == 0) ? anchor_tok : draft_tokens[static_cast<size_t>(i - 1)];
-                            const int64_t R = s.dcfg.markov_rank;
-                            if (!s.h_dflare_w1.empty() && prev >= 0 &&
-                                static_cast<size_t>(prev) < s.h_dflare_w1s.size()) {
-                                const uint16_t hs = s.h_dflare_w1s[static_cast<size_t>(prev)];
-                                uint32_t se = (static_cast<uint32_t>(hs) & 0x8000u) << 16;
-                                uint32_t ex = (static_cast<uint32_t>(hs) >> 10) & 0x1Fu;
-                                uint32_t mn = static_cast<uint32_t>(hs) & 0x3FFu;
-                                uint32_t fu = (ex == 0) ? se : ((ex == 31) ? (se | 0x7F800000u | (mn << 13)) : (se | ((ex + 112u) << 23) | (mn << 13)));
-                                float sc = 0.0f;
-                                std::memcpy(&sc, &fu, 4);
-                                const int8_t* row = s.h_dflare_w1.data() + static_cast<size_t>(prev) * static_cast<size_t>(R);
-                                for (int64_t j = 0; j < R; ++j) {
-                                    float v = static_cast<float>(row[j]) * sc;
-                                    uint32_t u = 0; std::memcpy(&u, &v, 4);
-                                    u += 0x7FFFu + ((u >> 16) & 1u);
-                                    s.h_dflare_prev_emb[static_cast<size_t>(j)] = static_cast<uint16_t>(u >> 16);
-                                }
-                            } else {
-                                std::fill(s.h_dflare_prev_emb.begin(), s.h_dflare_prev_emb.end(), 0u);
-                            }
-                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_prev_emb, s.h_dflare_prev_emb.data(),
-                                                       static_cast<size_t>(R) * sizeof(uint16_t),
-                                                       hipMemcpyHostToDevice, s.stream), "H2D dflare prev_emb")) {
-                                s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "H2D dflare prev_emb failed");
-                            }
                             if (Status st = s.markov_execs[static_cast<size_t>(i)].run(*s.markov_bs[static_cast<size_t>(i)], s.stream); !st) {
                                 s.clear_prefix_cache_unlocked();
                                 return st;
                             }
-                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_state, s.d_dflare_next_state,
-                                                       static_cast<size_t>(R) * sizeof(uint16_t),
-                                                       hipMemcpyDeviceToDevice, s.stream), "D2D dflare state")) {
-                                s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "D2D dflare state failed");
-                            }
-                            if (Status st = s.dflare_lm_exec.run(*s.dflare_lm_b, s.stream); !st) {
-                                s.clear_prefix_cache_unlocked();
-                                return st;
-                            }
-                            int32_t tok = 0;
-                            if (!hip_ok(hipMemcpyAsync(&tok, s.d_draft_base_argmax, sizeof(int32_t),
-                                                       hipMemcpyDeviceToHost, s.stream), "D2H dflare tok") ||
-                                !hip_ok(hipStreamSynchronize(s.stream), "sync dflare step")) {
-                                s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "dflare step D2H/sync failed");
-                            }
-                            draft_tokens[static_cast<size_t>(i)] = tok;
+                        }
+                        if (!hip_ok(hipMemcpyAsync(draft_tokens, s.d_draft_tokens,
+                                                   static_cast<size_t>(proposed_count) * sizeof(int32_t),
+                                                   hipMemcpyDeviceToHost, s.stream), "D2H draft_tokens") ||
+                            !hip_ok(hipStreamSynchronize(s.stream), "sync dflare markov")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "dflare markov D2H/sync failed");
                         }
                     } else {
                         for (int64_t i = 0; i < B && i < s.draft_cap_limit; ++i) {

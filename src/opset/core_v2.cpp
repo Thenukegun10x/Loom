@@ -4519,6 +4519,32 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     }
     {
         OpSchema s;
+        s.domain = "core"; s.name = "dflare_emb_i8"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"w1", dtype_bit(DType::INT8), false, false},
+            {"w1_scales", dtype_bit(DType::FP16), false, false},
+            {"idx", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            if (c.inputs[0].dtype != DType::INT8 || c.inputs[0].rank != 2 ||
+                c.inputs[1].dtype != DType::FP16 || c.inputs[1].rank != 1 ||
+                c.inputs[2].dtype != DType::INT32 || c.inputs[2].rank != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.dflare_emb_i8@v2: expected INT8 [V,R], FP16 [V], INT32 [1]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {1, c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
         s.domain = "core"; s.name = "lfm3_audio_sdpa"; s.since_version = 2;
         s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {
