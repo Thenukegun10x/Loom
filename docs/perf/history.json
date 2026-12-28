@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "project": "Loom Inference Engine",
+  "runs": [
+    {
+      "commit": "3d3a89e",
+      "tag": "v0.0.4-alpha",
+      "date": "2026-12-28T12:30:00Z",
+      "gpu": "AMD Radeon RX 9070 XT",
+      "arch": "gfx1201",
+      "notes": "v0.0.4-alpha baseline: LFM3-Omni E2E vision/STT/TTS, LFM3-VL DFlash2 BF16 WMMA Split-K, INT8 KV sliding window",
+      "metrics": [
+        { "id": "lfm3vl_short_bf16_ar_pf", "group": "LFM3-VL", "name": "LFM3-VL-2B Short Code BF16 AR (prefill)", "unit": "tok/s", "better": "higher", "value": 4359.4, "detail": "30 tok, 6.9 ms" },
+        { "id": "lfm3vl_short_bf16_ar_dec", "group": "LFM3-VL", "name": "LFM3-VL-2B Short Code BF16 AR (decode)", "unit": "tok/s", "better": "higher", "value": 262.4, "detail": "56 tok, 3.81 ms/tok, 192 MB KV" },
+        { "id": "lfm3vl_short_i8_ar_pf", "group": "LFM3-VL", "name": "LFM3-VL-2B Short Code INT8 KV AR (prefill)", "unit": "tok/s", "better": "higher", "value": 4379.8, "detail": "30 tok, 6.8 ms" },
+        { "id": "lfm3vl_short_i8_ar_dec", "group": "LFM3-VL", "name": "LFM3-VL-2B Short Code INT8 KV AR (decode)", "unit": "tok/s", "better": "higher", "value": 265.7, "detail": "84 tok, 3.76 ms/tok, 102 MB KV" },
+        { "id": "lfm3vl_short_df2_code_dec", "group": "DFlash2", "name": "LFM3-VL-2B Short Code BF16 DFlash2 (decode)", "unit": "tok/s", "better": "higher", "value": 1037.8, "detail": "56 tok, 0.96 ms/tok, 6.25 tok/rnd, 41.7% acc" },
+        { "id": "lfm3vl_short_df2_json_dec", "group": "DFlash2", "name": "LFM3-VL-2B Short JSON BF16 DFlash2 (decode)", "unit": "tok/s", "better": "higher", "value": 1298.9, "detail": "105 tok, 0.77 ms/tok, 7.92 tok/rnd, 52.8% acc" },
+        { "id": "lfm3vl_128k_bf16_ar_pf", "group": "LFM3-VL", "name": "LFM3-VL-2B 128k BF16 AR (prefill)", "unit": "tok/s", "better": "higher", "value": 12635.6, "detail": "128,713 tok, 10,186.5 ms, 6,144 MB KV" },
+        { "id": "lfm3vl_128k_bf16_ar_dec", "group": "LFM3-VL", "name": "LFM3-VL-2B 128k BF16 AR (decode)", "unit": "tok/s", "better": "higher", "value": 149.3, "detail": "31 tok, 6.70 ms/tok" },
+        { "id": "lfm3vl_128k_i8_ar_pf", "group": "LFM3-VL", "name": "LFM3-VL-2B 128k INT8 KV AR (prefill)", "unit": "tok/s", "better": "higher", "value": 16722.3, "detail": "128,713 tok, 7,697.1 ms, 3,264 MB KV" },
+        { "id": "lfm3vl_128k_i8_ar_dec", "group": "LFM3-VL", "name": "LFM3-VL-2B 128k INT8 KV AR (decode)", "unit": "tok/s", "better": "higher", "value": 169.0, "detail": "31 tok, 5.92 ms/tok" },
+        { "id": "lfm3vl_128k_df2_dec", "group": "DFlash2", "name": "LFM3-VL-2B 128k BF16 DFlash2 (decode)", "unit": "tok/s", "better": "higher", "value": 129.2, "detail": "31 tok, 7.74 ms/tok, 5.5% acc (repeated filler)" },
+        { "id": "omni_vision_pf_ms", "group": "LFM3-Omni", "name": "Vision 256x256 PNG (prefill+tower)", "unit": "ms", "better": "lower", "value": 153.7, "detail": "64 img tok, cos=0.99966" },
+        { "id": "omni_vision_dec", "group": "LFM3-Omni", "name": "Vision 256x256 PNG (decode)", "unit": "tok/s", "better": "higher", "value": 152.7, "detail": "BF16 trio" },
+        { "id": "omni_stt_pf_ms", "group": "LFM3-Omni", "name": "Audio STT WAV (prefill+encoder)", "unit": "ms", "better": "lower", "value": 340.9, "detail": "75 tok, cos=0.99998" },
+        { "id": "omni_stt_dec", "group": "LFM3-Omni", "name": "Audio STT WAV (decode)", "unit": "tok/s", "better": "higher", "value": 159.4, "detail": "BF16 trio" },
+        { "id": "omni_tts_decode_ms", "group": "LFM3-Omni", "name": "Audio TTS 28 frames / 2.24s (frame decode)", "unit": "ms", "better": "lower", "value": 1621.3, "detail": "prefill 67.8 ms, codec 231.9 ms (<1.0x RTF)" },
+        { "id": "omni_tts_codec_ms", "group": "LFM3-Omni", "name": "LiquidCodec 28 frames / 2.24s (WAV decode)", "unit": "ms", "better": "lower", "value": 231.9, "detail": "24 kHz PCM16, cos=0.99974" }
+      ]
+    }
+  ]
+}
