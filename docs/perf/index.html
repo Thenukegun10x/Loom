@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Loom · Performance Dashboard</title>
+  <title>Loom · Kernel Speed Dashboard</title>
   <style>
     :root {
       --bg: #0b0e14;
@@ -15,7 +15,7 @@
       --accent: #6ea8fe;
       --good: #34d399;
       --bad: #f87171;
-      --warn: #fbbf24;
+      --bar-bg: #1e273a;
     }
     * { box-sizing: border-box; }
     body {
@@ -36,10 +36,10 @@
     }
     header h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
     header .meta { color: var(--muted); font-size: 13px; }
-    main { max-width: 1280px; margin: 0 auto; padding: 24px 28px 60px; }
+    main { max-width: 1340px; margin: 0 auto; padding: 24px 28px 60px; }
     .kpis {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
       gap: 12px;
       margin-bottom: 20px;
     }
@@ -49,24 +49,30 @@
       border-radius: 10px;
       padding: 14px 16px;
     }
-    .kpi .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
     .kpi .value { font-size: 24px; font-weight: 700; margin-top: 4px; color: #fff; }
     .kpi .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
-    .toolbar {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-      margin-bottom: 18px;
+    .tabs { display: flex; gap: 6px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+    .tab {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 7px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13.5px;
+      font-weight: 600;
     }
+    .tab.active { background: var(--panel-2); color: #fff; border-color: var(--border); }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
     .pill {
       background: var(--panel);
       border: 1px solid var(--border);
       color: var(--muted);
-      padding: 6px 12px;
+      padding: 5px 12px;
       border-radius: 999px;
       cursor: pointer;
-      font-size: 13px;
+      font-size: 12.5px;
     }
     .pill.active { background: var(--accent); color: #09111f; border-color: var(--accent); font-weight: 600; }
     input[type="search"] {
@@ -74,45 +80,10 @@
       background: var(--panel);
       border: 1px solid var(--border);
       color: var(--text);
-      padding: 7px 12px;
+      padding: 6px 12px;
       border-radius: 8px;
-      min-width: 220px;
+      min-width: 240px;
     }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-      gap: 14px;
-      margin-bottom: 26px;
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px 16px;
-    }
-    .card-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 10px;
-      margin-bottom: 6px;
-    }
-    .card-title { font-weight: 600; font-size: 13.5px; }
-    .card-group { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .card-val { font-size: 20px; font-weight: 700; white-space: nowrap; }
-    .badge {
-      display: inline-block;
-      font-size: 11px;
-      font-weight: 600;
-      padding: 1px 6px;
-      border-radius: 999px;
-      margin-left: 6px;
-    }
-    .badge.good { background: rgba(52, 211, 153, 0.16); color: var(--good); }
-    .badge.bad { background: rgba(248, 113, 113, 0.16); color: var(--bad); }
-    .badge.flat { background: rgba(139, 152, 184, 0.16); color: var(--muted); }
-    .detail { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
-    svg.chart { width: 100%; height: 92px; display: block; }
     table {
       width: 100%;
       border-collapse: collapse;
@@ -120,19 +91,30 @@
       border: 1px solid var(--border);
       border-radius: 10px;
       overflow: hidden;
+      margin-bottom: 24px;
     }
-    th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; font-size: 13px; }
-    th { background: var(--panel-2); color: var(--muted); font-weight: 600; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; font-size: 13px; vertical-align: middle; }
+    th { background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
     tr:last-child td { border-bottom: none; }
-    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .sub-txt { color: var(--muted); font-size: 11.5px; }
+    .bar-wrap { width: 110px; height: 7px; background: var(--bar-bg); border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; margin-left: 8px; }
+    .bar { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #34d399); }
+    .badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; margin-left: 4px; }
+    .badge.good { background: rgba(52, 211, 153, 0.16); color: var(--good); }
+    .badge.bad { background: rgba(248, 113, 113, 0.16); color: var(--bad); }
+    .badge.flat { background: rgba(139, 152, 184, 0.16); color: var(--muted); }
+    .note-box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; color: var(--muted); font-size: 12.5px; margin-bottom: 16px; }
     a { color: var(--accent); text-decoration: none; }
     footer { color: var(--muted); font-size: 12px; margin-top: 24px; text-align: center; }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>Loom · Performance Dashboard</h1>
+      <h1>Loom · Kernel Speed Dashboard</h1>
       <div class="meta" id="header-meta">Loading history.json…</div>
     </div>
     <div class="meta">
@@ -142,141 +124,169 @@
   </header>
   <main>
     <section class="kpis" id="kpis"></section>
-    <div class="toolbar">
-      <div id="groups"></div>
-      <input type="search" id="search" placeholder="Filter benchmarks…" />
+
+    <div class="tabs">
+      <button class="tab active" data-tab="kernels">Kernels (timings · TFLOP/s · GB/s)</button>
+      <button class="tab" data-tab="models">Model Results (end-to-end)</button>
     </div>
-    <section class="grid" id="cards"></section>
-    <table>
-      <thead>
-        <tr>
-          <th>Group</th>
-          <th>Benchmark</th>
-          <th class="num">Latest</th>
-          <th class="num">Delta</th>
-          <th>Notes</th>
-        </tr>
-      </thead>
-      <tbody id="rows"></tbody>
-    </table>
-    <footer>Updated locally via <code>tools/run_perf_dashboard.ps1</code> on AMD RDNA 4 (<code>gfx1201</code>). Zero external dependencies.</footer>
+
+    <div id="view-kernels">
+      <div class="note-box">
+        Measured on <strong>AMD Radeon RX 9070 XT (gfx1201)</strong> via <code>loom_run --profile</code>.
+        Reference ceilings: <strong>640 GB/s</strong> HBM/GDDR6 bandwidth · <strong>~390 TFLOP/s</strong> INT8 peak.
+        Tiny <code>M=1</code> kernels include ~5–15 µs HIP event overhead (flagged as <em>event-inflated</em>).
+      </div>
+      <div class="toolbar">
+        <div id="phases"></div>
+        <input type="search" id="k-search" placeholder="Filter kernels, shapes, variants…" />
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Phase</th>
+            <th>Op / Variant</th>
+            <th>Shape</th>
+            <th class="num">Calls</th>
+            <th class="num">Avg (µs)</th>
+            <th class="num">TFLOP/s</th>
+            <th class="num">GB/s</th>
+            <th class="num">% Peak BW</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody id="k-rows"></tbody>
+      </table>
+    </div>
+
+    <div id="view-models" class="hidden">
+      <div class="toolbar">
+        <div id="m-groups"></div>
+        <input type="search" id="m-search" placeholder="Filter models…" />
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>Workload</th>
+            <th class="num">Prefill (tok/s)</th>
+            <th class="num">Decode (tok/s)</th>
+            <th class="num">Latency (ms/tok)</th>
+            <th class="num">KV (MB)</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody id="m-rows"></tbody>
+      </table>
+    </div>
+
+    <footer>Updated via <code>loom_run --profile</code> &amp; <code>tools/run_perf_dashboard.ps1</code> on AMD RDNA 4 (<code>gfx1201</code>). Zero external dependencies.</footer>
   </main>
   <script>
-    const fmt = (v) => (v === undefined || v === null || Number.isNaN(v)) ? "—" : (v >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: 1 }) : v.toFixed(1));
-
-    function deltaBadge(latest, prev, better) {
-      if (prev === undefined || prev === null || prev === 0) return '<span class="badge flat">baseline</span>';
-      const pct = ((latest - prev) / prev) * 100;
-      if (Math.abs(pct) < 0.5) return `<span class="badge flat">${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%</span>`;
-      const good = better === "lower" ? pct < 0 : pct > 0;
-      return `<span class="badge ${good ? "good" : "bad"}">${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%</span>`;
-    }
-
-    function sparkline(points, better) {
-      const w = 320, h = 92, pad = 12;
-      if (!points.length) return "";
-      const vals = points.map(p => p.value);
-      let lo = Math.min(...vals), hi = Math.max(...vals);
-      if (lo === hi) { lo *= 0.9; hi *= 1.1 || 1; }
-      const xStep = points.length > 1 ? (w - pad * 2) / (points.length - 1) : 0;
-      const sx = (i) => points.length === 1 ? w / 2 : pad + i * xStep;
-      const sy = (v) => h - pad - ((v - lo) / (hi - lo)) * (h - pad * 2);
-      const poly = points.map((p, i) => `${sx(i).toFixed(1)},${sy(p.value).toFixed(1)}`).join(" ");
-      const color = "#6ea8fe";
-      const dots = points.map((p, i) =>
-        `<circle cx="${sx(i).toFixed(1)}" cy="${sy(p.value).toFixed(1)}" r="3.5" fill="${color}">
-          <title>${p.commit}: ${fmt(p.value)}</title>
-        </circle>`
-      ).join("");
-      const labels = `<text x="${pad}" y="${h - 2}" fill="#8b98b8" font-size="10">${points[0].commit}</text>` +
-        (points.length > 1 ? `<text x="${w - pad}" y="${h - 2}" fill="#8b98b8" font-size="10" text-anchor="end">${points[points.length - 1].commit}</text>` : "");
-      return `<svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-        <line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="#252f45" stroke-dasharray="3 3" />
-        <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="#252f45" />
-        ${points.length > 1 ? `<polyline fill="none" stroke="${color}" stroke-width="2" points="${poly}" />` : ""}
-        ${dots}${labels}
-      </svg>`;
-    }
+    const fmt = (v, d = 1) => (v === null || v === undefined || Number.isNaN(v)) ? "—" :
+      (v >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: d }) : v.toFixed(d));
 
     async function init() {
       const res = await fetch("history.json", { cache: "no-store" });
       const data = await res.json();
       const runs = data.runs || [];
+      const peakBw = data.hardware?.peak_bw_gbs || 640.0;
       const latest = runs[runs.length - 1];
       const prev = runs.length > 1 ? runs[runs.length - 2] : null;
-      const byIdPrev = new Map((prev?.metrics || []).map(m => [m.id, m.value]));
+      const kernels = latest.kernels || [];
+      const models = latest.models || [];
 
       document.getElementById("header-meta").textContent =
-        `Latest: ${latest.tag || latest.commit} (${latest.commit}) · ${latest.gpu} (${latest.arch}) · ${runs.length} run(s)`;
+        `Latest: ${latest.tag || latest.commit} (${latest.commit}) · ${latest.gpu} (${latest.arch}) · ${kernels.length} kernels · ${models.length} model runs`;
 
-      const getVal = (id) => {
-        for (let i = runs.length - 1; i >= 0; --i) {
-          const hit = (runs[i].metrics || []).find(m => m.id === id);
-          if (hit) return hit.value;
-        }
-        return undefined;
+      const maxTflops = Math.max(...kernels.map(k => k.tflops || 0));
+      const maxGbs = Math.max(...kernels.map(k => k.gbs || 0));
+      const bestDf2 = Math.max(...models.map(m => m.dec_toks || 0));
+      const best128k = (models.find(m => m.id === "lfm3vl_128k_i8_ar") || {}).pf_toks;
+
+      document.getElementById("kpis").innerHTML = [
+        { label: "Peak Kernel Compute", value: `${fmt(maxTflops, 1)} TFLOP/s`, sub: "INT8 768×2048→7680" },
+        { label: "Peak Kernel Bandwidth", value: `${fmt(maxGbs, 1)} GB/s`, sub: `${fmt(maxGbs / peakBw * 100, 1)}% of ${peakBw} GB/s` },
+        { label: "Best Decode (DFlash2)", value: `${fmt(bestDf2, 1)} tok/s`, sub: "LFM3-VL-2B Short JSON" },
+        { label: "Best 128k Prefill", value: `${fmt(best128k, 1)} tok/s`, sub: "LFM3-VL-2B INT8 KV" },
+      ].map(k => `<div class="kpi"><div class="label">${k.label}</div><div class="value">${k.value}</div><div class="sub">${k.sub}</div></div>`).join("");
+
+      // Tabs
+      document.querySelectorAll(".tab").forEach(btn => {
+        btn.onclick = () => {
+          document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+          btn.classList.add("active");
+          const isK = btn.dataset.tab === "kernels";
+          document.getElementById("view-kernels").classList.toggle("hidden", !isK);
+          document.getElementById("view-models").classList.toggle("hidden", isK);
+        };
+      });
+
+      // Kernels view
+      const phases = ["All", ...new Set(kernels.map(k => k.phase))];
+      let activePhase = "All", kQuery = "";
+      const renderPhases = () => {
+        const el = document.getElementById("phases");
+        el.innerHTML = phases.map(p => `<button class="pill ${p === activePhase ? "active" : ""}" data-p="${p}">${p}</button>`).join("");
+        el.querySelectorAll(".pill").forEach(b => b.onclick = () => { activePhase = b.dataset.p; renderPhases(); renderKernels(); });
       };
-      const kpis = [
-        { label: "Best Prefill (128k)", value: `${fmt(getVal("lfm3vl_128k_i8_ar_pf"))} tok/s`, sub: "LFM3-VL-2B INT8 KV" },
-        { label: "Best Decode (DFlash2)", value: `${fmt(getVal("lfm3vl_short_df2_json_dec"))} tok/s`, sub: "LFM3-VL-2B Short JSON" },
-        { label: "Best 128k Decode", value: `${fmt(getVal("lfm3vl_128k_i8_ar_dec"))} tok/s`, sub: "LFM3-VL-2B INT8 KV AR" },
-        { label: "Omni TTS (2.24s audio)", value: `${fmt(getVal("omni_tts_decode_ms"))} ms`, sub: "Faster than real time" },
-      ];
-      document.getElementById("kpis").innerHTML = kpis.map(k =>
-        `<div class="kpi"><div class="label">${k.label}</div><div class="value">${k.value}</div><div class="sub">${k.sub}</div></div>`
-      ).join("");
-
-      const groups = ["All", ...new Set(latest.metrics.map(m => m.group))];
-      let activeGroup = "All";
-      let query = "";
-
-      const groupsEl = document.getElementById("groups");
-      const renderGroups = () => {
-        groupsEl.innerHTML = groups.map(g =>
-          `<button class="pill ${g === activeGroup ? "active" : ""}" data-g="${g}">${g}</button>`
-        ).join("");
-        groupsEl.querySelectorAll(".pill").forEach(btn => {
-          btn.onclick = () => { activeGroup = btn.dataset.g; renderGroups(); render(); };
-        });
-      };
-
-      const render = () => {
-        const list = latest.metrics.filter(m =>
-          (activeGroup === "All" || m.group === activeGroup) &&
-          (!query || m.name.toLowerCase().includes(query) || m.group.toLowerCase().includes(query))
+      const prevK = new Map(((prev && prev.kernels) || []).map(k => [k.id, k.us]));
+      const renderKernels = () => {
+        const list = kernels.filter(k =>
+          (activePhase === "All" || k.phase === activePhase) &&
+          (!kQuery || `${k.op} ${k.variant} ${k.shape} ${k.phase} ${k.note || ""}`.toLowerCase().includes(kQuery))
         );
-        document.getElementById("cards").innerHTML = list.map(m => {
-          const pts = runs.map(r => {
-            const hit = r.metrics.find(x => x.id === m.id);
-            return hit ? { commit: r.commit, value: hit.value } : null;
-          }).filter(Boolean);
-          return `<div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-group">${m.group}</div>
-                <div class="card-title">${m.name}</div>
-              </div>
-              <div class="card-val">${fmt(m.value)} <span style="font-size:12px;color:var(--muted)">${m.unit}</span>${deltaBadge(m.value, byIdPrev.get(m.id), m.better)}</div>
-            </div>
-            <div class="detail">${m.detail || ""}</div>
-            ${sparkline(pts, m.better)}
-          </div>`;
+        document.getElementById("k-rows").innerHTML = list.map(k => {
+          const pctBw = k.gbs ? Math.min(100, (k.gbs / peakBw) * 100) : null;
+          let delta = "";
+          if (prevK.has(k.id)) {
+            const p = prevK.get(k.id);
+            const pct = ((k.us - p) / p) * 100;
+            if (Math.abs(pct) >= 1.0) delta = `<span class="badge ${pct < 0 ? "good" : "bad"}">${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%</span>`;
+          }
+          return `<tr>
+            <td>${k.phase}</td>
+            <td><div class="mono">${k.op}</div><div class="sub-txt mono">${k.variant}</div></td>
+            <td class="mono">${k.shape}</td>
+            <td class="num">${k.calls}×</td>
+            <td class="num"><strong>${fmt(k.us, 2)}</strong>${delta}</td>
+            <td class="num">${k.tflops !== null ? `<strong>${fmt(k.tflops, 2)}</strong>` : "—"}</td>
+            <td class="num">${k.gbs !== null ? `<strong>${fmt(k.gbs, 1)}</strong>` : "—"}</td>
+            <td class="num">${pctBw !== null ? `${fmt(pctBw, 0)}%<span class="bar-wrap"><span class="bar" style="width:${pctBw.toFixed(0)}%"></span></span>` : "—"}</td>
+            <td class="sub-txt">${k.note || ""}</td>
+          </tr>`;
         }).join("");
-
-        document.getElementById("rows").innerHTML = list.map(m =>
-          `<tr>
-            <td>${m.group}</td>
-            <td>${m.name}</td>
-            <td class="num"><strong>${fmt(m.value)}</strong> ${m.unit}</td>
-            <td class="num">${deltaBadge(m.value, byIdPrev.get(m.id), m.better)}</td>
-            <td style="color:var(--muted)">${m.detail || ""}</td>
-          </tr>`
-        ).join("");
       };
+      document.getElementById("k-search").oninput = (e) => { kQuery = e.target.value.trim().toLowerCase(); renderKernels(); };
 
-      document.getElementById("search").oninput = (e) => { query = e.target.value.trim().toLowerCase(); render(); };
+      // Models view
+      const groups = ["All", ...new Set(models.map(m => m.group))];
+      let activeGroup = "All", mQuery = "";
+      const renderGroups = () => {
+        const el = document.getElementById("m-groups");
+        el.innerHTML = groups.map(g => `<button class="pill ${g === activeGroup ? "active" : ""}" data-g="${g}">${g}</button>`).join("");
+        el.querySelectorAll(".pill").forEach(b => b.onclick = () => { activeGroup = b.dataset.g; renderGroups(); renderModels(); });
+      };
+      const renderModels = () => {
+        const list = models.filter(m =>
+          (activeGroup === "All" || m.group === activeGroup) &&
+          (!mQuery || `${m.group} ${m.name} ${m.notes || ""}`.toLowerCase().includes(mQuery))
+        );
+        document.getElementById("m-rows").innerHTML = list.map(m => `<tr>
+          <td>${m.group}</td>
+          <td><strong>${m.name}</strong></td>
+          <td class="num">${fmt(m.pf_toks, 1)}</td>
+          <td class="num"><strong>${fmt(m.dec_toks, 1)}</strong></td>
+          <td class="num">${fmt(m.ms_tok, 2)}</td>
+          <td class="num">${fmt(m.kv_mb, 1)}</td>
+          <td class="sub-txt">${m.notes || ""}</td>
+        </tr>`).join("");
+      };
+      document.getElementById("m-search").oninput = (e) => { mQuery = e.target.value.trim().toLowerCase(); renderModels(); };
+
+      renderPhases();
+      renderKernels();
       renderGroups();
-      render();
+      renderModels();
     }
     init().catch(err => {
       document.getElementById("header-meta").textContent = "Failed to load history.json: " + err.message;
