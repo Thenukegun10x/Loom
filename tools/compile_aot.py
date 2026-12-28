@@ -4320,6 +4320,67 @@ static Status launch_flydsl_sdpa_kv_tiled_bf16(void* const* bufs, const LaunchCo
     return Status::ok();
 }}
 """)
+    if "flydsl_sdpa_kv_splitk_g4_bf16" in entry_ids and "flydsl_loom_decode_combine_bf16" in entry_ids:
+        sk_sym = sym("flydsl_sdpa_kv_splitk_g4_bf16")
+        cb_sym = sym("flydsl_loom_decode_combine_bf16")
+        parts.append(f"""
+static int32_t sdpa_kv_splitk_pick_splits(int32_t kv_cap) {{
+    if (kv_cap <= 4096) return 1;
+    if (kv_cap <= 16384) return 16;
+    if (kv_cap <= 65536) return 32;
+    return 64;
+}}
+
+static void init_sdpa_kv_splitk_g4_pair_bf16() {{
+    init_flydsl_sdpa_kv_splitk_g4_bf16();
+    init_flydsl_loom_decode_combine_bf16();
+}}
+
+static void unload_sdpa_kv_splitk_g4_pair_bf16() {{
+    unload_flydsl_loom_decode_combine_bf16();
+    unload_flydsl_sdpa_kv_splitk_g4_bf16();
+}}
+
+static Status launch_flydsl_sdpa_kv_splitk_g4_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs ? ctx.attrs->get_f64("scale", 0.0) : 0.0;
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t causal = (!ctx.attrs || ctx.attrs->get_bool("causal", true)) ? 1 : 0;
+    const int32_t sliding_window = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("sliding_window", 0) : 0);
+    const int32_t num_splits = sdpa_kv_splitk_pick_splits(KV_CAP);
+    const int32_t num_rows = M * HQ;
+    const size_t acc_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(num_rows) * 128u;
+    const size_t ml_elems = static_cast<size_t>(num_splits) * static_cast<size_t>(num_rows);
+    const size_t need_bytes = (acc_elems + 2u * ml_elems) * sizeof(float);
+    float* ws = static_cast<float*>(ctx.workspace);
+    if (!ws || ctx.workspace_bytes < need_bytes) {{
+        return Status::error(StatusCode::OutOfMemory, "sdpa_kv_splitk_g4 workspace too small");
+    }}
+    void* p_acc = static_cast<void*>(ws);
+    void* p_m = static_cast<void*>(ws + acc_elems);
+    void* p_l = static_cast<void*>(ws + acc_elems + ml_elems);
+    void* out_ptr = bufs[ctx.num_inputs];
+    int32_t rc = {sk_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3],
+        p_acc, p_m, p_l,
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, num_splits, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "sdpa_kv_splitk_g4 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    rc = {cb_sym}_call(p_acc, p_m, p_l, out_ptr, num_rows, num_splits, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "sdpa_kv_splitk_g4 combine failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
     if "flydsl_sdpa_kv_wmma_bf16" in entry_ids:
         parts.append(f"""
 static Status launch_flydsl_sdpa_kv_wmma_bf16(void* const* bufs, const LaunchContext& ctx) {{
@@ -4945,6 +5006,48 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_flydsl_sdpa_kv_tiled_bf16;
         ke.init_module = init_flydsl_sdpa_kv_tiled_bf16;
         ke.unload_module = unload_flydsl_sdpa_kv_tiled_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_sdpa_kv_splitk_g4_bf16" in entry_ids and "flydsl_loom_decode_combine_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_splitk_g4_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 375;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            const TensorDesc& vd = (*q.inputs)[2];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::BF16 || vd.dtype != DType::BF16) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
+            if (qd.dims[0] < 16 || qd.dims[0] >= 64 || kd.dims[0] <= 4096) return false;
+            if (qd.dims[2] != 128 || !kd.same_shape(vd) || kd.dims[2] != 128) return false;
+            if (q.attrs && !q.attrs->get_bool("tiled", true)) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 4) == 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const int64_t m = (*q.inputs)[0].dims[0];
+            const int64_t hq = (*q.inputs)[0].dims[1];
+            const int32_t kv_cap = static_cast<int32_t>((*q.inputs)[1].dims[0]);
+            const int32_t splits = sdpa_kv_splitk_pick_splits(kv_cap);
+            if (splits <= 1) return 0;
+            return static_cast<size_t>(splits) * static_cast<size_t>(m * hq) * (128u + 2u) * sizeof(float);
+        }};
+        ke.launch = launch_flydsl_sdpa_kv_splitk_g4_bf16;
+        ke.init_module = init_sdpa_kv_splitk_g4_pair_bf16;
+        ke.unload_module = unload_sdpa_kv_splitk_g4_pair_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
     if "flydsl_sdpa_kv_wmma_bf16" in entry_ids:

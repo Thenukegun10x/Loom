@@ -252,6 +252,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_residual_rmsnorm_quant_a8_out_bf16
     flydsl_sdpa_kv_bf16
     flydsl_sdpa_kv_tiled_bf16
+    flydsl_sdpa_kv_splitk_g4_bf16
     flydsl_sdpa_kv_wmma_bf16
     flydsl_sdpa_kv_sf_bf16
     flydsl_sdpa_kv_sf_wmma_bf16
