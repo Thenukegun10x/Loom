@@ -3,6 +3,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -407,6 +408,298 @@ Status cpu_w8a8_linear_bf16(const CpuW8A8Weights& w,
         } else {
             run_blocks(m0, mr, 0, w.n_blocks);
         }
+    }
+    return Status::ok();
+}
+
+namespace {
+
+inline float fp16_bits_to_f32(uint16_t h) {
+    uint32_t s = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    uint32_t e = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    uint32_t m = static_cast<uint32_t>(h) & 0x3FFu;
+    uint32_t u = 0;
+    if (e == 0) {
+        if (m == 0) {
+            u = s;
+        } else {
+            e = 1;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            m &= 0x3FFu;
+            u = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint16_t f32_scalar_to_bf16(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float bf16_scalar_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline float softcap_swiglu(float g, float u, float gcap, float ucap) {
+    const float gc = (gcap > 0.0f) ? (gcap * std::tanh(g / gcap)) : g;
+    const float uc = (ucap > 0.0f) ? (ucap * std::tanh(u / ucap)) : u;
+    const float g_clamped = std::max(std::min(g, 40.0f), -40.0f);
+    const float sig_g = 1.0f / (1.0f + std::exp(-g_clamped));
+    return gc * sig_g * uc;
+}
+
+// Per-token symmetric A8 quant of BF16[K] -> biased u8[K] (q ^ 0x80) and FP32 scale.
+float quantize_bf16_to_u8(const uint16_t* x_bf16, uint32_t K, uint8_t* x_u8) {
+    __m512 amax_v = _mm512_setzero_ps();
+    const __m512 sign_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    uint32_t k = 0;
+    for (; k + 15u < K; k += 16u) {
+        const __m512 f = bf16x16_to_ps(x_bf16 + k);
+        amax_v = _mm512_max_ps(amax_v, _mm512_and_ps(f, sign_mask));
+    }
+    float amax = _mm512_reduce_max_ps(amax_v);
+    for (; k < K; ++k) {
+        amax = std::max(amax, std::fabs(bf16_scalar_to_f32(x_bf16[k])));
+    }
+    const float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    const __m512 inv_v = _mm512_set1_ps(inv);
+    const __m512 lo = _mm512_set1_ps(-127.0f);
+    const __m512 hi = _mm512_set1_ps(127.0f);
+    const __m512i bias = _mm512_set1_epi32(128);
+    k = 0;
+    for (; k + 15u < K; k += 16u) {
+        const __m512 f = bf16x16_to_ps(x_bf16 + k);
+        const __m512 qf = _mm512_min_ps(_mm512_max_ps(_mm512_roundscale_ps(_mm512_mul_ps(f, inv_v), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), lo), hi);
+        const __m512i qi = _mm512_add_epi32(_mm512_cvtps_epi32(qf), bias);
+        const __m128i qb = _mm512_cvtepi32_epi8(qi);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(x_u8 + k), qb);
+    }
+    for (; k < K; ++k) {
+        int32_t q = 0;
+        if (inv > 0.0f) {
+            q = static_cast<int32_t>(std::rint(bf16_scalar_to_f32(x_bf16[k]) * inv));
+            q = std::max(-127, std::min(127, q));
+        }
+        x_u8[k] = static_cast<uint8_t>(q + 128);
+    }
+    return scale;
+}
+
+inline int32_t dot_u8_s8_row(const uint8_t* x_u8, const int8_t* w_s8, uint32_t K, int32_t row_sum) {
+    __m512i a0 = _mm512_setzero_si512();
+    uint32_t k = 0;
+    for (; k + 63u < K; k += 64u) {
+        a0 = _mm512_dpbusd_epi32(
+            a0,
+            _mm512_loadu_si512(reinterpret_cast<const void*>(x_u8 + k)),
+            _mm512_loadu_si512(reinterpret_cast<const void*>(w_s8 + k)));
+    }
+    int32_t s = _mm512_reduce_add_epi32(a0) - 128 * row_sum;
+    for (; k < K; ++k) {
+        s += (static_cast<int32_t>(x_u8[k]) - 128) * static_cast<int32_t>(w_s8[k]);
+    }
+    return s;
+}
+
+} // namespace
+
+void cpu_i8_row_sums(const int8_t* w, uint32_t N, uint32_t K, int32_t* out_sums) {
+    if (!w || !out_sums) return;
+    for (uint32_t n = 0; n < N; ++n) {
+        const int8_t* row = w + static_cast<size_t>(n) * K;
+        __m512i acc = _mm512_setzero_si512();
+        uint32_t k = 0;
+        const __m512i ones = _mm512_set1_epi8(1);
+        for (; k + 63u < K; k += 64u) {
+            // Convert s8 -> i16 via cvtepi8 on two 32B halves to avoid u8/s8 bias quirks.
+            const __m256i lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + k));
+            const __m256i hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + k + 32u));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_cvtepi8_epi16(lo), _mm512_set1_epi16(1)));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_cvtepi8_epi16(hi), _mm512_set1_epi16(1)));
+        }
+        (void)ones;
+        int32_t sum = _mm512_reduce_add_epi32(acc);
+        for (; k < K; ++k) sum += static_cast<int32_t>(row[k]);
+        out_sums[n] = sum;
+    }
+}
+
+Status cpu_inkling_moe_i8_m1_cpu(const uint16_t* x_bf16,
+                                 uint32_t H,
+                                 uint32_t I,
+                                 float gate_softcap,
+                                 float up_softcap,
+                                 const CpuRowMajorI8ExpertRef* experts,
+                                 const float* weights,
+                                 uint32_t n_miss,
+                                 uint16_t* y_bf16_out,
+                                 CpuThreadPool* pool) {
+    if (!y_bf16_out) {
+        return Status::error(StatusCode::InvalidArg, "cpu_inkling_moe_i8_m1_cpu: null output");
+    }
+    if (H == 0 || I == 0) {
+        return Status::error(StatusCode::InvalidArg, "cpu_inkling_moe_i8_m1_cpu: invalid shape");
+    }
+    if (n_miss == 0) {
+        std::memset(y_bf16_out, 0, static_cast<size_t>(H) * sizeof(uint16_t));
+        return Status::ok();
+    }
+    if (!x_bf16 || !experts || !weights) {
+        return Status::error(StatusCode::InvalidArg, "cpu_inkling_moe_i8_m1_cpu: null pointer");
+    }
+
+    // Thread-local scratch to avoid heap churn on every decode layer.
+    thread_local std::vector<uint8_t, CpuAlignedAllocator<uint8_t, 64>> x_u8;
+    thread_local std::vector<uint16_t, CpuAlignedAllocator<uint16_t, 64>> mid_bf16;
+    thread_local std::vector<uint8_t, CpuAlignedAllocator<uint8_t, 64>> mid_u8;
+    thread_local std::vector<float, CpuAlignedAllocator<float, 64>> acc_f32;
+    x_u8.resize(H);
+    mid_bf16.resize(I);
+    mid_u8.resize(I);
+    acc_f32.assign(H, 0.0f);
+    // Capture raw pointers before launching lambdas on CpuThreadPool so worker
+    // threads never dereference their own (empty) thread_local vectors.
+    uint8_t* const x_u8_p = x_u8.data();
+    uint16_t* const mid_bf16_p = mid_bf16.data();
+    uint8_t* const mid_u8_p = mid_u8.data();
+    float* const acc_f32_p = acc_f32.data();
+
+    const float xs = quantize_bf16_to_u8(x_bf16, H, x_u8_p);
+    const uint32_t N13 = 2u * I;
+
+    for (uint32_t ei = 0; ei < n_miss; ++ei) {
+        const CpuRowMajorI8ExpertRef& ex = experts[ei];
+        const float rw = weights[ei];
+        if (!ex.w13 || !ex.ws13 || !ex.w13_row_sum || !ex.w2 || !ex.ws2 || !ex.w2_row_sum) {
+            return Status::error(StatusCode::InvalidArg, "cpu_inkling_moe_i8_m1_cpu: null expert plane");
+        }
+
+        // 1. w13 ([2*I, H] interleaved gate, up) -> softcapped SwiGLU -> BF16[I]
+        auto run_w13 = [&](uint32_t i0, uint32_t i1) {
+            uint32_t i = i0;
+            for (; i + 1u < i1; i += 2u) {
+                const uint32_t r0 = 2u * i;
+                const int8_t* wg0 = ex.w13 + static_cast<size_t>(r0 + 0u) * H;
+                const int8_t* wu0 = ex.w13 + static_cast<size_t>(r0 + 1u) * H;
+                const int8_t* wg1 = ex.w13 + static_cast<size_t>(r0 + 2u) * H;
+                const int8_t* wu1 = ex.w13 + static_cast<size_t>(r0 + 3u) * H;
+                __m512i a0 = _mm512_setzero_si512();
+                __m512i a1 = _mm512_setzero_si512();
+                __m512i a2 = _mm512_setzero_si512();
+                __m512i a3 = _mm512_setzero_si512();
+                uint32_t k = 0;
+                for (; k + 63u < H; k += 64u) {
+                    const __m512i xv = _mm512_loadu_si512(reinterpret_cast<const void*>(x_u8_p + k));
+                    a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_loadu_si512(reinterpret_cast<const void*>(wg0 + k)));
+                    a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_loadu_si512(reinterpret_cast<const void*>(wu0 + k)));
+                    a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_loadu_si512(reinterpret_cast<const void*>(wg1 + k)));
+                    a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_loadu_si512(reinterpret_cast<const void*>(wu1 + k)));
+                }
+                int32_t sg0 = _mm512_reduce_add_epi32(a0) - 128 * ex.w13_row_sum[r0 + 0u];
+                int32_t su0 = _mm512_reduce_add_epi32(a1) - 128 * ex.w13_row_sum[r0 + 1u];
+                int32_t sg1 = _mm512_reduce_add_epi32(a2) - 128 * ex.w13_row_sum[r0 + 2u];
+                int32_t su1 = _mm512_reduce_add_epi32(a3) - 128 * ex.w13_row_sum[r0 + 3u];
+                for (; k < H; ++k) {
+                    const int32_t xv = static_cast<int32_t>(x_u8_p[k]) - 128;
+                    sg0 += xv * static_cast<int32_t>(wg0[k]);
+                    su0 += xv * static_cast<int32_t>(wu0[k]);
+                    sg1 += xv * static_cast<int32_t>(wg1[k]);
+                    su1 += xv * static_cast<int32_t>(wu1[k]);
+                }
+                const float g0 = static_cast<float>(sg0) * xs * fp16_bits_to_f32(ex.ws13[r0 + 0u]);
+                const float u0 = static_cast<float>(su0) * xs * fp16_bits_to_f32(ex.ws13[r0 + 1u]);
+                const float g1 = static_cast<float>(sg1) * xs * fp16_bits_to_f32(ex.ws13[r0 + 2u]);
+                const float u1 = static_cast<float>(su1) * xs * fp16_bits_to_f32(ex.ws13[r0 + 3u]);
+                mid_bf16_p[i + 0u] = f32_scalar_to_bf16(softcap_swiglu(g0, u0, gate_softcap, up_softcap));
+                mid_bf16_p[i + 1u] = f32_scalar_to_bf16(softcap_swiglu(g1, u1, gate_softcap, up_softcap));
+            }
+            for (; i < i1; ++i) {
+                const uint32_t r0 = 2u * i;
+                const int32_t sg = dot_u8_s8_row(x_u8_p, ex.w13 + static_cast<size_t>(r0) * H, H, ex.w13_row_sum[r0]);
+                const int32_t su = dot_u8_s8_row(x_u8_p, ex.w13 + static_cast<size_t>(r0 + 1u) * H, H, ex.w13_row_sum[r0 + 1u]);
+                const float g = static_cast<float>(sg) * xs * fp16_bits_to_f32(ex.ws13[r0]);
+                const float u = static_cast<float>(su) * xs * fp16_bits_to_f32(ex.ws13[r0 + 1u]);
+                mid_bf16_p[i] = f32_scalar_to_bf16(softcap_swiglu(g, u, gate_softcap, up_softcap));
+            }
+        };
+        if (pool && pool->thread_count() > 1 && I > 16u) {
+            pool->parallel_for(static_cast<int>((I + 1u) / 2u), [&](int a, int b) {
+                run_w13(static_cast<uint32_t>(a) * 2u, std::min<uint32_t>(I, static_cast<uint32_t>(b) * 2u));
+            });
+        } else {
+            run_w13(0u, I);
+        }
+        (void)N13;
+
+        // 2. Per-token A8 quant of mid_bf16[I] -> mid_u8[I]
+        const float ms = quantize_bf16_to_u8(mid_bf16_p, I, mid_u8_p);
+        const float rw_ms = rw * ms;
+
+        // 3. w2 ([H, I]) weighted accumulate into acc_f32[H]
+        auto run_w2 = [&](uint32_t h0, uint32_t h1) {
+            uint32_t h = h0;
+            for (; h + 3u < h1; h += 4u) {
+                const int8_t* w0 = ex.w2 + static_cast<size_t>(h + 0u) * I;
+                const int8_t* w1 = ex.w2 + static_cast<size_t>(h + 1u) * I;
+                const int8_t* w2 = ex.w2 + static_cast<size_t>(h + 2u) * I;
+                const int8_t* w3 = ex.w2 + static_cast<size_t>(h + 3u) * I;
+                __m512i a0 = _mm512_setzero_si512();
+                __m512i a1 = _mm512_setzero_si512();
+                __m512i a2 = _mm512_setzero_si512();
+                __m512i a3 = _mm512_setzero_si512();
+                uint32_t k = 0;
+                for (; k + 63u < I; k += 64u) {
+                    const __m512i xv = _mm512_loadu_si512(reinterpret_cast<const void*>(mid_u8_p + k));
+                    a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_loadu_si512(reinterpret_cast<const void*>(w0 + k)));
+                    a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_loadu_si512(reinterpret_cast<const void*>(w1 + k)));
+                    a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_loadu_si512(reinterpret_cast<const void*>(w2 + k)));
+                    a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_loadu_si512(reinterpret_cast<const void*>(w3 + k)));
+                }
+                int32_t s0 = _mm512_reduce_add_epi32(a0) - 128 * ex.w2_row_sum[h + 0u];
+                int32_t s1 = _mm512_reduce_add_epi32(a1) - 128 * ex.w2_row_sum[h + 1u];
+                int32_t s2 = _mm512_reduce_add_epi32(a2) - 128 * ex.w2_row_sum[h + 2u];
+                int32_t s3 = _mm512_reduce_add_epi32(a3) - 128 * ex.w2_row_sum[h + 3u];
+                for (; k < I; ++k) {
+                    const int32_t xv = static_cast<int32_t>(mid_u8_p[k]) - 128;
+                    s0 += xv * static_cast<int32_t>(w0[k]);
+                    s1 += xv * static_cast<int32_t>(w1[k]);
+                    s2 += xv * static_cast<int32_t>(w2[k]);
+                    s3 += xv * static_cast<int32_t>(w3[k]);
+                }
+                acc_f32_p[h + 0u] += static_cast<float>(s0) * rw_ms * fp16_bits_to_f32(ex.ws2[h + 0u]);
+                acc_f32_p[h + 1u] += static_cast<float>(s1) * rw_ms * fp16_bits_to_f32(ex.ws2[h + 1u]);
+                acc_f32_p[h + 2u] += static_cast<float>(s2) * rw_ms * fp16_bits_to_f32(ex.ws2[h + 2u]);
+                acc_f32_p[h + 3u] += static_cast<float>(s3) * rw_ms * fp16_bits_to_f32(ex.ws2[h + 3u]);
+            }
+            for (; h < h1; ++h) {
+                const int32_t s = dot_u8_s8_row(mid_u8_p, ex.w2 + static_cast<size_t>(h) * I, I, ex.w2_row_sum[h]);
+                acc_f32_p[h] += static_cast<float>(s) * rw_ms * fp16_bits_to_f32(ex.ws2[h]);
+            }
+        };
+        if (pool && pool->thread_count() > 1 && H > 16u) {
+            pool->parallel_for(static_cast<int>((H + 3u) / 4u), [&](int a, int b) {
+                run_w2(static_cast<uint32_t>(a) * 4u, std::min<uint32_t>(H, static_cast<uint32_t>(b) * 4u));
+            });
+        } else {
+            run_w2(0u, H);
+        }
+    }
+
+    for (uint32_t h = 0; h < H; ++h) {
+        y_bf16_out[h] = f32_scalar_to_bf16(acc_f32[h]);
     }
     return Status::ok();
 }

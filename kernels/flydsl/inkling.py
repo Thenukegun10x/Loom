@@ -1083,7 +1083,9 @@ def make_inkling_moe_i8_w2_reduce_launcher(
 
                 zeros = [fx.Int32(0) for _ in range_constexpr(rows_per_group)]
                 loc = _scf_for(lg_lane, k_u4, fx.Int32(lane_group), zeros, _body)
-                return [accs_f[r] + _i32_to_f32(loc[r]) * rw * WS2[e * H + row_base + fx.Int32(r)].to(fx.Float32)
+                return [e_ok.select(
+                            accs_f[r] + _i32_to_f32(loc[r]) * rw * WS2[e * H + row_base + fx.Int32(r)].to(fx.Float32),
+                            accs_f[r])
                         for r in range_constexpr(rows_per_group)]
 
             idx_ty = ir.IndexType.get()

@@ -444,6 +444,15 @@ Status Executable::run_linear(const Bindings& bindings, void* stream) {
         ctx.num_outputs = static_cast<uint32_t>(cn.output_descs.size());
         ctx.attrs = &cn.attrs;
 
+        size_t pre_cursor = hook_cursor;
+        while (pre_cursor < node_hooks_.size() && node_hooks_[pre_cursor].node_index == ni) {
+            if (node_hooks_[pre_cursor].before_launch) {
+                if (Status st = node_hooks_[pre_cursor].before_launch(flat_buffers_.data(), ctx, stream); !st) {
+                    return st;
+                }
+            }
+            ++pre_cursor;
+        }
         if (Status st = cn.kernel->launch(flat_buffers_.data(), ctx); !st) return st;
         while (hook_cursor < node_hooks_.size() && node_hooks_[hook_cursor].node_index == ni) {
             if (node_hooks_[hook_cursor].after_launch) {
@@ -565,6 +574,15 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
             ctx.outputs = cn.output_descs.data();
             ctx.num_outputs = static_cast<uint32_t>(cn.output_descs.size());
             ctx.attrs = &cn.attrs;
+            size_t pre_cursor = hook_cursor;
+            while (pre_cursor < node_hooks_.size() && node_hooks_[pre_cursor].node_index == i) {
+                if (node_hooks_[pre_cursor].before_launch) {
+                    if (Status st = node_hooks_[pre_cursor].before_launch(flat_buffers_.data(), ctx, stream); !st) {
+                        return st;
+                    }
+                }
+                ++pre_cursor;
+            }
             if (Status st = cn.kernel->launch(flat_buffers_.data(), ctx); !st) return st;
             while (hook_cursor < node_hooks_.size() && node_hooks_[hook_cursor].node_index == i) {
                 if (node_hooks_[hook_cursor].after_launch) {

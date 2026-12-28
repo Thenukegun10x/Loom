@@ -697,7 +697,7 @@ if(LOOM_BUILD_TESTS)
       src/runtime/lfm3_audio_out.cpp
     )
     target_include_directories(loom_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(loom_engine PUBLIC loom_text loom_io loom_kv loom_flydsl_kernels loom_core hip::host)
+    target_link_libraries(loom_engine PUBLIC loom_text loom_io loom_kv loom_flydsl_kernels loom_cpu loom_core hip::host)
     if(MSVC)
       target_compile_options(loom_engine PRIVATE /W4 /EHsc)
     else()

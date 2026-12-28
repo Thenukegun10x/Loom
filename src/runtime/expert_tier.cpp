@@ -1,4 +1,5 @@
 #include "loom/expert_tier.hpp"
+#include "loom/cpu_w8a8.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -118,12 +119,25 @@ bool ExpertTier::is_inkling_offload_tensor(std::string_view name, uint32_t nvfp4
            name.ends_with(".mlp.experts.w2_weight_scale");
 }
 
+ExpertTier::ExpertTier() = default;
+
 ExpertTier::~ExpertTier() {
     release();
 }
 
 void ExpertTier::release() {
+    stop_cpu_miss_worker();
+    cpu_miss_pool_.reset();
+    cpu_w13_row_sums_.clear();
+    cpu_w2_row_sums_.clear();
+    cpu_miss_ = false;
+    cpu_pending_ids_dev_ = nullptr;
+    cpu_pending_w_dev_ = nullptr;
 #if LOOM_HAS_HIP
+    if (h_cpu_miss_out_pin_) { (void)hipHostFree(h_cpu_miss_out_pin_); h_cpu_miss_out_pin_ = nullptr; }
+    d_cpu_miss_out_ = nullptr;
+    if (h_cpu_act_pin_) { (void)hipHostFree(h_cpu_act_pin_); h_cpu_act_pin_ = nullptr; }
+    if (h_cpu_w_pin_) { (void)hipHostFree(h_cpu_w_pin_); h_cpu_w_pin_ = nullptr; }
     if (copy_stream_) {
         (void)hipStreamSynchronize(static_cast<hipStream_t>(copy_stream_));
     }
@@ -713,7 +727,8 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     }
     host_slab_bytes_ = total_host_bytes;
     host_slab_dev_ = nullptr;
-    if (tier_cfg.gpu_paging != 0) {
+    const bool want_cpu_miss = tier_cfg.cpu_miss && inkling_i8;
+    if (!want_cpu_miss && tier_cfg.gpu_paging != 0) {
         hipError_t me = hipHostGetDevicePointer(&host_slab_dev_, host_slab_, 0);
         if (me != hipSuccess || !host_slab_dev_) {
             if (tier_cfg.gpu_paging == 1) {
@@ -902,7 +917,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             }
         }
     }
-    if (tier_cfg.gpu_paging != 0) {
+    if (!want_cpu_miss && tier_cfg.gpu_paging != 0) {
         if (!host_slab_dev_ || !aligned_16_pool) {
             if (tier_cfg.gpu_paging == 1) {
                 release();
@@ -1178,6 +1193,61 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     }
 
     active_ = true;
+    if (want_cpu_miss) {
+        const auto t_rs0 = std::chrono::steady_clock::now();
+        cpu_miss_H_ = cfg.hidden_size;
+        cpu_miss_I_ = cfg.moe_intermediate_size;
+        cpu_miss_gate_cap_ = static_cast<float>(cfg.mlp_gate_softcap);
+        cpu_miss_up_cap_ = static_cast<float>(cfg.mlp_up_softcap);
+        const uint32_t n_threads = (tier_cfg.cpu_miss_threads > 0)
+            ? static_cast<uint32_t>(tier_cfg.cpu_miss_threads)
+            : std::max<uint32_t>(1u, std::min<uint32_t>(8u, std::thread::hardware_concurrency() / 2u));
+        cpu_miss_pool_ = std::make_unique<CpuThreadPool>(static_cast<int>(n_threads), false);
+
+        const uint32_t N13 = 2u * cpu_miss_I_;
+        cpu_w13_row_sums_.resize(n_moe_layers_);
+        cpu_w2_row_sums_.resize(n_moe_layers_);
+        for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+            const LayerMeta& lm = layers_[mi];
+            const uint8_t* layer_host = static_cast<const uint8_t*>(host_slab_) + lm.host_layer_offset;
+            const PlaneInfo& p_w13 = lm.planes[static_cast<size_t>(MoETensorKind::GateW)];
+            const PlaneInfo& p_w2 = lm.planes[static_cast<size_t>(MoETensorKind::UpW)];
+            cpu_w13_row_sums_[mi].resize(static_cast<size_t>(n_experts_) * N13);
+            cpu_w2_row_sums_[mi].resize(static_cast<size_t>(n_experts_) * cpu_miss_H_);
+            cpu_miss_pool_->parallel_for(static_cast<int>(n_experts_), [&](int e0, int e1) {
+                for (int e = e0; e < e1; ++e) {
+                    const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
+                    cpu_i8_row_sums(reinterpret_cast<const int8_t*>(src_e + p_w13.slab_offset),
+                                    N13, cpu_miss_H_,
+                                    cpu_w13_row_sums_[mi].data() + static_cast<size_t>(e) * N13);
+                    cpu_i8_row_sums(reinterpret_cast<const int8_t*>(src_e + p_w2.slab_offset),
+                                    cpu_miss_H_, cpu_miss_I_,
+                                    cpu_w2_row_sums_[mi].data() + static_cast<size_t>(e) * cpu_miss_H_);
+                }
+            });
+        }
+        const unsigned int mflags = hipHostMallocMapped | hipHostMallocCoherent;
+        if (hipHostMalloc(&h_cpu_miss_out_pin_, static_cast<size_t>(n_moe_layers_) * cpu_miss_H_ * sizeof(uint16_t), mflags) != hipSuccess ||
+            hipHostGetDevicePointer(reinterpret_cast<void**>(&d_cpu_miss_out_), h_cpu_miss_out_pin_, 0) != hipSuccess ||
+            hipHostMalloc(&h_cpu_act_pin_, static_cast<size_t>(cpu_miss_H_) * sizeof(uint16_t), hipHostMallocDefault) != hipSuccess ||
+            hipHostMalloc(&h_cpu_w_pin_, h_ids_cap_ * sizeof(float), hipHostMallocDefault) != hipSuccess) {
+            release();
+            return Status::error(StatusCode::OutOfMemory, "ExpertTier failed allocating CPU-miss pinned buffers");
+        }
+        std::memset(h_cpu_miss_out_pin_, 0, static_cast<size_t>(n_moe_layers_) * cpu_miss_H_ * sizeof(uint16_t));
+        cpu_job_experts_.reserve(top_k_);
+        cpu_job_weights_.reserve(top_k_);
+        cpu_miss_cmd_.store(0, std::memory_order_relaxed);
+        cpu_miss_done_.store(true, std::memory_order_relaxed);
+        cpu_miss_worker_ = std::thread([this]() { cpu_miss_worker_loop(); });
+        cpu_miss_ = true;
+        const double rs_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rs0).count();
+        std::fprintf(stderr,
+                     "[cpu_miss] enabled: Inkling L%u+ zero-copy row-major vpdpbusd (threads=%u, H=%u, I=%u, row_sum=%.2f MiB, init=%.1f ms)\n",
+                     first_moe_layer_, n_threads, cpu_miss_H_, cpu_miss_I_,
+                     static_cast<double>(n_moe_layers_) * n_experts_ * (N13 + cpu_miss_H_) * sizeof(int32_t) / (1024.0 * 1024.0),
+                     rs_ms);
+    }
     if (gpu_paging_) {
         if (Status st = prepare_gpu_paging(cs); !st) {
             release();
@@ -2107,6 +2177,10 @@ void ExpertTier::reset_stats() {
     gpu_misses_ = 0;
     gpu_dups_ = 0;
     gpu_bytes_h2d_ = 0;
+    cpu_miss_calls_ = 0;
+    cpu_miss_experts_ = 0;
+    cpu_miss_hits_ = 0;
+    cpu_miss_ms_ = 0.0;
 }
 
 ExpertTierStats ExpertTier::stats() const {
@@ -2139,6 +2213,11 @@ ExpertTierStats ExpertTier::stats() const {
     out.les_auto_tune = les_auto_tune_;
     out.gpu_paging = gpu_paging_;
     out.gpu_dup_reuses = gpu_dups_;
+    out.cpu_miss = cpu_miss_;
+    out.cpu_miss_calls = cpu_miss_calls_;
+    out.cpu_miss_experts = cpu_miss_experts_;
+    out.cpu_miss_hits = cpu_miss_hits_;
+    out.cpu_miss_ms = cpu_miss_ms_;
     out.host_pinned_bytes = host_slab_bytes_;
     out.cache_vram_bytes = vram_pool_bytes_;
     out.stage_vram_bytes = stage_bytes_;
@@ -2148,6 +2227,192 @@ ExpertTierStats ExpertTier::stats() const {
     out.n_scratch = policy_.n_scratch();
     out.n_total = policy_.n_total();
     return out;
+}
+
+void* ExpertTier::cpu_miss_out_dev_ptr(uint32_t moe_idx) const {
+    if (!cpu_miss_ || !d_cpu_miss_out_ || moe_idx >= n_moe_layers_) return nullptr;
+    return d_cpu_miss_out_ + static_cast<size_t>(moe_idx) * cpu_miss_H_;
+}
+
+void ExpertTier::stop_cpu_miss_worker() {
+    if (!cpu_miss_worker_.joinable()) return;
+    cpu_miss_cmd_.store(2, std::memory_order_release);
+    cpu_miss_worker_.join();
+    cpu_miss_cmd_.store(0, std::memory_order_relaxed);
+    cpu_miss_done_.store(true, std::memory_order_relaxed);
+}
+
+void ExpertTier::cpu_miss_worker_loop() {
+    for (;;) {
+        int cmd = cpu_miss_cmd_.load(std::memory_order_acquire);
+        while (cmd == 0) {
+#if defined(_MSC_VER) || defined(__x86_64__)
+            _mm_pause();
+#endif
+            cmd = cpu_miss_cmd_.load(std::memory_order_acquire);
+        }
+        if (cmd == 2) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t mi = cpu_job_mi_;
+        uint32_t n_miss = cpu_job_n_miss_;
+        uint16_t* out_ptr = h_cpu_miss_out_pin_ + static_cast<size_t>(mi) * cpu_miss_H_;
+        if (n_miss > 0u) {
+            const LayerMeta& lm = layers_[mi];
+            const uint8_t* layer_host = static_cast<const uint8_t*>(host_slab_) + lm.host_layer_offset;
+            const PlaneInfo& p_w13 = lm.planes[static_cast<size_t>(MoETensorKind::GateW)];
+            const PlaneInfo& p_ws13 = lm.planes[static_cast<size_t>(MoETensorKind::GateS)];
+            const PlaneInfo& p_w2 = lm.planes[static_cast<size_t>(MoETensorKind::UpW)];
+            const PlaneInfo& p_ws2 = lm.planes[static_cast<size_t>(MoETensorKind::UpS)];
+            const uint32_t N13 = 2u * cpu_miss_I_;
+            std::vector<CpuRowMajorI8ExpertRef> refs(n_miss);
+            for (uint32_t i = 0; i < n_miss; ++i) {
+                const int32_t er = cpu_job_experts_[i];
+                if (er < 0 || static_cast<uint32_t>(er) >= n_experts_) {
+                    std::fprintf(stderr, "[cpu_miss] BAD expert id=%d at mi=%u i=%u/%u\n", er, mi, i, n_miss);
+                    std::memset(out_ptr, 0, static_cast<size_t>(cpu_miss_H_) * sizeof(uint16_t));
+                    n_miss = 0;
+                    break;
+                }
+                const uint32_t e = static_cast<uint32_t>(er);
+                const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
+                refs[i].w13 = reinterpret_cast<const int8_t*>(src_e + p_w13.slab_offset);
+                refs[i].ws13 = reinterpret_cast<const uint16_t*>(src_e + p_ws13.slab_offset);
+                refs[i].w13_row_sum = cpu_w13_row_sums_[mi].data() + static_cast<size_t>(e) * N13;
+                refs[i].w2 = reinterpret_cast<const int8_t*>(src_e + p_w2.slab_offset);
+                refs[i].ws2 = reinterpret_cast<const uint16_t*>(src_e + p_ws2.slab_offset);
+                refs[i].w2_row_sum = cpu_w2_row_sums_[mi].data() + static_cast<size_t>(e) * cpu_miss_H_;
+            }
+            if (n_miss > 0u) {
+                (void)cpu_inkling_moe_i8_m1_cpu(
+                    h_cpu_act_pin_, cpu_miss_H_, cpu_miss_I_,
+                    cpu_miss_gate_cap_, cpu_miss_up_cap_,
+                    refs.data(), cpu_job_weights_.data(), n_miss,
+                    out_ptr, cpu_miss_pool_.get());
+            }
+        } else {
+            std::memset(out_ptr, 0, static_cast<size_t>(cpu_miss_H_) * sizeof(uint16_t));
+        }
+        cpu_miss_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        cpu_miss_cmd_.store(0, std::memory_order_relaxed);
+        cpu_miss_done_.store(true, std::memory_order_release);
+    }
+}
+
+void ExpertTier::stage_cpu_miss_ptrs(uint32_t moe_idx, void* topk_ids_dev, void* topk_w_dev,
+                                     int64_t m, int64_t top_k) {
+    cpu_pending_mi_ = moe_idx;
+    cpu_pending_ids_dev_ = topk_ids_dev;
+    cpu_pending_w_dev_ = topk_w_dev;
+    cpu_pending_m_ = m;
+    cpu_pending_k_ = top_k;
+}
+
+Status ExpertTier::launch_cpu_miss(uint32_t moe_idx, void* act_bf16_dev, void* compute_stream) {
+#if !LOOM_HAS_HIP
+    (void)moe_idx; (void)act_bf16_dev; (void)compute_stream;
+    return Status::error(StatusCode::Unsupported, "ExpertTier CPU-miss requires HIP");
+#else
+    if (!cpu_miss_ || moe_idx >= n_moe_layers_ || !cpu_pending_ids_dev_ || !cpu_pending_w_dev_ || !act_bf16_dev) {
+        return Status::error(StatusCode::InvalidArg, "ExpertTier::launch_cpu_miss invalid args");
+    }
+    const size_t n_req = static_cast<size_t>(cpu_pending_m_) * static_cast<size_t>(cpu_pending_k_);
+    if (cpu_pending_m_ != 1 || n_req > h_ids_cap_) {
+        return Status::error(StatusCode::Unsupported, "ExpertTier::launch_cpu_miss only supports M=1");
+    }
+    hipStream_t hs = static_cast<hipStream_t>(compute_stream);
+    if (hipMemcpyAsync(h_ids_pin_, cpu_pending_ids_dev_, n_req * sizeof(int32_t), hipMemcpyDeviceToHost, hs) != hipSuccess ||
+        hipMemcpyAsync(h_cpu_w_pin_, cpu_pending_w_dev_, n_req * sizeof(float), hipMemcpyDeviceToHost, hs) != hipSuccess ||
+        hipMemcpyAsync(h_cpu_act_pin_, act_bf16_dev, static_cast<size_t>(cpu_miss_H_) * sizeof(uint16_t), hipMemcpyDeviceToHost, hs) != hipSuccess ||
+        hipStreamSynchronize(hs) != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "ExpertTier CPU-miss D2H failed");
+    }
+
+    // Ensure previous layer's worker job has finished before reusing job buffers.
+    while (!cpu_miss_done_.load(std::memory_order_acquire)) {
+#if defined(_MSC_VER) || defined(__x86_64__)
+        _mm_pause();
+#endif
+    }
+
+    policy_.begin_layer_step(moe_idx);
+    cpu_job_experts_.clear();
+    cpu_job_weights_.clear();
+    uint64_t layer_hits = 0;
+    // Pass 1: resolve and pre-pin all VRAM hits before any async promotion picks a victim.
+    for (size_t i = 0; i < n_req; ++i) {
+        const int32_t e = h_ids_pin_[i];
+        const int32_t slot = policy_.touch_resident_hit(moe_idx, e, true);
+        if (slot >= 0) {
+            h_slots_pin_[i] = slot;
+            ++layer_hits;
+        } else {
+            h_slots_pin_[i] = -1;
+            cpu_job_experts_.push_back(e);
+            cpu_job_weights_.push_back(h_cpu_w_pin_[i]);
+        }
+    }
+    ++cpu_miss_calls_;
+    cpu_miss_hits_ += layer_hits;
+    cpu_miss_experts_ += cpu_job_experts_.size();
+
+    // Ensure any earlier async promotions into VRAM finished before GPU reads hit slots.
+    if (copy_done_ev_) {
+        (void)hipStreamWaitEvent(hs, static_cast<hipEvent_t>(copy_done_ev_), 0);
+    }
+
+    // Immediately push remapped slot IDs back to GPU so hit experts start running NOW.
+    if (hipMemcpyAsync(cpu_pending_ids_dev_, h_slots_pin_, n_req * sizeof(int32_t), hipMemcpyHostToDevice, hs) != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "ExpertTier CPU-miss H2D slot remap failed");
+    }
+
+    // Kick off CPU worker thread concurrently with GPU hit-expert kernels.
+    cpu_job_mi_ = moe_idx;
+    cpu_job_n_miss_ = static_cast<uint32_t>(cpu_job_experts_.size());
+    cpu_miss_done_.store(false, std::memory_order_relaxed);
+    cpu_miss_cmd_.store(1, std::memory_order_release);
+
+    // Async promote missed experts into unpinned VRAM LRU slots on copy_stream_
+    // so future tokens hit in VRAM while CPU handles THIS token immediately.
+    if (!cpu_job_experts_.empty() && copy_stream_ && copy_done_ev_ && policy_.n_perm() > 0u) {
+        hipStream_t cs = static_cast<hipStream_t>(copy_stream_);
+        const LayerMeta& lm = layers_[moe_idx];
+        const uint8_t* layer_host = static_cast<const uint8_t*>(host_slab_) + lm.host_layer_offset;
+        uint8_t* layer_vram = static_cast<uint8_t*>(vram_pool_) + lm.vram_layer_offset;
+        bool queued_any = false;
+        uint64_t promo_bytes = 0;
+        for (int32_t e : cpu_job_experts_) {
+            if (e < 0 || static_cast<uint32_t>(e) >= n_experts_) continue;
+            const int32_t dst_slot = policy_.insert_if_unpinned(moe_idx, e);
+            if (dst_slot < 0) continue;
+            const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
+            for (size_t k = 0; k < n_planes_; ++k) {
+                const PlaneInfo& pi = lm.planes[k];
+                uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(dst_slot) * pi.expert_bytes;
+                if (hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs) == hipSuccess) {
+                    promo_bytes += pi.expert_bytes;
+                    queued_any = true;
+                }
+            }
+        }
+        if (queued_any) {
+            bytes_h2d_ += promo_bytes;
+            (void)hipEventRecord(static_cast<hipEvent_t>(copy_done_ev_), cs);
+        }
+    }
+    return Status::ok();
+#endif
+}
+
+Status ExpertTier::finish_cpu_miss(uint32_t moe_idx, void* compute_stream) {
+    (void)moe_idx;
+    (void)compute_stream;
+    if (!cpu_miss_) return Status::ok();
+    while (!cpu_miss_done_.load(std::memory_order_acquire)) {
+#if defined(_MSC_VER) || defined(__x86_64__)
+        _mm_pause();
+#endif
+    }
+    return Status::ok();
 }
 
 } // namespace loom

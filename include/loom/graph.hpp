@@ -222,6 +222,7 @@ public:
     // or stage full layers). When non-empty, HIP Graph replay is bypassed.
     struct NodeHook {
         uint32_t node_index = 0;
+        std::function<Status(void* const* bufs, const LaunchContext& ctx, void* stream)> before_launch;
         std::function<Status(void* const* bufs, const LaunchContext& ctx, void* stream)> after_launch;
     };
     void set_node_hooks(std::vector<NodeHook> hooks) {

@@ -73,4 +73,33 @@ Status cpu_w8a8_linear_bf16(const CpuW8A8Weights& w,
                             uint16_t* y_bf16,
                             CpuThreadPool* pool = nullptr);
 
+// Zero-copy row-major INT8 expert descriptor (reads directly from pinned slab;
+// only a tiny [N] int32 row_sum vector is added per weight matrix).
+struct CpuRowMajorI8ExpertRef {
+    const int8_t* w13 = nullptr;          // [2*I, H] signed int8 (interleaved gate, up)
+    const uint16_t* ws13 = nullptr;       // [2*I] FP16 per-row scales
+    const int32_t* w13_row_sum = nullptr; // [2*I] int32 sum of each row of w13
+    const int8_t* w2 = nullptr;           // [H, I] signed int8
+    const uint16_t* ws2 = nullptr;        // [H] FP16 per-row scales
+    const int32_t* w2_row_sum = nullptr;  // [H] int32 sum of each row of w2
+};
+
+// Computes exact int32 row sums for a row-major signed INT8 [N, K] tensor.
+void cpu_i8_row_sums(const int8_t* w, uint32_t N, uint32_t K, int32_t* out_sums);
+
+// Zero-copy M=1 Inkling-2-Mini L20+ INT8 MoE forward for `n_miss` missed experts:
+//   x_bf16 [H] -> A8 -> w13 -> softcapped SwiGLU (BF16 [I]) -> A8 -> w2 -> weighted sum (BF16 [H]).
+// Exact semantics match kernels/flydsl/inkling.py.
+// If n_miss == 0, zeros y_bf16_out[0..H).
+Status cpu_inkling_moe_i8_m1_cpu(const uint16_t* x_bf16,
+                                 uint32_t H,
+                                 uint32_t I,
+                                 float gate_softcap,
+                                 float up_softcap,
+                                 const CpuRowMajorI8ExpertRef* experts,
+                                 const float* weights,
+                                 uint32_t n_miss,
+                                 uint16_t* y_bf16_out,
+                                 CpuThreadPool* pool = nullptr);
+
 } // namespace loom

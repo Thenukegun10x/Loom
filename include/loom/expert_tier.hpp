@@ -7,11 +7,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace loom {
+class CpuThreadPool;
 
 // Identifies one of the 6 tensors belonging to an INT4 stacked MoE layer.
 enum class MoETensorKind : uint8_t {
@@ -31,6 +33,8 @@ struct ExpertTierConfig {
     int32_t les_k = -1;                  // -1 = auto (default 16 when offloaded), 0 = off, >0 = explicit top-K (max 32)
     uint32_t les_max_copy = 0u;          // 0 = auto (startup BW/shadow probe + online precision guard), >0 = fixed cap
     int32_t gpu_paging = -1;             // -1 = auto (single HIP graph via mapped pinned RAM), 0 = off, 1 = force on
+    bool cpu_miss = false;               // Compute missed Inkling L20+ INT8 experts on CPU (zero-copy row-major vpdpbusd)
+    int32_t cpu_miss_threads = 0;        // 0 = auto
     bool allocate_full_stage = false;    // Allocate one full-layer staging buffer for prefill / sparse verify
     double max_pinned_ram_frac = 0.45;   // Windows WDDM safety roof on single pinned host arena
 };
@@ -63,6 +67,11 @@ struct ExpertTierStats {
     bool les_auto_tune = false;
     bool gpu_paging = false;
     uint64_t gpu_dup_reuses = 0;
+    bool cpu_miss = false;
+    uint64_t cpu_miss_calls = 0;
+    uint64_t cpu_miss_experts = 0;
+    uint64_t cpu_miss_hits = 0;
+    double cpu_miss_ms = 0.0;
     size_t host_pinned_bytes = 0;
     size_t cache_vram_bytes = 0;
     size_t stage_vram_bytes = 0;
@@ -80,7 +89,7 @@ struct ExpertTierStats {
 // No HIP headers are exposed here so non-HIP callers remain backend-free.
 class ExpertTier {
 public:
-    ExpertTier() = default;
+    ExpertTier();
     ~ExpertTier();
     ExpertTier(const ExpertTier&) = delete;
     ExpertTier& operator=(const ExpertTier&) = delete;
@@ -107,6 +116,16 @@ public:
     // Largest expert-group width that fits all planes inside vram_pool_ / n_bufs (256B-aligned per plane).
     uint32_t max_group_experts(uint32_t n_bufs = 1u) const;
     bool gpu_paging() const { return gpu_paging_; }
+    bool cpu_miss() const { return cpu_miss_; }
+    void* cpu_miss_out_dev_ptr(uint32_t moe_idx) const;
+    // M=1 CPU missed-expert overlap hooks (Inkling L20+ INT8 zero-copy row-major):
+    //   1. stage_cpu_miss_ptrs(mi, ids_dev, w_dev, m, top_k) called after moe_topk_route
+    //   2. launch_cpu_miss(mi, act_bf16_dev, compute_stream) called before act_rwht_quant_a8
+    //   3. finish_cpu_miss(mi, compute_stream) called before core.add(gpu_out, cpu_out)
+    void stage_cpu_miss_ptrs(uint32_t moe_idx, void* topk_ids_dev, void* topk_w_dev,
+                             int64_t m, int64_t top_k);
+    Status launch_cpu_miss(uint32_t moe_idx, void* act_bf16_dev, void* compute_stream);
+    Status finish_cpu_miss(uint32_t moe_idx, void* compute_stream);
     uint32_t gpu_page_splits() const { return gpu_page_splits_; }
     void* host_layer_dev_ptr(uint32_t moe_idx) const;
     void* vram_layer_ptr(uint32_t moe_idx) const;
@@ -353,6 +372,40 @@ private:
     std::vector<int32_t> verify_unique_;
     std::vector<VerifyHit> verify_hit_list_;
     std::vector<int32_t> verify_miss_experts_;
+
+    // Zero-copy row-major CPU missed-expert execution (Inkling L20+ INT8, M=1 only).
+    bool cpu_miss_ = false;
+    uint32_t cpu_miss_H_ = 0;
+    uint32_t cpu_miss_I_ = 0;
+    float cpu_miss_gate_cap_ = 0.0f;
+    float cpu_miss_up_cap_ = 0.0f;
+    std::vector<std::vector<int32_t>> cpu_w13_row_sums_; // [n_moe_layers][E * 2*I]
+    std::vector<std::vector<int32_t>> cpu_w2_row_sums_;  // [n_moe_layers][E * H]
+    uint16_t* h_cpu_miss_out_pin_ = nullptr;             // mapped pinned [n_moe_layers, H] BF16
+    uint16_t* d_cpu_miss_out_ = nullptr;                 // device alias of h_cpu_miss_out_pin_
+    uint16_t* h_cpu_act_pin_ = nullptr;                  // pinned [H] BF16
+    float* h_cpu_w_pin_ = nullptr;                       // pinned [top_k] FP32
+    std::unique_ptr<CpuThreadPool> cpu_miss_pool_;
+    // Pending route pointers stashed by moe_topk_route hook for the immediately following act_rwht_quant_a8.
+    uint32_t cpu_pending_mi_ = 0;
+    void* cpu_pending_ids_dev_ = nullptr;
+    void* cpu_pending_w_dev_ = nullptr;
+    int64_t cpu_pending_m_ = 0;
+    int64_t cpu_pending_k_ = 0;
+    // Persistent 1-slot worker thread so CPU miss compute overlaps GPU hit execution with 0 spawn overhead.
+    std::thread cpu_miss_worker_;
+    std::atomic<int> cpu_miss_cmd_{0}; // 0=idle, 1=run, 2=stop
+    std::atomic<bool> cpu_miss_done_{true};
+    uint32_t cpu_job_mi_ = 0;
+    uint32_t cpu_job_n_miss_ = 0;
+    std::vector<int32_t> cpu_job_experts_;
+    std::vector<float> cpu_job_weights_;
+    uint64_t cpu_miss_calls_ = 0;
+    uint64_t cpu_miss_experts_ = 0;
+    uint64_t cpu_miss_hits_ = 0;
+    double cpu_miss_ms_ = 0.0;
+    void cpu_miss_worker_loop();
+    void stop_cpu_miss_worker();
 };
 
 } // namespace loom

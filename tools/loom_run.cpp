@@ -126,6 +126,8 @@ int main(int argc, char** argv) {
             else if (v == "on" || v == "1") ecfg.gpu_paging = 1;
             else { std::fprintf(stderr, "invalid --gpu-paging value: %s (expected auto|on|off)\n", v.c_str()); return 1; }
         }
+        else if (a == "--cpu-miss") ecfg.cpu_miss = true;
+        else if (a == "--cpu-miss-threads" && i + 1 < argc) ecfg.cpu_miss_threads = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--offload-embeddings") ecfg.offload_embeddings = true;
         else if (a == "--act-group" && i + 1 < argc) ecfg.act_group = static_cast<int32_t>(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_csv = argv[++i];

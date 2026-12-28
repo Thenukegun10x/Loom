@@ -2828,6 +2828,15 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                 if (Status st = reshape(mq3[1], {Mi, TK, 1}, ms_3d); !st) return st;
                 if (Status st = gb.add_node("core", "inkling_moe_i8_w2_reduce", {mq_3d, ms_3d, topk_ids, topk_w, w2, ws2}, 1, AttrMap{}, {}, tmp); !st) return st;
                 mlp_out = tmp[0];
+                if (M == 1u && use_tier && !full_stage_experts && expert_tier->cpu_miss()) {
+                    const uint32_t mi = static_cast<uint32_t>(tier_mi);
+                    uint32_t cpu_out = 0;
+                    if (Status st = bind_in("t_cpumiss" + stag, TensorDesc::make_dense(DType::BF16, {Mi, H}),
+                                            expert_tier->cpu_miss_out_dev_ptr(mi), cpu_out); !st) return st;
+                    std::vector<uint32_t> merged;
+                    if (Status st = gb.add_node("core", "add", {mlp_out, cpu_out}, 1, AttrMap{}, {}, merged); !st) return st;
+                    mlp_out = merged[0];
+                }
             }
         }
 
@@ -4873,7 +4882,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 tcfg.cache_budget_gb = s.eng_cfg.expert_cache_gb;
                 tcfg.les_k = is_ink ? 0 : s.eng_cfg.les_k;
                 tcfg.les_max_copy = s.eng_cfg.les_max_copy;
-                tcfg.gpu_paging = is_ink ? (s.eng_cfg.gpu_paging == 0 ? 0 : 1) : s.eng_cfg.gpu_paging;
+                tcfg.cpu_miss = s.eng_cfg.cpu_miss;
+                tcfg.cpu_miss_threads = s.eng_cfg.cpu_miss_threads;
+                tcfg.gpu_paging = is_ink ? ((s.eng_cfg.gpu_paging == 0 || s.eng_cfg.cpu_miss) ? 0 : 1) : s.eng_cfg.gpu_paging;
                 bool ink_group_ok = false;
                 if (is_ink && s.eng_cfg.chunk_size >= 16u && s.eng_cfg.draft_model_path.empty()) {
                     const uint32_t nl = static_cast<uint32_t>(peek.meta_u64("model.num_layers", peek.meta_u64("model.num_hidden_layers", 0)));
@@ -5670,6 +5681,50 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                         const TensorDesc& ids = ctx.outputs[0];
                         return tier_ptr->stage_sparse_verify(mi, bufs[ctx.num_inputs], ids.dims[0], ids.dims[1], st);
                     };
+                } else if (s.use_inkling && tier_ptr->cpu_miss()) {
+                    int32_t q1_ni = -1;
+                    int32_t add_ni = -1;
+                    bool saw_w2 = false;
+                    for (uint32_t nj = ni + 1u; nj < static_cast<uint32_t>(nodes.size()); ++nj) {
+                        const auto& qn = nodes[nj].qualified_name;
+                        if (qn.find("moe_topk_route") != std::string::npos) break;
+                        if (q1_ni < 0 && qn.find("act_rwht_quant_a8") != std::string::npos) {
+                            q1_ni = static_cast<int32_t>(nj);
+                        } else if (qn.find("inkling_moe_i8_w2_reduce") != std::string::npos) {
+                            saw_w2 = true;
+                        } else if (saw_w2 && qn.find("core.add") != std::string::npos) {
+                            add_ni = static_cast<int32_t>(nj);
+                            break;
+                        }
+                    }
+                    if (q1_ni < 0 || add_ni < 0) {
+                        return Status::error(StatusCode::Internal,
+                                             "CPU-miss hook missing act_rwht_quant_a8 or core.add node for moe layer " + std::to_string(mi));
+                    }
+                    hk.after_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void*) -> Status {
+                        if (ctx.num_outputs < 2 || !ctx.outputs) {
+                            return Status::error(StatusCode::Internal, "CPU-miss moe_topk_route hook missing outputs");
+                        }
+                        const TensorDesc& ids = ctx.outputs[0];
+                        tier_ptr->stage_cpu_miss_ptrs(mi, bufs[ctx.num_inputs], bufs[ctx.num_inputs + 1u],
+                                                      ids.dims[0], ids.dims[1]);
+                        return Status::ok();
+                    };
+                    Executable::NodeHook q1_hk;
+                    q1_hk.node_index = static_cast<uint32_t>(q1_ni);
+                    q1_hk.before_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
+                        if (ctx.num_inputs == 0 || !bufs[0]) {
+                            return Status::error(StatusCode::Internal, "CPU-miss act hook missing input");
+                        }
+                        return tier_ptr->launch_cpu_miss(mi, bufs[0], st);
+                    };
+                    Executable::NodeHook add_hk;
+                    add_hk.node_index = static_cast<uint32_t>(add_ni);
+                    add_hk.before_launch = [tier_ptr, mi](void* const*, const LaunchContext&, void* st) -> Status {
+                        return tier_ptr->finish_cpu_miss(mi, st);
+                    };
+                    hooks.push_back(std::move(q1_hk));
+                    hooks.push_back(std::move(add_hk));
                 } else {
                     hk.after_launch = [tier_ptr, mi](void* const* bufs, const LaunchContext& ctx, void* st) -> Status {
                         if (ctx.num_outputs == 0 || !ctx.outputs) {
@@ -9352,7 +9407,20 @@ std::string LoomEngine::expert_tier_summary() const {
                   static_cast<double>(st.cache_vram_bytes) / (1024.0 * 1024.0),
                   static_cast<double>(st.stage_vram_bytes) / (1024.0 * 1024.0),
                   static_cast<double>(st.host_pinned_bytes) / (1024.0 * 1024.0));
-    return buf;
+    std::string out(buf);
+    if (st.cpu_miss) {
+        char cbuf[256];
+        const double avg_ms = st.cpu_miss_experts > 0
+            ? (st.cpu_miss_ms / static_cast<double>(st.cpu_miss_experts)) : 0.0;
+        std::snprintf(cbuf, sizeof(cbuf),
+                      " | cpu_miss=%llu exp (%llu hits, %llu calls, %.2fms total, %.3fms/exp)",
+                      static_cast<unsigned long long>(st.cpu_miss_experts),
+                      static_cast<unsigned long long>(st.cpu_miss_hits),
+                      static_cast<unsigned long long>(st.cpu_miss_calls),
+                      st.cpu_miss_ms, avg_ms);
+        out += cbuf;
+    }
+    return out;
 }
 
 } // namespace loom
