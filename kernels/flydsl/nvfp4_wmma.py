@@ -33,7 +33,11 @@ from flydsl._mlir.dialects import arith, gpu, llvm, rocdl, scf, vector
 
 from linear_i4_w4a8 import _load_vec, _shrui_i32
 from nvfp4 import _cvt_fp8_f32, _perm_b32, _softcap_swiglu
-from nvfp4_scale import load_packed_scale_word, packed_scale_offsets
+from nvfp4_scale import (
+    load_packed_scale_meta,
+    load_packed_scale_word_with_meta,
+    packed_scale_offsets,
+)
 
 # Exact normal E4M3FN byte LUT for 2 * E2M1 magnitudes {0, 1, 2, 3, 4, 6, 8, 12}:
 # Matches nvfp4.py's pre-folded OUTER[e] = 0.5 * amax[e] / denom without extra * 2.0.
@@ -187,6 +191,22 @@ def _bf16_nvfp4_tile_pass(
         cs = _swz_c(rw, c) if swz else c
         (bp_row + cs).store(fx.Vector.from_elements(out4, fx.Int32).ir_value())
 
+    # Hoist row-invariant packed-scale metadata (code, off4, base) out of the K-loop.
+    ws_meta_list = []
+    if const_expr(packed != 0):
+        for it in range_constexpr(B_LOADS):
+            row = b_r0 + fx.Int32(it * B_ROWS_IT)
+            if const_expr(B_LOADS * NTHR == B_TOTAL):
+                ws_meta_list.append(load_packed_scale_meta(WS_SCALE, ws_base_w, ws_offs_w, ws_row_base + row))
+            else:
+                if_m = scf.IfOp((row < fx.Int32(BN)).ir_value(), [z.ir_value().type] * 3, has_else=True)
+                with ir.InsertionPoint(if_m.then_block):
+                    mc, mo, mb = load_packed_scale_meta(WS_SCALE, ws_base_w, ws_offs_w, ws_row_base + row)
+                    scf.yield_([mc.ir_value(), mo.ir_value(), mb.ir_value()])
+                with ir.InsertionPoint(if_m.else_block):
+                    scf.yield_([z.ir_value(), z.ir_value(), z.ir_value()])
+                ws_meta_list.append((fx.Int32(if_m.results[0]), fx.Int32(if_m.results[1]), fx.Int32(if_m.results[2])))
+
     def _load_gmem(kt):
         dv_a = kt * fx.Int32(A_V4)
         dv_b = kt * fx.Int32(B_V4)
@@ -214,23 +234,23 @@ def _bf16_nvfp4_tile_pass(
         ws_half = _shrui_i32(b_c4_idx, 1)
         ws_word_j = kt if BK == 64 else (kt * fx.Int32(2) + ws_half)
 
-        def _ld_scale_word(row):
+        def _ld_scale_word(it, row):
             if const_expr(packed != 0):
-                return load_packed_scale_word(
-                    WS_SCALE, ws_base_w, ws_offs_w, ws_data_w,
-                    ws_row_base + row, ws_word_j)
+                mc, mo, mb = ws_meta_list[it]
+                return load_packed_scale_word_with_meta(
+                    WS_SCALE, ws_data_w, mc, mo, mb, ws_word_j)
             return WS_SCALE[(ws_row_base + row) * k_ws + ws_word_j]
 
         for it in range_constexpr(B_LOADS):
             row = b_r0 + fx.Int32(it * B_ROWS_IT)
             if const_expr(B_LOADS * NTHR == B_TOTAL):
                 bg.append(_load_vec(w_atom, 4, fx.Int32, w_d, row * k_bv4 + b_c4_idx + dv_b))
-                wsg.append(_ld_scale_word(row))
+                wsg.append(_ld_scale_word(it, row))
             else:
                 if_bl = scf.IfOp((row < fx.Int32(BN)).ir_value(), [zero_i4.ir_value().type, z.ir_value().type], has_else=True)
                 with ir.InsertionPoint(if_bl.then_block):
                     bv = _load_vec(w_atom, 4, fx.Int32, w_d, row * k_bv4 + b_c4_idx + dv_b)
-                    wv = _ld_scale_word(row)
+                    wv = _ld_scale_word(it, row)
                     scf.yield_([bv.ir_value(), wv.ir_value()])
                 with ir.InsertionPoint(if_bl.else_block):
                     scf.yield_([zero_i4.ir_value(), z.ir_value()])

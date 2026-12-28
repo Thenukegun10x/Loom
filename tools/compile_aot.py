@@ -1856,7 +1856,7 @@ static Status launch_moe_nvfp4_bf16_wmma(void* const* bufs, const LaunchContext&
     if (M <= 0 || tk <= 0 || E <= 0) return Status::ok();
     const size_t mp = static_cast<size_t>(M) * static_cast<size_t>(tk);
     const bool use_large = (M >= 384) && ((H % 128) == 0) && (((I * 2) % 128) == 0) && ((K % 128) == 0) && ((I % 128) == 0);
-    const int32_t bm = use_large ? 64 : 32;
+    const int32_t bm = use_large ? 96 : 32;
     const int32_t max_tiles = static_cast<int32_t>((mp + static_cast<size_t>(bm) - 1u) / static_cast<size_t>(bm) + static_cast<size_t>(E));
     const size_t b_slot = align256_nvfp4(mp * 4u);
     const size_t b_off = align256_nvfp4(static_cast<size_t>(E + 1) * 4u);
