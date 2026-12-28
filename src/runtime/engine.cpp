@@ -7635,6 +7635,12 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         const uint32_t n_epi = s.inkling_lm_n_epi;
         const bool use_pin_emb = (s.h_embed_pin != nullptr);
         const bool grp_stage = s.use_inkling_grp_stage;
+        size_t max_slab_bytes = 1024ull * 1024ull * 1024ull;
+        if (const char* env_ms = std::getenv("LOOM_LM_MAX_SLAB_MB")) {
+            const long mb = std::strtol(env_ms, nullptr, 10);
+            if (mb > 0) max_slab_bytes = static_cast<size_t>(mb) * 1024ull * 1024ull;
+        }
+        for (;;) {
         std::vector<LmChunk> chunks;
         size_t total_slab = 0;
         const size_t full_idx = s.lm_pf_buckets.size() - 1u;
@@ -7659,9 +7665,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             for (size_t j = 0; j < ch.m; ++j) ch.host_pos[j] = static_cast<int32_t>(pf_pos + j);
             chunks.push_back(std::move(ch));
             pf_pos += static_cast<size_t>(s.chunk_size);
+            if (total_slab >= max_slab_bytes) break;
         }
         const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
-        if (tail_tokens >= 16u) {
+        if (tail_tokens >= 16u && (chunks.empty() || total_slab < max_slab_bytes)) {
             size_t bi = full_idx;
             for (size_t ti = 0; ti < s.lm_pf_buckets.size(); ++ti) {
                 if (static_cast<size_t>(s.lm_pf_buckets[ti].m) >= tail_tokens) { bi = ti; break; }
@@ -8220,6 +8227,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     return Status::error(StatusCode::BackendError, "sync lm prefill failed");
                 }
             }
+        }
+        if ((req.prompt_ids.size() - pf_pos) < 16u) break;
         }
     } else if (s.use_chunked) {
         size_t last_chunk_row = static_cast<size_t>(s.chunk_size - 1u);
