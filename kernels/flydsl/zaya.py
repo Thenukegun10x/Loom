@@ -804,6 +804,162 @@ def make_sdpa_kv_tree_launcher(dtype_str: str = "bf16"):
     return launch, sample_args
 
 
+def make_sdpa_kv_tree_g4_launcher(dtype_str: str = "bf16", tile_k: int = 16):
+    """4-warp LDS-tiled exact-order tree-verify GQA attention over paged BF16 KV.
+
+    Stages tile_k rows of K/V once per 4 query heads sharing 1 KV head (HQ/HKV % 4 == 0)
+    with 128-bit coalesced loads, then runs the exact sequential online-softmax recurrence
+    over j = lo_kv .. s_clamped-1 so outputs are bit-identical to sdpa_kv and sdpa_kv_tree.
+    """
+    assert dtype_str == "bf16"
+    assert tile_k >= 8 and (tile_k % 8) == 0
+    elem_ty = fx.BFloat16
+    ebits = 16
+    lds_elems = tile_k * 128
+
+    @fx.struct
+    class TreeG4Shared:
+        s_k: fx.Array[elem_ty, lds_elems, 16]
+        s_v: fx.Array[elem_ty, lds_elems, 16]
+
+    @flyc.kernel
+    def _sdpa_kv_tree_g4_kernel(
+        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
+        TREE_DEPTH: fx.Pointer, TREE_ANC: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
+        HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32,
+        sliding_w: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        kv_grp_blk = fx.block_idx.y
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+
+        group = HQ // HKV
+        blocks_per_kv = group // fx.Int32(4)
+        hkv = kv_grp_blk // blocks_per_kv
+        g_off = (kv_grp_blk % blocks_per_kv) * fx.Int32(4)
+        hq = hkv * group + g_off + warp
+
+        S_k = SEQ_LEN[0]
+        s_clamped = fx.min(fx.max(S_k, fx.Int32(0)), KV_CAP)
+        prefix = fx.max(s_clamped - M, fx.Int32(0))
+        qpos = prefix + TREE_DEPTH[m]
+        anc = TREE_ANC[m]
+        lo_win = (sliding_w > fx.Int32(0)).select(
+            fx.max(fx.Int32(0), qpos - sliding_w + fx.Int32(1)), fx.Int32(0))
+        lo_kv = (sliding_w > fx.Int32(0)).select(fx.min(lo_win, prefix), fx.Int32(0))
+
+        smem = fx.SharedAllocator().allocate(TreeG4Shared).peek()
+        sk_v = fx.make_view(smem.s_k.ptr, fx.make_layout(lds_elems, 1))
+        sv_v = fx.make_view(smem.s_v.ptr, fx.make_layout(lds_elems, 1))
+        sk_div = fx.logical_divide(sk_v, fx.make_layout(8, 1))
+        sv_div = fx.logical_divide(sv_v, fx.make_layout(8, 1))
+        sk_div4 = fx.logical_divide(sk_v, fx.make_layout(4, 1))
+        sv_div4 = fx.logical_divide(sv_v, fx.make_layout(4, 1))
+
+        q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(M * HQ * 128, 1)))
+        k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(KV_CAP * HKV * 128, 1)))
+        v_t = fx.rocdl.make_buffer_tensor(fx.make_view(V, fx.make_layout(KV_CAP * HKV * 128, 1)))
+        y_t = fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * HQ * 128, 1)))
+        q_div = fx.logical_divide(q_t, fx.make_layout(4, 1))
+        k_div = fx.logical_divide(k_t, fx.make_layout(8, 1))
+        v_div = fx.logical_divide(v_t, fx.make_layout(8, 1))
+        y_div = fx.logical_divide(y_t, fx.make_layout(4, 1))
+
+        g_atom128 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
+        q_atom64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), ebits)
+        uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), elem_ty)
+
+        q_vidx = (m * HQ + hq) * fx.Int32(32) + lane
+        qfv = _load_vec(q_atom64, 4, elem_ty, q_div, q_vidx).to(fx.Float32)
+
+        o0 = fx.Float32(0.0)
+        o1 = fx.Float32(0.0)
+        o2 = fx.Float32(0.0)
+        o3 = fx.Float32(0.0)
+        m_prev = fx.Float32(-1e30)
+        l_prev = fx.Float32(0.0)
+        scale_l2 = scale * fx.Float32(_LOG2E)
+
+        load_row = tid // fx.Int32(16)
+        load_c8 = tid % fx.Int32(16)
+
+        for t_base in fx.range(lo_kv, s_clamped, tile_k):
+            for st in range_constexpr(tile_k // 8):
+                tk_idx = fx.Int32(st * 8) + load_row
+                row = t_base + tk_idx
+                dst_vidx = tk_idx * fx.Int32(16) + load_c8
+                if row < s_clamped:
+                    src_vidx = (row * HKV + hkv) * fx.Int32(16) + load_c8
+                    kv_vec = _load_vec(g_atom128, 8, elem_ty, k_div, src_vidx)
+                    vv_vec = _load_vec(g_atom128, 8, elem_ty, v_div, src_vidx)
+                    _store_vec(uni128, 8, elem_ty, kv_vec, sk_div, dst_vidx)
+                    _store_vec(uni128, 8, elem_ty, vv_vec, sv_div, dst_vidx)
+            _wg_barrier()
+
+            rem = s_clamped - t_base
+            k_count = (rem < fx.Int32(tile_k)).select(rem, fx.Int32(tile_k))
+            for tk in fx.range(0, k_count, 1):
+                j = t_base + tk
+                kfv = _load_vec(uni128, 4, elem_ty, sk_div4, tk * fx.Int32(32) + lane).to(fx.Float32)
+                dot = (qfv * kfv).reduce(ReductionOp.ADD)
+                score_raw = fx.coop.warp_sum(dot, width=32) * scale_l2
+                is_prefix = j < prefix
+                prefix_ok = (sliding_w == fx.Int32(0)) | ((j + sliding_w) > qpos)
+                row_b = j - prefix
+                row_safe = fx.max(row_b, fx.Int32(0))
+                anc_ok = (((anc >> row_safe) & fx.Int32(1)) != fx.Int32(0)) & (row_b >= fx.Int32(0)) & (row_b < M)
+                allowed = is_prefix.select(prefix_ok, anc_ok)
+                score = allowed.select(score_raw, fx.Float32(-1e30))
+                vfv = _load_vec(uni128, 4, elem_ty, sv_div4, tk * fx.Int32(32) + lane).to(fx.Float32)
+
+                m_new = (score > m_prev).select(score, m_prev)
+                alpha = fmath.exp2(m_prev - m_new)
+                p = fmath.exp2(score - m_new)
+                l_prev = l_prev * alpha + p
+                m_prev = m_new
+                o0 = o0 * alpha + p * vfv[0]
+                o1 = o1 * alpha + p * vfv[1]
+                o2 = o2 * alpha + p * vfv[2]
+                o3 = o3 * alpha + p * vfv[3]
+            _wg_barrier()
+
+        inv_l = fx.Float32(1.0) / l_prev
+        out_f = fx.Vector.from_elements([o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l], fx.Float32)
+        _store_vec(q_atom64, 4, elem_ty, out_f.to(elem_ty), y_div, q_vidx)
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
+        TREE_DEPTH: fx.Pointer, TREE_ANC: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
+        HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32,
+        sliding_w: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        g_y = HKV * ((HQ // HKV) // fx.Int32(4))
+        _sdpa_kv_tree_g4_kernel(
+            Q, K, V, SEQ_LEN, TREE_DEPTH, TREE_ANC, Y, M, KV_CAP, HQ, HKV, scale, sliding_w
+        ).launch(grid=(fx.max(M, fx.Int32(1)), g_y, 1), block=(128, 1, 1), stream=stream)
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            fx.Int32(16), fx.Int32(4096), fx.Int32(16), fx.Int32(4),
+            fx.Float32(0.0883883476), fx.Int32(0), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
 def make_sdpa_kv_tiled_launcher(dtype_str: str = "bf16", tile_k: int = 16):
     """4-wave LDS-tiled GQA SDPA over paged KV for prefill (M >= 16).
 

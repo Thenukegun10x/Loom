@@ -707,7 +707,7 @@ def make_act_rwht_quant_a8_pt_reg_launcher(
     return launch, sample_args
 
 
-def make_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
+def make_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16", bf16_round: bool = False):
     """Fused RMSNorm + optional RWHT-128 + A8 quant (single launch, zero n1/n2 round-trip).
     Handles act_g in {32, 128, K} and sum_g in {32, 128, K}; 1-pass LDS-cached for K <= 6144.
     """
@@ -784,6 +784,11 @@ def make_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
                 v1 = (v1 * inv_rms) * wv[1].to(fx.Float32)
                 v2 = (v2 * inv_rms) * wv[2].to(fx.Float32)
                 v3 = (v3 * inv_rms) * wv[3].to(fx.Float32)
+                if const_expr(bf16_round):
+                    v0 = v0.to(fx.BFloat16).to(fx.Float32)
+                    v1 = v1.to(fx.BFloat16).to(fx.Float32)
+                    v2 = v2.to(fx.BFloat16).to(fx.Float32)
+                    v3 = v3.to(fx.BFloat16).to(fx.Float32)
                 if rot_block == fx.Int32(128):
                     v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
                     v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
@@ -848,6 +853,11 @@ def make_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
                         v1 = (xv[1].to(fx.Float32) * inv_rms) * wv[1].to(fx.Float32)
                         v2 = (xv[2].to(fx.Float32) * inv_rms) * wv[2].to(fx.Float32)
                         v3 = (xv[3].to(fx.Float32) * inv_rms) * wv[3].to(fx.Float32)
+                        if const_expr(bf16_round):
+                            v0 = v0.to(fx.BFloat16).to(fx.Float32)
+                            v1 = v1.to(fx.BFloat16).to(fx.Float32)
+                            v2 = v2.to(fx.BFloat16).to(fx.Float32)
+                            v3 = v3.to(fx.BFloat16).to(fx.Float32)
                         if rot_block == fx.Int32(128):
                             v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
                             v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
@@ -900,7 +910,7 @@ def make_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
     return launch, sample_args
 
 
-def make_add_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
+def make_add_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16", bf16_round: bool = False):
     """Fused residual Add + RMSNorm + optional RWHT-128 + A8 quant (eliminates standalone add launch).
     Computes H_OUT = H + DELTA (BF16), then normalizes H_OUT with WN, rotates, and quantizes.
     """
@@ -957,6 +967,11 @@ def make_add_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
                 v3 = hv[3].to(fx.Float32) + dv[3].to(fx.Float32)
                 out_v = fx.Vector.from_elements([v0, v1, v2, v3], fx.Float32).to(fx.BFloat16)
                 (H_OUT + (m * K + k_base)).store(out_v.ir_value())
+                if const_expr(bf16_round):
+                    v0 = out_v[0].to(fx.Float32)
+                    v1 = out_v[1].to(fx.Float32)
+                    v2 = out_v[2].to(fx.Float32)
+                    v3 = out_v[3].to(fx.Float32)
                 sumsq_l = sumsq_l + (v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)
                 if use_lds:
                     vv = fx.Vector.from_elements([v0, v1, v2, v3], fx.Float32)
@@ -982,11 +997,21 @@ def make_add_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
                     v1 = hv[1].to(fx.Float32) + dv[1].to(fx.Float32)
                     v2 = hv[2].to(fx.Float32) + dv[2].to(fx.Float32)
                     v3 = hv[3].to(fx.Float32) + dv[3].to(fx.Float32)
+                    if const_expr(bf16_round):
+                        v0 = v0.to(fx.BFloat16).to(fx.Float32)
+                        v1 = v1.to(fx.BFloat16).to(fx.Float32)
+                        v2 = v2.to(fx.BFloat16).to(fx.Float32)
+                        v3 = v3.to(fx.BFloat16).to(fx.Float32)
                 wv = _load_vec(atom64, 4, fx.BFloat16, wn_d, c_idx * fx.Int32(32) + lane)
                 v0 = (v0 * inv_rms) * wv[0].to(fx.Float32)
                 v1 = (v1 * inv_rms) * wv[1].to(fx.Float32)
                 v2 = (v2 * inv_rms) * wv[2].to(fx.Float32)
                 v3 = (v3 * inv_rms) * wv[3].to(fx.Float32)
+                if const_expr(bf16_round):
+                    v0 = v0.to(fx.BFloat16).to(fx.Float32)
+                    v1 = v1.to(fx.BFloat16).to(fx.Float32)
+                    v2 = v2.to(fx.BFloat16).to(fx.Float32)
+                    v3 = v3.to(fx.BFloat16).to(fx.Float32)
                 if rot_block == fx.Int32(128):
                     v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
                     v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
@@ -1048,10 +1073,20 @@ def make_add_rmsnorm_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
                         hv = _load_vec(atom64, 4, fx.BFloat16, h_d, m * row_w4 + c_idx * fx.Int32(32) + lane)
                         dv = _load_vec(atom64, 4, fx.BFloat16, d_d, m * row_w4 + c_idx * fx.Int32(32) + lane)
                         wv = _load_vec(atom64, 4, fx.BFloat16, wn_d, c_idx * fx.Int32(32) + lane)
-                        v0 = ((hv[0].to(fx.Float32) + dv[0].to(fx.Float32)) * inv_rms) * wv[0].to(fx.Float32)
-                        v1 = ((hv[1].to(fx.Float32) + dv[1].to(fx.Float32)) * inv_rms) * wv[1].to(fx.Float32)
-                        v2 = ((hv[2].to(fx.Float32) + dv[2].to(fx.Float32)) * inv_rms) * wv[2].to(fx.Float32)
-                        v3 = ((hv[3].to(fx.Float32) + dv[3].to(fx.Float32)) * inv_rms) * wv[3].to(fx.Float32)
+                        if const_expr(bf16_round):
+                            s0 = (hv[0].to(fx.Float32) + dv[0].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                            s1 = (hv[1].to(fx.Float32) + dv[1].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                            s2 = (hv[2].to(fx.Float32) + dv[2].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                            s3 = (hv[3].to(fx.Float32) + dv[3].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                            v0 = ((s0 * inv_rms) * wv[0].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                            v1 = ((s1 * inv_rms) * wv[1].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                            v2 = ((s2 * inv_rms) * wv[2].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                            v3 = ((s3 * inv_rms) * wv[3].to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
+                        else:
+                            v0 = ((hv[0].to(fx.Float32) + dv[0].to(fx.Float32)) * inv_rms) * wv[0].to(fx.Float32)
+                            v1 = ((hv[1].to(fx.Float32) + dv[1].to(fx.Float32)) * inv_rms) * wv[1].to(fx.Float32)
+                            v2 = ((hv[2].to(fx.Float32) + dv[2].to(fx.Float32)) * inv_rms) * wv[2].to(fx.Float32)
+                            v3 = ((hv[3].to(fx.Float32) + dv[3].to(fx.Float32)) * inv_rms) * wv[3].to(fx.Float32)
                         if rot_block == fx.Int32(128):
                             v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
                             v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)

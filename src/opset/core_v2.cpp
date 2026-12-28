@@ -869,6 +869,179 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(li8_qkv4_preq)); !st) return st;
 
+    // Additive v2 ops: pre-quantized INT8 W8A8 linears consuming (x_q [M,K/4] INT32, x_scale [M,1] FP32).
+    OpSchema li8_preq;
+    li8_preq.domain = "core";
+    li8_preq.name = "linear_i8_w8a8_preq";
+    li8_preq.since_version = 2;
+    li8_preq.min_inputs = 4;
+    li8_preq.max_inputs = 4;
+    li8_preq.min_outputs = 1;
+    li8_preq.max_outputs = 1;
+    li8_preq.inputs = {
+        {"x_q", dtype_bit(DType::INT32), false, false},
+        {"x_scale", dtype_bit(DType::FP32), false, false},
+        {"w", dtype_bit(DType::INT8), false, false},
+        {"ws", dtype_bit(DType::FP16), false, false},
+    };
+    li8_preq.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+    li8_preq.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    li8_preq.verify = [](const OpCallView& c) {
+        const TensorDesc& xq = c.inputs[0];
+        const TensorDesc& xs = c.inputs[1];
+        const TensorDesc& w = c.inputs[2];
+        const TensorDesc& ws = c.inputs[3];
+        if (xq.rank != 2 || xq.dtype != DType::INT32 || xs.rank != 2 || xs.dtype != DType::FP32 ||
+            xs.dims[0] != xq.dims[0] || xs.dims[1] != 1) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_preq@v2: x_q [M,K/4] INT32 and x_scale [M,1] FP32 required");
+        }
+        const int64_t M = xq.dims[0];
+        const int64_t K = xq.dims[1] * 4;
+        if (M <= 0 || K <= 0 || (K % 128) != 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_preq@v2: invalid M/K");
+        }
+        if (w.rank != 2 || ws.rank != 1 || w.dtype != DType::INT8 || ws.dtype != DType::FP16 ||
+            w.layout != LayoutKind::DenseContiguous || ws.layout != LayoutKind::DenseContiguous ||
+            w.dims[1] != K || w.dims[0] <= 0 || ws.dims[0] != w.dims[0]) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_preq@v2: weight/scale mismatch");
+        }
+        if (!c.explicit_outputs.empty() &&
+            (c.explicit_outputs.size() != 1 ||
+             !TensorDesc::make_dense(DType::BF16, {M, w.dims[0]}).same_shape_and_dtype(c.explicit_outputs[0]))) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_preq@v2: output mismatch");
+        }
+        return Status::ok();
+    };
+    li8_preq.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[2].dims[0]}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(li8_preq)); !st) return st;
+
+    OpSchema li8_qkv_preq;
+    li8_qkv_preq.domain = "core";
+    li8_qkv_preq.name = "linear_i8_w8a8_qkv_preq";
+    li8_qkv_preq.since_version = 2;
+    li8_qkv_preq.min_inputs = 8;
+    li8_qkv_preq.max_inputs = 8;
+    li8_qkv_preq.min_outputs = 3;
+    li8_qkv_preq.max_outputs = 3;
+    li8_qkv_preq.inputs = {
+        {"x_q", dtype_bit(DType::INT32), false, false},
+        {"x_scale", dtype_bit(DType::FP32), false, false},
+        {"wq", dtype_bit(DType::INT8), false, false},
+        {"wsq", dtype_bit(DType::FP16), false, false},
+        {"wk", dtype_bit(DType::INT8), false, false},
+        {"wsk", dtype_bit(DType::FP16), false, false},
+        {"wv", dtype_bit(DType::INT8), false, false},
+        {"wsv", dtype_bit(DType::FP16), false, false},
+    };
+    li8_qkv_preq.outputs = {
+        {"yq", dtype_bit(DType::BF16), false, false},
+        {"yk", dtype_bit(DType::BF16), false, false},
+        {"yv", dtype_bit(DType::BF16), false, false},
+    };
+    li8_qkv_preq.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    li8_qkv_preq.verify = [](const OpCallView& c) {
+        const TensorDesc& xq = c.inputs[0];
+        const TensorDesc& xs = c.inputs[1];
+        if (xq.rank != 2 || xq.dtype != DType::INT32 || xs.rank != 2 || xs.dtype != DType::FP32 ||
+            xs.dims[0] != xq.dims[0] || xs.dims[1] != 1) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv_preq@v2: x_q [M,K/4] INT32 and x_scale [M,1] FP32 required");
+        }
+        const int64_t M = xq.dims[0];
+        const int64_t K = xq.dims[1] * 4;
+        if (M <= 0 || K <= 0 || (K % 128) != 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv_preq@v2: invalid M/K");
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            const TensorDesc& w = c.inputs[2 + i * 2];
+            const TensorDesc& ws = c.inputs[3 + i * 2];
+            if (w.rank != 2 || ws.rank != 1 || w.dtype != DType::INT8 || ws.dtype != DType::FP16 ||
+                w.layout != LayoutKind::DenseContiguous || ws.layout != LayoutKind::DenseContiguous ||
+                w.dims[1] != K || w.dims[0] <= 0 || ws.dims[0] != w.dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv_preq@v2: weight/scale mismatch");
+            }
+        }
+        if (!c.explicit_outputs.empty()) {
+            if (c.explicit_outputs.size() != 3) {
+                return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv_preq@v2: 3 outputs required");
+            }
+            for (size_t i = 0; i < 3; ++i) {
+                if (!TensorDesc::make_dense(DType::BF16, {M, c.inputs[2 + i * 2].dims[0]}).same_shape_and_dtype(c.explicit_outputs[i])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_qkv_preq@v2: output mismatch");
+                }
+            }
+        }
+        return Status::ok();
+    };
+    li8_qkv_preq.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        const int64_t M = c.inputs[0].dims[0];
+        out.clear();
+        for (size_t i = 0; i < 3; ++i) {
+            out.push_back(TensorDesc::make_dense(DType::BF16, {M, c.inputs[2 + i * 2].dims[0]}));
+        }
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(li8_qkv_preq)); !st) return st;
+
+    OpSchema li8_gu_preq;
+    li8_gu_preq.domain = "core";
+    li8_gu_preq.name = "linear_i8_w8a8_gu_silu_preq";
+    li8_gu_preq.since_version = 2;
+    li8_gu_preq.min_inputs = 6;
+    li8_gu_preq.max_inputs = 6;
+    li8_gu_preq.min_outputs = 1;
+    li8_gu_preq.max_outputs = 1;
+    li8_gu_preq.inputs = {
+        {"x_q", dtype_bit(DType::INT32), false, false},
+        {"x_scale", dtype_bit(DType::FP32), false, false},
+        {"wg", dtype_bit(DType::INT8), false, false},
+        {"wsg", dtype_bit(DType::FP16), false, false},
+        {"wu", dtype_bit(DType::INT8), false, false},
+        {"wsu", dtype_bit(DType::FP16), false, false},
+    };
+    li8_gu_preq.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+    li8_gu_preq.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+    li8_gu_preq.verify = [](const OpCallView& c) {
+        const TensorDesc& xq = c.inputs[0];
+        const TensorDesc& xs = c.inputs[1];
+        if (xq.rank != 2 || xq.dtype != DType::INT32 || xs.rank != 2 || xs.dtype != DType::FP32 ||
+            xs.dims[0] != xq.dims[0] || xs.dims[1] != 1) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_gu_silu_preq@v2: x_q [M,K/4] INT32 and x_scale [M,1] FP32 required");
+        }
+        const int64_t M = xq.dims[0];
+        const int64_t K = xq.dims[1] * 4;
+        if (M <= 0 || K <= 0 || (K % 128) != 0) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_gu_silu_preq@v2: invalid M/K");
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            const TensorDesc& w = c.inputs[2 + i * 2];
+            const TensorDesc& ws = c.inputs[3 + i * 2];
+            if (w.rank != 2 || ws.rank != 1 || w.dtype != DType::INT8 || ws.dtype != DType::FP16 ||
+                w.layout != LayoutKind::DenseContiguous || ws.layout != LayoutKind::DenseContiguous ||
+                w.dims[1] != K || w.dims[0] <= 0 || ws.dims[0] != w.dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_gu_silu_preq@v2: weight/scale mismatch");
+            }
+        }
+        if (c.inputs[2].dims[0] != c.inputs[4].dims[0]) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_gu_silu_preq@v2: gate/up N mismatch");
+        }
+        if (!c.explicit_outputs.empty() &&
+            (c.explicit_outputs.size() != 1 ||
+             !TensorDesc::make_dense(DType::BF16, {M, c.inputs[2].dims[0]}).same_shape_and_dtype(c.explicit_outputs[0]))) {
+            return Status::error(StatusCode::VerifyFailed, "core.linear_i8_w8a8_gu_silu_preq@v2: output mismatch");
+        }
+        return Status::ok();
+    };
+    li8_gu_preq.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+        out.clear();
+        out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[2].dims[0]}));
+        return Status::ok();
+    };
+    if (Status st = registry.register_op(std::move(li8_gu_preq)); !st) return st;
+
     // Additive v2 op: core.linear_i8_w8a8_gu_silu@v2 fused Gate+Up+SiLU*Mul INT8 W8A8 projection (quantizes x once).
     OpSchema li8_gu;
     li8_gu.domain = "core";
@@ -1108,6 +1281,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
         {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
         {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+        {"bf16_round", AttrKind::Bool, false, true, false},
     };
     rq8.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
     rq8.verify = [validate_q_attrs, verify_q_outputs](const OpCallView& c) {
@@ -1345,6 +1519,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
         {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
         {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+        {"bf16_round", AttrKind::Bool, false, true, false},
     };
     arq8.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
     arq8.verify = [validate_q_attrs](const OpCallView& c) {

@@ -1195,15 +1195,94 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
     }
     std::vector<std::pair<int32_t, uint32_t>> conv_gated_tids;
 
+    auto bind_scale = [&](const std::string& sn, uint32_t& tid) -> Status {
+        const WeightTensor* ws = weights.find(sn);
+        if (!ws) return Status::error(StatusCode::NotFound, "missing LFM3 INT8 scales: " + sn);
+        return bind_in(sn, ws->desc, ws->device_ptr, tid);
+    };
+    auto rmsnorm_quant = [&](uint32_t x, bool has_delta, uint32_t delta,
+                             const std::string& wn, const Lfm3I8Meta& m,
+                             uint32_t& h_out, uint32_t& xq, uint32_t& xs) -> Status {
+        uint32_t w = 0;
+        if (Status st = bind_w(wn, w); !st) return st;
+        AttrMap qa;
+        qa.set("eps", cfg.rms_norm_eps);
+        qa.set("group_size", H);
+        qa.set("act_group_size", static_cast<int64_t>(0));
+        qa.set("rot_block", m.rb);
+        qa.set("rot_seed", m.seed);
+        qa.set("bf16_round", true);
+        std::vector<uint32_t> o;
+        if (has_delta) {
+            if (Status st = gb.add_node("core", "add_rmsnorm_rwht_quant_a8", {x, delta, w}, 4, qa, {}, o); !st) return st;
+            h_out = o[0]; xq = o[1]; xs = o[2];
+        } else {
+            if (Status st = gb.add_node("core", "rmsnorm_rwht_quant_a8", {x, w}, 3, qa, {}, o); !st) return st;
+            h_out = x; xq = o[0]; xs = o[1];
+        }
+        return Status::ok();
+    };
+    const bool allow_fused_norm_q = (M <= 16u) && ((H % 128) == 0);
+    uint32_t pending_add_delta = kInvalidId;
+    bool has_pending_add = false;
+    auto flush_pending_add = [&](uint32_t completed_layer) -> Status {
+        if (!has_pending_add) return Status::ok();
+        if (Status st = add(h, pending_add_delta, h); !st) return st;
+        if (!tap_list.empty() && tap_slot_by_layer[completed_layer] >= 0) {
+            tap_tids[static_cast<size_t>(tap_slot_by_layer[completed_layer])] = h;
+        }
+        has_pending_add = false;
+        return Status::ok();
+    };
+
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
         const uint8_t kind = cfg.lfm3_layer_kind(l);
         const std::string p = "model.layers." + std::to_string(l) + ".";
-        uint32_t op_norm = 0;
-        if (Status st = rmsnorm(h, p + "operator_norm.weight", op_norm); !st) return st;
+        uint32_t op_norm = 0, op_xq = 0, op_xs = 0;
+        bool fused_op_q = false;
+        Lfm3I8Meta m_in, mq, mk, mv, mgate;
+        if (allow_fused_norm_q) {
+            if (kind == 0) {
+                fused_op_q = get_i8_meta(p + "conv.in_proj.weight", m_in);
+            } else {
+                fused_op_q = get_i8_meta(p + "self_attn.q_proj.weight", mq) &&
+                             get_i8_meta(p + "self_attn.k_proj.weight", mk) &&
+                             get_i8_meta(p + "self_attn.v_proj.weight", mv) &&
+                             get_i8_meta(p + "self_attn.gate_proj.weight", mgate) &&
+                             same_i8(mq, mk) && same_i8(mq, mv) && same_i8(mq, mgate);
+            }
+        }
+        if (fused_op_q) {
+            const bool had_pending = has_pending_add;
+            uint32_t h_next = h;
+            if (Status st = rmsnorm_quant(h, had_pending, pending_add_delta,
+                                          p + "operator_norm.weight",
+                                          kind == 0 ? m_in : mq,
+                                          h_next, op_xq, op_xs); !st) return st;
+            h = h_next;
+            if (had_pending) {
+                if (!tap_list.empty() && tap_slot_by_layer[l - 1] >= 0) {
+                    tap_tids[static_cast<size_t>(tap_slot_by_layer[l - 1])] = h;
+                }
+                has_pending_add = false;
+            }
+        } else {
+            if (Status st = flush_pending_add(l - 1); !st) return st;
+            if (Status st = rmsnorm(h, p + "operator_norm.weight", op_norm); !st) return st;
+        }
         uint32_t op_out = 0;
         if (kind == 0) {
             uint32_t in_proj = 0;
-            if (Status st = linear(op_norm, p + "conv.in_proj.weight", in_proj); !st) return st;
+            if (fused_op_q) {
+                uint32_t w_in = 0, ws_in = 0;
+                if (Status st = bind_w(p + "conv.in_proj.weight", w_in); !st) return st;
+                if (Status st = bind_scale(m_in.qe->scale_tensor, ws_in); !st) return st;
+                std::vector<uint32_t> o;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_preq", {op_xq, op_xs, w_in, ws_in}, 1, AttrMap{}, {}, o); !st) return st;
+                in_proj = o[0];
+            } else {
+                if (Status st = linear(op_norm, p + "conv.in_proj.weight", in_proj); !st) return st;
+            }
             AttrMap sa;
             sa.set("axis", static_cast<int64_t>(1));
             sa.set("sizes", std::vector<int64_t>{H, H, H});
@@ -1232,28 +1311,40 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
         } else {
             uint32_t q_lin = 0, k_lin = 0, v_lin = 0, g_lin = 0;
             bool fused_qkv = false;
-            if (M <= 16u) {
+            if (fused_op_q) {
+                uint32_t wq = 0, wsq = 0, wk = 0, wsk = 0, wv = 0, wsv = 0, wg = 0, wsg = 0;
+                if (Status st = bind_w(p + "self_attn.q_proj.weight", wq); !st) return st;
+                if (Status st = bind_scale(mq.qe->scale_tensor, wsq); !st) return st;
+                if (Status st = bind_w(p + "self_attn.k_proj.weight", wk); !st) return st;
+                if (Status st = bind_scale(mk.qe->scale_tensor, wsk); !st) return st;
+                if (Status st = bind_w(p + "self_attn.v_proj.weight", wv); !st) return st;
+                if (Status st = bind_scale(mv.qe->scale_tensor, wsv); !st) return st;
+                if (Status st = bind_w(p + "self_attn.gate_proj.weight", wg); !st) return st;
+                if (Status st = bind_scale(mgate.qe->scale_tensor, wsg); !st) return st;
+                std::vector<uint32_t> qo, go;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv_preq",
+                                            {op_xq, op_xs, wq, wsq, wk, wsk, wv, wsv}, 3, AttrMap{}, {}, qo); !st) return st;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_preq",
+                                            {op_xq, op_xs, wg, wsg}, 1, AttrMap{}, {}, go); !st) return st;
+                q_lin = qo[0]; k_lin = qo[1]; v_lin = qo[2]; g_lin = go[0];
+                fused_qkv = true;
+            } else if (M <= 16u) {
                 const std::string qn = p + "self_attn.q_proj.weight";
                 const std::string kn = p + "self_attn.k_proj.weight";
                 const std::string vn = p + "self_attn.v_proj.weight";
-                Lfm3I8Meta mq, mk, mv;
-                if (get_i8_meta(qn, mq) && get_i8_meta(kn, mk) && get_i8_meta(vn, mv) &&
-                    same_i8(mq, mk) && same_i8(mq, mv)) {
+                Lfm3I8Meta mq2, mk2, mv2;
+                if (get_i8_meta(qn, mq2) && get_i8_meta(kn, mk2) && get_i8_meta(vn, mv2) &&
+                    same_i8(mq2, mk2) && same_i8(mq2, mv2)) {
                     uint32_t wq = 0, wsq = 0, wk = 0, wsk = 0, wv = 0, wsv = 0;
-                    auto bind_scale = [&](const std::string& sn, uint32_t& tid) -> Status {
-                        const WeightTensor* ws = weights.find(sn);
-                        if (!ws) return Status::error(StatusCode::NotFound, "missing LFM3 INT8 scales: " + sn);
-                        return bind_in(sn, ws->desc, ws->device_ptr, tid);
-                    };
                     if (Status st = bind_w(qn, wq); !st) return st;
-                    if (Status st = bind_scale(mq.qe->scale_tensor, wsq); !st) return st;
+                    if (Status st = bind_scale(mq2.qe->scale_tensor, wsq); !st) return st;
                     if (Status st = bind_w(kn, wk); !st) return st;
-                    if (Status st = bind_scale(mk.qe->scale_tensor, wsk); !st) return st;
+                    if (Status st = bind_scale(mk2.qe->scale_tensor, wsk); !st) return st;
                     if (Status st = bind_w(vn, wv); !st) return st;
-                    if (Status st = bind_scale(mv.qe->scale_tensor, wsv); !st) return st;
+                    if (Status st = bind_scale(mv2.qe->scale_tensor, wsv); !st) return st;
                     AttrMap qa;
-                    qa.set("rot_block", mq.rb);
-                    qa.set("rot_seed", mq.seed);
+                    qa.set("rot_block", mq2.rb);
+                    qa.set("rot_seed", mq2.seed);
                     std::vector<uint32_t> qo;
                     if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv",
                                                 {op_norm, wq, wsq, wk, wsk, wv, wsv}, 3, qa, {}, qo); !st) return st;
@@ -1266,7 +1357,9 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
                 if (Status st = linear(op_norm, p + "self_attn.k_proj.weight", k_lin); !st) return st;
                 if (Status st = linear(op_norm, p + "self_attn.v_proj.weight", v_lin); !st) return st;
             }
-            if (Status st = linear(op_norm, p + "self_attn.gate_proj.weight", g_lin); !st) return st;
+            if (!fused_op_q) {
+                if (Status st = linear(op_norm, p + "self_attn.gate_proj.weight", g_lin); !st) return st;
+            }
             uint32_t q3 = 0, k3 = 0, v3 = 0;
             if (Status st = reshape(q_lin, {Mi, HQ, D}, q3); !st) return st;
             if (Status st = reshape(k_lin, {Mi, HKV, D}, k3); !st) return st;
@@ -1315,23 +1408,31 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
             if (Status st = rmsnorm(op_out, p + "post_operator_norm.weight", normed); !st) return st;
             op_out = normed;
         }
-        if (Status st = add(h, op_out, h); !st) return st;
 
-        uint32_t ffn_in = 0;
-        if (Status st = rmsnorm(h, p + "ffn_norm.weight", ffn_in); !st) return st;
-        uint32_t gate = 0, up = 0, ffn_mid = 0, ffn_out = 0;
-        bool fused_gu = false;
-        if (M <= 16u) {
-            const std::string gwn = p + "feed_forward.w1.weight";
-            const std::string uwn = p + "feed_forward.w3.weight";
-            Lfm3I8Meta mg, mu;
-            if (get_i8_meta(gwn, mg) && get_i8_meta(uwn, mu) && same_i8(mg, mu)) {
+        const std::string gwn = p + "feed_forward.w1.weight";
+        const std::string uwn = p + "feed_forward.w3.weight";
+        Lfm3I8Meta mg, mu;
+        const bool can_fuse_gu = (M <= 16u) && get_i8_meta(gwn, mg) && get_i8_meta(uwn, mu) && same_i8(mg, mu);
+        uint32_t ffn_in = 0, ffn_xq = 0, ffn_xs = 0, ffn_mid = 0, ffn_out = 0;
+        if (allow_fused_norm_q && can_fuse_gu) {
+            uint32_t h_next = h;
+            if (Status st = rmsnorm_quant(h, true, op_out, p + "ffn_norm.weight", mg,
+                                          h_next, ffn_xq, ffn_xs); !st) return st;
+            h = h_next;
+            uint32_t wg = 0, wsg = 0, wu = 0, wsu = 0;
+            if (Status st = bind_w(gwn, wg); !st) return st;
+            if (Status st = bind_scale(mg.qe->scale_tensor, wsg); !st) return st;
+            if (Status st = bind_w(uwn, wu); !st) return st;
+            if (Status st = bind_scale(mu.qe->scale_tensor, wsu); !st) return st;
+            std::vector<uint32_t> gmo;
+            if (Status st = gb.add_node("core", "linear_i8_w8a8_gu_silu_preq",
+                                        {ffn_xq, ffn_xs, wg, wsg, wu, wsu}, 1, AttrMap{}, {}, gmo); !st) return st;
+            ffn_mid = gmo[0];
+        } else {
+            if (Status st = add(h, op_out, h); !st) return st;
+            if (Status st = rmsnorm(h, p + "ffn_norm.weight", ffn_in); !st) return st;
+            if (can_fuse_gu) {
                 uint32_t wg = 0, wsg = 0, wu = 0, wsu = 0;
-                auto bind_scale = [&](const std::string& sn, uint32_t& tid) -> Status {
-                    const WeightTensor* ws = weights.find(sn);
-                    if (!ws) return Status::error(StatusCode::NotFound, "missing LFM3 INT8 scales: " + sn);
-                    return bind_in(sn, ws->desc, ws->device_ptr, tid);
-                };
                 if (Status st = bind_w(gwn, wg); !st) return st;
                 if (Status st = bind_scale(mg.qe->scale_tensor, wsg); !st) return st;
                 if (Status st = bind_w(uwn, wu); !st) return st;
@@ -1343,15 +1444,14 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
                 if (Status st = gb.add_node("core", "linear_i8_w8a8_gu_silu",
                                             {ffn_in, wg, wsg, wu, wsu}, 1, ga, {}, gmo); !st) return st;
                 ffn_mid = gmo[0];
-                fused_gu = true;
+            } else {
+                uint32_t gate = 0, up = 0;
+                if (Status st = linear(ffn_in, gwn, gate); !st) return st;
+                if (Status st = linear(ffn_in, uwn, up); !st) return st;
+                std::vector<uint32_t> sm;
+                if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm); !st) return st;
+                ffn_mid = sm[0];
             }
-        }
-        if (!fused_gu) {
-            if (Status st = linear(ffn_in, p + "feed_forward.w1.weight", gate); !st) return st;
-            if (Status st = linear(ffn_in, p + "feed_forward.w3.weight", up); !st) return st;
-            std::vector<uint32_t> sm;
-            if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm); !st) return st;
-            ffn_mid = sm[0];
         }
         if (Status st = linear(ffn_mid, p + "feed_forward.w2.weight", ffn_out); !st) return st;
         if (cfg.use_sandwich_norm) {
@@ -1359,9 +1459,14 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
             if (Status st = rmsnorm(ffn_out, p + "post_ffn_norm.weight", normed); !st) return st;
             ffn_out = normed;
         }
-        if (Status st = add(h, ffn_out, h); !st) return st;
-        if (!tap_list.empty() && tap_slot_by_layer[l] >= 0) {
-            tap_tids[static_cast<size_t>(tap_slot_by_layer[l])] = h;
+        if (l + 1 < cfg.num_hidden_layers && allow_fused_norm_q) {
+            pending_add_delta = ffn_out;
+            has_pending_add = true;
+        } else {
+            if (Status st = add(h, ffn_out, h); !st) return st;
+            if (!tap_list.empty() && tap_slot_by_layer[l] >= 0) {
+                tap_tids[static_cast<size_t>(tap_slot_by_layer[l])] = h;
+            }
         }
     }
 
@@ -4254,6 +4359,7 @@ struct LoomEngine::Impl {
     bool use_inkling_kv_i8 = false;
     bool use_lfm3 = false;
     std::vector<void*> lfm3_conv;
+    void* lfm3_conv_slab = nullptr;
     size_t lfm3_conv_bytes = 0;
     void* d_lfm3_cos_full = nullptr;
     void* d_lfm3_sin_full = nullptr;
@@ -4380,6 +4486,8 @@ struct LoomEngine::Impl {
     // DFlash2 draft companion state (LFM3 target, chain verification path).
     bool use_dflash2 = false;
     std::vector<void*> lfm3_conv_backup;
+    void* lfm3_conv_backup_slab = nullptr;
+    size_t lfm3_conv_backup_bytes = 0;
     std::vector<void*> dflash2_conv_gated;
     void* d_dflash_cand = nullptr;
     void* d_dflash_scores = nullptr;
@@ -4470,7 +4578,12 @@ struct LoomEngine::Impl {
         if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
         if (d_zaya_state_conv) (void)hipFree(d_zaya_state_conv);
         if (d_zaya_state_v) (void)hipFree(d_zaya_state_v);
-        for (void* p : lfm3_conv) { if (p) (void)hipFree(p); }
+        if (lfm3_conv_slab) {
+            (void)hipFree(lfm3_conv_slab);
+            lfm3_conv_slab = nullptr;
+        } else {
+            for (void* p : lfm3_conv) { if (p) (void)hipFree(p); }
+        }
         if (d_lfm3_cos_full) (void)hipFree(d_lfm3_cos_full);
         if (d_lfm3_sin_full) (void)hipFree(d_lfm3_sin_full);
         if (d_lfm3_cos_slide) (void)hipFree(d_lfm3_cos_slide);
@@ -5164,15 +5277,24 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         }
         const size_t st_bytes = static_cast<size_t>(K - 1u) * static_cast<size_t>(s.cfg.hidden_size) *
                                 sizeof(uint16_t);
-        s.lfm3_conv.assign(s.cfg.num_hidden_layers, nullptr);
+        const size_t st_stride = (st_bytes + 255u) & ~size_t{255u};
+        size_t n_conv = 0;
         for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
-            if (s.cfg.lfm3_layer_kind(l) != 0u) continue;
-            void* p = nullptr;
-            if (hipMalloc(&p, st_bytes) != hipSuccess || hipMemset(p, 0, st_bytes) != hipSuccess) {
+            if (s.cfg.lfm3_layer_kind(l) == 0u) ++n_conv;
+        }
+        s.lfm3_conv.assign(s.cfg.num_hidden_layers, nullptr);
+        s.lfm3_conv_bytes = n_conv * st_stride;
+        if (n_conv > 0) {
+            if (hipMalloc(&s.lfm3_conv_slab, s.lfm3_conv_bytes) != hipSuccess ||
+                hipMemset(s.lfm3_conv_slab, 0, s.lfm3_conv_bytes) != hipSuccess) {
                 return Status::error(StatusCode::OutOfMemory, "failed allocating LFM3 conv state");
             }
-            s.lfm3_conv[l] = p;
-            s.lfm3_conv_bytes += st_bytes;
+            size_t ci = 0;
+            for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+                if (s.cfg.lfm3_layer_kind(l) != 0u) continue;
+                s.lfm3_conv[l] = static_cast<uint8_t*>(s.lfm3_conv_slab) + ci * st_stride;
+                ++ci;
+            }
         }
     }
     if (s.use_chunked) {
@@ -5255,7 +5377,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         s.verify_M = s.dcfg.markov_rank > 0 ? (s.draft_B + 1) : s.draft_B;
         // Pinned staging for DSpark per-round H2D (block params, prev id, verify tokens,
         // draft-context slots) and D2H (proposed tokens).
-        const size_t spec_ints = 4u * static_cast<size_t>(s.draft_B) + 2u + 3u * static_cast<size_t>(s.verify_M);
+        const size_t spec_ints = 7u * static_cast<size_t>(s.draft_B) + 4u + 3u * static_cast<size_t>(s.verify_M);
         if (s.h_embed_pin) {
             const size_t vfb = static_cast<size_t>(s.verify_M) * s.h_row_bytes;
             if (hipMalloc(&s.d_emb_verify, vfb) != hipSuccess ||
@@ -5333,13 +5455,27 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             s.lfm3_conv_backup.assign(s.cfg.num_hidden_layers, nullptr);
             s.dflash2_conv_gated.assign(s.cfg.num_hidden_layers, nullptr);
             const size_t st_b = 6u * H * sizeof(uint16_t);
+            const size_t st_stride = (st_b + 255u) & ~size_t{255u};
             const size_t gated_b = static_cast<size_t>(s.verify_M) * H * sizeof(uint16_t);
+            size_t n_conv = 0;
+            for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+                if (s.cfg.lfm3_layer_kind(l) == 0u) ++n_conv;
+            }
+            s.lfm3_conv_backup_bytes = n_conv * st_stride;
+            if (n_conv > 0) {
+                s.lfm3_conv_backup_slab = draft_alloc(s.lfm3_conv_backup_bytes);
+                if (!s.lfm3_conv_backup_slab) {
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 conv state backup slab");
+                }
+            }
+            size_t ci = 0;
             for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
                 if (s.cfg.lfm3_layer_kind(l) != 0u) continue;
-                s.lfm3_conv_backup[l] = draft_alloc(st_b);
+                s.lfm3_conv_backup[l] = static_cast<uint8_t*>(s.lfm3_conv_backup_slab) + ci * st_stride;
+                ++ci;
                 s.dflash2_conv_gated[l] = draft_alloc(gated_b);
-                if (!s.lfm3_conv_backup[l] || !s.dflash2_conv_gated[l]) {
-                    return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 conv state backups");
+                if (!s.dflash2_conv_gated[l]) {
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 conv gated buffer");
                 }
             }
             const size_t rows = static_cast<size_t>(s.dcfg.block_size - 1);
@@ -6378,14 +6514,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     if (s.expert_tier && s.expert_tier->active()) {
         s.expert_tier->reset_stats();
     }
-    if (s.use_lfm3) {
-        const size_t st_bytes = 6ull * static_cast<size_t>(s.cfg.hidden_size) * sizeof(uint16_t);
-        for (void* p : s.lfm3_conv) {
-            if (!p) continue;
-            if (!hip_ok(hipMemsetAsync(p, 0, st_bytes, s.stream), "lfm3 conv reset")) {
-                s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "failed resetting LFM3 conv state");
-            }
+    if (s.use_lfm3 && s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
+        if (!hip_ok(hipMemsetAsync(s.lfm3_conv_slab, 0, s.lfm3_conv_bytes, s.stream), "lfm3 conv reset")) {
+            s.clear_prefix_cache_unlocked();
+            return Status::error(StatusCode::BackendError, "failed resetting LFM3 conv state");
         }
     }
     s.last_prompt_ids = req.prompt_ids;
@@ -7427,12 +7559,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         } else if (run_dflash2) {
             const int64_t B = s.draft_B;              // 16: anchor + 15 tree rows
             const int64_t rows = B - 1;
-            const int64_t st_bytes = 6ull * static_cast<size_t>(s.cfg.hidden_size) * sizeof(uint16_t);
             const int32_t mask_id = static_cast<int32_t>(s.dcfg.mask_token_id);
             const int64_t proposed_limit = std::min<int64_t>(rows, s.draft_cap_limit);
             const int64_t Vrow = static_cast<int64_t>(s.cfg.vocab_size);
             const int64_t Veff = static_cast<int64_t>(s.cfg.effective_vocab_size());
-            std::vector<int32_t> local_ints(7u * static_cast<size_t>(B) + 1u, 0);
+            std::vector<int32_t> local_ints(7u * static_cast<size_t>(B) + 4u, 0);
             int32_t* host_ints = s.h_spec_pinned ? s.h_spec_pinned : local_ints.data();
             int32_t* host_block_tok = host_ints;
             int32_t* host_block_pos = host_block_tok + B;
@@ -7441,6 +7572,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             int32_t* host_tree_tok = host_anchor + 1;
             int32_t* host_tree_par = host_tree_tok + B;
             int32_t* host_tree_path = host_tree_par + B;
+            int32_t* host_seq_len = host_tree_path + B;
+            int32_t* host_accept_rows = host_seq_len + 1;
             std::vector<int32_t> local_argmax(static_cast<size_t>(s.verify_M), 0);
             const bool df2_trace = std::getenv("LOOM_DF2_TRACE") != nullptr;
             std::vector<int32_t> dbg_depth, dbg_anc;
@@ -7457,7 +7590,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 host_block_tok[0] = anchor_tok;
                 for (int64_t i = 1; i < B; ++i) host_block_tok[i] = mask_id;
                 for (int64_t i = 0; i < B; ++i) host_block_pos[i] = p + static_cast<int32_t>(i);
-                int32_t seq_len_v = p + static_cast<int32_t>(B);
+                host_seq_len[0] = p + static_cast<int32_t>(B);
                 host_anchor[0] = anchor_tok;
 
                 const auto t_dr0 = std::chrono::steady_clock::now();
@@ -7465,7 +7598,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                                            hipMemcpyHostToDevice, s.stream), "H2D dflash2 block_tok") ||
                     !hip_ok(hipMemcpyAsync(s.d_block_pos, host_block_pos, static_cast<size_t>(B) * sizeof(int32_t),
                                            hipMemcpyHostToDevice, s.stream), "H2D dflash2 block_pos") ||
-                    !hip_ok(hipMemcpyAsync(s.d_block_seq, &seq_len_v, sizeof(int32_t),
+                    !hip_ok(hipMemcpyAsync(s.d_block_seq, host_seq_len, sizeof(int32_t),
                                            hipMemcpyHostToDevice, s.stream), "H2D dflash2 seq_len") ||
                     !hip_ok(hipMemcpyAsync(s.d_prev_id, host_anchor, sizeof(int32_t),
                                            hipMemcpyHostToDevice, s.stream), "H2D dflash2 anchor")) {
@@ -7484,9 +7617,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 out.spec_draft_ms += std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
 
                 const auto t_vf0 = std::chrono::steady_clock::now();
-                for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
-                    if (s.cfg.lfm3_layer_kind(l) != 0u) continue;
-                    if (!hip_ok(hipMemcpyAsync(s.lfm3_conv_backup[l], s.lfm3_conv[l], st_bytes,
+                if (s.lfm3_conv_backup_slab && s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
+                    if (!hip_ok(hipMemcpyAsync(s.lfm3_conv_backup_slab, s.lfm3_conv_slab, s.lfm3_conv_bytes,
                                                hipMemcpyDeviceToDevice, s.stream), "D2D dflash2 conv backup")) {
                         s.clear_prefix_cache_unlocked();
                         return Status::error(StatusCode::BackendError, "DFlash2 conv state backup failed");
@@ -7593,7 +7725,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     }
                 }
 
-                int32_t accepted_rows = static_cast<int32_t>(accepted_drafts + 1);
+                host_accept_rows[0] = static_cast<int32_t>(accepted_drafts + 1);
+                const int32_t accepted_rows = host_accept_rows[0];
                 if (df2_trace) {
                     std::fprintf(stderr, "[df2] p=%d anchor=%d acc=%d path:", p, anchor_tok, accepted_drafts);
                     for (int i = 0; i <= accepted_drafts; ++i) {
@@ -7605,7 +7738,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     std::fprintf(stderr, " root_arg=%d bonus=%d\n", host_verify_argmax[0], bonus);
                     std::fflush(stderr);
                 }
-                if (!hip_ok(hipMemcpyAsync(s.d_spec_count, &accepted_rows, sizeof(int32_t),
+                if (!hip_ok(hipMemcpyAsync(s.d_spec_count, host_accept_rows, sizeof(int32_t),
                                            hipMemcpyHostToDevice, s.stream), "H2D dflash2 commit count") ||
                     !hip_ok(hipMemcpyAsync(s.d_tree_path, host_tree_path,
                                            static_cast<size_t>(B) * sizeof(int32_t),

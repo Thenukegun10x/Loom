@@ -160,7 +160,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_act_rwht_quant_a8_pt_reg16_bf16
     flydsl_act_rwht_quant_a8_pt_reg32_bf16
     flydsl_rmsnorm_rwht_quant_a8_bf16
+    flydsl_rmsnorm_bf16_rwht_quant_a8_bf16
     flydsl_add_rmsnorm_rwht_quant_a8_bf16
+    flydsl_add_rmsnorm_bf16_rwht_quant_a8_bf16
     flydsl_linear_i4_w4a8_gemv_bf16
     flydsl_linear_i4_w4a8_gemv_pc_pt_r2_bf16
     flydsl_linear_i4_w4a8_gemv_pc_pt_r1_bf16
@@ -189,8 +191,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_linear_i8_w8a8_gemv_bf16
     flydsl_linear_i8_w8a8_mt8_u2_bf16
     flydsl_linear_i8_w8a8_m1_bf16
+    flydsl_linear_i8_w8a8_m16_bf16
     flydsl_linear_i8_w8a8_sk8_bf16
     flydsl_linear_i8_w8a8_wmma_bf16
+    flydsl_linear_i8_w8a8_wmma_m16_bf16
     flydsl_linear_i8_w8a8_wmma_s_bf16
     flydsl_linear_i8_w8a8_qkv_bf16
     flydsl_linear_i8_w8a8_qkv_m1_bf16
@@ -202,6 +206,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_linear_i8_w8a8_gu_silu_m1_bf16
     flydsl_linear_i8_w8a8_gu_silu_m8_bf16
     flydsl_linear_i8_w8a8_gu_silu_m16_bf16
+    flydsl_linear_i8_w8a8_gu_silu_wmma_m16_bf16
     flydsl_linear_i8_w8a8_coal_r2c1_bf16
     flydsl_markov_i8_w8a8_argmax_part_bf16
     flydsl_markov_i8_w8a8_argmax_final_bf16
@@ -320,6 +325,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_lfm3_shortconv_bf16
     flydsl_lfm3_shortconv_tree_bf16
     flydsl_sdpa_kv_tree_bf16
+    flydsl_sdpa_kv_tree_g4_bf16
     flydsl_dflash2_dconv_bf16
     flydsl_dflash2_topk_bf16
     flydsl_dflash2_top2_bf16
