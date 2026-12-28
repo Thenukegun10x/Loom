@@ -5249,6 +5249,35 @@ static Status launch_flydsl_lfm3_vision_conv2d_bf16(void* const* bufs, const Lau
     return Status::ok();
 }}
 """)
+    if "flydsl_lfm3_audio_shortconv_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_lfm3_audio_shortconv_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_lfm3_audio_shortconv_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& bcx = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(bcx.dims[0]);
+    const int32_t C = static_cast<int32_t>(bcx.dims[1] / 3);
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[ctx.num_inputs], M, C, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "lfm3_audio_shortconv failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
+    if "flydsl_lfm3_audio_sdpa_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_lfm3_audio_sdpa_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_lfm3_audio_sdpa_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& q = ctx.inputs[0];
+    const TensorDesc& k = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(q.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(q.dims[1]);
+    const int32_t D = static_cast<int32_t>(q.dims[2]);
+    const int32_t HKV = static_cast<int32_t>(k.dims[1]);
+    const float scale = static_cast<float>(ctx.attrs->get_f64("scale", 1.0 / std::sqrt(static_cast<double>(D))));
+    const int32_t sw = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[ctx.num_inputs], M, HQ, HKV, D, scale, sw, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "lfm3_audio_sdpa failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
     return "\n".join(parts)
 
 
@@ -5259,6 +5288,8 @@ def _emit_vision_reg(entry_ids: set, arch: str) -> str:
         ("flydsl_bias_gelu_bf16", "bias_gelu", "{DType::BF16, DType::BF16}"),
         ("flydsl_bias_add_bf16", "bias_add", "{DType::BF16, DType::BF16}"),
         ("flydsl_lfm3_vision_conv2d_bf16", "lfm3_vision_conv2d", "{DType::BF16, DType::BF16, DType::BF16}"),
+        ("flydsl_lfm3_audio_shortconv_bf16", "lfm3_audio_shortconv", "{DType::BF16, DType::BF16}"),
+        ("flydsl_lfm3_audio_sdpa_bf16", "lfm3_audio_sdpa", "{DType::BF16, DType::BF16, DType::BF16}"),
     ]
     for kid, op_name, in_dt in specs:
         if kid in entry_ids:
@@ -6541,6 +6572,9 @@ def main() -> int:
     vision_file = kernels_dir / "vision_v2.py"
     if vision_file.is_file():
         dep_files.append(vision_file.resolve())
+    audio_file = kernels_dir / "audio_v2.py"
+    if audio_file.is_file():
+        dep_files.append(audio_file.resolve())
     expert_copy_file = kernels_dir / "expert_copy.py"
     expert_copy_file = expert_copy_file.resolve() if expert_copy_file.is_file() else None
     expert_page_file = kernels_dir / "expert_page.py"

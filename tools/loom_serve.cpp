@@ -800,7 +800,7 @@ bool extract_content_parts(const JsonValue& content_val, std::string& out_text,
                     return false;
                 }
                 out_media.push_back(std::move(att));
-                out_text.append("<|vision_start|><|image|><|vision_end|>");
+                out_text.append("<|vision_start|><|audio|><|vision_end|>");
                 continue;
             }
             const JsonValue* tv = part.get("text");
@@ -980,13 +980,10 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             if (m.kind == MediaKind::Image) want_img = true;
             else if (m.kind == MediaKind::Audio) want_aud = true;
         }
-        if (want_aud) {
+        if (want_aud && !state.engine->has_audio()) {
             const std::string msg =
-                state.engine->has_audio()
-                    ? "parsed " + std::to_string(request_media.size()) +
-                          " media attachment(s); audio companion is loaded, but LFM3 audio encoder execution is not yet implemented"
-                    : "parsed " + std::to_string(request_media.size()) +
-                          " media attachment(s); audio input requires --audio <path.aloom> and audio encoder execution (not yet implemented)";
+                "parsed " + std::to_string(request_media.size()) +
+                " media attachment(s); audio input requires --audio <path.aloom>";
             send_http_error(fd, 501, "Not Implemented", msg, "invalid_request_error", "unsupported_content", "input");
             return;
         }

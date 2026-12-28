@@ -4433,6 +4433,65 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "lfm3_audio_shortconv"; s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"bcx", dtype_bit(DType::BF16), false, false},
+            {"weight", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& bcx = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            if (bcx.dtype != DType::BF16 || w.dtype != DType::BF16 ||
+                bcx.rank != 2 || bcx.dims[1] % 3 != 0 ||
+                w.rank != 3 || w.dims[0] != bcx.dims[1] / 3 || w.dims[1] != 1 || w.dims[2] != 3) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_audio_shortconv@v2: expected BF16 [M,3*C], [C,1,3]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1] / 3}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "lfm3_audio_sdpa"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"q", dtype_bit(DType::BF16), false, false},
+            {"k", dtype_bit(DType::BF16), false, false},
+            {"v", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"scale", AttrKind::F64, false, true, 0.0},
+            {"sliding_window", AttrKind::I64, false, true, int64_t{0}},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& q = c.inputs[0];
+            const TensorDesc& k = c.inputs[1];
+            const TensorDesc& v = c.inputs[2];
+            if (q.dtype != DType::BF16 || k.dtype != DType::BF16 || v.dtype != DType::BF16 ||
+                q.rank != 3 || k.rank != 3 || !k.same_shape(v) ||
+                q.dims[0] != k.dims[0] || q.dims[2] != k.dims[2] ||
+                q.dims[2] > 128 || q.dims[1] % k.dims[1] != 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_audio_sdpa@v2: expected BF16 [M,HQ,D], [M,HKV,D], [M,HKV,D] with D<=128");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(c.inputs[0]); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
 
     return registry.register_op(std::move(mred));
 }

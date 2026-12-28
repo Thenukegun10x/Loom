@@ -1800,6 +1800,10 @@ from vision_v2 import (
     make_layernorm_launcher,
     make_lfm3_vision_conv2d_launcher,
 )
+from audio_v2 import (
+    make_lfm3_audio_sdpa_launcher,
+    make_lfm3_audio_shortconv_launcher,
+)
 from expert_copy import make_expert_copy_batch_launcher
 from expert_page import make_expert_page_plan_launcher
 from expert_les import make_expert_page_plan_les_launcher, make_les_tap_launcher
@@ -1943,6 +1947,8 @@ FACTORIES = {
     "bias_gelu": make_bias_gelu_launcher,
     "bias_add": make_bias_add_launcher,
     "lfm3_vision_conv2d": make_lfm3_vision_conv2d_launcher,
+    "lfm3_audio_shortconv": make_lfm3_audio_shortconv_launcher,
+    "lfm3_audio_sdpa": make_lfm3_audio_sdpa_launcher,
     "sdpa_kv_tiled": make_sdpa_kv_tiled_launcher,
     "sdpa_kv_wmma": make_sdpa_kv_wmma_launcher,
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,

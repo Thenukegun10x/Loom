@@ -1,5 +1,6 @@
 #include "loom/engine.hpp"
 #include "loom/lfm3_vision.hpp"
+#include "loom/lfm3_audio.hpp"
 #include "loom/expert_tier.hpp"
 #include "loom/graph.hpp"
 #include "loom/kv_cache.hpp"
@@ -4289,6 +4290,7 @@ struct LoomEngine::Impl {
     bool has_vision = false;
     bool has_audio = false;
     std::unique_ptr<Lfm3VisionRunner> vision_runner;
+    std::unique_ptr<Lfm3AudioRunner> audio_runner;
     double load_ms = 0.0;
 
     std::unique_ptr<SafetensorsLoader> st_weights;
@@ -5570,6 +5572,15 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     s.kernels.init_modules();
     s.modules_initialized = true;
 
+    if (s.use_lfm3 && s.loom_weights && !s.eng_cfg.audio_path.empty()) {
+        s.audio_runner = std::make_unique<Lfm3AudioRunner>();
+        if (Status st = s.audio_runner->load(s.eng_cfg.audio_path, *s.loom_weights,
+                                             s.opset, s.kernels, s.eng_cfg.target_arch, s.dev_idx); !st) {
+            return st;
+        }
+        s.has_audio = true;
+        s.audio_summary = s.audio_runner->summary();
+    }
     if (s.use_lfm3 && s.loom_weights && !s.eng_cfg.vision_path.empty()) {
         s.vision_runner = std::make_unique<Lfm3VisionRunner>();
         if (Status st = s.vision_runner->load(s.eng_cfg.vision_path, *s.loom_weights,
@@ -6537,10 +6548,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             else if (m.kind == MediaKind::Audio) want_aud = true;
         }
         if (want_aud) {
-            return Status::error(StatusCode::Unsupported,
-                                 impl_->has_audio
-                                     ? "audio companion is loaded, but LFM3 audio encoder execution is not yet implemented"
-                                     : "audio input requires an audio companion (--audio <path.aloom>) and audio encoder execution (not yet implemented)");
+            if (!impl_->use_lfm3 || !impl_->audio_runner || !impl_->audio_runner->is_loaded()) {
+                return Status::error(StatusCode::Unsupported,
+                                     "audio input requires LFM3 with a loaded audio companion (--audio <path.aloom>)");
+            }
+            run_mm_vision = true;
         }
         if (want_img) {
             if (!impl_->use_lfm3 || !impl_->vision_runner || !impl_->vision_runner->is_loaded()) {
@@ -6625,26 +6637,40 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         const size_t row_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
 
         std::vector<std::vector<uint16_t>> img_embs;
-        std::vector<int> img_ntoks;
+        std::vector<std::vector<uint16_t>> aud_embs;
         for (const MediaAttachment& m : req.media) {
-            if (m.kind != MediaKind::Image) continue;
-            if (m.bytes.empty()) {
-                return Status::error(StatusCode::Unsupported, "remote image URLs are not yet supported; send base64 data URI");
+            if (m.kind == MediaKind::Image) {
+                if (m.bytes.empty()) {
+                    return Status::error(StatusCode::Unsupported, "remote image URLs are not yet supported; send base64 data URI");
+                }
+                std::vector<uint16_t> e;
+                int ntok = 0;
+                if (Status st = s.vision_runner->encode_image_bytes(m.bytes.data(), m.bytes.size(), e, ntok); !st) {
+                    return st;
+                }
+                img_embs.push_back(std::move(e));
+            } else if (m.kind == MediaKind::Audio) {
+                if (m.bytes.empty()) {
+                    return Status::error(StatusCode::Unsupported, "audio attachment has empty payload");
+                }
+                std::vector<uint16_t> e;
+                int ntok = 0;
+                if (Status st = s.audio_runner->encode_wav_bytes(m.bytes.data(), m.bytes.size(), e, ntok); !st) {
+                    return st;
+                }
+                aud_embs.push_back(std::move(e));
             }
-            std::vector<uint16_t> e;
-            int ntok = 0;
-            if (Status st = s.vision_runner->encode_image_bytes(m.bytes.data(), m.bytes.size(), e, ntok); !st) {
-                return st;
-            }
-            img_embs.push_back(std::move(e));
-            img_ntoks.push_back(ntok);
         }
 
         const int32_t kImgTok = 125030;
+        const int32_t kAudTok = 125031;
         const int32_t kVisStart = 125009;
         const int32_t kVisEnd = 125010;
-        size_t placeholders = 0;
-        for (int32_t tid : req.prompt_ids) if (tid == kImgTok) ++placeholders;
+        size_t img_ph = 0, aud_ph = 0;
+        for (int32_t tid : req.prompt_ids) {
+            if (tid == kImgTok) ++img_ph;
+            else if (tid == kAudTok) ++aud_ph;
+        }
 
         std::vector<uint16_t> mm_emb;
         std::vector<uint16_t> row_tmp(static_cast<size_t>(H));
@@ -6656,18 +6682,21 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             return true;
         };
 
-        size_t next_img = 0;
-        if (placeholders > 0) {
+        size_t next_img = 0, next_aud = 0;
+        if (img_ph > 0 || aud_ph > 0) {
             for (int32_t tid : req.prompt_ids) {
                 if (tid == kImgTok && next_img < img_embs.size()) {
                     const auto& e = img_embs[next_img++];
+                    mm_emb.insert(mm_emb.end(), e.begin(), e.end());
+                } else if (tid == kAudTok && next_aud < aud_embs.size()) {
+                    const auto& e = aud_embs[next_aud++];
                     mm_emb.insert(mm_emb.end(), e.begin(), e.end());
                 } else if (!append_tok(tid)) {
                     return Status::error(StatusCode::BackendError, "failed reading token embedding for multimodal prompt");
                 }
             }
         } else {
-            // No explicit <|image|> token: prepend vision blocks right after BOS (if present).
+            // No explicit placeholder token: prepend media blocks right after BOS (if present).
             size_t start_i = 0;
             if (!req.prompt_ids.empty()) {
                 if (!append_tok(req.prompt_ids[0])) return Status::error(StatusCode::BackendError, "failed reading BOS embedding");
@@ -6676,6 +6705,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             for (size_t k = 0; k < img_embs.size(); ++k) {
                 if (!append_tok(kVisStart)) return Status::error(StatusCode::BackendError, "failed reading vision_start embedding");
                 mm_emb.insert(mm_emb.end(), img_embs[k].begin(), img_embs[k].end());
+                if (!append_tok(kVisEnd)) return Status::error(StatusCode::BackendError, "failed reading vision_end embedding");
+            }
+            for (size_t k = 0; k < aud_embs.size(); ++k) {
+                if (!append_tok(kVisStart)) return Status::error(StatusCode::BackendError, "failed reading vision_start embedding");
+                mm_emb.insert(mm_emb.end(), aud_embs[k].begin(), aud_embs[k].end());
                 if (!append_tok(kVisEnd)) return Status::error(StatusCode::BackendError, "failed reading vision_end embedding");
             }
             for (size_t i = start_i; i < req.prompt_ids.size(); ++i) {
