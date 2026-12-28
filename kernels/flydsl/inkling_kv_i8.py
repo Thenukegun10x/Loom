@@ -379,10 +379,13 @@ def make_inkling_sdpa_decode_splitk_i8_launcher(
 
                 _scf_if_void(rp_active, _load_rp_sync)
 
+                c_slot = c_base % kv_cap
                 for it in range_constexpr(iters_per_chunk):
-                    kp = c_base + fx.Int32(it * keys_per_iter) + half_id
+                    kp_off = fx.Int32(it * keys_per_iter) + half_id
+                    kp = c_base + kp_off
                     if kp < c_end:
-                        slot = kp % kv_cap
+                        s_raw = c_slot + kp_off
+                        slot = (s_raw < kv_cap).select(s_raw, s_raw - kv_cap)
                         kv_row = slot * KVH + kvh
                         kv_v = kv_row * fx.Int32(16) + lw
                         s_idx = kv_row * fx.Int32(4) + g_id

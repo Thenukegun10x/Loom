@@ -2287,7 +2287,10 @@ static void unload_inkling_sdpa_i8() {{
 }}
 static inline size_t align256_sdpa_i8(size_t x) {{ return (x + 255u) & ~size_t(255u); }}
 static inline int32_t inkling_sdpa_i8_splits(int32_t M, int32_t KVH, int32_t cap) {{
-    if (M < 16) return (cap >= 2048) ? 32 : 16;
+    if (M < 16) {{
+        if (cap >= 16384) return 64;
+        return (cap >= 2048) ? 32 : 16;
+    }}
     const int32_t q_blks = (M * 3 + 95) / 96;
     const int32_t gx = q_blks * KVH;
     return (gx < 32) ? 4 : 1;
