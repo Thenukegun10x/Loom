@@ -371,8 +371,13 @@ def make_inkling_sdpa_decode_splitk_i8_launcher(
                                     sd = fx.min(fx.max(gde, zero_i), rel_extent - fx.Int32(1))
                                     bp[fx.Int32(e)] = ok.select(REL_PROJ[r_off + sd], fx.BFloat16(0.0))
 
-                _scf_if_void(rp_active, _load_rp)
-                _wg_barrier()
+                def _load_rp_sync():
+                    # Guard overwrite of smem.s_rp from previous active chunk, load, then publish.
+                    _wg_barrier()
+                    _load_rp()
+                    _wg_barrier()
+
+                _scf_if_void(rp_active, _load_rp_sync)
 
                 for it in range_constexpr(iters_per_chunk):
                     kp = c_base + fx.Int32(it * keys_per_iter) + half_id
@@ -443,7 +448,6 @@ def make_inkling_sdpa_decode_splitk_i8_launcher(
                         co2 = co2 * a2 + vf * (p2 * vs_f)
                         cm2 = nm2
 
-                _wg_barrier()
                 scf.yield_([
                     cm0.ir_value(), cm1.ir_value(), cm2.ir_value(),
                     cl0.ir_value(), cl1.ir_value(), cl2.ir_value(),
