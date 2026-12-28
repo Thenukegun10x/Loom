@@ -772,6 +772,7 @@ bool extract_content_parts(const JsonValue& content_val, std::string& out_text,
                     return false;
                 }
                 out_media.push_back(std::move(att));
+                out_text.append("<|vision_start|><|image|><|vision_end|>");
                 continue;
             }
             if (ptype == "input_audio") {
@@ -799,6 +800,7 @@ bool extract_content_parts(const JsonValue& content_val, std::string& out_text,
                     return false;
                 }
                 out_media.push_back(std::move(att));
+                out_text.append("<|vision_start|><|image|><|vision_end|>");
                 continue;
             }
             const JsonValue* tv = part.get("text");
@@ -978,21 +980,23 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             if (m.kind == MediaKind::Image) want_img = true;
             else if (m.kind == MediaKind::Audio) want_aud = true;
         }
-        const std::string msg =
-            want_img
-                ? (state.engine->has_vision()
-                       ? "parsed " + std::to_string(request_media.size()) +
-                             " media attachment(s); vision companion is loaded, but LFM3 vision encoder execution is not yet implemented"
-                       : "parsed " + std::to_string(request_media.size()) +
-                             " media attachment(s); image input requires --vision <path.vloom> and vision encoder execution (not yet implemented)")
-                : (state.engine->has_audio()
-                       ? "parsed " + std::to_string(request_media.size()) +
-                             " media attachment(s); audio companion is loaded, but LFM3 audio encoder execution is not yet implemented"
-                       : "parsed " + std::to_string(request_media.size()) +
-                             " media attachment(s); audio input requires --audio <path.aloom> and audio encoder execution (not yet implemented)");
-        (void)want_aud;
-        send_http_error(fd, 501, "Not Implemented", msg, "invalid_request_error", "unsupported_content", "input");
-        return;
+        if (want_aud) {
+            const std::string msg =
+                state.engine->has_audio()
+                    ? "parsed " + std::to_string(request_media.size()) +
+                          " media attachment(s); audio companion is loaded, but LFM3 audio encoder execution is not yet implemented"
+                    : "parsed " + std::to_string(request_media.size()) +
+                          " media attachment(s); audio input requires --audio <path.aloom> and audio encoder execution (not yet implemented)";
+            send_http_error(fd, 501, "Not Implemented", msg, "invalid_request_error", "unsupported_content", "input");
+            return;
+        }
+        if (want_img && !state.engine->has_vision()) {
+            const std::string msg =
+                "parsed " + std::to_string(request_media.size()) +
+                " image attachment(s); image input requires --vision <path.vloom>";
+            send_http_error(fd, 501, "Not Implemented", msg, "invalid_request_error", "unsupported_content", "input");
+            return;
+        }
     }
 
     // Optional tool definitions.
@@ -1295,6 +1299,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
 
     GenerateRequest greq;
     greq.prompt_ids = prompt_ids;
+    greq.media = std::move(request_media);
     greq.max_new_tokens = max_out;
     greq.sampler = sc;
     greq.draft_mode = DraftMode::Auto;

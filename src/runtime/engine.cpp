@@ -1,4 +1,5 @@
 #include "loom/engine.hpp"
+#include "loom/lfm3_vision.hpp"
 #include "loom/expert_tier.hpp"
 #include "loom/graph.hpp"
 #include "loom/kv_cache.hpp"
@@ -4287,6 +4288,7 @@ struct LoomEngine::Impl {
     std::string audio_summary;
     bool has_vision = false;
     bool has_audio = false;
+    std::unique_ptr<Lfm3VisionRunner> vision_runner;
     double load_ms = 0.0;
 
     std::unique_ptr<SafetensorsLoader> st_weights;
@@ -5568,6 +5570,16 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     s.kernels.init_modules();
     s.modules_initialized = true;
 
+    if (s.use_lfm3 && s.loom_weights && !s.eng_cfg.vision_path.empty()) {
+        s.vision_runner = std::make_unique<Lfm3VisionRunner>();
+        if (Status st = s.vision_runner->load(s.eng_cfg.vision_path, *s.loom_weights,
+                                              s.opset, s.kernels, s.eng_cfg.target_arch, s.dev_idx); !st) {
+            return st;
+        }
+        s.has_vision = true;
+        s.vision_summary = s.vision_runner->summary();
+    }
+
     if (hipStreamCreate(&s.stream) != hipSuccess) {
         return Status::error(StatusCode::BackendError, "hipStreamCreate failed");
     }
@@ -6517,23 +6529,25 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     if (req.prompt_ids.empty()) {
         return Status::error(StatusCode::InvalidArg, "empty prompt");
     }
+    bool run_mm_vision = false;
     if (!req.media.empty()) {
         bool want_img = false, want_aud = false;
         for (const MediaAttachment& m : req.media) {
             if (m.kind == MediaKind::Image) want_img = true;
             else if (m.kind == MediaKind::Audio) want_aud = true;
         }
-        if (want_img) {
-            return Status::error(StatusCode::Unsupported,
-                                 impl_->has_vision
-                                     ? "vision companion is loaded, but LFM3 vision encoder execution is not yet implemented"
-                                     : "image input requires a vision companion (--vision <path.vloom>) and vision encoder execution (not yet implemented)");
-        }
         if (want_aud) {
             return Status::error(StatusCode::Unsupported,
                                  impl_->has_audio
                                      ? "audio companion is loaded, but LFM3 audio encoder execution is not yet implemented"
                                      : "audio input requires an audio companion (--audio <path.aloom>) and audio encoder execution (not yet implemented)");
+        }
+        if (want_img) {
+            if (!impl_->use_lfm3 || !impl_->vision_runner || !impl_->vision_runner->is_loaded()) {
+                return Status::error(StatusCode::Unsupported,
+                                     "image input requires LFM3 with a loaded vision companion (--vision <path.vloom>)");
+            }
+            run_mm_vision = true;
         }
     }
     if (req.max_new_tokens <= 0) {
@@ -6595,6 +6609,206 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     int64_t prefix_hit_len = 0;
     std::vector<int32_t> planned_pos, planned_slots;
     std::string err;
+
+    // Multimodal vision prefill path for LFM3-VL / LFM3-Omni: encode image(s)
+    // via .vloom, splice BF16 embeddings into [M_total, H], run one prefill
+    // graph with d_emb_in, then hand off straight into the normal M=1 decode loop.
+    if (run_mm_vision) {
+        const auto t_mm0 = std::chrono::steady_clock::now();
+        s.clear_prefix_cache_unlocked();
+        const WeightTensor* emb_wt = s.weights ? s.weights->find("model.embed_tokens.weight") : nullptr;
+        if (!emb_wt || emb_wt->desc.dtype != DType::BF16 || emb_wt->desc.rank != 2) {
+            return Status::error(StatusCode::Unsupported, "multimodal vision requires BF16 model.embed_tokens.weight");
+        }
+        const int64_t vocab = emb_wt->desc.dims[0];
+        const int64_t H = emb_wt->desc.dims[1];
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
+
+        std::vector<std::vector<uint16_t>> img_embs;
+        std::vector<int> img_ntoks;
+        for (const MediaAttachment& m : req.media) {
+            if (m.kind != MediaKind::Image) continue;
+            if (m.bytes.empty()) {
+                return Status::error(StatusCode::Unsupported, "remote image URLs are not yet supported; send base64 data URI");
+            }
+            std::vector<uint16_t> e;
+            int ntok = 0;
+            if (Status st = s.vision_runner->encode_image_bytes(m.bytes.data(), m.bytes.size(), e, ntok); !st) {
+                return st;
+            }
+            img_embs.push_back(std::move(e));
+            img_ntoks.push_back(ntok);
+        }
+
+        const int32_t kImgTok = 125030;
+        const int32_t kVisStart = 125009;
+        const int32_t kVisEnd = 125010;
+        size_t placeholders = 0;
+        for (int32_t tid : req.prompt_ids) if (tid == kImgTok) ++placeholders;
+
+        std::vector<uint16_t> mm_emb;
+        std::vector<uint16_t> row_tmp(static_cast<size_t>(H));
+        auto append_tok = [&](int32_t tid) -> bool {
+            if (tid < 0 || static_cast<int64_t>(tid) >= vocab) return false;
+            const uint8_t* src = static_cast<const uint8_t*>(emb_wt->device_ptr) + static_cast<size_t>(tid) * row_bytes;
+            if (hipMemcpy(row_tmp.data(), src, row_bytes, hipMemcpyDeviceToHost) != hipSuccess) return false;
+            mm_emb.insert(mm_emb.end(), row_tmp.begin(), row_tmp.end());
+            return true;
+        };
+
+        size_t next_img = 0;
+        if (placeholders > 0) {
+            for (int32_t tid : req.prompt_ids) {
+                if (tid == kImgTok && next_img < img_embs.size()) {
+                    const auto& e = img_embs[next_img++];
+                    mm_emb.insert(mm_emb.end(), e.begin(), e.end());
+                } else if (!append_tok(tid)) {
+                    return Status::error(StatusCode::BackendError, "failed reading token embedding for multimodal prompt");
+                }
+            }
+        } else {
+            // No explicit <|image|> token: prepend vision blocks right after BOS (if present).
+            size_t start_i = 0;
+            if (!req.prompt_ids.empty()) {
+                if (!append_tok(req.prompt_ids[0])) return Status::error(StatusCode::BackendError, "failed reading BOS embedding");
+                start_i = 1;
+            }
+            for (size_t k = 0; k < img_embs.size(); ++k) {
+                if (!append_tok(kVisStart)) return Status::error(StatusCode::BackendError, "failed reading vision_start embedding");
+                mm_emb.insert(mm_emb.end(), img_embs[k].begin(), img_embs[k].end());
+                if (!append_tok(kVisEnd)) return Status::error(StatusCode::BackendError, "failed reading vision_end embedding");
+            }
+            for (size_t i = start_i; i < req.prompt_ids.size(); ++i) {
+                if (!append_tok(req.prompt_ids[i])) return Status::error(StatusCode::BackendError, "failed reading prompt token embedding");
+            }
+        }
+
+        const size_t mm_tokens = mm_emb.size() / static_cast<size_t>(H);
+        if (mm_tokens + static_cast<size_t>(req.max_new_tokens) > s.eng_cfg.max_seq) {
+            return Status::error(StatusCode::InvalidArg,
+                                 "multimodal prompt (" + std::to_string(mm_tokens) + " tok) + max_new_tokens exceeds max_seq");
+        }
+        out.prompt_tokens = mm_tokens;
+
+        void* d_mm_emb = nullptr;
+        const size_t emb_bytes = mm_emb.size() * sizeof(uint16_t);
+        if (hipMalloc(&d_mm_emb, emb_bytes) != hipSuccess ||
+            hipMemcpyAsync(d_mm_emb, mm_emb.data(), emb_bytes, hipMemcpyHostToDevice, s.stream) != hipSuccess) {
+            if (d_mm_emb) (void)hipFree(d_mm_emb);
+            return Status::error(StatusCode::OutOfMemory, "failed uploading multimodal prompt embeddings");
+        }
+
+        Graph mg;
+        std::vector<InputBind> mbinds;
+        if (Status st = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
+                                                 static_cast<uint32_t>(mm_tokens), false, nullptr,
+                                                 s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                                 s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                                 s.lfm3_conv, mg, mbinds, nullptr, d_mm_emb,
+                                                 nullptr, false); !st) {
+            (void)hipFree(d_mm_emb);
+            return st;
+        }
+        CompileOptions mopts;
+        mopts.device = DeviceType::Hip;
+        mopts.target_arch = s.eng_cfg.target_arch;
+        mopts.enable_hip_graph = false;
+        Executable mexec;
+        if (Status st = Executable::compile(mg, s.opset, s.kernels, mopts, mexec); !st) {
+            (void)hipFree(d_mm_emb);
+            return st;
+        }
+        Bindings mb(mexec);
+        for (const auto& b : mbinds) {
+            if (Status st = mb.set_input(b.idx, b.ptr); !st) {
+                (void)hipFree(d_mm_emb);
+                return st;
+            }
+        }
+        void* d_mm_h = nullptr;
+        if (hipMalloc(&d_mm_h, emb_bytes) != hipSuccess) {
+            (void)hipFree(d_mm_emb);
+            return Status::error(StatusCode::OutOfMemory, "failed allocating multimodal hidden output");
+        }
+        if (Status st = mb.set_output(0u, d_mm_h); !st) {
+            (void)hipFree(d_mm_h); (void)hipFree(d_mm_emb);
+            return st;
+        }
+        if (Status st = s.kv.prepare_step(0, static_cast<int32_t>(mm_tokens), static_cast<int32_t>(mm_tokens), s.stream); !st) {
+            (void)hipFree(d_mm_h); (void)hipFree(d_mm_emb);
+            return st;
+        }
+        if (Status st = mexec.run(mb, s.stream); !st) {
+            (void)hipFree(d_mm_h); (void)hipFree(d_mm_emb);
+            return st;
+        }
+        uint8_t* last_row = static_cast<uint8_t*>(d_mm_h) + (mm_tokens - 1u) * row_bytes;
+        if (!hip_ok(hipMemcpyAsync(s.d_h_last, last_row, row_bytes, hipMemcpyDeviceToDevice, s.stream), "D2D mm h_last")) {
+            (void)hipFree(d_mm_h); (void)hipFree(d_mm_emb);
+            return Status::error(StatusCode::BackendError, "D2D mm h_last failed");
+        }
+        if (Status st = s.lm_exec.run(*s.lm_b, s.stream); !st) {
+            (void)hipFree(d_mm_h); (void)hipFree(d_mm_emb);
+            return st;
+        }
+        void* host_dst = s.h_logits_pinned ? static_cast<void*>(s.h_logits_pinned)
+                                           : static_cast<void*>(s.h_logits.data());
+        if (!hip_ok(hipMemcpyAsync(host_dst, s.d_logits, s.logits_bytes, hipMemcpyDeviceToHost, s.stream), "D2H mm logits") ||
+            !hip_ok(hipStreamSynchronize(s.stream), "sync mm logits")) {
+            (void)hipFree(d_mm_h); (void)hipFree(d_mm_emb);
+            return Status::error(StatusCode::BackendError, "D2H mm logits failed");
+        }
+        if (s.h_logits_pinned) std::memcpy(s.h_logits.data(), s.h_logits_pinned, s.logits_bytes);
+        (void)hipFree(d_mm_h);
+        (void)hipFree(d_mm_emb);
+
+        const auto t_mm1 = std::chrono::steady_clock::now();
+        out.prefill_ms = std::chrono::duration<double, std::milli>(t_mm1 - t_mm0).count();
+
+        const auto t_dec0 = std::chrono::steady_clock::now();
+        std::vector<int32_t> penalty_history = req.prompt_ids;
+        const size_t veff = s.cfg.effective_vocab_size();
+        auto emit_mm_tok = [&](int32_t tok, double lp, bool is_eos_tok, size_t idx) -> bool {
+            out.generated_ids.push_back(tok);
+            if (!req.on_token) return true;
+            return req.on_token(TokenEvent{tok, lp, is_eos_tok, idx});
+        };
+        SampleResult sr0;
+        if (Status st = sampler.sample_bf16(s.h_logits.data(), veff,
+                                            penalty_history.data(), penalty_history.size(), sr0); !st) return st;
+        penalty_history.push_back(sr0.token);
+        const bool eos0 = is_eos(sr0.token, s.cfg.eos_token_ids);
+        if (!emit_mm_tok(sr0.token, sr0.logprob, eos0, 0u)) {
+            out.finish_reason = FinishReason::Cancelled;
+        } else if (!req.ignore_eos && eos0) {
+            out.finish_reason = FinishReason::Stop;
+        } else {
+            int32_t cur_tok = sr0.token;
+            out.finish_reason = FinishReason::Length;
+            for (int32_t step = 1; step < req.max_new_tokens; ++step) {
+                if (is_cancelled()) { out.finish_reason = FinishReason::Cancelled; break; }
+                const int32_t cur_pos = static_cast<int32_t>(mm_tokens) + (step - 1);
+                if (!s.step_token(cur_tok, cur_pos, true, err)) {
+                    return Status::error(StatusCode::BackendError, err);
+                }
+                SampleResult srn;
+                if (Status st = sampler.sample_bf16(s.h_logits.data(), veff,
+                                                    penalty_history.data(), penalty_history.size(), srn); !st) return st;
+                penalty_history.push_back(srn.token);
+                const bool eosn = is_eos(srn.token, s.cfg.eos_token_ids);
+                if (!emit_mm_tok(srn.token, srn.logprob, eosn, static_cast<size_t>(step))) {
+                    out.finish_reason = FinishReason::Cancelled;
+                    break;
+                }
+                if (!req.ignore_eos && eosn) { out.finish_reason = FinishReason::Stop; break; }
+                cur_tok = srn.token;
+            }
+        }
+        const auto t_dec1 = std::chrono::steady_clock::now();
+        out.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+        out.completion_tokens = out.generated_ids.size();
+        return Status::ok();
+    }
 
     // 1. Optional disk prefix cache load.
     if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3) {

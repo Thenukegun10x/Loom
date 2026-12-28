@@ -1,7 +1,26 @@
 #include "loom/lfm3_vision.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+
+#if defined(LOOM_HAS_HIP)
+#include <hip/hip_runtime.h>
+#endif
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <wincodec.h>
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+#endif
 
 namespace loom {
 
@@ -307,6 +326,366 @@ Status build_lfm3_vision_graph(
 
     if (Status st = gb.mark_output(out_o[0], "vis_embeds"); !st) return st;
     return gb.finalize(out_graph);
+}
+
+Status decode_image_rgb(
+    const uint8_t* data, size_t size,
+    int& out_w, int& out_h, std::vector<uint8_t>& out_rgb) {
+    out_w = 0;
+    out_h = 0;
+    out_rgb.clear();
+    if (!data || size == 0) {
+        return Status::error(StatusCode::InvalidArg, "empty image payload");
+    }
+#if defined(_WIN32)
+    HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool did_co_init = (hr_co == S_OK || hr_co == S_FALSE);
+
+    IWICImagingFactory* factory = nullptr;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || !factory) {
+        if (did_co_init) CoUninitialize();
+        return Status::error(StatusCode::BackendError, "WIC factory init failed");
+    }
+
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    Status res = Status::ok();
+
+    auto cleanup = [&]() {
+        if (conv) conv->Release();
+        if (frame) frame->Release();
+        if (decoder) decoder->Release();
+        if (stream) stream->Release();
+        if (factory) factory->Release();
+        if (did_co_init) CoUninitialize();
+    };
+
+    hr = factory->CreateStream(&stream);
+    if (FAILED(hr)) { cleanup(); return Status::error(StatusCode::BackendError, "WIC CreateStream failed"); }
+    hr = stream->InitializeFromMemory(const_cast<BYTE*>(data), static_cast<DWORD>(size));
+    if (FAILED(hr)) { cleanup(); return Status::error(StatusCode::InvalidArg, "WIC InitializeFromMemory failed"); }
+    hr = factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr)) { cleanup(); return Status::error(StatusCode::InvalidArg, "unsupported or corrupt image format"); }
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr)) { cleanup(); return Status::error(StatusCode::InvalidArg, "failed to decode image frame 0"); }
+
+    UINT w = 0, h = 0;
+    hr = frame->GetSize(&w, &h);
+    if (FAILED(hr) || w == 0 || h == 0) {
+        cleanup();
+        return Status::error(StatusCode::InvalidArg, "invalid image dimensions");
+    }
+
+    hr = factory->CreateFormatConverter(&conv);
+    if (FAILED(hr)) { cleanup(); return Status::error(StatusCode::BackendError, "WIC CreateFormatConverter failed"); }
+    hr = conv->Initialize(frame, GUID_WICPixelFormat24bppRGB, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) { cleanup(); return Status::error(StatusCode::InvalidArg, "WIC RGB conversion failed"); }
+
+    const UINT stride = w * 3u;
+    out_rgb.resize(static_cast<size_t>(stride) * static_cast<size_t>(h));
+    hr = conv->CopyPixels(nullptr, stride, static_cast<UINT>(out_rgb.size()), out_rgb.data());
+    if (FAILED(hr)) {
+        out_rgb.clear();
+        cleanup();
+        return Status::error(StatusCode::InvalidArg, "WIC CopyPixels failed");
+    }
+    out_w = static_cast<int>(w);
+    out_h = static_cast<int>(h);
+    cleanup();
+    return res;
+#else
+    (void)data; (void)size;
+    return Status::error(StatusCode::Unsupported, "image decoding currently requires Windows WIC");
+#endif
+}
+
+Status smart_resize_lfm3(
+    int height, int width, int factor, int min_pixels, int max_pixels,
+    int& out_h, int& out_w) {
+    if (height <= 0 || width <= 0 || factor <= 0) {
+        return Status::error(StatusCode::InvalidArg, "smart_resize: invalid dimensions");
+    }
+    const double hi = static_cast<double>(std::max(height, width));
+    const double lo = static_cast<double>(std::min(height, width));
+    if (hi / lo > 200.0) {
+        return Status::error(StatusCode::InvalidArg, "smart_resize: aspect ratio exceeds 200");
+    }
+    const double f = static_cast<double>(factor);
+    int64_t hb = static_cast<int64_t>(std::llround(height / f)) * factor;
+    int64_t wb = static_cast<int64_t>(std::llround(width / f)) * factor;
+    if (hb < factor) hb = factor;
+    if (wb < factor) wb = factor;
+    if (hb * wb > static_cast<int64_t>(max_pixels)) {
+        const double beta = std::sqrt(static_cast<double>(height) * width / max_pixels);
+        hb = std::max<int64_t>(factor, static_cast<int64_t>(std::floor(height / beta / f)) * factor);
+        wb = std::max<int64_t>(factor, static_cast<int64_t>(std::floor(width / beta / f)) * factor);
+    } else if (hb * wb < static_cast<int64_t>(min_pixels)) {
+        const double beta = std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(height) * width));
+        hb = static_cast<int64_t>(std::ceil(height * beta / f)) * factor;
+        wb = static_cast<int64_t>(std::ceil(width * beta / f)) * factor;
+    }
+    out_h = static_cast<int>(hb);
+    out_w = static_cast<int>(wb);
+    return Status::ok();
+}
+
+Status preprocess_lfm3_image_bf16(
+    const uint8_t* rgb, int in_w, int in_h,
+    const Lfm3VisionConfig& vcfg,
+    int min_pixels, int max_pixels,
+    int& out_grid_h, int& out_grid_w,
+    std::vector<uint16_t>& out_pixels_bf16) {
+    const int P = static_cast<int>(vcfg.patch_size);
+    const int M = static_cast<int>(vcfg.spatial_merge_size);
+    const int T = static_cast<int>(vcfg.temporal_patch_size);
+    const int C = static_cast<int>(vcfg.in_channels);
+    const int factor = P * M;
+    int rh = 0, rw = 0;
+    if (Status st = smart_resize_lfm3(in_h, in_w, factor, min_pixels, max_pixels, rh, rw); !st) return st;
+
+    // Bilinear resize into planar CHW float normalized to [-1, 1] (mean=0.5, std=0.5).
+    std::vector<float> chw(static_cast<size_t>(C) * static_cast<size_t>(rh) * static_cast<size_t>(rw), 0.0f);
+    const float sx_scale = static_cast<float>(in_w) / static_cast<float>(rw);
+    const float sy_scale = static_cast<float>(in_h) / static_cast<float>(rh);
+    for (int y = 0; y < rh; ++y) {
+        const float fy = std::clamp((static_cast<float>(y) + 0.5f) * sy_scale - 0.5f, 0.0f, static_cast<float>(in_h - 1));
+        const int y0 = static_cast<int>(std::floor(fy));
+        const int y1 = std::min(y0 + 1, in_h - 1);
+        const float wy = fy - static_cast<float>(y0);
+        for (int x = 0; x < rw; ++x) {
+            const float fx = std::clamp((static_cast<float>(x) + 0.5f) * sx_scale - 0.5f, 0.0f, static_cast<float>(in_w - 1));
+            const int x0 = static_cast<int>(std::floor(fx));
+            const int x1 = std::min(x0 + 1, in_w - 1);
+            const float wx = fx - static_cast<float>(x0);
+            for (int c = 0; c < C; ++c) {
+                const float v00 = static_cast<float>(rgb[(static_cast<size_t>(y0) * in_w + x0) * 3u + c]);
+                const float v01 = static_cast<float>(rgb[(static_cast<size_t>(y0) * in_w + x1) * 3u + c]);
+                const float v10 = static_cast<float>(rgb[(static_cast<size_t>(y1) * in_w + x0) * 3u + c]);
+                const float v11 = static_cast<float>(rgb[(static_cast<size_t>(y1) * in_w + x1) * 3u + c]);
+                const float top = v00 + (v01 - v00) * wx;
+                const float bot = v10 + (v11 - v10) * wx;
+                const float px = top + (bot - top) * wy;
+                const float norm = (px / 255.0f - 0.5f) / 0.5f;
+                chw[(static_cast<size_t>(c) * rh + y) * rw + x] = norm;
+            }
+        }
+    }
+
+    // Patchify matching image_processing_lfm3_vl.py:
+    // [gh/M, gw/M, M, M, C, T, P, P] -> [gh*gw, C*T*P*P]
+    const int gh = rh / P;
+    const int gw = rw / P;
+    const int N = gh * gw;
+    const int patch_dim = C * T * P * P;
+    out_pixels_bf16.assign(static_cast<size_t>(N) * static_cast<size_t>(patch_dim), 0u);
+    const int mh_cnt = gh / M;
+    const int mw_cnt = gw / M;
+    size_t tok = 0;
+    for (int mh = 0; mh < mh_cnt; ++mh) {
+        for (int mw = 0; mw < mw_cnt; ++mw) {
+            for (int sh = 0; sh < M; ++sh) {
+                for (int sw = 0; sw < M; ++sw) {
+                    const int gy = mh * M + sh;
+                    const int gx = mw * M + sw;
+                    uint16_t* dst = out_pixels_bf16.data() + tok * static_cast<size_t>(patch_dim);
+                    size_t off = 0;
+                    for (int c = 0; c < C; ++c) {
+                        for (int t = 0; t < T; ++t) {
+                            (void)t;
+                            for (int py = 0; py < P; ++py) {
+                                const int iy = gy * P + py;
+                                for (int px = 0; px < P; ++px) {
+                                    const int ix = gx * P + px;
+                                    dst[off++] = f32_to_bf16_rn(chw[(static_cast<size_t>(c) * rh + iy) * rw + ix]);
+                                }
+                            }
+                        }
+                    }
+                    ++tok;
+                }
+            }
+        }
+    }
+    out_grid_h = gh;
+    out_grid_w = gw;
+    return Status::ok();
+}
+
+Lfm3VisionRunner::~Lfm3VisionRunner() {
+    free_grid_buffers();
+#if defined(LOOM_HAS_HIP)
+    if (stream_) {
+        (void)hipStreamDestroy(static_cast<hipStream_t>(stream_));
+        stream_ = nullptr;
+    }
+#endif
+}
+
+void Lfm3VisionRunner::free_grid_buffers() {
+#if defined(LOOM_HAS_HIP)
+    if (d_pixels_) { (void)hipFree(d_pixels_); d_pixels_ = nullptr; }
+    if (d_pos_ids_) { (void)hipFree(d_pos_ids_); d_pos_ids_ = nullptr; }
+    if (d_cos_) { (void)hipFree(d_cos_); d_cos_ = nullptr; }
+    if (d_sin_) { (void)hipFree(d_sin_); d_sin_ = nullptr; }
+#endif
+    cached_gh_ = 0;
+    cached_gw_ = 0;
+    in_indices_.clear();
+    in_ptrs_.clear();
+}
+
+Status Lfm3VisionRunner::load(
+    const std::string& vloom_path, const LoomContainer& text_loom,
+    const OpsetRegistry& opset, const KernelRegistry& kernels,
+    const std::string& target_arch, int device_index) {
+#if !defined(LOOM_HAS_HIP)
+    (void)vloom_path; (void)text_loom; (void)opset; (void)kernels; (void)target_arch; (void)device_index;
+    return Status::error(StatusCode::Unsupported, "Lfm3VisionRunner requires HIP");
+#else
+    auto vl = std::make_unique<LoomContainer>();
+    if (Status st = LoomContainer::open_and_load_file(vloom_path, *vl); !st) return st;
+    if (Status st = vl->validate_companion(text_loom); !st) return st;
+    if (Status st = Lfm3VisionConfig::from_loom(*vl, vcfg_); !st) return st;
+    vloom_ = std::move(vl);
+    opset_ = &opset;
+    kernels_ = &kernels;
+    target_arch_ = target_arch;
+    dev_idx_ = device_index;
+    summary_ = vloom_path + " (role=" + vloom_->role() + ", tensors=" +
+               std::to_string(vloom_->tensor_count()) + ")";
+    loaded_ = true;
+    return Status::ok();
+#endif
+}
+
+Status Lfm3VisionRunner::encode_image_bytes(
+    const uint8_t* data, size_t size,
+    std::vector<uint16_t>& out_embeds_bf16,
+    int& out_num_tokens,
+    int min_pixels, int max_pixels) {
+#if !defined(LOOM_HAS_HIP)
+    (void)data; (void)size; (void)out_embeds_bf16; (void)out_num_tokens; (void)min_pixels; (void)max_pixels;
+    return Status::error(StatusCode::Unsupported, "Lfm3VisionRunner requires HIP");
+#else
+    if (!loaded_ || !vloom_ || !opset_ || !kernels_) {
+        return Status::error(StatusCode::InvalidArg, "vision runner not loaded");
+    }
+    int img_w = 0, img_h = 0;
+    std::vector<uint8_t> rgb;
+    if (Status st = decode_image_rgb(data, size, img_w, img_h, rgb); !st) return st;
+
+    int gh = 0, gw = 0;
+    std::vector<uint16_t> pix_bf16;
+    if (Status st = preprocess_lfm3_image_bf16(rgb.data(), img_w, img_h, vcfg_, min_pixels, max_pixels, gh, gw, pix_bf16); !st) return st;
+
+    if (dev_idx_ >= 0 && hipSetDevice(dev_idx_) != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "vision hipSetDevice failed");
+    }
+    if (!stream_) {
+        hipStream_t st = nullptr;
+        if (hipStreamCreate(&st) != hipSuccess) {
+            return Status::error(StatusCode::BackendError, "vision hipStreamCreate failed");
+        }
+        stream_ = st;
+    }
+
+    const int N = gh * gw;
+    const int D = static_cast<int>(vcfg_.hidden_size / vcfg_.num_attention_heads);
+    const int pdim = static_cast<int>(vcfg_.in_channels * vcfg_.temporal_patch_size * vcfg_.patch_size * vcfg_.patch_size);
+    const int ds = static_cast<int>(vcfg_.downsample_factor);
+    out_num_tokens = N / (ds * ds);
+
+    if (gh != cached_gh_ || gw != cached_gw_) {
+        free_grid_buffers();
+        const size_t pix_bytes = static_cast<size_t>(N) * pdim * sizeof(uint16_t);
+        const size_t pos_bytes = static_cast<size_t>(N) * sizeof(int32_t);
+        const size_t cs_bytes = static_cast<size_t>(N) * (D / 2) * sizeof(uint16_t);
+        if (hipMalloc(&d_pixels_, pix_bytes) != hipSuccess ||
+            hipMalloc(&d_pos_ids_, pos_bytes) != hipSuccess ||
+            hipMalloc(&d_cos_, cs_bytes) != hipSuccess ||
+            hipMalloc(&d_sin_, cs_bytes) != hipSuccess) {
+            free_grid_buffers();
+            return Status::error(StatusCode::OutOfMemory, "failed allocating LFM3 vision input buffers");
+        }
+        std::vector<int32_t> pos(static_cast<size_t>(N));
+        for (int i = 0; i < N; ++i) pos[static_cast<size_t>(i)] = i;
+        std::vector<uint16_t> hcos, hsin;
+        build_lfm3_vision_axial_rope_bf16(gh, gw, static_cast<int>(vcfg_.spatial_merge_size), D, vcfg_.rope_theta, hcos, hsin);
+        if (hipMemcpy(d_pos_ids_, pos.data(), pos_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(d_cos_, hcos.data(), cs_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(d_sin_, hsin.data(), cs_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            free_grid_buffers();
+            return Status::error(StatusCode::BackendError, "failed uploading LFM3 vision RoPE/pos buffers");
+        }
+
+        Graph g;
+        std::vector<VisionInputBind> binds;
+        if (Status st = build_lfm3_vision_graph(*opset_, vcfg_, *vloom_, vloom_.get(), gh, gw,
+                                                d_pixels_, d_pos_ids_, d_cos_, d_sin_, g, binds); !st) {
+            free_grid_buffers();
+            return st;
+        }
+        CompileOptions opts;
+        opts.device = DeviceType::Hip;
+        opts.target_arch = target_arch_;
+        opts.enable_hip_graph = false;
+        if (Status st = Executable::compile(g, *opset_, *kernels_, opts, exec_); !st) {
+            free_grid_buffers();
+            return st;
+        }
+        in_indices_.reserve(binds.size());
+        in_ptrs_.reserve(binds.size());
+        for (const auto& b : binds) {
+            in_indices_.push_back(b.input_index);
+            in_ptrs_.push_back(b.device_ptr);
+        }
+        cached_gh_ = gh;
+        cached_gw_ = gw;
+    }
+
+    const size_t pix_bytes = pix_bf16.size() * sizeof(uint16_t);
+    if (hipMemcpyAsync(d_pixels_, pix_bf16.data(), pix_bytes, hipMemcpyHostToDevice,
+                       static_cast<hipStream_t>(stream_)) != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "failed uploading LFM3 vision pixels");
+    }
+
+    const size_t out_elems = static_cast<size_t>(out_num_tokens) * static_cast<size_t>(vcfg_.text_hidden_size);
+    const size_t out_bytes = out_elems * sizeof(uint16_t);
+    void* d_out = nullptr;
+    if (hipMalloc(&d_out, out_bytes) != hipSuccess) {
+        return Status::error(StatusCode::OutOfMemory, "failed allocating LFM3 vision output buffer");
+    }
+    Bindings bindings(exec_);
+    for (size_t i = 0; i < in_indices_.size(); ++i) {
+        if (Status st = bindings.set_input(in_indices_[i], in_ptrs_[i]); !st) {
+            (void)hipFree(d_out);
+            return st;
+        }
+    }
+    if (Status st = bindings.set_output(0u, d_out); !st) {
+        (void)hipFree(d_out);
+        return st;
+    }
+    if (Status st = exec_.run(bindings, stream_); !st) {
+        (void)hipFree(d_out);
+        return st;
+    }
+    out_embeds_bf16.resize(out_elems);
+    hipError_t he = hipMemcpyAsync(out_embeds_bf16.data(), d_out, out_bytes, hipMemcpyDeviceToHost,
+                                   static_cast<hipStream_t>(stream_));
+    if (he == hipSuccess) he = hipStreamSynchronize(static_cast<hipStream_t>(stream_));
+    (void)hipFree(d_out);
+    if (he != hipSuccess) {
+        out_embeds_bf16.clear();
+        return Status::error(StatusCode::BackendError, "failed copying LFM3 vision embeddings to host");
+    }
+    return Status::ok();
+#endif
 }
 
 } // namespace loom
