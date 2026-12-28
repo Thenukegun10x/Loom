@@ -11,8 +11,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -314,6 +316,115 @@ int main() {
         CHECK(g.nodes.size() > 100u);
 
         hipFree(dpix); hipFree(dpos); hipFree(dcos); hipFree(dsin);
+
+        // 5. Optional PyTorch parity check (set LOOM_VISION_PARITY_DIR=<scratch>).
+        if (const char* pdir = std::getenv("LOOM_VISION_PARITY_DIR"); pdir && pdir[0]) {
+            auto read_bin = [](const std::string& p) -> std::vector<uint8_t> {
+                std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+                if (!ifs) return {};
+                const auto sz = static_cast<size_t>(ifs.tellg());
+                ifs.seekg(0, std::ios::beg);
+                std::vector<uint8_t> buf(sz);
+                ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+                return buf;
+            };
+            const std::string base(pdir);
+            auto ref_pix_bytes = read_bin(base + "/parity_split_256_pix_bf16.bin");
+            auto ref_emb_bytes = read_bin(base + "/parity_split_256_ref_f32.bin");
+            auto png_bytes = read_bin(base + "/parity_split_256.png");
+            if (!ref_pix_bytes.empty() && !ref_emb_bytes.empty() && !png_bytes.empty()) {
+                const int pH = 16, pW = 16, pN = pH * pW;
+                const int pOutN = pN / static_cast<int>(vcfg.downsample_factor * vcfg.downsample_factor);
+                const int pOutH = static_cast<int>(vcfg.text_hidden_size);
+                const size_t n_out = static_cast<size_t>(pOutN) * static_cast<size_t>(pOutH);
+                CHECK(ref_emb_bytes.size() == n_out * sizeof(float));
+                const float* ref_emb = reinterpret_cast<const float*>(ref_emb_bytes.data());
+                const uint16_t* ref_pix = reinterpret_cast<const uint16_t*>(ref_pix_bytes.data());
+
+                auto report_cmp = [&](const char* label, const std::vector<uint16_t>& got_bf16) {
+                    double max_abs = 0.0, sum_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0, sq_err = 0.0;
+                    for (size_t i = 0; i < n_out; ++i) {
+                        const double a = bf16_to_f32(got_bf16[i]);
+                        const double b = ref_emb[i];
+                        const double d = std::abs(a - b);
+                        if (d > max_abs) max_abs = d;
+                        sum_abs += d;
+                        sq_err += d * d;
+                        dot += a * b;
+                        na += a * a;
+                        nb += b * b;
+                    }
+                    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
+                    const double rel_l2 = std::sqrt(sq_err) / (std::sqrt(nb) + 1e-30);
+                    std::printf("[parity:%s] max_abs=%.6f mean_abs=%.6f rel_l2=%.6f cos=%.8f norm_got=%.4f norm_ref=%.4f\n",
+                                label, max_abs, sum_abs / static_cast<double>(n_out), rel_l2, cos_sim,
+                                std::sqrt(na), std::sqrt(nb));
+                };
+
+                // 5a. Preprocessing parity (WIC decode + resize + patchify vs PyTorch).
+                int dec_w = 0, dec_h = 0;
+                std::vector<uint8_t> rgb;
+                CHECK(decode_image_rgb(png_bytes.data(), png_bytes.size(), dec_w, dec_h, rgb));
+                int gh = 0, gw = 0;
+                std::vector<uint16_t> got_pix;
+                CHECK(preprocess_lfm3_image_bf16(rgb.data(), dec_w, dec_h, vcfg, 65536, 524288, gh, gw, got_pix));
+                CHECK(gh == pH && gw == pW);
+                CHECK(got_pix.size() * 2u == ref_pix_bytes.size());
+                size_t pix_diff = 0;
+                float pix_max = 0.0f;
+                for (size_t i = 0; i < got_pix.size(); ++i) {
+                    if (got_pix[i] != ref_pix[i]) {
+                        ++pix_diff;
+                        pix_max = std::max(pix_max, std::abs(bf16_to_f32(got_pix[i]) - bf16_to_f32(ref_pix[i])));
+                    }
+                }
+                std::printf("[parity:preprocess] grid=%dx%d diffs=%zu/%zu max_abs=%.6f\n",
+                            gh, gw, pix_diff, got_pix.size(), pix_max);
+
+                // 5b. Tower-only parity (exact PyTorch pixel_values -> Loom graph).
+                std::vector<uint16_t> ref_pix_vec(ref_pix, ref_pix + ref_pix_bytes.size() / 2u);
+                std::vector<int32_t> pos2(pN);
+                for (int i = 0; i < pN; ++i) pos2[i] = i;
+                std::vector<uint16_t> cs2, sn2;
+                build_lfm3_vision_axial_rope_bf16(pH, pW, static_cast<int>(vcfg.spatial_merge_size), D, vcfg.rope_theta, cs2, sn2);
+                void* dp2 = upload_bf16(ref_pix_vec);
+                void* dpos2 = upload_i32(pos2);
+                void* dcs2 = upload_bf16(cs2);
+                void* dsn2 = upload_bf16(sn2);
+                Graph pg;
+                std::vector<VisionInputBind> pbinds;
+                CHECK(build_lfm3_vision_graph(opset, vcfg, vloom, &vloom, pH, pW, dp2, dpos2, dcs2, dsn2, pg, pbinds));
+                CompileOptions popts;
+                popts.device = DeviceType::Hip;
+                popts.target_arch = "gfx1201";
+                popts.enable_hip_graph = false;
+                Executable pexec;
+                CHECK(Executable::compile(pg, opset, kernels, popts, pexec));
+                Bindings pb(pexec);
+                for (const auto& b : pbinds) CHECK(pb.set_input(b.input_index, b.device_ptr));
+                void* d_out = nullptr;
+                CHECK(hipMalloc(&d_out, n_out * sizeof(uint16_t)) == hipSuccess);
+                CHECK(pb.set_output(0u, d_out));
+                CHECK(pexec.run(pb, stream));
+                CHECK(hipStreamSynchronize(stream) == hipSuccess);
+                auto got_tower = download_bf16(d_out, n_out);
+                report_cmp("tower_only", got_tower);
+                hipFree(d_out); hipFree(dp2); hipFree(dpos2); hipFree(dcs2); hipFree(dsn2);
+
+                // 5c. Full runner E2E parity (PNG bytes -> Loom Lfm3VisionRunner).
+                const std::string tpath = R"(G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.loom)";
+                LoomContainer tloom;
+                if (LoomContainer::open_and_load_file(tpath, tloom).is_ok()) {
+                    Lfm3VisionRunner runner;
+                    CHECK(runner.load(vpath, tloom, opset, kernels, "gfx1201", dev));
+                    std::vector<uint16_t> got_e2e;
+                    int ntok = 0;
+                    CHECK(runner.encode_image_bytes(png_bytes.data(), png_bytes.size(), got_e2e, ntok));
+                    CHECK(ntok == pOutN);
+                    report_cmp("e2e_png", got_e2e);
+                }
+            }
+        }
     }
 
     hipStreamDestroy(stream);
