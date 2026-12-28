@@ -162,7 +162,7 @@
     <footer>Updated locally via <code>tools/run_perf_dashboard.ps1</code> on AMD RDNA 4 (<code>gfx1201</code>). Zero external dependencies.</footer>
   </main>
   <script>
-    const fmt = (v) => v >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: 1 }) : v.toFixed(1);
+    const fmt = (v) => (v === undefined || v === null || Number.isNaN(v)) ? "—" : (v >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: 1 }) : v.toFixed(1));
 
     function deltaBadge(latest, prev, better) {
       if (prev === undefined || prev === null || prev === 0) return '<span class="badge flat">baseline</span>';
@@ -209,7 +209,13 @@
       document.getElementById("header-meta").textContent =
         `Latest: ${latest.tag || latest.commit} (${latest.commit}) · ${latest.gpu} (${latest.arch}) · ${runs.length} run(s)`;
 
-      const getVal = (id) => (latest.metrics.find(m => m.id === id) || {}).value;
+      const getVal = (id) => {
+        for (let i = runs.length - 1; i >= 0; --i) {
+          const hit = (runs[i].metrics || []).find(m => m.id === id);
+          if (hit) return hit.value;
+        }
+        return undefined;
+      };
       const kpis = [
         { label: "Best Prefill (128k)", value: `${fmt(getVal("lfm3vl_128k_i8_ar_pf"))} tok/s`, sub: "LFM3-VL-2B INT8 KV" },
         { label: "Best Decode (DFlash2)", value: `${fmt(getVal("lfm3vl_short_df2_json_dec"))} tok/s`, sub: "LFM3-VL-2B Short JSON" },
