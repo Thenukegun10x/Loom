@@ -1788,6 +1788,7 @@ from zaya import (
     make_sdpa_kv_tree_launcher,
     make_sdpa_kv_tree_g4_launcher,
     make_sdpa_kv_tiled_launcher,
+    make_sdpa_kv_wmma_launcher,
     make_sdpa_kv_sf_launcher,
     make_sdpa_kv_sf_wmma_launcher,
 )
@@ -1929,6 +1930,7 @@ FACTORIES = {
     "sdpa_kv_tree": make_sdpa_kv_tree_launcher,
     "sdpa_kv_tree_g4": make_sdpa_kv_tree_g4_launcher,
     "sdpa_kv_tiled": make_sdpa_kv_tiled_launcher,
+    "sdpa_kv_wmma": make_sdpa_kv_wmma_launcher,
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
     "sdpa_kv_sf_wmma": make_sdpa_kv_sf_wmma_launcher,
     "lfm3_shortconv": make_lfm3_shortconv_launcher,

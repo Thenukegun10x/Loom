@@ -5688,7 +5688,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                            s.d_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
                                            s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
                                            s.lfm3_conv, g, binds, greedy_out, s.d_emb_1,
-                                           s.use_dflash2 ? nullptr : tap_layers_ptr, false, true);
+                                           s.use_dflash2 ? nullptr : tap_layers_ptr, false, s.use_dflash2);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
