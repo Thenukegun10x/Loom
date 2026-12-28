@@ -2,7 +2,7 @@
 
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-> **Status: 0.0.3-alpha.** Current focus is Zaya-1.5-8B (AR + single-forward diffusion), Inkling-2-Mini (looped MoE transformer with NVFP4/INT8 offloading and INT8 KV), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+> **Status: 0.0.3-alpha.** Current focus is **LFM3-Omni-2B** (end-to-end text, vision, audio input, and 24 kHz speech output), **LFM3-VL-2B** (AR + DFlash2 speculative decoding, BF16 & INT8 KV up to 128k+), Zaya-1.5-8B (AR + single-forward diffusion), Inkling-2-Mini (looped MoE transformer with NVFP4/INT8 offloading and INT8 KV), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
 >
 > *Note: Loom is an independent project and is not affiliated with AMD's HRX ("Loom") compiler/IR stack.*
 
@@ -10,7 +10,7 @@
 
 ## Highlights
 
-- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`200` kernel objects).
+- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`260` kernel objects).
 - **Zero-runtime-Python execution:** `loom_run` and `loom_serve` are standalone statically-linked (`/MT`) binaries (~4.4–4.6 MB). No Python, FlyDSL, or VC++ Redistributable required at runtime — only `amdhip64_7.dll` (bundled in the release ZIP or from ROCm 7.2) and the AMD GPU driver.
 - **Single-file `.loom` models:** Metadata, tensor index, quant descriptors, tokenizer, chat template, and aligned tensor data in one file.
 - **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation), grouped INT4 W4A8 kernels, and lossless NVFP4 MoE kernels (BF16 WMMA prefill + decode), plus vectorized INT8 MoE and quantized LM head paths.
@@ -20,6 +20,7 @@
 - **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with chat templates, streaming, stop sequences, and reasoning/answer splitting.
 - **Inkling-2-Mini support:** Looped transformer with resident NVFP4 `L0–19` experts, offloaded INT8 `L20–23` epilogue with double-buffered layer-major group-staged prefill, Attention Residuals, MessageGate, shortconv, GQA-3 Split-K SDPA, and optional `g32_fp16` INT8 KV cache (`1.88×` compression).
 - **Zaya support (AR + single-forward diffusion):** CCA projection/ring state, fused router with cross-layer EDA state, top-1 MoE experts, partial RoPE, custom chat template, INT8 experts/attention/LM head, plus Zaya single-forward self-speculative decoding (16-row mask canvas, 8 causal verify rows, INT8 diffusion head + rank-256 Markov chain).
+- **LFM3-Omni-2B / LFM3-VL-2B (multimodal + DFlash2 + 128k+ KV):** Full end-to-end **vision** (`.vloom`: WIC decode, 14-layer hybrid conv/attn tower with axial 2D RoPE), **audio input** (`.aloom`: WAV decode, Slaney 128-bin log-mel, 17-layer LFM2 encoder), and **audio output** (`.aloom`: 3-layer bidirectional depth decoder with MaskGIT `[4,4,4]` + 8-layer `LiquidCodec` 24 kHz WAV). Supports both BF16 and sliding-window INT8 KV (`1.88×` smaller), BF16 WMMA FlashAttention prefill, and DFlash2 tree speculative decoding with BF16 WMMA Split-K draft/verify.
 
 ---
 
@@ -31,9 +32,10 @@
 | **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht.loom` (~16.5 GiB; ~11.8 GB resident, experts/embed offloaded) | AR only | Tested (16 GB VRAM w/ offload + INT8 KV) |
 | **MiniCPM5-15B-A2.5B** | Generic Llama-style MoE decoder (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-15b-a2.5b-i4.loom` (~8.7 GiB) + `minicpm5-15b-a2.5b-dspark-i8.loom` (~441 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 | **MiniCPM5-2B** | Generic Llama-style dense transformer (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-2b-i8.loom` (~2.6 GiB) + `minicpm5-2b-dspark-i8.loom` (~341 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
-| **LFM3-Omni-2B** | LFM3 tri-hybrid text backbone (13 conv / 6 full / 5 sliding attention, sandwich norms, tied 128k embeddings) | `lfm3-omni-2b-i8.loom` (~2.1 GiB) + optional splitting `.vloom` / `.aloom` | Optional DFlash2 companion (`--draft`, greedy chain verify) | Tested (AR + INT8; DFlash2 runtime exact, matching-target acceptance pending) |
+| **LFM3-VL-2B** | LFM3 tri-hybrid text backbone (13 conv / 6 full / 5 sliding attention, sandwich norms, tied 128k embeddings) | `lfm3-vl-2b-i8.loom` (~2.1 GiB) + `lfm3-vl-2b-dflash2-vl-i8.loom` (~386 MiB) | Companion DFlash2 draft (`--draft`, tree verify + BF16 WMMA Split-K) | Tested (AR + INT8 KV + DFlash2 up to 128k+) |
+| **LFM3-Omni-2B** | LFM3 tri-hybrid text + hybrid vision tower + LFM2 audio encoder + depth decoder + LiquidCodec 24 kHz | `lfm3-omni-2b.loom` + `.vloom` (~361 MiB) + `.aloom` (~615 MiB) (BF16 trio) | AR (text/vision/audio in/out) | Tested (E2E vision, STT, and closed-loop TTS→STT) |
 
-Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the five models above are validated.
+Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the six models above are validated.
 
 ---
 
@@ -277,6 +279,37 @@ MiniCPM5-2B runs on Loom's generic Llama-style dense decoder (`RMSNorm`, `RoPE`,
 
 ---
 
+## Quick start: LFM3-Omni-2B / LFM3-VL-2B (multimodal + DFlash2)
+
+Serve the full multimodal BF16 trio (`text + vision + audio input/output`) via `/v1/responses`:
+
+```powershell
+.\build\windows-release\loom_serve.exe `
+  --model  "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.loom" `
+  --vision "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.vloom" `
+  --audio  "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.aloom" `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 768 --port 8000
+```
+
+- `GET /v1/models` reports `capabilities: {"vision": true, "audio": true}`.
+- **Image input:** send `{"type":"input_image","image_url":"data:image/png;base64,..."}` inside `input[].content`.
+- **Audio input (STT / audio QA):** send `{"type":"input_audio","input_audio":{"data":"<raw-base64>","format":"wav"}}`.
+- **Speech output (TTS):** set `"modalities": ["audio"]` and `"instructions": "Perform TTS in American English using a female voice."` (returns `output[0]` with `type: "output_audio"`, `format: "wav"`, `sample_rate: 24000`, base64 PCM16 WAV).
+- **Direct text + DFlash2 (`LFM3-VL-2B` INT8):**
+
+```powershell
+.\build\windows-release\loom_run.exe `
+  --model "G:\Models Hip Inference\LFM3-VL-2B\lfm3-vl-2b-i8.loom" `
+  --draft "G:\Models Hip Inference\LFM3-VL-2B-DFlash2\lfm3-vl-2b-dflash2-vl-i8.loom" `
+  --kv-dtype bf16 --max-seq 4096 --chunk-size 768 `
+  --prompt "Write a Python function to check if a number is prime. Return only the code." `
+  --no-thinking --max-new 128 --temperature 0
+```
+
+Use `--kv-dtype int8` with `--no-draft` for `1.88×` smaller KV cache at 128k–256k context.
+
+---
+
 ## Packing split multimodal companions (`.loom` / `.vloom` / `.aloom`)
 
 One multimodal Hugging Face checkpoint can be split into a text backbone plus UUID-linked companion files in one dense BF16 pass:
@@ -356,6 +389,30 @@ Quantizing `lm_head.weight` and layers to INT8 cut DSpark round latency from `~2
 
 Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify rows through all 40 layers (~14–15 ms/round verify vs ~4.4 ms AR), so high-entropy prose with low acceptance can be slower than AR while code/list/structured outputs see strong speedups. On `sdpa_kv_sf`, the BF16 WMMA Split-K kernel keeps long-context verify flat (~12.5 us/layer at `anchor=3072`, ~14.7 us at `4096`, ~73.4 us at `32700` / 456 GB/s).
 
+### LFM3-VL-2B (`lfm3-vl-2b-i8.loom`, measured on `3d3a89e`)
+
+| Workload | Prefill | Decode | KV / Notes |
+|---|---:|---:|---:|
+| Short code, BF16 AR (`56` tok, `ms=4096`, `c768`) | 4,359.4 tok/s (6.9 ms) | 262.4 tok/s (3.81 ms/tok) | 192.00 MB KV |
+| Short code, INT8 AR (`84` tok, `ms=4096`, `c768`) | 4,379.8 tok/s (6.8 ms) | 265.7 tok/s (3.76 ms/tok) | 102.00 MB KV (`1.88×`) |
+| Short code, BF16 DFlash2 (`56` tok, `ms=4096`) | 3,878.9 tok/s (7.7 ms) | **1,037.8 tok/s** (0.96 ms/tok) | `6.25 tok/round`, 41.7% accept (**3.96×** vs AR) |
+| Short JSON, BF16 DFlash2 (`105` tok, `ms=4096`) | 4,790.6 tok/s (7.1 ms) | **1,298.9 tok/s** (0.77 ms/tok) | `7.92 tok/round`, 52.8% accept |
+| 128k ctx (`128,713` tok, BF16 AR, `ms=131072`, `c768`) | 12,635.6 tok/s (10,186.5 ms) | 149.3 tok/s (6.70 ms/tok) | 6,144.00 MB KV |
+| 128k ctx (`128,713` tok, INT8 AR, `ms=131072`, `c768`) | **16,722.3 tok/s** (7,697.1 ms) | **169.0 tok/s** (5.92 ms/tok) | 3,264.00 MB KV (`1.32×` pf, `1.13×` dec) |
+| 128k ctx (`128,713` tok, BF16 DFlash2, `ms=131072`) | 12,462.4 tok/s (10,328.1 ms) | 129.2 tok/s (7.74 ms/tok) | 6,144.85 MB KV (`5.5%` accept on repeated filler) |
+
+### LFM3-Omni-2B multimodal (`lfm3-omni-2b.{loom,vloom,aloom}` BF16 trio, `/v1/responses`)
+
+Full trio loads in `~715–760 ms` on RX 9070 XT.
+
+| Modality | Measured timing | PyTorch FP32 parity |
+|---|---|---|
+| Vision (`input_image`, 256×256 PNG → 64 tok) | pf `153.7 ms` (incl. decode/resize/tower), dec `152.7 tok/s` | preprocess `0/393216` diffs; tower+E2E `cos=0.99965835` (`rel_l2=0.0261`) |
+| Audio input (`input_audio`, WAV STT) | pf `340.9 ms` (`75` tok), dec `159.4 tok/s` | mel `mean_abs=0.000069`; E2E `cos=0.99998331` (`rel_l2=0.0073`) |
+| Audio output (`modalities:["audio"]`, 24 kHz WAV) | `28–46` frames (`2.24–3.68 s` audio): `~68 ms` pf, `1.62–2.66 s` decode, `0.23–0.38 s` codec (**faster than real time**) | depth logits `cos=0.99992758`; codec interior PCM `cos=0.99974441` |
+
+Closed-loop TTS → STT round-trip matches verbatim on tested prompts (e.g., `"The quick brown fox jumps over the lazy dog."`, `"Hello world, how are you today?"`) and stops cleanly on audio EOS.
+
 ---
 
 ## Known limitations
@@ -379,11 +436,13 @@ Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify
 - **Tool calling:** Zaya-specific tool output parsing is not fully wired; generic chat/tool rendering exists.
 - **Platform:** tested on Windows x64 + ROCm 7.2 + `gfx1201` only.
 
-### LFM3-Omni-2B alpha
-- **Text decoding:** tri-hybrid LFM3 text backbone with INT8 projections/lm_head, grouped INT8 WMMA MoE-free prefill, padded tail buckets, and BF16 KV only (`--kv-dtype bf16`).
-- **DFlash2 companion:** packer, AOT kernels (`dflash2_dconv`, `dflash2_topk`, `dflash2_top2`, `dflash2_lattice`, `lfm3_shortconv_commit`), drafter graphs, selector, and LFM3 verify/accept loop are implemented for the **greedy chain path** only. Greedy output matches plain AR token-for-token, including near-tie rows (exact M=1 snapshot/replay fallback). Tree verification and sampled speculative decoding are not implemented yet; sampled requests fall back to plain AR. See [docs/DFLASH2.md](docs/DFLASH2.md).
-- **DFlash2 target matching:** `LiquidAI/LFM3-VL-2B-DFlash2` is trained for `LFM3-VL-2B`, not `LFM3-Omni-2B`; with the Omni target the runtime is token-exact but acceptance is currently near zero. A matching `LFM3-VL-2B` target pack (`lfm3-vl-2b-i8.loom`) and relinked drafter (`lfm3-vl-2b-dflash2-vl-i8.loom`) were built for validation; use a drafter trained for the matching target for speedups.
-- **Modalities:** only the packed text backbone is decoded by `loom_run`; vision/audio companions (`.vloom`/`.aloom`) are inspectable/packable but multimodal decoding is not wired yet.
+### LFM3-Omni-2B / LFM3-VL-2B alpha
+- **Text decoding:** tri-hybrid LFM3 text backbone with INT8 projections/lm_head, BF16 WMMA FlashAttention prefill, padded tail buckets, and both `--kv-dtype bf16` and sliding-window `--kv-dtype int8` (`g32_fp16`). On repeated-filler extreme-context prompts (128k+), INT8 KV can suffer quantization collapse in NIAH retrieval; diverse text prompts match BF16.
+- **DFlash2 companion:** tree verification, sampling, base-offset KV compaction, and BF16 WMMA Split-K draft/verify are implemented for `LFM3-VL-2B`. Use a drafter trained for the matching target checkpoint for acceptance speedups (`LiquidAI/LFM3-VL-2B-DFlash2` targets `LFM3-VL-2B`, not `LFM3-Omni-2B`). See [docs/DFLASH2.md](docs/DFLASH2.md).
+- **Vision (`.vloom`):** end-to-end WIC image decoding (PNG/JPEG/BMP/GIF/TIFF/WebP) and 14-layer hybrid vision tower run on BF16 `.vloom` via `/v1/responses` (`input_image` base64 data URIs). Remote `http(s)` image URLs are not fetched yet.
+- **Audio input (`.aloom`):** end-to-end RIFF/WAVE decoding (PCM 8/16/24/32 & float32, resampled to 16 kHz mono), Slaney 128-bin log-mel frontend, and 17-layer LFM2 encoder run on BF16 `.aloom` via `/v1/responses` (`input_audio`). Non-WAV compressed formats (mp3/flac/ogg) are not decoded yet.
+- **Audio output (`.aloom`):** `modalities: ["audio"]` runs the 3-layer bidirectional depth decoder (`MaskGIT [4,4,4]`, `temp=0.4`, `top_k=64`, `rep_penalty=1.2`) and 8-layer `LiquidCodec` 24 kHz WAV decoder. Interleaved text+speech (`<|mixed_start|>`) and streaming audio chunks are not wired yet.
+- **Quantized companions:** `loom_pack` supports `--vision-quant` / `--audio-quant` for `.vloom`/`.aloom`, while runtime execution currently validates the matching BF16 trio.
 
 ### General
 - `.loom` packing uses streaming CPU quantization; large INT8 packs take tens of seconds.
@@ -399,7 +458,7 @@ ctest --preset windows-release --output-on-failure
 
 # Targeted unit/GPU tests
 ctest --test-dir build\windows-release --output-on-failure `
-  -R "test_tokenizer|test_chat_template|test_loom_pack_cli|test_loom_container|test_flydsl_gpu|test_linear_i8_w8a8|test_moe_v2"
+  -R "test_tokenizer|test_chat_template|test_loom_pack_cli|test_loom_container|test_flydsl_gpu|test_linear_i8_w8a8|test_moe_v2|test_dflash2_gpu|test_lfm3_vision|test_lfm3_audio|test_lfm3_audio_out"
 ```
 
 Parity scripts live in `tests/parity/`.
