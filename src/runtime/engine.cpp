@@ -177,6 +177,7 @@ struct InputBind {
 };
 
 std::string choose_lm_head_weight_name(const ModelConfig& cfg, const WeightStore& weights) {
+    if (cfg.is_inkling2_loop() && weights.find("model.llm.unembed.weight")) return "model.llm.unembed.weight";
     if (weights.find("lm_head.weight")) return "lm_head.weight";
     return cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
 }
@@ -2100,7 +2101,8 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                                    void* d_stage_res_f = nullptr,
                                    bool kv_int8 = false,
                                    const std::vector<void*>* kv_ks = nullptr,
-                                   const std::vector<void*>* kv_vs = nullptr) {
+                                   const std::vector<void*>* kv_vs = nullptr,
+                                   const std::vector<int32_t>* tap_layers = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -2865,12 +2867,28 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
     const uint32_t n_loop = loop_end > loop_start ? (loop_end - loop_start) : 0u;
     const uint32_t n_passes = (n_loop > 0u && cfg.loop_num_passes > 1u) ? cfg.loop_num_passes : 1u;
 
+    std::vector<uint32_t> tap_tids;
+    if (tap_layers && !tap_layers->empty()) tap_tids.assign(tap_layers->size(), UINT32_MAX);
+    auto maybe_tap = [&](int32_t eff_layer, uint32_t h_fp32_tid) -> Status {
+        if (!tap_layers || tap_layers->empty()) return Status::ok();
+        for (size_t k = 0; k < tap_layers->size(); ++k) {
+            if ((*tap_layers)[k] == eff_layer) {
+                uint32_t tb = 0;
+                if (Status st = cast_dt(h_fp32_tid, "bf16", tb); !st) return st;
+                tap_tids[k] = tb;
+            }
+        }
+        return Status::ok();
+    };
+    int32_t eff_idx = 0;
+
     if (stage == InklingStage::Full || stage == InklingStage::Body) {
         // 1. Prologue (L0..loop_start-1).
         for (uint32_t li = 0; li < loop_start; ++li) {
             const uint32_t h_in = h_f32;
             if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
             if ((li % n_blk) == 0u) bs.push_back(h_in);
+            if (Status st = maybe_tap(eff_idx++, h_f32); !st) return st;
         }
         const uint32_t pre_loop_h = h_f32;
         const std::vector<uint32_t> pre_loop_bs = bs;
@@ -2884,6 +2902,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                 bs.push_back(h_in);
                 if (li > loop_start) prev_bs12 = h_in;
             }
+            if (Status st = maybe_tap(eff_idx++, h_f32); !st) return st;
         }
         uint32_t prev_h = h_f32;
 
@@ -2903,6 +2922,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
                     bs.push_back(h_in);
                     if (li > loop_start) next_bs12 = h_in;
                 }
+                if (Status st = maybe_tap(eff_idx++, h_f32); !st) return st;
             }
             prev_bs12 = next_bs12;
             prev_h = h_f32;
@@ -2914,6 +2934,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             const uint32_t h_in = h_f32;
             if (Status st = run_layer(li, li, -1, h_in, bs, 0u, 0u, h_f32); !st) return st;
             if ((li % n_blk) == 0u) bs.push_back(h_in);
+            if (Status st = maybe_tap(eff_idx++, h_f32); !st) return st;
         }
 
         if (stage == InklingStage::Body) {
@@ -2948,8 +2969,26 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         final_f32 = fo[0];
     }
     if (Status st = rmsnorm_f32_to_bf16(final_f32, "model.llm.norm.weight", final_bf16); !st) return st;
+    auto mark_taps = [&]() -> Status {
+        if (!tap_layers || tap_layers->empty()) return Status::ok();
+        for (size_t k = 0; k < tap_layers->size(); ++k) {
+            if ((*tap_layers)[k] == eff_idx) {
+                // Distinct copy so mark_output never deduplicates tap_3 with h_chunk.
+                std::vector<uint32_t> cp;
+                if (Status st = gb.add_node("core", "copy", {final_bf16}, 1, AttrMap{}, {}, cp); !st) return st;
+                tap_tids[k] = cp[0];
+            }
+        }
+        for (size_t k = 0; k < tap_layers->size(); ++k) {
+            if (tap_tids[k] != UINT32_MAX) {
+                if (Status st = gb.mark_output(tap_tids[k], "tap_" + std::to_string(k)); !st) return st;
+            }
+        }
+        return Status::ok();
+    };
     if (stage == InklingStage::FinalNorm || !emit_logits) {
         if (Status st = gb.mark_output(final_bf16, "h_chunk"); !st) return st;
+        if (Status st = mark_taps(); !st) return st;
         return gb.finalize(out_graph);
     }
     if (Status st = linear_i8(final_bf16, "model.llm.unembed.weight", raw_logits); !st) return st;
@@ -2965,6 +3004,7 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
         if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, ao); !st) return st;
         if (Status st = gb.mark_output(ao[0], "argmax"); !st) return st;
     }
+    if (Status st = mark_taps(); !st) return st;
     for (const auto& lm : les_mark_outs) {
         if (Status st = gb.mark_output(lm.second, lm.first); !st) return st;
     }
@@ -3116,6 +3156,7 @@ struct DSparkConfig {
     std::string fc_tensor;
     int64_t fc_split = 0;
     bool dflash2 = false;
+    bool dflare = false;
     int64_t conv_kernel_size = 0;
     int64_t conv_group_size = 0;
     int64_t selector_rank = 0;
@@ -3151,6 +3192,8 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
         const std::string& a = d.arch;
         d.dflash2 = a.find("DFlash2") != std::string::npos || a.find("dflash2") != std::string::npos;
     }
+    d.dflare = (d.arch == "inkling2_loop_mtp") ||
+               (d.fc_tensor.empty() && c.find("fuse_weight") != nullptr);
     d.conv_kernel_size = static_cast<int64_t>(c.meta_u64("draft.conv_kernel_size", 0));
     d.conv_group_size = static_cast<int64_t>(c.meta_u64("draft.conv_group_size", 0));
     d.selector_rank = static_cast<int64_t>(c.meta_u64("draft.selector_rank", 0));
@@ -3169,10 +3212,11 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
     }
     if (d.hidden_size <= 0 || d.intermediate_size <= 0 || d.num_layers <= 0 || d.num_heads <= 0 ||
         d.num_kv_heads <= 0 || d.head_dim <= 0 || d.vocab_size <= 0 || d.draft_vocab_size <= 0 ||
-        d.block_size <= 0 || d.target_layer_ids.empty() || d.fc_tensor.empty() || d.fc_split <= 0) {
+        d.block_size <= 0 || d.target_layer_ids.empty() ||
+        (!d.dflare && (d.fc_tensor.empty() || d.fc_split <= 0))) {
         return Status::error(StatusCode::VerifyFailed, "draft .loom missing required draft.* META fields");
     }
-    if (d.fc_split != static_cast<int64_t>(d.target_layer_ids.size())) {
+    if (!d.dflare && d.fc_split != static_cast<int64_t>(d.target_layer_ids.size())) {
         return Status::error(StatusCode::VerifyFailed, "draft.fc_split must equal len(draft.target_layer_ids)");
     }
     if (d.dflash2) {
@@ -3192,7 +3236,7 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
             return Status::error(StatusCode::Unsupported, "DFlash2 draft requires verified_anchor_tokens=1");
         }
     } else if (d.markov_rank > 0) {
-        if (d.markov_head_type != "vanilla") {
+        if (d.markov_head_type != "vanilla" && !(d.dflare && d.markov_head_type == "rnn_hidden")) {
             return Status::error(StatusCode::Unsupported,
                                  "DSpark markov_head_type '" + d.markov_head_type + "' not supported yet (vanilla only)");
         }
@@ -3272,16 +3316,22 @@ struct DraftGraphIo {
                 return Status::error(StatusCode::VerifyFailed, "INT8 weight requires .loom QMET: " + base_name);
             }
             const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(actual);
-            if (!qe || qe->scale_tensor.empty()) {
+            const std::string sn = (qe && !qe->scale_tensor.empty()) ? qe->scale_tensor : (actual + ".scales");
+            if (!find_weight_any(weights, sn)) {
                 return Status::error(StatusCode::VerifyFailed, "missing QMET entry for INT8 weight: " + actual);
             }
             uint32_t ws_tid = 0;
-            if (Status st = bind_weight(weights, qe->scale_tensor, ws_tid); !st) return st;
-            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            if (Status st = bind_weight(weights, sn, ws_tid); !st) return st;
+            const int64_t rb = (qe && qe->rot_kind == "rwht")
+                                   ? static_cast<int64_t>(qe->rot_block)
+                                   : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_block", 0));
+            const int64_t rs = (qe && qe->rot_kind == "rwht")
+                                   ? static_cast<int64_t>(qe->rot_seed)
+                                   : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_seed", 0));
             AttrMap qa;
             qa.set("trans_b", true);
             qa.set("rot_block", rb);
-            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            qa.set("rot_seed", rs);
             if (Status st = gb.add_node("core", "linear_i8_w8a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, out); !st) return st;
         } else {
             AttrMap la;
@@ -3476,6 +3526,121 @@ Status build_draft_context_graph(const OpsetRegistry& opset, const ModelConfig& 
     return gb.finalize(out_graph);
 }
 
+Status build_dflare_context_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg, const DSparkConfig& dcfg,
+                                  const WeightStore& draft_w, const LoomContainer* draft_loom,
+                                  KvCache& draft_kv, int64_t M, uint32_t rope_rows,
+                                  const std::vector<void*>& tap_ptrs,
+                                  void* safe_pos_ptr, void* append_pos_ptr,
+                                  void* cos_ptr, void* sin_ptr,
+                                  Graph& out_graph, std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    DraftGraphIo io{gb, out_binds};
+    if (tap_ptrs.size() != 4u) {
+        return Status::error(StatusCode::Internal, "DFlare requires exactly 4 target tap tensors");
+    }
+    const int64_t H = target_cfg.hidden_size;
+    uint32_t tap_tids[4]{};
+    for (size_t t = 0; t < 4u; ++t) {
+        if (Status st = io.bind_in("tap" + std::to_string(t), TensorDesc::make_dense(DType::BF16, {M, H}),
+                                   tap_ptrs[t], tap_tids[t]); !st) return st;
+    }
+    uint32_t pos_tid = 0, append_pos_tid = 0, cos_tid = 0, sin_tid = 0, fw_tid = 0;
+    if (Status st = io.bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {M}), safe_pos_ptr, pos_tid); !st) return st;
+    if (Status st = io.bind_in("append_pos_ids", TensorDesc::make_dense(DType::INT32, {M}), append_pos_ptr, append_pos_tid); !st) return st;
+    if (Status st = io.bind_in("cos", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
+                               cos_ptr, cos_tid); !st) return st;
+    if (Status st = io.bind_in("sin", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(rope_rows), dcfg.head_dim / 2}),
+                               sin_ptr, sin_tid); !st) return st;
+    if (Status st = io.bind_weight(draft_w, "fuse_weight", fw_tid); !st) return st;
+
+    const TensorDesc kv_desc = draft_kv.kv_desc();
+    AttrMap rope_attrs;
+    rope_attrs.set("head_dim", dcfg.head_dim);
+    rope_attrs.set("interleaved", false);
+    const std::vector<int64_t> kv_shape = {M, dcfg.num_kv_heads, dcfg.head_dim};
+
+    for (int64_t l = 0; l < dcfg.num_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        uint32_t nw_tid = 0, kc_tid = 0, vc_tid = 0;
+        if (Status st = io.bind_weight(draft_w, p + "dflare_norm.weight", nw_tid); !st) return st;
+        if (Status st = io.bind_in("l" + std::to_string(l) + ".k_cache", kv_desc,
+                                   draft_kv.layer_k(static_cast<uint32_t>(l)), kc_tid); !st) return st;
+        if (Status st = io.bind_in("l" + std::to_string(l) + ".v_cache", kv_desc,
+                                   draft_kv.layer_v(static_cast<uint32_t>(l)), vc_tid); !st) return st;
+        AttrMap fa;
+        fa.set("row", l);
+        fa.set("eps", dcfg.rms_norm_eps);
+        std::vector<uint32_t> fo;
+        if (Status st = gb.add_node("core", "dflare_fuse_norm",
+                                    {tap_tids[0], tap_tids[1], tap_tids[2], tap_tids[3], fw_tid, nw_tid},
+                                    1, fa, {}, fo); !st) return st;
+        const uint32_t gl = fo[0];
+        const std::string ap = p + "self_attn.";
+        uint32_t k_raw = 0, v_raw = 0;
+        if (Status st = io.linear(draft_w, draft_loom, gl, ap + "k_proj_ctx.weight", k_raw); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, gl, ap + "v_proj_ctx.weight", v_raw); !st) return st;
+        uint32_t k3 = 0, v3 = 0;
+        if (Status st = io.reshape(k_raw, kv_shape, k3); !st) return st;
+        if (Status st = io.reshape(v_raw, kv_shape, v3); !st) return st;
+        uint32_t k_norm = 0;
+        if (Status st = io.rmsnorm(draft_w, k3, ap + "k_norm_ctx.weight", dcfg.rms_norm_eps, k_norm); !st) return st;
+        std::vector<uint32_t> rope_out;
+        if (Status st = gb.add_node("core", "rope", {k_norm, k_norm, cos_tid, sin_tid, pos_tid}, 2, rope_attrs, {}, rope_out); !st) return st;
+        std::vector<uint32_t> kv_out;
+        if (Status st = gb.add_node("core", "kv_append",
+                                    {rope_out[1], v3, kc_tid, vc_tid, append_pos_tid},
+                                    0, AttrMap{}, {}, kv_out); !st) return st;
+    }
+    uint32_t mnw_tid = 0;
+    if (Status st = io.bind_weight(draft_w, "markov_head.dflare_norm.weight", mnw_tid); !st) return st;
+    AttrMap mfa;
+    mfa.set("row", static_cast<int64_t>(3));
+    mfa.set("eps", dcfg.rms_norm_eps);
+    std::vector<uint32_t> mfo;
+    if (Status st = gb.add_node("core", "dflare_fuse_norm",
+                                {tap_tids[0], tap_tids[1], tap_tids[2], tap_tids[3], fw_tid, mnw_tid},
+                                1, mfa, {}, mfo); !st) return st;
+    if (Status st = gb.mark_output(mfo[0], "ctx_out"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+Status build_dflare_markov_step_graph(const OpsetRegistry& opset, const DSparkConfig& dcfg,
+                                      const WeightStore& draft_w, const LoomContainer* draft_loom,
+                                      void* state_ptr, void* prev_emb_ptr,
+                                      void* hidden_row_ptr, void* ctx_row_ptr,
+                                      Graph& out_graph, std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    DraftGraphIo io{gb, out_binds};
+    const int64_t R = dcfg.markov_rank;
+    const int64_t H = dcfg.hidden_size;
+    uint32_t st_tid = 0, emb_tid = 0, h_tid = 0, ctx_tid = 0;
+    if (Status st = io.bind_in("state", TensorDesc::make_dense(DType::BF16, {1, R}), state_ptr, st_tid); !st) return st;
+    if (Status st = io.bind_in("prev_emb", TensorDesc::make_dense(DType::BF16, {1, R}), prev_emb_ptr, emb_tid); !st) return st;
+    if (Status st = io.bind_in("hidden_row", TensorDesc::make_dense(DType::BF16, {1, H}), hidden_row_ptr, h_tid); !st) return st;
+    if (Status st = io.bind_in("ctx_row", TensorDesc::make_dense(DType::BF16, {1, H}), ctx_row_ptr, ctx_tid); !st) return st;
+
+    uint32_t rw_tid = 0, rb_tid = 0, ob_tid = 0;
+    if (Status st = io.bind_weight(draft_w, "markov_head.rnn_proj.weight", rw_tid); !st) return st;
+    if (Status st = io.bind_weight(draft_w, "markov_head.rnn_proj.bias", rb_tid); !st) return st;
+    if (Status st = io.bind_weight(draft_w, "markov_head.hidden_out.bias", ob_tid); !st) return st;
+
+    std::vector<uint32_t> gate_out;
+    if (Status st = gb.add_node("core", "dflare_rnn_gates",
+                                {st_tid, emb_tid, h_tid, ctx_tid, rw_tid, rb_tid},
+                                1, AttrMap{}, {}, gate_out); !st) return st;
+    uint32_t proj = 0;
+    if (Status st = io.linear(draft_w, draft_loom, gate_out[0], "markov_head.hidden_out.weight", proj); !st) return st;
+    std::vector<uint32_t> proj_b;
+    if (Status st = gb.add_node("core", "bias_add", {proj, ob_tid}, 1, AttrMap{}, {}, proj_b); !st) return st;
+    std::vector<uint32_t> h_out;
+    if (Status st = gb.add_node("core", "add", {h_tid, proj_b[0]}, 1, AttrMap{}, {}, h_out); !st) return st;
+    if (Status st = gb.mark_output(gate_out[0], "next_state"); !st) return st;
+    if (Status st = gb.mark_output(h_out[0], "hidden_out"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
 Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg, const DSparkConfig& dcfg,
                                const WeightStore& draft_w, const LoomContainer* draft_loom,
                                const WeightStore& target_w,
@@ -3610,6 +3775,13 @@ Status build_lmhead_pad_graph(const OpsetRegistry& opset, const ModelConfig& tar
     const std::string lm_name = choose_lm_head_weight_name(target_cfg, head_w);
     uint32_t logits = 0;
     if (Status st = io.linear(head_w, head_loom, x_tid, lm_name, logits); !st) return st;
+    if (target_cfg.is_inkling2_loop() && target_cfg.final_logit_softcapping > 0.0) {
+        AttrMap sca;
+        sca.set("cap", target_cfg.final_logit_softcapping);
+        std::vector<uint32_t> sc_out;
+        if (Status st = gb.add_node("core", "softcap", {logits}, 1, sca, {}, sc_out); !st) return st;
+        logits = sc_out[0];
+    }
     if (Status st = gb.mark_output(logits, "logits"); !st) return st;
     if (emit_argmax) {
         std::vector<uint32_t> amax_out;
@@ -4383,6 +4555,18 @@ struct LoomEngine::Impl {
     void* d_draft_base_logits = nullptr;
     void* d_draft_base_argmax = nullptr;
     void* d_markov_logits = nullptr;
+    void* d_dflare_state = nullptr;
+    void* d_dflare_next_state = nullptr;
+    void* d_dflare_prev_emb = nullptr;
+    void* d_dflare_ctx_row = nullptr;
+    void* d_dflare_hidden_out = nullptr;
+    std::vector<int8_t> h_dflare_w1;
+    std::vector<uint16_t> h_dflare_w1s;
+    std::vector<uint16_t> h_dflare_prev_emb;
+    std::vector<uint16_t> h_dflare_mask_embed;
+    std::vector<uint16_t> h_dflare_embed_norm;
+    Executable dflare_lm_exec;
+    std::unique_ptr<Bindings> dflare_lm_b;
     void* d_draft_tokens = nullptr;
     void* d_conf_raw = nullptr;
     void* d_zaya_state_conv = nullptr;
@@ -5039,17 +5223,21 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         s.draft_info.vram_bytes = 0;
     }
 
-    // Optional DSpark draft companion.
+    // Optional DSpark / DFlare draft companion.
     if (!s.eng_cfg.draft_model_path.empty()) {
-        if (s.use_zaya || s.use_inkling) {
-            return Status::error(StatusCode::Unsupported, "Zaya/Inkling does not support DSpark companion draft yet");
+        if (s.use_zaya) {
+            return Status::error(StatusCode::Unsupported, "Zaya does not support DSpark companion draft yet");
         }
         s.draft_loom = std::make_unique<LoomContainer>();
         if (Status st = LoomContainer::open_and_load_file(s.eng_cfg.draft_model_path, *s.draft_loom); !st) return st;
-        if (s.loom_weights) {
+        if (s.loom_weights && !(s.use_inkling && s.draft_loom->meta_string("draft.arch", "") == "inkling2_loop_mtp" &&
+                                s.draft_loom->meta_string("split.companion_uuid", "").empty())) {
             if (Status st = s.draft_loom->validate_companion(*s.loom_weights); !st) return st;
         }
         if (Status st = load_dspark_config(*s.draft_loom, s.dcfg); !st) return st;
+        if (s.use_inkling && !s.dcfg.dflare) {
+            return Status::error(StatusCode::Unsupported, "Inkling only supports DFlare (inkling2_loop_mtp) draft companions");
+        }
         s.use_dflash2 = s.dcfg.dflash2;
         std::fflush(stderr);
         if (s.use_dflash2) {
@@ -5078,8 +5266,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         if (s.dcfg.draft_vocab_size != static_cast<int64_t>(s.cfg.vocab_size)) {
             return Status::error(StatusCode::VerifyFailed, "draft/target vocab_size mismatch");
         }
+        uint32_t max_tap_layer = s.cfg.num_hidden_layers;
+        if (s.use_inkling && s.cfg.loop_core_end > s.cfg.loop_core_start && s.cfg.loop_num_passes > 1u) {
+            max_tap_layer = s.cfg.num_hidden_layers + (s.cfg.loop_num_passes - 1u) * (s.cfg.loop_core_end - s.cfg.loop_core_start) + 1u;
+        }
         for (int32_t tid : s.dcfg.target_layer_ids) {
-            if (tid < 0 || static_cast<uint32_t>(tid) >= s.cfg.num_hidden_layers) {
+            if (tid < 0 || static_cast<uint32_t>(tid) >= max_tap_layer) {
                 return Status::error(StatusCode::VerifyFailed, "draft target_layer_id out of range");
             }
         }
@@ -5492,6 +5684,46 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         s.d_draft_base_logits = draft_alloc(static_cast<size_t>(s.pad_lm_m) * static_cast<size_t>(s.dcfg.draft_vocab_size) * sizeof(uint16_t));
         s.d_draft_base_argmax = draft_alloc(static_cast<size_t>(s.pad_lm_m) * sizeof(int32_t));
         s.d_markov_logits = draft_alloc(static_cast<size_t>(s.dcfg.draft_vocab_size) * sizeof(uint16_t));
+        if (s.dcfg.dflare && s.dcfg.markov_rank > 0) {
+            s.d_dflare_state = draft_alloc(static_cast<size_t>(s.dcfg.markov_rank) * sizeof(uint16_t));
+            s.d_dflare_next_state = draft_alloc(static_cast<size_t>(s.dcfg.markov_rank) * sizeof(uint16_t));
+            s.d_dflare_prev_emb = draft_alloc(static_cast<size_t>(s.dcfg.markov_rank) * sizeof(uint16_t));
+            s.d_dflare_ctx_row = draft_alloc(static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t));
+            s.d_dflare_hidden_out = draft_alloc(static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t));
+            s.h_dflare_prev_emb.resize(static_cast<size_t>(s.dcfg.markov_rank), 0u);
+            const WeightTensor* w1_wt = find_weight_any(*s.draft_weights, "markov_head.markov_w1.weight");
+            const WeightTensor* w1s_wt = find_weight_any(*s.draft_weights, "markov_head.markov_w1.weight.scales");
+            if (w1_wt && w1_wt->desc.dtype == DType::INT8 && w1s_wt && w1s_wt->desc.dtype == DType::FP16) {
+                const size_t n1 = static_cast<size_t>(w1_wt->desc.dims[0]) * static_cast<size_t>(w1_wt->desc.dims[1]);
+                const size_t ns = static_cast<size_t>(w1s_wt->desc.dims[0]);
+                s.h_dflare_w1.resize(n1);
+                s.h_dflare_w1s.resize(ns);
+                if (hipMemcpy(s.h_dflare_w1.data(), w1_wt->device_ptr, n1, hipMemcpyDeviceToHost) != hipSuccess ||
+                    hipMemcpy(s.h_dflare_w1s.data(), w1s_wt->device_ptr, ns * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) {
+                    return Status::error(StatusCode::BackendError, "DFlare markov_w1 D2H copy failed");
+                }
+            }
+            const WeightTensor* me_wt = find_weight_any(*s.draft_weights, "mask_embed");
+            size_t me_n = 0;
+            if (me_wt && me_wt->desc.dtype == DType::BF16 && me_wt->desc.numel(me_n) &&
+                me_n == static_cast<size_t>(s.dcfg.hidden_size)) {
+                s.h_dflare_mask_embed.resize(static_cast<size_t>(s.dcfg.hidden_size));
+                if (hipMemcpy(s.h_dflare_mask_embed.data(), me_wt->device_ptr,
+                              static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) {
+                    return Status::error(StatusCode::BackendError, "DFlare mask_embed D2H copy failed");
+                }
+            }
+            const WeightTensor* en_wt = find_weight_any(*s.weights, "model.llm.embed_norm.weight");
+            size_t en_n = 0;
+            if (en_wt && en_wt->desc.dtype == DType::BF16 && en_wt->desc.numel(en_n) &&
+                en_n == static_cast<size_t>(s.dcfg.hidden_size)) {
+                s.h_dflare_embed_norm.resize(static_cast<size_t>(s.dcfg.hidden_size));
+                if (hipMemcpy(s.h_dflare_embed_norm.data(), en_wt->device_ptr,
+                              static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) {
+                    return Status::error(StatusCode::BackendError, "DFlare embed_norm D2H copy failed");
+                }
+            }
+        }
         s.d_draft_tokens = draft_alloc(static_cast<size_t>(s.draft_B) * sizeof(int32_t));
         if (s.dcfg.enable_confidence_head && s.dcfg.markov_rank > 0) {
             s.d_conf_raw = draft_alloc(16u);
@@ -5797,7 +6029,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                               s.inkling_conv, 1u, s.d_tok, g, binds, greedy_out,
                                               has_tier ? s.expert_tier.get() : nullptr,
                                               false, true, InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_1, nullptr,
-                                              s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
+                                              s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs, tap_layers_ptr);
         } else if (s.use_lfm3) {
             bst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, 1u, true,
                                            s.d_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
@@ -5988,7 +6220,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                             nullptr, nullptr, false, false,
                                                             InklingStage::FinalNorm, lm_split, 0u,
                                                             s.d_lm_h_1, &s.d_lm_bs_1, nullptr, nullptr,
-                                                            s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
+                                                            s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
+                                                           tap_layers_ptr); !st) return st;
                 if (Status st = compile_capture(ng, nbinds, {s.d_h_last}, s.lm_norm_exec, s.lm_norm_bind, true); !st) return st;
             }
             // Build body + 1-layer epilogue graphs for {64, 256, 512, chunk_size}.
@@ -6010,7 +6243,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                 nullptr, tier_ptr, true, false,
                                                                 InklingStage::Body, lm_split, 0u,
                                                                 nullptr, nullptr, s.d_emb_chunk, nullptr,
-                                                                s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
+                                                                s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
+                                                           tap_layers_ptr); !st) return st;
                     std::vector<void*> bouts = {s.d_h_chunk};
                     for (uint32_t k = 0; k < lm_n_bs; ++k) bouts.push_back(s.d_lm_bs[k]);
                     if (Status st = compile_capture(bg, bbinds, bouts, bk.body_exec, bk.body_bind, false,
@@ -6045,7 +6279,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                         nullptr, tier_ptr, true, false,
                                                                         InklingStage::EpiPre, lm_split, li,
                                                                         h_in_ptr, &s.d_lm_bs, nullptr, nullptr,
-                                                                        s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
+                                                                        s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
+                                                           tap_layers_ptr); !st) return st;
                             if (Status st = compile_capture(preg, prebinds,
                                                             {s.d_ep_mlp_in, s.d_ep_res_f, s.d_ep_ids, s.d_ep_w},
                                                             bk.epi_pre_exec[mi], bk.epi_pre_bind[mi], false,
@@ -6060,7 +6295,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                         nullptr, tier_ptr, true, false,
                                                                         InklingStage::EpiPost, lm_split, li,
                                                                         s.d_ep_mlp_out, nullptr, nullptr, s.d_ep_res_f,
-                                                                        s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
+                                                                        s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
+                                                           tap_layers_ptr); !st) return st;
                             if (Status st = compile_capture(postg, postbinds, {h_out_ptr},
                                                             bk.epi_post_exec[mi], bk.epi_post_bind[mi], false,
                                                             TierHookMode::None, false, true); !st) return st;
@@ -6081,7 +6317,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                     nullptr, tier_ptr, true, false,
                                                                     InklingStage::EpiLayer, lm_split, li,
                                                                     h_in_ptr, &s.d_lm_bs, nullptr, nullptr,
-                                                                    s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs); !st) return st;
+                                                                    s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
+                                                           tap_layers_ptr); !st) return st;
                         if (Status st = compile_capture(eg, ebinds, {h_out_ptr}, bk.epi_exec[mi], bk.epi_bind[mi], false,
                                                         TierHookMode::None, false, true); !st) return st;
                         const auto& enodes = bk.epi_exec[mi].nodes();
@@ -6175,7 +6412,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                    s.inkling_conv, s.chunk_size, s.d_chunk_tok, pg, pbinds,
                                                    nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
                                                    InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
-                                                   s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
+                                                   s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs, tap_layers_ptr);
             } else if (s.use_lfm3) {
                 pbst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, s.chunk_size, false,
                                                 s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
@@ -6225,7 +6462,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                            s.inkling_conv, tm, s.d_chunk_tok, tg, tbinds,
                                                            nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
                                                            InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
-                                                           s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs);
+                                                           s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
+                                                           tap_layers_ptr);
                     } else if (s.use_lfm3) {
                         tbst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, tm, false,
                                                         s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
@@ -6269,10 +6507,22 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                         static_cast<uint32_t>(std::max<int64_t>(1, s.cfg.num_experts_per_tok) * mv)));
             const bool vf_paged = use_gpu_page_exec && use_direct;
             s.vf_gpu_paged[static_cast<size_t>(mv - 1)] = vf_paged ? 1u : 0u;
-            if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
-                                                s.kv, s.kv_seq_cap, static_cast<uint32_t>(mv), false,
-                                                s.d_verify_tok, s.d_cos, s.d_sin, vg, vbinds, tap_layers_ptr, nullptr,
-                                                has_tier ? s.expert_tier.get() : nullptr, !use_direct, false, s.d_emb_verify); !st) return st;
+            if (s.use_inkling) {
+                if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                            s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                            s.inkling_conv, static_cast<uint32_t>(mv), s.d_verify_tok,
+                                                            vg, vbinds, nullptr,
+                                                            has_tier ? s.expert_tier.get() : nullptr,
+                                                            !use_direct, false, InklingStage::Full, 0u, 0u,
+                                                            nullptr, nullptr, s.d_emb_verify, nullptr,
+                                                            s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
+                                                            tap_layers_ptr); !st) return st;
+            } else {
+                if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
+                                                    s.kv, s.kv_seq_cap, static_cast<uint32_t>(mv), false,
+                                                    s.d_verify_tok, s.d_cos, s.d_sin, vg, vbinds, tap_layers_ptr, nullptr,
+                                                    has_tier ? s.expert_tier.get() : nullptr, !use_direct, false, s.d_emb_verify); !st) return st;
+            }
             std::vector<void*> vouts = {s.d_verify_hidden};
             for (size_t t = 0; t < n_taps; ++t) vouts.push_back(s.tap_verify[t]);
             const TierHookMode vf_mode = !has_tier ? TierHookMode::None
@@ -6285,35 +6535,53 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             Graph vlg;
             std::vector<InputBind> vlbinds;
             if (Status st = build_lmhead_pad_graph(s.opset, s.cfg, s.dcfg, *s.weights, *s.weights, s.loom_weights.get(),
-                                                   true, s.d_verify_hidden_pad, vlg, vlbinds, true); !st) return st;
+                                                   !s.use_inkling, s.d_verify_hidden_pad, vlg, vlbinds, true); !st) return st;
             if (Status st = compile_capture(vlg, vlbinds, {s.d_verify_logits, s.d_verify_argmax},
                                             s.vf_lm_exec, s.vf_lm_b); !st) return st;
         }
         {
             Graph cg;
             std::vector<InputBind> cbinds;
-            if (Status st = build_draft_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
-                                                      s.draft_kv, 1, s.kv_seq_cap, s.tap_decode,
-                                                      s.d_ctx_pos_1, s.d_ctx_append_1, s.d_draft_cos, s.d_draft_sin,
-                                                      cg, cbinds); !st) return st;
+            Status cst = s.dcfg.dflare
+                ? build_dflare_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
+                                             s.draft_kv, 1, s.kv_seq_cap, s.tap_decode,
+                                             s.d_ctx_pos_1, s.d_ctx_append_1, s.d_draft_cos, s.d_draft_sin,
+                                             cg, cbinds)
+                : build_draft_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
+                                            s.draft_kv, 1, s.kv_seq_cap, s.tap_decode,
+                                            s.d_ctx_pos_1, s.d_ctx_append_1, s.d_draft_cos, s.d_draft_sin,
+                                            cg, cbinds);
+            if (!cst) return cst;
             if (Status st = compile_capture(cg, cbinds, {s.d_ctx_out_1}, s.ctx1_exec, s.ctx1_b); !st) return st;
         }
         {
             Graph cg;
             std::vector<InputBind> cbinds;
-            if (Status st = build_draft_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
-                                                      s.draft_kv, s.verify_M, s.kv_seq_cap, s.tap_verify,
-                                                      s.d_ctx_pos_verify, s.d_ctx_append_verify, s.d_draft_cos, s.d_draft_sin,
-                                                      cg, cbinds); !st) return st;
+            Status cst = s.dcfg.dflare
+                ? build_dflare_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
+                                             s.draft_kv, s.verify_M, s.kv_seq_cap, s.tap_verify,
+                                             s.d_ctx_pos_verify, s.d_ctx_append_verify, s.d_draft_cos, s.d_draft_sin,
+                                             cg, cbinds)
+                : build_draft_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
+                                            s.draft_kv, s.verify_M, s.kv_seq_cap, s.tap_verify,
+                                            s.d_ctx_pos_verify, s.d_ctx_append_verify, s.d_draft_cos, s.d_draft_sin,
+                                            cg, cbinds);
+            if (!cst) return cst;
             if (Status st = compile_capture(cg, cbinds, {s.d_ctx_out_verify}, s.ctx_verify_exec, s.ctx_verify_b); !st) return st;
         }
         if (s.use_chunked) {
             Graph cg;
             std::vector<InputBind> cbinds;
-            if (Status st = build_draft_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
-                                                      s.draft_kv, s.chunk_size, s.kv_seq_cap, s.tap_chunk,
-                                                      s.d_ctx_pos_chunk, s.d_ctx_append_chunk, s.d_draft_cos, s.d_draft_sin,
-                                                      cg, cbinds); !st) return st;
+            Status cst = s.dcfg.dflare
+                ? build_dflare_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
+                                             s.draft_kv, s.chunk_size, s.kv_seq_cap, s.tap_chunk,
+                                             s.d_ctx_pos_chunk, s.d_ctx_append_chunk, s.d_draft_cos, s.d_draft_sin,
+                                             cg, cbinds)
+                : build_draft_context_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights, s.draft_loom.get(),
+                                            s.draft_kv, s.chunk_size, s.kv_seq_cap, s.tap_chunk,
+                                            s.d_ctx_pos_chunk, s.d_ctx_append_chunk, s.d_draft_cos, s.d_draft_sin,
+                                            cg, cbinds);
+            if (!cst) return cst;
             if (Status st = compile_capture(cg, cbinds, {s.d_ctx_out_chunk}, s.ctx_chunk_exec, s.ctx_chunk_b); !st) return st;
         }
         {
@@ -6349,7 +6617,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             const LoomQuantEntry* w2_qe = (s.draft_loom && w2_wt) ? s.draft_loom->find_quant_for_tensor(w2_actual) : nullptr;
             const WeightTensor* ws2_wt = (w2_qe && !w2_qe->scale_tensor.empty())
                                              ? find_weight_any(*s.draft_weights, w2_qe->scale_tensor) : nullptr;
-            if (s.eng_cfg.conf_threshold <= 0.0 && s.dcfg.markov_rank == 256 &&
+            if (!s.dcfg.dflare &&
+                s.eng_cfg.conf_threshold <= 0.0 && s.dcfg.markov_rank == 256 &&
                 w1_wt && w1_wt->desc.dtype == DType::BF16 && w1_wt->desc.dims[1] == 256 &&
                 w2_wt && w2_wt->desc.dtype == DType::INT8 && w2_wt->desc.dims[1] == 256 &&
                 ws2_wt && ws2_wt->desc.dtype == DType::FP16) {
@@ -6390,6 +6659,48 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 s.draft_info.fast_markov = true;
                 s.draft_info.fast_markov_steps = s.fast_markov_steps;
                 s.draft_info.fast_markov_ws_bytes = s.markov_chain_execs[0].workspace_bytes();
+            } else if (s.dcfg.dflare) {
+                const size_t B = static_cast<size_t>(s.draft_B);
+                s.markov_execs.resize(B);
+                s.markov_bs.resize(B);
+                for (size_t i = 0; i < B; ++i) {
+                    Graph mg;
+                    std::vector<InputBind> mbinds;
+                    const size_t hr_idx = std::min<size_t>(i + 1u, B > 0 ? B - 1u : 0u);
+                    void* hidden_row_ptr = static_cast<uint8_t*>(s.d_draft_hn_pad) +
+                                           hr_idx * static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                    if (Status st = build_dflare_markov_step_graph(s.opset, s.dcfg, *s.draft_weights, s.draft_loom.get(),
+                                                                   s.d_dflare_state, s.d_dflare_prev_emb,
+                                                                   hidden_row_ptr, s.d_dflare_ctx_row,
+                                                                   mg, mbinds); !st) return st;
+                    if (Status st = compile_capture(mg, mbinds, {s.d_dflare_next_state, s.d_dflare_hidden_out},
+                                                    s.markov_execs[i], s.markov_bs[i]); !st) return st;
+                }
+                {
+                    Graph dlg1;
+                    GraphBuilder mgb(s.opset, "core", 2);
+                    std::vector<InputBind> lbinds;
+                    DraftGraphIo lio{mgb, lbinds};
+                    uint32_t h_tid = 0, lg_tid = 0;
+                    if (Status st = lio.bind_in("h_in", TensorDesc::make_dense(DType::BF16, {1, s.dcfg.hidden_size}),
+                                                s.d_dflare_hidden_out, h_tid); !st) return st;
+                    const std::string lm_name = choose_lm_head_weight_name(s.cfg, *s.weights);
+                    if (Status st = lio.linear(*s.weights, s.loom_weights.get(), h_tid, lm_name, lg_tid); !st) return st;
+                    if (s.cfg.is_inkling2_loop() && s.cfg.final_logit_softcapping > 0.0) {
+                        AttrMap sca;
+                        sca.set("cap", s.cfg.final_logit_softcapping);
+                        std::vector<uint32_t> sc_o;
+                        if (Status st = mgb.add_node("core", "softcap", {lg_tid}, 1, sca, {}, sc_o); !st) return st;
+                        lg_tid = sc_o[0];
+                    }
+                    std::vector<uint32_t> ao;
+                    if (Status st = mgb.add_node("core", "argmax", {lg_tid}, 1, AttrMap{}, {}, ao); !st) return st;
+                    if (Status st = mgb.mark_output(lg_tid, "logits"); !st) return st;
+                    if (Status st = mgb.mark_output(ao[0], "argmax"); !st) return st;
+                    if (Status st = mgb.finalize(dlg1); !st) return st;
+                    if (Status st = compile_capture(dlg1, lbinds, {s.d_markov_logits, s.d_draft_base_argmax},
+                                                    s.dflare_lm_exec, s.dflare_lm_b); !st) return st;
+                }
             } else {
                 const size_t B = static_cast<size_t>(s.draft_B);
                 s.markov_execs.resize(B);
@@ -6399,8 +6710,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                     Graph mg;
                     std::vector<InputBind> mbinds;
                     void* base_row_ptr = static_cast<uint8_t*>(s.d_draft_base_logits) + i * row_bytes_logits;
+                    const size_t hr_idx = std::min<size_t>(i + 1u, B > 0 ? B - 1u : 0u);
                     void* hidden_row_ptr = static_cast<uint8_t*>(s.d_draft_hn_pad) +
-                                           i * static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                                           hr_idx * static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
                     if (Status st = build_draft_markov_step_graph(s.opset, s.dcfg, *s.draft_weights, s.draft_loom.get(),
                                                                   base_row_ptr, s.d_prev_id, hidden_row_ptr,
                                                                   s.dcfg.enable_confidence_head, mg, mbinds); !st) return st;
@@ -7840,6 +8152,15 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                             s.clear_prefix_cache_unlocked();
                             return st;
                         }
+                        if (s.dcfg.dflare) {
+                            const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                            const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                                 static_cast<size_t>(s.chunk_size - 1) * hb;
+                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx chunk")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "D2D dflare ctx chunk failed");
+                            }
+                        }
                     }
                 } else {
                     const int64_t old_cur = s.draft_ctx_len;
@@ -7862,6 +8183,15 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
                         s.clear_prefix_cache_unlocked();
                         return st;
+                    }
+                    if (s.dcfg.dflare) {
+                        const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                        const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                             static_cast<size_t>(s.chunk_size - 1) * hb;
+                        if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx chunk")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "D2D dflare ctx chunk failed");
+                        }
                     }
                     s.advance_draft_start(static_cast<int64_t>(pf_pos), static_cast<int64_t>(s.chunk_size), old_cur, drop);
                     s.draft_ctx_len = new_len;
@@ -7955,6 +8285,15 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                             s.clear_prefix_cache_unlocked();
                             return st;
                         }
+                        if (s.dcfg.dflare) {
+                            const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                            const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                                 last_chunk_row * hb;
+                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx tail")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "D2D dflare ctx tail failed");
+                            }
+                        }
                     }
                 } else {
                     const int64_t old_cur = s.draft_ctx_len;
@@ -7980,6 +8319,15 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
                         s.clear_prefix_cache_unlocked();
                         return st;
+                    }
+                    if (s.dcfg.dflare) {
+                        const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                        const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                             last_chunk_row * hb;
+                        if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx tail")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "D2D dflare ctx tail failed");
+                        }
                     }
                     s.advance_draft_start(static_cast<int64_t>(pf_pos), static_cast<int64_t>(tail_tokens), old_cur, drop);
                     s.draft_ctx_len = new_len;
@@ -8033,6 +8381,13 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return st;
                 }
+                if (s.dcfg.dflare) {
+                    const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, s.d_ctx_out_1, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx1")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2D dflare ctx1 failed");
+                    }
+                }
             }
         } else {
             const int64_t old_cur = s.draft_ctx_len;
@@ -8052,6 +8407,13 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             if (Status st = s.ctx1_exec.run(*s.ctx1_b, s.stream); !st) {
                 s.clear_prefix_cache_unlocked();
                 return st;
+            }
+            if (s.dcfg.dflare) {
+                const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, s.d_ctx_out_1, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx1")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "D2D dflare ctx1 failed");
+                }
             }
             s.advance_draft_start(static_cast<int64_t>(i), 1, old_cur, drop);
             s.draft_ctx_len = new_len;
@@ -8653,9 +9015,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
 
             int32_t anchor_tok = next_tok;
             int32_t p = pos;
-            int64_t cur_cap = s.markov_chain_caps.empty()
-                                  ? std::min<int64_t>(s.fast_markov_steps, s.draft_cap_limit)
-                                  : s.markov_chain_caps.front();
+            int64_t cur_cap = s.dcfg.dflare
+                                  ? std::min<int64_t>(B - 1, s.draft_cap_limit)
+                                  : (s.markov_chain_caps.empty()
+                                         ? std::min<int64_t>(s.fast_markov_steps, s.draft_cap_limit)
+                                         : s.markov_chain_caps.front());
             int full_streak = 0;
             while (static_cast<int32_t>(out.generated_ids.size()) < req.max_new_tokens) {
                 if (is_cancelled()) { cancelled = true; break; }
@@ -8668,7 +9032,33 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 const int32_t block_seq = static_cast<int32_t>(s.draft_ctx_len) + static_cast<int32_t>(B);
                 *host_block_seq = block_seq;
                 if (s.d_emb_block) {
-                    if (!s.gather_embed_rows(host_block_tok, static_cast<size_t>(B), s.h_emb_block_pin, err) ||
+                    const bool use_mask_emb = s.dcfg.dflare && !s.h_dflare_mask_embed.empty();
+                    const bool gather_ok = use_mask_emb
+                        ? s.gather_embed_rows(host_block_tok, 1u, s.h_emb_block_pin, err)
+                        : s.gather_embed_rows(host_block_tok, static_cast<size_t>(B), s.h_emb_block_pin, err);
+                    if (gather_ok && use_mask_emb) {
+                        if (!s.h_dflare_embed_norm.empty()) {
+                            uint16_t* row0 = static_cast<uint16_t*>(s.h_emb_block_pin);
+                            const size_t H = static_cast<size_t>(s.dcfg.hidden_size);
+                            double s2 = 0.0;
+                            for (size_t j = 0; j < H; ++j) {
+                                double x = bf16_to_f32(row0[j]);
+                                s2 += x * x;
+                            }
+                            const float inv_rms = 1.0f / std::sqrt(static_cast<float>(s2 / static_cast<double>(H)) + static_cast<float>(s.cfg.rms_norm_eps));
+                            for (size_t j = 0; j < H; ++j) {
+                                float v = bf16_to_f32(row0[j]) * inv_rms * bf16_to_f32(s.h_dflare_embed_norm[j]);
+                                uint32_t u = 0; std::memcpy(&u, &v, 4);
+                                u += 0x7FFFu + ((u >> 16) & 1u);
+                                row0[j] = static_cast<uint16_t>(u >> 16);
+                            }
+                        }
+                        for (int64_t i = 1; i < B; ++i) {
+                            std::memcpy(static_cast<uint8_t*>(s.h_emb_block_pin) + static_cast<size_t>(i) * s.h_row_bytes,
+                                        s.h_dflare_mask_embed.data(), s.h_row_bytes);
+                        }
+                    }
+                    if (!gather_ok ||
                         !hip_ok(hipMemcpyAsync(s.d_emb_block, s.h_emb_block_pin,
                                                static_cast<size_t>(B) * s.h_row_bytes,
                                                hipMemcpyHostToDevice, s.stream), "H2D block_emb")) {
@@ -8694,7 +9084,9 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return Status::error(StatusCode::BackendError, "draft hn pad copy failed");
                 }
-                if (Status st = s.draft_lm_exec.run(*s.draft_lm_b, s.stream); !st) { s.clear_prefix_cache_unlocked(); return st; }
+                if (!s.dcfg.dflare) {
+                    if (Status st = s.draft_lm_exec.run(*s.draft_lm_b, s.stream); !st) { s.clear_prefix_cache_unlocked(); return st; }
+                }
                 const auto t_dr1 = std::chrono::steady_clock::now();
                 out.spec_draft_ms += std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
 
@@ -8723,6 +9115,64 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                             !hip_ok(hipStreamSynchronize(s.stream), "sync markov")) {
                             s.clear_prefix_cache_unlocked();
                             return Status::error(StatusCode::BackendError, "markov chain D2H/sync failed");
+                        }
+                    } else if (s.dcfg.dflare) {
+                        proposed_count = cur_cap;
+                        if (!hip_ok(hipMemsetAsync(s.d_dflare_state, 0,
+                                                   static_cast<size_t>(s.dcfg.markov_rank) * sizeof(uint16_t), s.stream), "zero dflare state")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "zero dflare state failed");
+                        }
+                        for (int64_t i = 0; i < proposed_count; ++i) {
+                            const int32_t prev = (i == 0) ? anchor_tok : draft_tokens[static_cast<size_t>(i - 1)];
+                            const int64_t R = s.dcfg.markov_rank;
+                            if (!s.h_dflare_w1.empty() && prev >= 0 &&
+                                static_cast<size_t>(prev) < s.h_dflare_w1s.size()) {
+                                const uint16_t hs = s.h_dflare_w1s[static_cast<size_t>(prev)];
+                                uint32_t se = (static_cast<uint32_t>(hs) & 0x8000u) << 16;
+                                uint32_t ex = (static_cast<uint32_t>(hs) >> 10) & 0x1Fu;
+                                uint32_t mn = static_cast<uint32_t>(hs) & 0x3FFu;
+                                uint32_t fu = (ex == 0) ? se : ((ex == 31) ? (se | 0x7F800000u | (mn << 13)) : (se | ((ex + 112u) << 23) | (mn << 13)));
+                                float sc = 0.0f;
+                                std::memcpy(&sc, &fu, 4);
+                                const int8_t* row = s.h_dflare_w1.data() + static_cast<size_t>(prev) * static_cast<size_t>(R);
+                                for (int64_t j = 0; j < R; ++j) {
+                                    float v = static_cast<float>(row[j]) * sc;
+                                    uint32_t u = 0; std::memcpy(&u, &v, 4);
+                                    u += 0x7FFFu + ((u >> 16) & 1u);
+                                    s.h_dflare_prev_emb[static_cast<size_t>(j)] = static_cast<uint16_t>(u >> 16);
+                                }
+                            } else {
+                                std::fill(s.h_dflare_prev_emb.begin(), s.h_dflare_prev_emb.end(), 0u);
+                            }
+                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_prev_emb, s.h_dflare_prev_emb.data(),
+                                                       static_cast<size_t>(R) * sizeof(uint16_t),
+                                                       hipMemcpyHostToDevice, s.stream), "H2D dflare prev_emb")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "H2D dflare prev_emb failed");
+                            }
+                            if (Status st = s.markov_execs[static_cast<size_t>(i)].run(*s.markov_bs[static_cast<size_t>(i)], s.stream); !st) {
+                                s.clear_prefix_cache_unlocked();
+                                return st;
+                            }
+                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_state, s.d_dflare_next_state,
+                                                       static_cast<size_t>(R) * sizeof(uint16_t),
+                                                       hipMemcpyDeviceToDevice, s.stream), "D2D dflare state")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "D2D dflare state failed");
+                            }
+                            if (Status st = s.dflare_lm_exec.run(*s.dflare_lm_b, s.stream); !st) {
+                                s.clear_prefix_cache_unlocked();
+                                return st;
+                            }
+                            int32_t tok = 0;
+                            if (!hip_ok(hipMemcpyAsync(&tok, s.d_draft_base_argmax, sizeof(int32_t),
+                                                       hipMemcpyDeviceToHost, s.stream), "D2H dflare tok") ||
+                                !hip_ok(hipStreamSynchronize(s.stream), "sync dflare step")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "dflare step D2H/sync failed");
+                            }
+                            draft_tokens[static_cast<size_t>(i)] = tok;
                         }
                     } else {
                         for (int64_t i = 0; i < B && i < s.draft_cap_limit; ++i) {
@@ -8935,6 +9385,15 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 if (Status st = s.ctx_verify_exec.run(*s.ctx_verify_b, s.stream); !st) {
                     s.clear_prefix_cache_unlocked();
                     return st;
+                }
+                if (s.dcfg.dflare) {
+                    const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                    const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_verify) +
+                                         static_cast<size_t>(m) * hb;
+                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx verify")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2D dflare ctx verify failed");
+                    }
                 }
                 s.advance_draft_start(p, accepted_rows, old_cur, ctx_drop);
                 s.draft_ctx_len = ctx_new_len;

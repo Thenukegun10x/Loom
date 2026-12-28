@@ -128,7 +128,8 @@ Status Bindings::set_input(uint32_t index, void* ptr) {
 
 Status Bindings::set_output(uint32_t index, void* ptr) {
     if (index >= outputs_.size()) {
-        return Status::error(StatusCode::InvalidArg, "output binding index out of range");
+        return Status::error(StatusCode::InvalidArg,
+                             "output binding index out of range (" + std::to_string(index) + " >= " + std::to_string(outputs_.size()) + ")");
     }
     outputs_[index] = ptr;
     return Status::ok();

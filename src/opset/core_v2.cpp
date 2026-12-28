@@ -4462,6 +4462,63 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     }
     {
         OpSchema s;
+        s.domain = "core"; s.name = "dflare_fuse_norm"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"tap0", dtype_bit(DType::BF16), false, false},
+            {"tap1", dtype_bit(DType::BF16), false, false},
+            {"tap2", dtype_bit(DType::BF16), false, false},
+            {"tap3", dtype_bit(DType::BF16), false, false},
+            {"fuse_w", dtype_bit(DType::BF16), false, false},
+            {"norm_w", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"row", AttrKind::I64, false}, {"eps", AttrKind::F64, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& t0 = c.inputs[0];
+            if (t0.dtype != DType::BF16 || t0.rank != 2) {
+                return Status::error(StatusCode::VerifyFailed, "core.dflare_fuse_norm@v2: expected BF16 [M,H] taps");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dflare_rnn_gates"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"state", dtype_bit(DType::BF16), false, false},
+            {"prev_emb", dtype_bit(DType::BF16), false, false},
+            {"hidden", dtype_bit(DType::BF16), false, false},
+            {"ctx", dtype_bit(DType::BF16), false, false},
+            {"rnn_w", dtype_bit(DType::BF16), false, false},
+            {"rnn_b", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"next_state", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            if (c.inputs[0].dtype != DType::BF16 || c.inputs[0].rank != 2 ||
+                c.inputs[2].dtype != DType::BF16 || c.inputs[2].rank != 2) {
+                return Status::error(StatusCode::VerifyFailed, "core.dflare_rnn_gates@v2: expected BF16 [1,R] and [1,H]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {1, c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
         s.domain = "core"; s.name = "lfm3_audio_sdpa"; s.since_version = 2;
         s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {

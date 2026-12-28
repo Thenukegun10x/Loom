@@ -1867,6 +1867,10 @@ from dflash2 import (
     make_kv_tree_compact_launcher,
     make_lfm3_shortconv_commit_launcher,
 )
+from dflare import (
+    make_dflare_fuse_norm_launcher,
+    make_dflare_rnn_gates_launcher,
+)
 from moe_v2 import (
     make_argmax_launcher,
     make_moe_align_sort_launcher,
@@ -1962,6 +1966,8 @@ FACTORIES = {
     "dflash2_lattice": make_dflash2_lattice_launcher,
     "dflash2_tree": make_dflash2_tree_launcher,
     "dflash2_gather_rows": make_dflash2_gather_rows_launcher,
+    "dflare_fuse_norm": make_dflare_fuse_norm_launcher,
+    "dflare_rnn_gates": make_dflare_rnn_gates_launcher,
     "kv_tree_compact": make_kv_tree_compact_launcher,
     "cca": make_cca_launcher,
     "cca_state": make_cca_state_launcher,

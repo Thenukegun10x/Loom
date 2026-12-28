@@ -344,6 +344,8 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_bias_add_bf16
     flydsl_lfm3_vision_conv2d_bf16
     flydsl_lfm3_audio_shortconv_bf16
+    flydsl_dflare_fuse_norm_bf16
+    flydsl_dflare_rnn_gates_bf16
     flydsl_lfm3_audio_sdpa_bf16
   )
 
@@ -401,6 +403,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/zaya.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/vision_v2.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/audio_v2.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dflare.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_copy.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_page.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_les.py"

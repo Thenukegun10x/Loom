@@ -5261,6 +5261,31 @@ static Status launch_flydsl_lfm3_audio_shortconv_bf16(void* const* bufs, const L
     return Status::ok();
 }}
 """)
+    if "flydsl_dflare_fuse_norm_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflare_fuse_norm_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dflare_fuse_norm_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& t0 = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(t0.dims[0]);
+    const int32_t H = static_cast<int32_t>(t0.dims[1]);
+    const int32_t row = ctx.attrs ? static_cast<int32_t>(ctx.attrs->get_i64("row", 0)) : 0;
+    const float eps = ctx.attrs ? static_cast<float>(ctx.attrs->get_f64("eps", 1e-6)) : 1e-6f;
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[ctx.num_inputs], M, H, row, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "dflare_fuse_norm failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
+    if "flydsl_dflare_rnn_gates_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflare_rnn_gates_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dflare_rnn_gates_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t R = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    const int32_t H = static_cast<int32_t>(ctx.inputs[2].dims[1]);
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[ctx.num_inputs], R, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "dflare_rnn_gates failed (rc=" + std::to_string(rc) + ")");
+    return Status::ok();
+}}
+""")
     if "flydsl_lfm3_audio_sdpa_bf16" in entry_ids:
         sym = f"loom_aot_flydsl_lfm3_audio_sdpa_bf16_{arch}"
         parts.append(f"""
@@ -5289,6 +5314,8 @@ def _emit_vision_reg(entry_ids: set, arch: str) -> str:
         ("flydsl_bias_add_bf16", "bias_add", "{DType::BF16, DType::BF16}"),
         ("flydsl_lfm3_vision_conv2d_bf16", "lfm3_vision_conv2d", "{DType::BF16, DType::BF16, DType::BF16}"),
         ("flydsl_lfm3_audio_shortconv_bf16", "lfm3_audio_shortconv", "{DType::BF16, DType::BF16}"),
+        ("flydsl_dflare_fuse_norm_bf16", "dflare_fuse_norm", "{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16}"),
+        ("flydsl_dflare_rnn_gates_bf16", "dflare_rnn_gates", "{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16}"),
         ("flydsl_lfm3_audio_sdpa_bf16", "lfm3_audio_sdpa", "{DType::BF16, DType::BF16, DType::BF16}"),
     ]
     for kid, op_name, in_dt in specs:
@@ -6575,6 +6602,9 @@ def main() -> int:
     audio_file = kernels_dir / "audio_v2.py"
     if audio_file.is_file():
         dep_files.append(audio_file.resolve())
+    dflare_file = kernels_dir / "dflare.py"
+    if dflare_file.is_file():
+        dep_files.append(dflare_file.resolve())
     expert_copy_file = kernels_dir / "expert_copy.py"
     expert_copy_file = expert_copy_file.resolve() if expert_copy_file.is_file() else None
     expert_page_file = kernels_dir / "expert_page.py"
