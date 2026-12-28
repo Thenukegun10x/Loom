@@ -92,5 +92,57 @@ int main() {
     auto wav = encode_wav_pcm16(pcm.data(), pcm.size(), 24000);
     CHECK(wav.size() == 44u + pcm.size() * 2u);
 
+    // 4. Optional PyTorch parity check (LOOM_AUDIO_OUT_PARITY_DIR=<scratch>).
+    if (const char* pdir = std::getenv("LOOM_AUDIO_OUT_PARITY_DIR"); pdir && pdir[0]) {
+        auto read_bin = [](const std::string& p) -> std::vector<uint8_t> {
+            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+            if (!ifs) return {};
+            const auto sz = static_cast<size_t>(ifs.tellg());
+            ifs.seekg(0, std::ios::beg);
+            std::vector<uint8_t> buf(sz);
+            ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+            return buf;
+        };
+        const std::string base(pdir);
+        auto hb = read_bin(base + "/ao_h_bf16.bin");
+        auto lb = read_bin(base + "/ao_depth_logits_f32.bin");
+        auto cb = read_bin(base + "/ao_codes_i32.bin");
+        auto pb = read_bin(base + "/ao_codec_pcm_f32.bin");
+        if (!hb.empty() && !lb.empty() && !cb.empty() && !pb.empty()) {
+            const uint16_t* hptr = reinterpret_cast<const uint16_t*>(hb.data());
+            std::vector<int32_t> zcodes(12, 0);
+            std::vector<uint8_t> all_m(12, 1u);
+            std::vector<float> got_l;
+            CHECK(out_runner.depth_forward(hptr, zcodes.data(), all_m.data(), got_l));
+            const float* ref_l = reinterpret_cast<const float*>(lb.data());
+            double max_a = 0.0, sum_a = 0.0, sq = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < got_l.size(); ++i) {
+                double a = got_l[i], b = ref_l[i], d = std::abs(a - b);
+                max_a = std::max(max_a, d); sum_a += d; sq += d * d;
+                dot += a * b; na += a * a; nb += b * b;
+            }
+            std::printf("[parity:depth_logits] max_abs=%.6f mean_abs=%.6f rel_l2=%.6f cos=%.8f\n",
+                        max_a, sum_a / got_l.size(), std::sqrt(sq) / (std::sqrt(nb) + 1e-30),
+                        dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
+
+            const int32_t* cptr = reinterpret_cast<const int32_t*>(cb.data());
+            std::vector<float> got_p;
+            CHECK(out_runner.decode_codes_to_pcm(cptr, 4, got_p));
+            const float* ref_p = reinterpret_cast<const float*>(pb.data());
+            CHECK(got_p.size() * 4u == pb.size());
+            double pmax = 0.0, psum = 0.0, psq = 0.0, pdot = 0.0, pna = 0.0, pnb = 0.0;
+            for (size_t i = 320; i + 320 < got_p.size(); ++i) {
+                double a = got_p[i], b = ref_p[i], d = std::abs(a - b);
+                pmax = std::max(pmax, d); psum += d; psq += d * d;
+                pdot += a * b; pna += a * a; pnb += b * b;
+            }
+            const size_t n_int = got_p.size() - 640u;
+            std::printf("[parity:codec_pcm_interior] len=%zu max_abs=%.6f mean_abs=%.6f rel_l2=%.6f cos=%.8f rms_got=%.5f rms_ref=%.5f\n",
+                        n_int, pmax, psum / n_int, std::sqrt(psq) / (std::sqrt(pnb) + 1e-30),
+                        pdot / (std::sqrt(pna) * std::sqrt(pnb) + 1e-30),
+                        std::sqrt(pna / n_int), std::sqrt(pnb / n_int));
+        }
+    }
+
     TEST_MAIN_END();
 }

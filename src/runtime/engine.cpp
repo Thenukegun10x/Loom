@@ -6684,16 +6684,50 @@ Status LoomEngine::generate_audio(const std::vector<int32_t>& prompt_ids, int ma
     }
 
     // 3. Autoregressive audio frame loop.
+    // build_lfm3_decoder_graph omits model.embedding_norm when emit_lm_head=false;
+    // apply it to h_last before passing into depth_decoder!
+    const WeightTensor* en_wt = s.weights ? s.weights->find("model.embedding_norm.weight") : nullptr;
+    if (!en_wt || en_wt->desc.dtype != DType::BF16) {
+        (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+        return Status::error(StatusCode::Unsupported, "audio output requires BF16 model.embedding_norm.weight");
+    }
+    std::vector<uint16_t> en_w_bf16(static_cast<size_t>(H));
+    if (hipMemcpy(en_w_bf16.data(), en_wt->device_ptr, row_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+        (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
+        return Status::error(StatusCode::BackendError, "failed reading model.embedding_norm.weight");
+    }
+    auto apply_emb_norm = [&](const std::vector<uint16_t>& in, std::vector<uint16_t>& out_n) {
+        out_n.resize(static_cast<size_t>(H));
+        double sq = 0.0;
+        for (int64_t i = 0; i < H; ++i) {
+            uint32_t u = static_cast<uint32_t>(in[static_cast<size_t>(i)]) << 16;
+            float fv = 0.0f; std::memcpy(&fv, &u, 4);
+            sq += static_cast<double>(fv) * static_cast<double>(fv);
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(sq / static_cast<double>(H) + s.cfg.rms_norm_eps));
+        for (int64_t i = 0; i < H; ++i) {
+            uint32_t u = static_cast<uint32_t>(in[static_cast<size_t>(i)]) << 16;
+            uint32_t uw = static_cast<uint32_t>(en_w_bf16[static_cast<size_t>(i)]) << 16;
+            float fv = 0.0f, wv = 0.0f; std::memcpy(&fv, &u, 4); std::memcpy(&wv, &uw, 4);
+            float res = fv * inv * wv;
+            uint32_t r = 0; std::memcpy(&r, &res, 4);
+            r += 0x7FFFu + ((r >> 16) & 1u);
+            out_n[static_cast<size_t>(i)] = static_cast<uint16_t>(r >> 16);
+        }
+    };
+
     const auto t_dec0 = std::chrono::steady_clock::now();
     const int eos_code = static_cast<int>(s.audio_out_runner->config().audio_eos_code);
     std::vector<int32_t> all_codes;
     std::vector<int32_t> frame_codes;
     std::vector<uint16_t> frame_emb;
+    std::vector<uint16_t> h_norm;
     int n_frames = 0;
     out.finish_reason = FinishReason::Length;
     for (int f = 0; f < max_frames; ++f) {
+        apply_emb_norm(h_last, h_norm);
         if (Status st = s.audio_out_runner->sample_frame(
-                h_last.data(), frame_codes, /*greedy=*/false,
+                h_norm.data(), frame_codes, /*greedy=*/false,
                 /*temperature=*/0.4f, /*top_k=*/64, /*repetition_penalty=*/1.2f,
                 all_codes.empty() ? nullptr : all_codes.data(), n_frames); !st) {
             (void)hipFree(d_emb_1); (void)hipFree(d_h_1);
