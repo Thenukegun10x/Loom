@@ -130,10 +130,21 @@ void ExpertTier::release() {
     cpu_miss_pool_.reset();
     cpu_w13_row_sums_.clear();
     cpu_w2_row_sums_.clear();
+    cpu_last_miss_.clear();
+    cpu_layer_tick_.clear();
+    cpu_refs_buf_.clear();
     cpu_miss_ = false;
     cpu_pending_ids_dev_ = nullptr;
     cpu_pending_w_dev_ = nullptr;
 #if LOOM_HAS_HIP
+    for (void*& ep : cpu_promo_evs_) {
+        if (ep) {
+            (void)hipEventDestroy(static_cast<hipEvent_t>(ep));
+            ep = nullptr;
+        }
+    }
+    cpu_promo_evs_.clear();
+    cpu_promo_pending_.clear();
     if (h_cpu_miss_out_pin_) { (void)hipHostFree(h_cpu_miss_out_pin_); h_cpu_miss_out_pin_ = nullptr; }
     d_cpu_miss_out_ = nullptr;
     if (h_cpu_act_pin_) { (void)hipHostFree(h_cpu_act_pin_); h_cpu_act_pin_ = nullptr; }
@@ -1235,6 +1246,26 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             return Status::error(StatusCode::OutOfMemory, "ExpertTier failed allocating CPU-miss pinned buffers");
         }
         std::memset(h_cpu_miss_out_pin_, 0, static_cast<size_t>(n_moe_layers_) * cpu_miss_H_ * sizeof(uint16_t));
+        cpu_promo_evs_.assign(n_moe_layers_, nullptr);
+        cpu_promo_pending_.assign(n_moe_layers_, 0u);
+        for (uint32_t mi = 0; mi < n_moe_layers_; ++mi) {
+            hipEvent_t pe = nullptr;
+            if (hipEventCreateWithFlags(&pe, hipEventDisableTiming) != hipSuccess) {
+                if (pe) (void)hipEventDestroy(pe);
+                release();
+                return Status::error(StatusCode::BackendError, "ExpertTier failed creating CPU-miss promo event");
+            }
+            cpu_promo_evs_[mi] = pe;
+        }
+        cpu_promo_mode_ = 1; // Default: repeat-miss promotion (cuts PCIe+DDR5 contention).
+        if (const char* pm = std::getenv("LOOM_CPU_MISS_PROMO"); pm && pm[0]) {
+            if (std::strcmp(pm, "all") == 0) cpu_promo_mode_ = 0;
+            else if (std::strcmp(pm, "repeat") == 0) cpu_promo_mode_ = 1;
+            else if (std::strcmp(pm, "off") == 0 || std::strcmp(pm, "0") == 0) cpu_promo_mode_ = 2;
+        }
+        cpu_last_miss_.assign(static_cast<size_t>(n_moe_layers_) * n_experts_, 0u);
+        cpu_layer_tick_.assign(n_moe_layers_, 0u);
+        cpu_refs_buf_.resize(static_cast<size_t>(top_k_) * sizeof(CpuRowMajorI8ExpertRef));
         cpu_job_experts_.reserve(top_k_);
         cpu_job_weights_.reserve(top_k_);
         cpu_miss_cmd_.store(0, std::memory_order_relaxed);
@@ -1242,9 +1273,10 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
         cpu_miss_worker_ = std::thread([this]() { cpu_miss_worker_loop(); });
         cpu_miss_ = true;
         const double rs_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rs0).count();
+        const char* pm_name = (cpu_promo_mode_ == 1) ? "repeat" : (cpu_promo_mode_ == 2) ? "off" : "all";
         std::fprintf(stderr,
-                     "[cpu_miss] enabled: Inkling L%u+ zero-copy row-major vpdpbusd (threads=%u, H=%u, I=%u, row_sum=%.2f MiB, init=%.1f ms)\n",
-                     first_moe_layer_, n_threads, cpu_miss_H_, cpu_miss_I_,
+                     "[cpu_miss] enabled: Inkling L%u+ zero-copy row-major vpdpbusd (threads=%u, promo=%s, H=%u, I=%u, row_sum=%.2f MiB, init=%.1f ms)\n",
+                     first_moe_layer_, n_threads, pm_name, cpu_miss_H_, cpu_miss_I_,
                      static_cast<double>(n_moe_layers_) * n_experts_ * (N13 + cpu_miss_H_) * sizeof(int32_t) / (1024.0 * 1024.0),
                      rs_ms);
     }
@@ -2181,6 +2213,7 @@ void ExpertTier::reset_stats() {
     cpu_miss_experts_ = 0;
     cpu_miss_hits_ = 0;
     cpu_miss_ms_ = 0.0;
+    cpu_promo_count_ = 0;
 }
 
 ExpertTierStats ExpertTier::stats() const {
@@ -2264,7 +2297,11 @@ void ExpertTier::cpu_miss_worker_loop() {
             const PlaneInfo& p_w2 = lm.planes[static_cast<size_t>(MoETensorKind::UpW)];
             const PlaneInfo& p_ws2 = lm.planes[static_cast<size_t>(MoETensorKind::UpS)];
             const uint32_t N13 = 2u * cpu_miss_I_;
-            std::vector<CpuRowMajorI8ExpertRef> refs(n_miss);
+            CpuRowMajorI8ExpertRef* refs = reinterpret_cast<CpuRowMajorI8ExpertRef*>(cpu_refs_buf_.data());
+            if (cpu_refs_buf_.size() < static_cast<size_t>(n_miss) * sizeof(CpuRowMajorI8ExpertRef)) {
+                cpu_refs_buf_.resize(static_cast<size_t>(n_miss) * sizeof(CpuRowMajorI8ExpertRef));
+                refs = reinterpret_cast<CpuRowMajorI8ExpertRef*>(cpu_refs_buf_.data());
+            }
             for (uint32_t i = 0; i < n_miss; ++i) {
                 const int32_t er = cpu_job_experts_[i];
                 if (er < 0 || static_cast<uint32_t>(er) >= n_experts_) {
@@ -2286,7 +2323,7 @@ void ExpertTier::cpu_miss_worker_loop() {
                 (void)cpu_inkling_moe_i8_m1_cpu(
                     h_cpu_act_pin_, cpu_miss_H_, cpu_miss_I_,
                     cpu_miss_gate_cap_, cpu_miss_up_cap_,
-                    refs.data(), cpu_job_weights_.data(), n_miss,
+                    refs, cpu_job_weights_.data(), n_miss,
                     out_ptr, cpu_miss_pool_.get());
             }
         } else {
@@ -2355,9 +2392,10 @@ Status ExpertTier::launch_cpu_miss(uint32_t moe_idx, void* act_bf16_dev, void* c
     cpu_miss_hits_ += layer_hits;
     cpu_miss_experts_ += cpu_job_experts_.size();
 
-    // Ensure any earlier async promotions into VRAM finished before GPU reads hit slots.
-    if (copy_done_ev_) {
-        (void)hipStreamWaitEvent(hs, static_cast<hipEvent_t>(copy_done_ev_), 0);
+    // Wait ONLY on this layer's previous async promotion event (if any).
+    if (moe_idx < cpu_promo_pending_.size() && cpu_promo_pending_[moe_idx] != 0u && cpu_promo_evs_[moe_idx]) {
+        (void)hipStreamWaitEvent(hs, static_cast<hipEvent_t>(cpu_promo_evs_[moe_idx]), 0);
+        cpu_promo_pending_[moe_idx] = 0u;
     }
 
     // Immediately push remapped slot IDs back to GPU so hit experts start running NOW.
@@ -2373,15 +2411,24 @@ Status ExpertTier::launch_cpu_miss(uint32_t moe_idx, void* act_bf16_dev, void* c
 
     // Async promote missed experts into unpinned VRAM LRU slots on copy_stream_
     // so future tokens hit in VRAM while CPU handles THIS token immediately.
-    if (!cpu_job_experts_.empty() && copy_stream_ && copy_done_ev_ && policy_.n_perm() > 0u) {
+    if (cpu_promo_mode_ != 2 && !cpu_job_experts_.empty() && copy_stream_ &&
+        moe_idx < cpu_promo_evs_.size() && cpu_promo_evs_[moe_idx] && policy_.n_perm() > 0u) {
         hipStream_t cs = static_cast<hipStream_t>(copy_stream_);
         const LayerMeta& lm = layers_[moe_idx];
         const uint8_t* layer_host = static_cast<const uint8_t*>(host_slab_) + lm.host_layer_offset;
         uint8_t* layer_vram = static_cast<uint8_t*>(vram_pool_) + lm.vram_layer_offset;
+        const uint64_t tick = ++cpu_layer_tick_[moe_idx];
+        const size_t lm_base = static_cast<size_t>(moe_idx) * n_experts_;
+        const uint64_t win = policy_.n_perm() > 0u ? 64u : 0u;
         bool queued_any = false;
         uint64_t promo_bytes = 0;
         for (int32_t e : cpu_job_experts_) {
             if (e < 0 || static_cast<uint32_t>(e) >= n_experts_) continue;
+            if (cpu_promo_mode_ == 1) {
+                const uint64_t prev = cpu_last_miss_[lm_base + static_cast<size_t>(e)];
+                cpu_last_miss_[lm_base + static_cast<size_t>(e)] = tick;
+                if (prev == 0u || (tick - prev) > win) continue;
+            }
             const int32_t dst_slot = policy_.insert_if_unpinned(moe_idx, e);
             if (dst_slot < 0) continue;
             const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
@@ -2393,10 +2440,12 @@ Status ExpertTier::launch_cpu_miss(uint32_t moe_idx, void* act_bf16_dev, void* c
                     queued_any = true;
                 }
             }
+            ++cpu_promo_count_;
         }
         if (queued_any) {
             bytes_h2d_ += promo_bytes;
-            (void)hipEventRecord(static_cast<hipEvent_t>(copy_done_ev_), cs);
+            (void)hipEventRecord(static_cast<hipEvent_t>(cpu_promo_evs_[moe_idx]), cs);
+            cpu_promo_pending_[moe_idx] = 1u;
         }
     }
     return Status::ok();

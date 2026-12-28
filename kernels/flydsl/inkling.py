@@ -1065,28 +1065,38 @@ def make_inkling_moe_i8_w2_reduce_launcher(
                 mk_i = m * top_k + k_i
                 e_raw = IDS[mk_i]
                 e_ok = (e_raw >= fx.Int32(0)) & (e_raw < E)
-                e = fx.min(fx.max(e_raw, fx.Int32(0)), E - fx.Int32(1))
-                rw = e_ok.select(WEIGHTS[mk_i] * XS[mk_i], fx.Float32(0.0))
-                w_row0 = (e * H + row_base) * k_u4
-                x_row0 = mk_i * k_u4
+                if_op = scf.IfOp(
+                    e_ok.ir_value(),
+                    [ir.F32Type.get() for _ in range_constexpr(rows_per_group)],
+                    has_else=True,
+                )
+                with ir.InsertionPoint(if_op.then_block):
+                    e = fx.min(fx.max(e_raw, fx.Int32(0)), E - fx.Int32(1))
+                    rw = WEIGHTS[mk_i] * XS[mk_i]
+                    w_row0 = (e * H + row_base) * k_u4
+                    x_row0 = mk_i * k_u4
 
-                def _body(g, accs):
-                    xv = _load_vec(x_atom, 4, fx.Int32, x_d, x_row0 + g)
-                    nxt = []
-                    for r in range_constexpr(rows_per_group):
-                        wv = _load_vec(w_atom, 4, fx.Int32, w_d, w_row0 + fx.Int32(r) * k_u4 + g)
-                        a = accs[r]
-                        for j in range_constexpr(4):
-                            a = _sdot4_i32(xv[j], wv[j], a)
-                        nxt.append(a)
-                    return nxt
+                    def _body(g, accs):
+                        xv = _load_vec(x_atom, 4, fx.Int32, x_d, x_row0 + g)
+                        nxt = []
+                        for r in range_constexpr(rows_per_group):
+                            wv = _load_vec(w_atom, 4, fx.Int32, w_d, w_row0 + fx.Int32(r) * k_u4 + g)
+                            a = accs[r]
+                            for j in range_constexpr(4):
+                                a = _sdot4_i32(xv[j], wv[j], a)
+                            nxt.append(a)
+                        return nxt
 
-                zeros = [fx.Int32(0) for _ in range_constexpr(rows_per_group)]
-                loc = _scf_for(lg_lane, k_u4, fx.Int32(lane_group), zeros, _body)
-                return [e_ok.select(
-                            accs_f[r] + _i32_to_f32(loc[r]) * rw * WS2[e * H + row_base + fx.Int32(r)].to(fx.Float32),
-                            accs_f[r])
-                        for r in range_constexpr(rows_per_group)]
+                    zeros = [fx.Int32(0) for _ in range_constexpr(rows_per_group)]
+                    loc = _scf_for(lg_lane, k_u4, fx.Int32(lane_group), zeros, _body)
+                    then_vals = [
+                        (accs_f[r] + _i32_to_f32(loc[r]) * rw * WS2[e * H + row_base + fx.Int32(r)].to(fx.Float32)).ir_value()
+                        for r in range_constexpr(rows_per_group)
+                    ]
+                    scf.yield_(then_vals)
+                with ir.InsertionPoint(if_op.else_block):
+                    scf.yield_([accs_f[r].ir_value() for r in range_constexpr(rows_per_group)])
+                return [fx.Float32(if_op.results[r]) for r in range_constexpr(rows_per_group)]
 
             idx_ty = ir.IndexType.get()
             i32_ty = ir.IntegerType.get_signless(32)

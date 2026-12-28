@@ -404,6 +404,13 @@ private:
     uint64_t cpu_miss_experts_ = 0;
     uint64_t cpu_miss_hits_ = 0;
     double cpu_miss_ms_ = 0.0;
+    uint64_t cpu_promo_count_ = 0;
+    int cpu_promo_mode_ = 0; // 0=all, 1=repeat, 2=off
+    std::vector<void*> cpu_promo_evs_;
+    std::vector<uint8_t> cpu_promo_pending_;
+    std::vector<uint64_t> cpu_last_miss_; // [n_moe_layers * n_experts]
+    std::vector<uint64_t> cpu_layer_tick_;
+    std::vector<uint8_t> cpu_refs_buf_;   // pre-allocated CpuRowMajorI8ExpertRef scratch
     void cpu_miss_worker_loop();
     void stop_cpu_miss_worker();
 };
