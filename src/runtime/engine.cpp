@@ -1373,27 +1373,44 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
             if (Status st = bind_in(kn, kv_desc, kv.layer_k(l), kc); !st) return st;
             if (Status st = bind_in(vn, kv_desc, kv.layer_v(l), vc); !st) return st;
             const bool is_slide = (kind == 2);
+            const bool is_kv_i8 = (kv_desc.dtype == DType::INT8);
             std::vector<uint32_t> q_rot;
-            std::vector<uint32_t> rope_inputs = {q_n, k_n, v3, is_slide ? cos_slide : cos_full,
-                                                 is_slide ? sin_slide : sin_full, pos_tid, kc, vc};
-            if (tree_verify) rope_inputs.push_back(tree_depth_tid);
-            if (Status st = gb.add_node("core", "rope_kv_append", rope_inputs,
-                                        1, rope_attrs, {}, q_rot); !st) return st;
             std::vector<uint32_t> so;
-            if (tree_verify) {
-                AttrMap sdpa_attrs;
-                sdpa_attrs.set("scale", 0.0);
-                sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
-                if (Status st = gb.add_node("core", "sdpa_kv_tree",
-                                            {q_rot[0], kc, vc, seq_tid, tree_depth_tid, tree_anc_tid},
-                                            1, sdpa_attrs, {}, so); !st) return st;
-            } else {
+            if (is_kv_i8 && !tree_verify) {
+                uint32_t ks = 0, vs = 0;
+                const TensorDesc kvs_desc = kv.kv_scale_desc();
+                if (Status st = bind_in("l" + std::to_string(l) + ".k_scale", kvs_desc, kv.layer_k_scale(l), ks); !st) return st;
+                if (Status st = bind_in("l" + std::to_string(l) + ".v_scale", kvs_desc, kv.layer_v_scale(l), vs); !st) return st;
+                if (Status st = gb.add_node("core", "rope_kv_append_i8",
+                                            {q_n, k_n, v3, is_slide ? cos_slide : cos_full,
+                                             is_slide ? sin_slide : sin_full, pos_tid, kc, vc, ks, vs},
+                                            1, rope_attrs, {}, q_rot); !st) return st;
                 AttrMap sdpa_attrs;
                 sdpa_attrs.set("scale", 0.0);
                 sdpa_attrs.set("causal", true);
                 sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
-                if (m1_exact_attention) sdpa_attrs.set("tiled", false);
-                if (Status st = gb.add_node("core", "sdpa_kv", {q_rot[0], kc, vc, seq_tid}, 1, sdpa_attrs, {}, so); !st) return st;
+                if (Status st = gb.add_node("core", "sdpa_kv_i8", {q_rot[0], kc, vc, ks, vs, seq_tid}, 1, sdpa_attrs, {}, so); !st) return st;
+            } else {
+                std::vector<uint32_t> rope_inputs = {q_n, k_n, v3, is_slide ? cos_slide : cos_full,
+                                                     is_slide ? sin_slide : sin_full, pos_tid, kc, vc};
+                if (tree_verify) rope_inputs.push_back(tree_depth_tid);
+                if (Status st = gb.add_node("core", "rope_kv_append", rope_inputs,
+                                            1, rope_attrs, {}, q_rot); !st) return st;
+                if (tree_verify) {
+                    AttrMap sdpa_attrs;
+                    sdpa_attrs.set("scale", 0.0);
+                    sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
+                    if (Status st = gb.add_node("core", "sdpa_kv_tree",
+                                                {q_rot[0], kc, vc, seq_tid, tree_depth_tid, tree_anc_tid},
+                                                1, sdpa_attrs, {}, so); !st) return st;
+                } else {
+                    AttrMap sdpa_attrs;
+                    sdpa_attrs.set("scale", 0.0);
+                    sdpa_attrs.set("causal", true);
+                    sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
+                    if (m1_exact_attention) sdpa_attrs.set("tiled", false);
+                    if (Status st = gb.add_node("core", "sdpa_kv", {q_rot[0], kc, vc, seq_tid}, 1, sdpa_attrs, {}, so); !st) return st;
+                }
             }
             uint32_t gate3 = 0, gated = 0, flat = 0;
             if (Status st = reshape(g_lin, {Mi, HQ, 1}, gate3); !st) return st;
@@ -5095,8 +5112,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     }
 
     KvCacheConfig kv_cfg;
-    if (s.use_lfm3 && (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8")) {
-        return Status::error(StatusCode::Unsupported, "LFM3 currently requires --kv-dtype bf16");
+    if (s.use_lfm3 && s.use_dflash2 && (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8")) {
+        return Status::error(StatusCode::Unsupported, "LFM3 DFlash2 currently requires --kv-dtype bf16");
     }
     if (s.use_lfm3 && s.cfg.head_dim != 128) {
         return Status::error(StatusCode::Unsupported, "LFM3 currently requires head_dim=128");

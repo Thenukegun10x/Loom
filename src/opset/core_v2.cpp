@@ -389,6 +389,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     sdpa8.attrs = {
         {"scale", AttrKind::F64, false, true, 0.0},
         {"causal", AttrKind::Bool, false, true, true},
+        {"sliding_window", AttrKind::I64, false, true, int64_t{0}},
     };
     sdpa8.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
     sdpa8.verify = [](const OpCallView& c) {

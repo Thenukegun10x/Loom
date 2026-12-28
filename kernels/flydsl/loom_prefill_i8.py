@@ -517,6 +517,7 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
         swizzle: fx.Int32,
         sm_scale_log2: fx.Float32,
         has_seq_len: fx.Int32,
+        sliding_w: fx.Int32,
     ):
         tid = fx.thread_idx.x
         wave_id = tid // 32
@@ -559,6 +560,14 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
         cta_last_pos = fx.min(((q_tile * fx.Int32(BR) + fx.Int32(BR - 1)) // G) + kv_start, S_k - fx.Int32(1))
         nb_causal = fx.min((cta_last_pos // fx.Int32(BLK)) + fx.Int32(1), nb_valid)
         nb_active = (causal != 0).select(nb_causal, nb_valid)
+        zero_sw = fx.Int32(0)
+        use_sw = (causal != 0) & (sliding_w > zero_sw)
+        q_lo = use_sw.select(fx.max(zero_sw, q_abs_pos - sliding_w + fx.Int32(1)), zero_sw)
+        sw_lo_cta = fx.max(zero_sw, cta_first_pos - sliding_w + fx.Int32(1))
+        sw_lo_last = fx.max(zero_sw, cta_last_pos - sliding_w + fx.Int32(1))
+        n_begin = use_sw.select(sw_lo_cta // fx.Int32(BLK), zero_sw)
+        first_full_sw = (sw_lo_last + fx.Int32(BLK - 1)) // fx.Int32(BLK)
+        n_int_start = use_sw.select(fx.max(n_begin, first_full_sw), zero_sw)
         n_full_kv = S_k // fx.Int32(BLK)
         n_full_causal = fx.min((cta_first_pos + fx.Int32(1)) // fx.Int32(BLK), n_full_kv)
         n_unmasked = (causal != 0).select(n_full_causal, n_full_kv)
@@ -695,7 +704,7 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
                         raw_f = sacc[t][e].to(fx.Float32)
                         val = raw_f * sc
                         kp_idx = blk_tok0 + fx.Int32(t * 16) + lg * fx.Int32(8) + fx.Int32(e)
-                        ok_causal = q_valid & (kp_idx <= q_abs_pos) & (kp_idx < S_k)
+                        ok_causal = q_valid & (kp_idx <= q_abs_pos) & (kp_idx < S_k) & (kp_idx >= q_lo)
                         ok_full = q_valid & (kp_idx < S_k)
                         ok = (causal != 0).select(ok_causal, ok_full)
                         val = ok.select(val, neg)
@@ -788,19 +797,31 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
             _wg_barrier()
             return m_out, l_out, o_cur
 
-        # Forward block order: strictly interior unmasked blocks first, then any
-        # block that intersects the causal diagonal for this CTA tile or S_k tail.
+        # Forward block order: left sliding-window edge (masked), then strictly
+        # interior unmasked blocks, then causal diagonal / S_k tail (masked).
         # Preserves small tail probabilities against early max-pinning in unsigned u8 P!
-        n_interior = fx.min(fx.max(nb_active - fx.Int32(1), zero_i), n_unmasked)
-        if n_interior > zero_i:
-            kt_0 = load_k_global(zero_i)
+        n_int_end = fx.min(fx.max(nb_active - fx.Int32(1), zero_i), n_unmasked)
+        n_left_end = fx.min(n_int_start, nb_active)
+        for step in fx.range(n_begin, n_left_end, 1):
+            kt_l = load_k_global(step)
+            store_k_lds(kt_l, zero_i)
+            _wg_barrier()
+            m_old, l_old, o_n = run_block(
+                step, zero_i, zero_i, zero_i, m_old, l_old, oacc,
+                masked_mode=True, prefetch_next_k=False,
+            )
+            for d16 in range_constexpr(8):
+                oacc[d16] = o_n[d16]
+
+        if n_int_end > n_int_start:
+            kt_0 = load_k_global(n_int_start)
             store_k_lds(kt_0, zero_i)
             _wg_barrier()
-            for step in fx.range(n_interior):
-                cur_s = step & fx.Int32(1)
+            for step in fx.range(n_int_start, n_int_end, 1):
+                cur_s = (step - n_int_start) & fx.Int32(1)
                 cur_off = cur_s * stage_stride
                 nxt_off = (cur_s ^ fx.Int32(1)) * stage_stride
-                blk_n = fx.min(step + fx.Int32(1), n_interior - fx.Int32(1))
+                blk_n = fx.min(step + fx.Int32(1), n_int_end - fx.Int32(1))
                 m_old, l_old, o_n = run_block(
                     step, blk_n, cur_off, nxt_off, m_old, l_old, oacc,
                     masked_mode=False, prefetch_next_k=True,
@@ -808,7 +829,8 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
                 for d16 in range_constexpr(8):
                     oacc[d16] = o_n[d16]
 
-        for step in fx.range(n_interior, nb_active, 1):
+        n_right_start = fx.max(n_left_end, n_int_end)
+        for step in fx.range(n_right_start, nb_active, 1):
             kt_m = load_k_global(step)
             store_k_lds(kt_m, zero_i)
             _wg_barrier()
@@ -853,11 +875,12 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
         swizzle: fx.Int32,
         sm_scale_log2: fx.Float32,
         has_seq_len: fx.Int32,
+        sliding_w: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         _loom_prefill_i8_kernel(
             Q, K_PACKED, K_SCALE, K_CH_SCALE, V_PACKED, V_SCALE, OUT, SEQ_LEN,
-            S_q, S_k_cap, S_k_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len,
+            S_q, S_k_cap, S_k_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w,
         ).launch(
             grid=(HKV * n_q_tiles, 1, 1),
             block=(N_THR, 1, 1),
@@ -883,6 +906,7 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
             fx.Int32(64),
             fx.Int32(2),
             fx.Float32(0.0883883476 * _LOG2E),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Stream(None),
         )

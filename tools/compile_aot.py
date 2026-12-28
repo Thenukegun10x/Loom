@@ -348,9 +348,10 @@ static Status launch_loom_decode_i8_pair_bf16(void* const* bufs, const LaunchCon
     void* p_m = ws ? static_cast<void*>(ws + acc_elems) : out_ptr;
     void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
 
+    const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
     int32_t rc = {sk_sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_decode_i8 splitk failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -412,9 +413,10 @@ static Status launch_loom_decode_i8_g4_pair_bf16(void* const* bufs, const Launch
     void* p_m = ws ? static_cast<void*>(ws + acc_elems) : out_ptr;
     void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
 
+    const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
     int32_t rc = {sk4_sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_decode_i8_g4 splitk failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -503,9 +505,10 @@ static Status launch_loom_prefill_i8_kv_i8_pair_bf16(void* const* bufs, const La
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 kv_pack_i8 failed (rc=" + std::to_string(rc) + ")");
     }}
+    const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
     rc = {at_sym}_call(
         bufs[0], k_packed, k_scale, k_ch_scale, v_packed, v_scale, bufs[ctx.num_inputs], seq_len_ptr,
-        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, ctx.stream);
+        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 attn (kv_i8) failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -6091,9 +6094,10 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 kv_pack failed (rc=" + std::to_string(rc) + ")");
     }}
+    const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
     rc = {pf_at_sym}_call(
         bufs[0], k_packed, k_scale, k_ch_scale, v_packed, v_scale, bufs[ctx.num_inputs], seq_len_ptr,
-        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, ctx.stream);
+        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 attn failed (rc=" + std::to_string(rc) + ")");
     }}

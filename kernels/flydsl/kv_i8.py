@@ -345,6 +345,7 @@ def make_loom_decode_i8_splitk_launcher(
         scale: fx.Float32,
         num_splits: fx.Int32,
         has_seq_len: fx.Int32,
+        sliding_w: fx.Int32,
     ):
         kv_grp_blk = fx.block_idx.x
         split_id = fx.block_idx.y
@@ -367,10 +368,12 @@ def make_loom_decode_i8_splitk_launcher(
             cur_pos = (cur > 0).select(cur, fx.Int32(0))
             valid_kv = (cur_pos < KV_CAP).select(cur_pos, KV_CAP)
 
-        total_tiles = (valid_kv + (tile_k - 1)) // tile_k
+        valid_lo = (sliding_w > 0).select(fx.max(fx.Int32(0), valid_kv - sliding_w), fx.Int32(0))
+        span = fx.max(fx.Int32(0), valid_kv - valid_lo)
+        total_tiles = (span + (tile_k - 1)) // tile_k
         tiles_per_split = (total_tiles + num_splits - 1) // num_splits
-        t_begin = split_id * tiles_per_split * tile_k
-        cand_end = (split_id + 1) * tiles_per_split * tile_k
+        t_begin = valid_lo + split_id * tiles_per_split * tile_k
+        cand_end = valid_lo + (split_id + 1) * tiles_per_split * tile_k
         t_end = (cand_end < valid_kv).select(cand_end, valid_kv)
 
         pidx = split_id * HQ + hq
@@ -545,12 +548,13 @@ def make_loom_decode_i8_splitk_launcher(
         scale: fx.Float32,
         num_splits: fx.Int32,
         has_seq_len: fx.Int32,
+        sliding_w: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         grid_x = HQ // fx.Int32(heads_per_cta)
         _loom_decode_i8_splitk_kernel(
             Q, K, V, KS, VS, Y, PARTIAL_ACC, PARTIAL_M, PARTIAL_L, SEQ_LEN,
-            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len,
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w,
         ).launch(
             grid=(grid_x, num_splits, 1),
             block=(block_size, 1, 1),
@@ -574,6 +578,7 @@ def make_loom_decode_i8_splitk_launcher(
             fx.Int32(2),
             fx.Float32(0.0883883476),
             fx.Int32(32),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Stream(None),
         )
