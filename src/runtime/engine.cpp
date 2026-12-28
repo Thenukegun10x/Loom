@@ -5639,6 +5639,14 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     }
 
     if (s.use_draft) {
+        if (s.dcfg.dflare) {
+            if (const char* bme = std::getenv("LOOM_DFLARE_BLOCK_M"); bme && bme[0]) {
+                const int64_t bm = std::strtoll(bme, nullptr, 10);
+                if (bm >= 2 && bm <= s.dcfg.block_size) s.dcfg.block_size = bm;
+            } else if (s.eng_cfg.draft_cap > 0 && std::max<int64_t>(3, s.eng_cfg.draft_cap + 1) < s.dcfg.block_size) {
+                s.dcfg.block_size = std::max<int64_t>(3, s.eng_cfg.draft_cap + 1);
+            }
+        }
         s.draft_B = s.dcfg.block_size;
         s.verify_M = s.dcfg.markov_rank > 0 ? (s.draft_B + 1) : s.draft_B;
         // Pinned staging for DSpark per-round H2D (block params, prev id, verify tokens,
