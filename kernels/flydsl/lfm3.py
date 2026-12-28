@@ -5,6 +5,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, scf
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr
 
 
 def _scf_if_void(cond, body_fn):
@@ -116,5 +117,74 @@ def make_lfm3_shortconv_launcher(dtype_str: str = "bf16"):
         pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
         pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
         return (pb, pb, pb, pi, pb, fx.Int32(1), fx.Int32(2048), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_lfm3_shortconv_tree_launcher(dtype_str: str = "bf16"):
+    """Tree verification short convolution: each row's 7-tap window runs along its
+    tree ancestors (parent chain) and then the pre-verify rolling state. The state
+    is read-only here; state is committed afterwards from the accepted path."""
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = 256
+
+    @flyc.kernel
+    def _tree_kernel(
+        X: fx.Pointer,
+        W: fx.Pointer,
+        STATE: fx.Pointer,
+        PARENT: fx.Pointer,
+        DEPTH: fx.Pointer,
+        Y: fx.Pointer,
+        M: fx.Int32,
+        C: fx.Int32,
+    ):
+        c = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        m = fx.block_idx.y
+        if c < C:
+            if m < M:
+                dt = DEPTH[m]
+                node = m
+                vals = []
+                for i in range_constexpr(7):
+                    from_node = node >= fx.Int32(0)
+                    nidx = fx.max(node, fx.Int32(0))
+                    xv = X[nidx * C + c].to(fx.Float32)
+                    # when the parent chain is exhausted, take state newest -> oldest
+                    s_idx = fx.max(fx.min(fx.Int32(6 - i) + dt, fx.Int32(5)), fx.Int32(0))
+                    sv = STATE[s_idx * C + c].to(fx.Float32)
+                    vals.append(from_node.select(xv, sv))
+                    node = from_node.select(PARENT[nidx], fx.Int32(-1))
+                acc = fx.Float32(0.0)
+                wb = c * fx.Int32(7)
+                for j in range_constexpr(7):
+                    wj = W[wb + fx.Int32(j)].to(fx.Float32)
+                    acc = acc + vals[6 - j] * wj
+                Y[m * C + c] = acc.to(elem_ty)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer,
+        W: fx.Pointer,
+        STATE: fx.Pointer,
+        PARENT: fx.Pointer,
+        DEPTH: fx.Pointer,
+        Y: fx.Pointer,
+        M: fx.Int32,
+        C: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (C + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _tree_kernel(X, W, STATE, PARENT, DEPTH, Y, M, C).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(M, fx.Int32(1)), 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (pb, pb, pb, pi, pi, pb, fx.Int32(16), fx.Int32(2048), fx.Stream(None))
 
     return launch, sample_args

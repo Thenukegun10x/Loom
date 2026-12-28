@@ -685,6 +685,125 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
 
 
 
+def make_sdpa_kv_tree_launcher(dtype_str: str = "bf16"):
+    """Tree-verify GQA attention over paged BF16 KV.
+
+    Row m (a tree node) queries at absolute position qpos = prefix + TREE_DEPTH[m],
+    where prefix = seq_len - M (block rows live in cache slots prefix .. prefix+M-1).
+    Prefix keys attend causally (with optional sliding window at qpos); block keys j
+    attend iff bit (j - prefix) is set in TREE_ANC[m] (ancestor mask incl. root/self).
+    """
+    assert dtype_str == "bf16"
+
+    @flyc.kernel
+    def _sdpa_kv_tree_kernel(
+        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
+        TREE_DEPTH: fx.Pointer, TREE_ANC: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
+        HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32,
+        sliding_w: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        hq = fx.block_idx.y
+        lane = fx.thread_idx.x
+        group = HQ // HKV
+        hkv = hq // group
+        S_k = SEQ_LEN[0]
+        s_clamped = fx.min(fx.max(S_k, fx.Int32(0)), KV_CAP)
+        prefix = fx.max(s_clamped - M, fx.Int32(0))
+        qpos = prefix + TREE_DEPTH[m]
+        anc = TREE_ANC[m]
+        lo_win = (sliding_w > fx.Int32(0)).select(
+            fx.max(fx.Int32(0), qpos - sliding_w + fx.Int32(1)), fx.Int32(0))
+        lo_kv = (sliding_w > fx.Int32(0)).select(fx.min(lo_win, prefix), fx.Int32(0))
+
+        ebits = 16
+        atom_q = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), ebits)
+        atom_kv = fx.make_copy_atom(fx.rocdl.BufferCopy64b(0), ebits)
+        q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(M * HQ * 128, 1)))
+        k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(KV_CAP * HKV * 128, 1)))
+        v_t = fx.rocdl.make_buffer_tensor(fx.make_view(V, fx.make_layout(KV_CAP * HKV * 128, 1)))
+        y_t = fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * HQ * 128, 1)))
+        q_div = fx.logical_divide(q_t, fx.make_layout(4, 1))
+        k_div = fx.logical_divide(k_t, fx.make_layout(4, 1))
+        v_div = fx.logical_divide(v_t, fx.make_layout(4, 1))
+        y_div = fx.logical_divide(y_t, fx.make_layout(4, 1))
+        q_vidx = (m * HQ + hq) * 32 + lane
+        qv = fx.make_rmem_tensor(4, fx.BFloat16)
+        fx.copy(atom_q, fx.slice(q_div, (None, q_vidx)), qv)
+        qfv = fx.memref_load_vec(qv).to(fx.Float32)
+
+        o0 = fx.Float32(0.0)
+        o1 = fx.Float32(0.0)
+        o2 = fx.Float32(0.0)
+        o3 = fx.Float32(0.0)
+        m_prev = fx.Float32(-1e30)
+        l_prev = fx.Float32(0.0)
+        scale_l2 = scale * fx.Float32(_LOG2E)
+
+        for j in fx.range(lo_kv, s_clamped, 1):
+            kv_vidx = (j * HKV + hkv) * 32 + lane
+            kv = fx.make_rmem_tensor(4, fx.BFloat16)
+            fx.copy(atom_kv, fx.slice(k_div, (None, kv_vidx)), kv)
+            kfv = fx.memref_load_vec(kv).to(fx.Float32)
+            dot = (qfv * kfv).reduce(ReductionOp.ADD)
+            score_raw = fx.coop.warp_sum(dot, width=32) * scale_l2
+            is_prefix = j < prefix
+            prefix_ok = (sliding_w == fx.Int32(0)) | ((j + sliding_w) > qpos)
+            row = j - prefix
+            row_safe = fx.max(row, fx.Int32(0))
+            anc_ok = (((anc >> row_safe) & fx.Int32(1)) != fx.Int32(0)) & (row >= fx.Int32(0)) & (row < M)
+            allowed = is_prefix.select(prefix_ok, anc_ok)
+            score = allowed.select(score_raw, fx.Float32(-1e30))
+            vv = fx.make_rmem_tensor(4, fx.BFloat16)
+            fx.copy(atom_kv, fx.slice(v_div, (None, kv_vidx)), vv)
+            vfv = fx.memref_load_vec(vv).to(fx.Float32)
+
+            m_new = (score > m_prev).select(score, m_prev)
+            alpha = fmath.exp2(m_prev - m_new)
+            p = fmath.exp2(score - m_new)
+            l_prev = l_prev * alpha + p
+            m_prev = m_new
+            o0 = o0 * alpha + p * vfv[0]
+            o1 = o1 * alpha + p * vfv[1]
+            o2 = o2 * alpha + p * vfv[2]
+            o3 = o3 * alpha + p * vfv[3]
+
+        inv_l = fx.Float32(1.0) / l_prev
+        out_f = fx.Vector.from_elements([o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l], fx.Float32)
+        out_e = fx.make_rmem_tensor(4, fx.BFloat16)
+        fx.memref_store_vec(out_f.to(fx.BFloat16), out_e)
+        fx.copy(atom_q, out_e, fx.slice(y_div, (None, q_vidx)))
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
+        TREE_DEPTH: fx.Pointer, TREE_ANC: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
+        HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32,
+        sliding_w: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _sdpa_kv_tree_kernel(
+            Q, K, V, SEQ_LEN, TREE_DEPTH, TREE_ANC, Y, M, KV_CAP, HQ, HKV, scale, sliding_w
+        ).launch(grid=(fx.max(M, fx.Int32(1)), HQ, 1), block=(32, 1, 1), stream=stream)
+
+    def sample_args():
+        return (
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
+            fx.Int32(16), fx.Int32(4096), fx.Int32(16), fx.Int32(4),
+            fx.Float32(0.0883883476), fx.Int32(0), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
 def make_sdpa_kv_tiled_launcher(dtype_str: str = "bf16", tile_k: int = 16):
     """4-wave LDS-tiled GQA SDPA over paged KV for prefill (M >= 16).
 

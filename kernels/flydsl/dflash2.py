@@ -3,8 +3,12 @@
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import math as fmath
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, gpu, scf
+
+_LOG2E = 1.4426950408889634
+_LN2 = 0.6931471805599453
 
 
 def _wg_barrier():
@@ -65,8 +69,10 @@ def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int
         STATE_BACKUP: fx.Pointer,
         GATED: fx.Pointer,
         COUNT: fx.Pointer,
+        PATH: fx.Pointer,
         STATE_OUT: fx.Pointer,
         H: fx.Int32,
+        HAS_PATH: fx.Int32,
     ):
         c = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
         if c < H:
@@ -75,7 +81,9 @@ def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int
                 idx = n + fx.Int32(j)
                 from_bak = idx < fx.Int32(6)
                 b_idx = fx.min(idx, fx.Int32(5))
-                g_idx = fx.max(idx - fx.Int32(6), fx.Int32(0))
+                raw_g = fx.max(idx - fx.Int32(6), fx.Int32(0))
+                path_g = PATH[raw_g]
+                g_idx = (HAS_PATH != 0).select(path_g, raw_g)
                 vb = STATE_BACKUP[b_idx * H + c]
                 vg = GATED[g_idx * H + c]
                 STATE_OUT[fx.Int32(j) * H + c] = from_bak.select(vb, vg)
@@ -85,12 +93,14 @@ def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int
         STATE_BACKUP: fx.Pointer,
         GATED: fx.Pointer,
         COUNT: fx.Pointer,
+        PATH: fx.Pointer,
         STATE_OUT: fx.Pointer,
         H: fx.Int32,
+        HAS_PATH: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         gx = (H + fx.Int32(block_size - 1)) // fx.Int32(block_size)
-        _commit_kernel(STATE_BACKUP, GATED, COUNT, STATE_OUT, H).launch(
+        _commit_kernel(STATE_BACKUP, GATED, COUNT, PATH, STATE_OUT, H, HAS_PATH).launch(
             grid=(fx.max(gx, fx.Int32(1)), 1, 1),
             block=(block_size, 1, 1),
             stream=stream,
@@ -99,7 +109,7 @@ def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int
     def sample_args():
         pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
         pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
-        return (pb, pb, pi, pb, fx.Int32(2048), fx.Stream(None))
+        return (pb, pb, pi, pi, pb, fx.Int32(2048), fx.Int32(0), fx.Stream(None))
 
     return launch, sample_args
 
@@ -121,12 +131,14 @@ def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int 
     class TopkShared:
         red_v: fx.Array[fx.Float32, warps, 16]
         red_i: fx.Array[fx.Int32, warps, 16]
+        red_l: fx.Array[fx.Float32, warps]
 
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _topk_kernel(
         LOGITS: fx.Pointer,
         CAND: fx.Pointer,
         UNARY: fx.Pointer,
+        MASS: fx.Pointer,
         WS: fx.Pointer,
         ROWS: fx.Int32,
         V: fx.Int32,
@@ -139,6 +151,7 @@ def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int 
         smem = fx.SharedAllocator().allocate(TopkShared).peek()
         rv_lds = smem.red_v
         ri_lds = smem.red_i
+        rl_lds = smem.red_l
         if row < ROWS:
             src_base = (row + START_ROW) * V
             dst_base = row * V
@@ -170,18 +183,42 @@ def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int 
                         WS[dst_base + gi] = mask_bf
                 _wg_barrier()
 
+            # Log of the top-k softmax mass relative to the full vocabulary.
+            _wg_barrier()
+            top1 = UNARY[row * fx.Int32(k)]
+            def _sum_scan(iv, acc):
+                v = LOGITS[src_base + iv].to(fx.Float32)
+                return [acc[0] + fmath.exp2((v - top1) * fx.Float32(_LOG2E))]
+            lsum, = _scf_for(tid, V, fx.Int32(block_size), [fx.Float32(0.0)], _sum_scan)
+            for d in (16, 8, 4, 2, 1):
+                lsum = lsum + fx.shuffle_xor(lsum, d, width=32)
+            if lane == fx.Int32(0):
+                rl_lds.ptr[warp] = lsum
+            _wg_barrier()
+            if warp == fx.Int32(0):
+                tsum = (lane < fx.Int32(warps)).select(rl_lds.ptr[lane], fx.Float32(0.0))
+                for d in (16, 8, 4, 2, 1):
+                    tsum = tsum + fx.shuffle_xor(tsum, d, width=32)
+                if lane == fx.Int32(0):
+                    s16 = fx.Float32(0.0)
+                    for p in range_constexpr(k):
+                        s16 = s16 + fmath.exp2((UNARY[row * fx.Int32(k) + fx.Int32(p)] - top1) * fx.Float32(_LOG2E))
+                    log_mass = (fmath.log2(s16) - fmath.log2(tsum)) * fx.Float32(_LN2)
+                    MASS[row] = log_mass
+
     @flyc.jit
     def launch(
         LOGITS: fx.Pointer,
         CAND: fx.Pointer,
         UNARY: fx.Pointer,
+        MASS: fx.Pointer,
         WS: fx.Pointer,
         ROWS: fx.Int32,
         V: fx.Int32,
         START_ROW: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        _topk_kernel(LOGITS, CAND, UNARY, WS, ROWS, V, START_ROW).launch(
+        _topk_kernel(LOGITS, CAND, UNARY, MASS, WS, ROWS, V, START_ROW).launch(
             grid=(fx.max(ROWS, fx.Int32(1)), 1, 1),
             block=(block_size, 1, 1),
             stream=stream,
@@ -192,7 +229,7 @@ def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int 
         pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
         pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
         return (
-            pb, pi, pf, pb,
+            pb, pi, pf, pf, pb,
             fx.Int32(15), fx.Int32(128000), fx.Int32(1), fx.Stream(None),
         )
 
@@ -215,6 +252,7 @@ def make_dflash2_lattice_launcher(dtype_str: str = "bf16", rank: int = 256, k: i
         HP: fx.Pointer,
         CAND: fx.Pointer,
         UNARY: fx.Pointer,
+        MASS: fx.Pointer,
         ANCHOR: fx.Pointer,
         SCORES: fx.Pointer,
         ROWS: fx.Int32,
@@ -236,6 +274,7 @@ def make_dflash2_lattice_launcher(dtype_str: str = "bf16", rank: int = 256, k: i
                 pv = P[p_base + rr].to(fx.Float32)
                 hv = HP[hp_base + rr].to(fx.Float32)
                 a.append(pv * hv)
+            totals = []
             for c in range_constexpr(k):
                 succ = CAND[t * fx.Int32(k) + fx.Int32(c)]
                 s_base = succ * R
@@ -245,8 +284,18 @@ def make_dflash2_lattice_launcher(dtype_str: str = "bf16", rank: int = 256, k: i
                     sv = S[s_base + rr].to(fx.Float32)
                     acc = acc + a[j] * sv
                 total = fx.coop.warp_sum(acc, width=32) + UNARY[t * fx.Int32(k) + fx.Int32(c)]
-                if lane == fx.Int32(0):
-                    SCORES[(t * fx.Int32(k) + p) * fx.Int32(k) + fx.Int32(c)] = total
+                totals.append(total)
+            mx = totals[0]
+            for c in range_constexpr(1, k):
+                mx = fx.max(mx, totals[c])
+            esum = fx.Float32(0.0)
+            for c in range_constexpr(k):
+                esum = esum + fmath.exp2((totals[c] - mx) * fx.Float32(_LOG2E))
+            lse = mx + fmath.log2(esum) * fx.Float32(_LN2)
+            cm = MASS[t]
+            if lane == fx.Int32(0):
+                for c in range_constexpr(k):
+                    SCORES[(t * fx.Int32(k) + p) * fx.Int32(k) + fx.Int32(c)] = totals[c] - lse + cm
 
     @flyc.jit
     def launch(
@@ -255,6 +304,7 @@ def make_dflash2_lattice_launcher(dtype_str: str = "bf16", rank: int = 256, k: i
         HP: fx.Pointer,
         CAND: fx.Pointer,
         UNARY: fx.Pointer,
+        MASS: fx.Pointer,
         ANCHOR: fx.Pointer,
         SCORES: fx.Pointer,
         ROWS: fx.Int32,
@@ -262,7 +312,7 @@ def make_dflash2_lattice_launcher(dtype_str: str = "bf16", rank: int = 256, k: i
         START_ROW: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        _lattice_kernel(P, S, HP, CAND, UNARY, ANCHOR, SCORES, ROWS, R, START_ROW).launch(
+        _lattice_kernel(P, S, HP, CAND, UNARY, MASS, ANCHOR, SCORES, ROWS, R, START_ROW).launch(
             grid=(fx.max(ROWS, fx.Int32(1)), k, 1),
             block=(32, 1, 1),
             stream=stream,
@@ -273,7 +323,7 @@ def make_dflash2_lattice_launcher(dtype_str: str = "bf16", rank: int = 256, k: i
         pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
         pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
         return (
-            pb, pb, pb, pi, pf, pi, pf,
+            pb, pb, pb, pi, pf, pf, pi, pf,
             fx.Int32(15), fx.Int32(256), fx.Int32(1), fx.Stream(None),
         )
 
@@ -470,5 +520,240 @@ def make_dflash2_dconv_launcher(dtype_str: str = "bf16", block_size: int = 256):
             fx.Int32(16), fx.Int32(2048), fx.Int32(128), fx.Int32(16), fx.Int32(0),
             fx.Stream(None),
         )
+
+    return launch, sample_args
+
+
+def make_dflash2_tree_launcher(dtype_str: str = "bf16"):
+    """Best-first draft tree selection over the 16x16 selector lattice.
+
+    LPO [ROWS, 16, 16] FP32 normalized log transition scores; CAND [ROWS, 16] INT32
+    draft token ids (already target-vocab ids); ANCHOR [1] INT32. Outputs per row
+    (0 = anchor root, 1..nodes selected tree nodes): TREE_TOKENS [B] INT32,
+    TREE_PARENT [B] INT32, TREE_DEPTH [B] INT32, TREE_ANC [B] INT32.
+    """
+    assert dtype_str == "bf16"
+
+    @fx.struct
+    class TreeShared:
+        f_score: fx.Array[fx.Float32, 256]
+        f_parent: fx.Array[fx.Int32, 256]
+        f_pc: fx.Array[fx.Int32, 256]
+        f_depth: fx.Array[fx.Int32, 256]
+        f_count: fx.Array[fx.Int32, 1]
+        n_depth: fx.Array[fx.Int32, 16]
+        n_anc: fx.Array[fx.Int32, 16]
+        n_pc: fx.Array[fx.Int32, 16]
+
+    neg_inf = fx.Float32(-3.402823466e38)
+
+    @flyc.kernel
+    def _tree_kernel(
+        LPO: fx.Pointer,
+        CAND: fx.Pointer,
+        ANCHOR: fx.Pointer,
+        TREE_TOKENS: fx.Pointer,
+        TREE_PARENT: fx.Pointer,
+        TREE_DEPTH: fx.Pointer,
+        TREE_ANC: fx.Pointer,
+        ROWS: fx.Int32,
+        NODES: fx.Int32,
+        MAX_DEPTH: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        smem = fx.SharedAllocator().allocate(TreeShared).peek()
+        fs = smem.f_score
+        fp = smem.f_parent
+        fc = smem.f_pc
+        fd = smem.f_depth
+        fcnt = smem.f_count
+        nd = smem.n_depth
+        na = smem.n_anc
+        npc = smem.n_pc
+        if tid == fx.Int32(0):
+            anchor = ANCHOR[0]
+            maxd = fx.min(fx.max(MAX_DEPTH, fx.Int32(1)), fx.Int32(15))
+            n_nodes = fx.min(fx.max(NODES, fx.Int32(0)), fx.Int32(15))
+            TREE_TOKENS[0] = anchor
+            TREE_PARENT[0] = fx.Int32(-1)
+            TREE_DEPTH[0] = fx.Int32(0)
+            TREE_ANC[0] = fx.Int32(1)
+            for r in fx.range(fx.Int32(1), ROWS + fx.Int32(1), fx.Int32(1)):
+                TREE_TOKENS[r] = anchor
+                TREE_PARENT[r] = fx.Int32(-1)
+                TREE_DEPTH[r] = fx.Int32(0)
+                TREE_ANC[r] = fx.Int32(1)
+            nd.ptr[0] = fx.Int32(0)
+            na.ptr[0] = fx.Int32(1)
+            npc.ptr[0] = fx.Int32(0)
+            if maxd >= fx.Int32(1):
+                for c in range_constexpr(16):
+                    fs.ptr[c] = LPO[c]
+                    fp.ptr[c] = fx.Int32(0)
+                    fc.ptr[c] = fx.Int32(c)
+                    fd.ptr[c] = fx.Int32(1)
+                fcnt.ptr[0] = fx.Int32(16)
+            else:
+                fcnt.ptr[0] = fx.Int32(0)
+
+            for n in fx.range(fx.Int32(1), n_nodes + fx.Int32(1), fx.Int32(1)):
+                cnt = fcnt.ptr[0]
+
+                def _scan2(idx, acc):
+                    sc = fs.ptr[idx]
+                    take = sc > acc[0]
+                    return [take.select(sc, acc[0]), take.select(idx, acc[1])]
+
+                best_s, best_idx = _scf_for(
+                    fx.Int32(0), cnt, fx.Int32(1), [neg_inf, fx.Int32(-1)], _scan2
+                )
+                if best_idx >= fx.Int32(0):
+                    pa = fp.ptr[best_idx]
+                    dep = fd.ptr[best_idx]
+                    pc = fc.ptr[best_idx]
+                    anc = na.ptr[pa] | (fx.Int32(1) << n)
+                    nd.ptr[n] = dep
+                    na.ptr[n] = anc
+                    npc.ptr[n] = pc
+                    TREE_TOKENS[n] = CAND[(dep - fx.Int32(1)) * fx.Int32(16) + pc]
+                    TREE_PARENT[n] = pa
+                    TREE_DEPTH[n] = dep
+                    TREE_ANC[n] = anc
+                    fs.ptr[best_idx] = neg_inf
+                    if (dep < maxd) & (n < n_nodes):
+                        base = fcnt.ptr[0]
+                        for c2 in range_constexpr(16):
+                            idx2 = base + fx.Int32(c2)
+                            fs.ptr[idx2] = best_s + LPO[((dep * fx.Int32(16) + pc) * fx.Int32(16)) + fx.Int32(c2)]
+                            fp.ptr[idx2] = n
+                            fc.ptr[idx2] = fx.Int32(c2)
+                            fd.ptr[idx2] = dep + fx.Int32(1)
+                        fcnt.ptr[0] = base + fx.Int32(16)
+
+    @flyc.jit
+    def launch(
+        LPO: fx.Pointer,
+        CAND: fx.Pointer,
+        ANCHOR: fx.Pointer,
+        TREE_TOKENS: fx.Pointer,
+        TREE_PARENT: fx.Pointer,
+        TREE_DEPTH: fx.Pointer,
+        TREE_ANC: fx.Pointer,
+        ROWS: fx.Int32,
+        NODES: fx.Int32,
+        MAX_DEPTH: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _tree_kernel(
+            LPO, CAND, ANCHOR, TREE_TOKENS, TREE_PARENT, TREE_DEPTH, TREE_ANC,
+            ROWS, NODES, MAX_DEPTH,
+        ).launch(grid=(fx.Int32(1), fx.Int32(1), fx.Int32(1)),
+                 block=(fx.Int32(32), fx.Int32(1), fx.Int32(1)), stream=stream)
+
+    def sample_args():
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        return (
+            pf, pi, pi, pi, pi, pi, pi,
+            fx.Int32(15), fx.Int32(15), fx.Int32(15), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_dflash2_gather_rows_launcher(dtype_str: str = "bf16", block_size: int = 256):
+    """Gather rows: OUT[m, c] = SRC[ROWS[m], c] for BF16 [M, H]."""
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+
+    @flyc.kernel
+    def _gather_kernel(
+        SRC: fx.Pointer,
+        ROWS: fx.Pointer,
+        OUT: fx.Pointer,
+        M: fx.Int32,
+        H: fx.Int32,
+    ):
+        idx = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        if idx < M * H:
+            m = idx // H
+            c = idx % H
+            r = ROWS[m]
+            OUT[idx] = SRC[r * H + c]
+
+    @flyc.jit
+    def launch(
+        SRC: fx.Pointer,
+        ROWS: fx.Pointer,
+        OUT: fx.Pointer,
+        M: fx.Int32,
+        H: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (M * H + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _gather_kernel(SRC, ROWS, OUT, M, H).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream)
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (pb, pi, pb, fx.Int32(16), fx.Int32(2048), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_kv_tree_compact_launcher(dtype_str: str = "bf16", block_size: int = 256):
+    """In-place compaction of tree-verified KV rows along an accepted path.
+
+    Compacts rows at [BASE[0] + PATH[i]] -> [BASE[0] + i] for i in [1, COUNT[0]).
+    Requires PATH[i] >= i (guaranteed for strictly increasing root-to-leaf tree ids).
+    """
+    assert dtype_str == "bf16"
+
+    @flyc.kernel
+    def _compact_kernel(
+        K: fx.Pointer,
+        V: fx.Pointer,
+        PATH: fx.Pointer,
+        COUNT: fx.Pointer,
+        BASE: fx.Pointer,
+        STATUS: fx.Pointer,
+        ROW_ELEMS: fx.Int32,
+        KV_CAP: fx.Int32,
+    ):
+        e = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        if e < ROW_ELEMS:
+            n = COUNT[0]
+            base = BASE[0]
+            for i in fx.range(fx.Int32(1), n, fx.Int32(1)):
+                src = PATH[i]
+                dst_row = base + i
+                src_row = base + src
+                if (src != i) & (base >= fx.Int32(0)) & (src >= fx.Int32(0)) & (dst_row < KV_CAP) & (src_row < KV_CAP):
+                    K[dst_row * ROW_ELEMS + e] = K[src_row * ROW_ELEMS + e]
+                    V[dst_row * ROW_ELEMS + e] = V[src_row * ROW_ELEMS + e]
+        if e == fx.Int32(0):
+            STATUS[0] = COUNT[0]
+
+    @flyc.jit
+    def launch(
+        K: fx.Pointer,
+        V: fx.Pointer,
+        PATH: fx.Pointer,
+        COUNT: fx.Pointer,
+        BASE: fx.Pointer,
+        STATUS: fx.Pointer,
+        ROW_ELEMS: fx.Int32,
+        KV_CAP: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (ROW_ELEMS + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _compact_kernel(K, V, PATH, COUNT, BASE, STATUS, ROW_ELEMS, KV_CAP).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream)
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (pb, pb, pi, pi, pi, pi, fx.Int32(512), fx.Int32(4096), fx.Stream(None))
 
     return launch, sample_args

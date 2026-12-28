@@ -214,9 +214,11 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t HKV = static_cast<int32_t>(kc.dims[1]);
     const int32_t interleaved = ctx.attrs->get_bool("interleaved", false) ? 1 : 0;
     if (M == 0) return Status::ok();
+    const int32_t tree_mode = (ctx.num_inputs > 8) ? 1 : 0;
+    void* tree_depth = tree_mode ? bufs[8] : bufs[5];
     const int32_t rc = {sym}_call(
-        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[ctx.num_inputs],
-        M, HQ, HKV, D, KV_CAP, interleaved, ctx.stream);
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], tree_depth, bufs[6], bufs[7], bufs[ctx.num_inputs],
+        M, HQ, HKV, D, KV_CAP, interleaved, tree_mode, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -4826,7 +4828,7 @@ static Status launch_flydsl_dflash2_topk_bf16(void* const* bufs, const LaunchCon
     if (!ctx.workspace || ctx.workspace_bytes < static_cast<size_t>(rows) * static_cast<size_t>(V) * sizeof(uint16_t)) {{
         return Status::error(StatusCode::OutOfMemory, "dflash2_topk workspace too small");
     }}
-    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], ctx.workspace, rows, V, sr, ctx.stream);
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], ctx.workspace, rows, V, sr, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "dflash2_topk failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -4858,9 +4860,97 @@ static Status launch_flydsl_dflash2_lattice_bf16(void* const* bufs, const Launch
     const int32_t rows = static_cast<int32_t>(cand.dims[0]);
     const int32_t R = static_cast<int32_t>(pd.dims[1]);
     if (rows <= 0 || R != 256) return Status::error(StatusCode::InvalidArg, "dflash2_lattice: rank must be 256");
-    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], rows, R, sr, ctx.stream);
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[ctx.num_inputs], rows, R, sr, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "dflash2_lattice failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_dflash2_tree_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflash2_tree_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dflash2_tree_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& cand = ctx.inputs[1];
+    const int32_t rows = static_cast<int32_t>(cand.dims[0]);
+    const int32_t nodes = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("nodes", 15) : 15);
+    const int32_t max_depth = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("max_depth", 15) : 15);
+    if (rows <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        rows, nodes, max_depth, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dflash2_tree failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_dflash2_gather_rows_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dflash2_gather_rows_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dflash2_gather_rows_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& src = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(src.dims[0]);
+    const int32_t H = static_cast<int32_t>(src.dims[1]);
+    if (M <= 0 || H <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], M, H, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dflash2_gather_rows failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_kv_tree_compact_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_kv_tree_compact_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_kv_tree_compact_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& kd = ctx.inputs[0];
+    const int32_t kv_cap = static_cast<int32_t>(kd.dims[0]);
+    const int32_t row_elems = static_cast<int32_t>(kd.dims[1] * kd.dims[2]);
+    if (kv_cap <= 0 || row_elems <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[ctx.num_inputs],
+                                  row_elems, kv_cap, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "kv_tree_compact failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_lfm3_shortconv_tree_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_lfm3_shortconv_tree_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_lfm3_shortconv_tree_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t C = static_cast<int32_t>(xd.dims[1]);
+    if (M <= 0 || C <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], M, C, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "lfm3_shortconv_tree failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_sdpa_kv_tree_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_sdpa_kv_tree_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_sdpa_kv_tree_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs ? ctx.attrs->get_f64("scale", 0.0) : 0.0;
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t sliding_window = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("sliding_window", 0) : 0);
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[ctx.num_inputs],
+        M, KV_CAP, HQ, HKV, scale, sliding_window, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "sdpa_kv_tree failed (rc=" + std::to_string(rc) + ")");
     }}
     return Status::ok();
 }}
@@ -4871,7 +4961,9 @@ static Status launch_flydsl_dflash2_lattice_bf16(void* const* bufs, const Launch
 static Status launch_flydsl_lfm3_shortconv_commit_bf16(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t H = static_cast<int32_t>(ctx.inputs[0].dims[1]);
     if (H <= 0) return Status::ok();
-    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], H, ctx.stream);
+    const int32_t has_path = (ctx.num_inputs >= 4) ? 1 : 0;
+    void* path_ptr = has_path ? bufs[3] : bufs[0];
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], path_ptr, bufs[ctx.num_inputs], H, has_path, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "lfm3_shortconv_commit failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -4923,12 +5015,13 @@ def _emit_dflash2_reg(entry_ids: set, arch: str) -> str:
         ke.hip_graph_safe = true;
         ke.priority = 100;
         ke.input_dtypes = {{DType::BF16}};
-        ke.output_dtypes = {{DType::INT32, DType::FP32}};
+        ke.output_dtypes = {{DType::INT32, DType::FP32, DType::FP32}};
         ke.predicate = [](const KernelMatchQuery& q) {{
-            if (!q.inputs || q.inputs->size() != 1 || !q.outputs || q.outputs->size() != 2) return false;
+            if (!q.inputs || q.inputs->size() != 1 || !q.outputs || q.outputs->size() != 3) return false;
             const TensorDesc& lg = (*q.inputs)[0];
             if (lg.dtype != DType::BF16 || lg.rank != 2) return false;
-            return (*q.outputs)[0].dtype == DType::INT32 && (*q.outputs)[1].dtype == DType::FP32;
+            return (*q.outputs)[0].dtype == DType::INT32 && (*q.outputs)[1].dtype == DType::FP32 &&
+                   (*q.outputs)[2].dtype == DType::FP32;
         }};
         ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
             if (!q.inputs || q.inputs->size() != 1 || !q.outputs || q.outputs->empty()) return 0;
@@ -4977,10 +5070,10 @@ def _emit_dflash2_reg(entry_ids: set, arch: str) -> str:
         ke.device = DeviceType::Hip;
         ke.hip_graph_safe = true;
         ke.priority = 100;
-        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32, DType::FP32, DType::INT32}};
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32, DType::FP32, DType::FP32, DType::INT32}};
         ke.output_dtypes = {{DType::FP32}};
         ke.predicate = [](const KernelMatchQuery& q) {{
-            if (!q.inputs || q.inputs->size() != 6 || !q.outputs || q.outputs->empty()) return false;
+            if (!q.inputs || q.inputs->size() != 7 || !q.outputs || q.outputs->empty()) return false;
             const TensorDesc& p = (*q.inputs)[0];
             const TensorDesc& hp = (*q.inputs)[2];
             const TensorDesc& cand = (*q.inputs)[3];
@@ -4991,6 +5084,137 @@ def _emit_dflash2_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_flydsl_dflash2_lattice_bf16;
         ke.init_module = init_flydsl_dflash2_lattice_bf16;
         ke.unload_module = unload_flydsl_dflash2_lattice_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_dflash2_tree_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dflash2_tree", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_dflash2_tree_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::FP32, DType::INT32, DType::INT32}};
+        ke.output_dtypes = {{DType::INT32, DType::INT32, DType::INT32, DType::INT32}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 3 || !q.outputs || q.outputs->size() != 4) return false;
+            const TensorDesc& lpo = (*q.inputs)[0];
+            const TensorDesc& cand = (*q.inputs)[1];
+            if (lpo.dtype != DType::FP32 || lpo.rank != 3 || lpo.dims[2] != 16) return false;
+            if (cand.dtype != DType::INT32 || cand.rank != 2 || cand.dims[1] != 16) return false;
+            return (*q.outputs)[0].dtype == DType::INT32 && (*q.outputs)[1].dtype == DType::INT32 &&
+                   (*q.outputs)[2].dtype == DType::INT32 && (*q.outputs)[3].dtype == DType::INT32;
+        }};
+        ke.launch = launch_flydsl_dflash2_tree_bf16;
+        ke.init_module = init_flydsl_dflash2_tree_bf16;
+        ke.unload_module = unload_flydsl_dflash2_tree_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_dflash2_gather_rows_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dflash2_gather_rows", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_dflash2_gather_rows_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 2 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& src = (*q.inputs)[0];
+            const TensorDesc& rows = (*q.inputs)[1];
+            return src.dtype == DType::BF16 && src.rank == 2 && rows.dtype == DType::INT32 &&
+                   rows.rank == 1 && (*q.outputs)[0].dtype == DType::BF16;
+        }};
+        ke.launch = launch_flydsl_dflash2_gather_rows_bf16;
+        ke.init_module = init_flydsl_dflash2_gather_rows_bf16;
+        ke.unload_module = unload_flydsl_dflash2_gather_rows_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_kv_tree_compact_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "kv_tree_compact", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_kv_tree_compact_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::INT32, DType::INT32, DType::INT32}};
+        ke.output_dtypes = {{DType::INT32}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 5 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& k = (*q.inputs)[0];
+            const TensorDesc& v = (*q.inputs)[1];
+            return k.dtype == DType::BF16 && v.dtype == DType::BF16 && k.rank == 3 && v.same_shape(k) &&
+                   (*q.inputs)[4].dtype == DType::INT32 && (*q.outputs)[0].dtype == DType::INT32;
+        }};
+        ke.launch = launch_flydsl_kv_tree_compact_bf16;
+        ke.init_module = init_flydsl_kv_tree_compact_bf16;
+        ke.unload_module = unload_flydsl_kv_tree_compact_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_lfm3_shortconv_tree_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "lfm3_shortconv_tree", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_lfm3_shortconv_tree_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 5 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            const TensorDesc& w = (*q.inputs)[1];
+            const TensorDesc& st = (*q.inputs)[2];
+            return x.dtype == DType::BF16 && w.dtype == DType::BF16 && st.dtype == DType::BF16 &&
+                   x.rank == 2 && w.rank == 3 && st.rank == 2 && st.dims[0] == 6 &&
+                   w.dims[0] == x.dims[1] && w.dims[1] == 1 && w.dims[2] == 7 &&
+                   (*q.outputs)[0].dtype == DType::BF16;
+        }};
+        ke.launch = launch_flydsl_lfm3_shortconv_tree_bf16;
+        ke.init_module = init_flydsl_lfm3_shortconv_tree_bf16;
+        ke.unload_module = unload_flydsl_lfm3_shortconv_tree_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_sdpa_kv_tree_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv_tree", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_tree_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32, DType::INT32, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 6 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::BF16 || qd.rank != 3 || kd.rank != 3 || qd.dims[2] != 128) return false;
+            const int64_t hq = qd.dims[1], hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0 && (*q.outputs)[0].dtype == DType::BF16;
+        }};
+        ke.launch = launch_flydsl_sdpa_kv_tree_bf16;
+        ke.init_module = init_flydsl_sdpa_kv_tree_bf16;
+        ke.unload_module = unload_flydsl_sdpa_kv_tree_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
     if "flydsl_lfm3_shortconv_commit_bf16" in entry_ids:
@@ -5004,10 +5228,10 @@ def _emit_dflash2_reg(entry_ids: set, arch: str) -> str:
         ke.device = DeviceType::Hip;
         ke.hip_graph_safe = true;
         ke.priority = 100;
-        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::INT32}};
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::INT32, DType::INT32}};
         ke.output_dtypes = {{DType::BF16}};
         ke.predicate = [](const KernelMatchQuery& q) {{
-            if (!q.inputs || q.inputs->size() != 3 || !q.outputs || q.outputs->empty()) return false;
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
             const TensorDesc& b = (*q.inputs)[0];
             const TensorDesc& g = (*q.inputs)[1];
             return b.dtype == DType::BF16 && g.dtype == DType::BF16 && b.rank == 2 && b.dims[0] == 6;
@@ -5059,6 +5283,19 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
         in_dts = ", ".join(_DTYPE_CPP[d] for d in e["in_dtypes"])
         out_dts = ", ".join(_DTYPE_CPP[d] for d in e["out_dtypes"])
         pred_line = ""
+        if e.get("factory") == "rope_kv_append":
+            dt = _DTYPE_CPP[e["dtype"]]
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 8 && q.inputs->size() != 9) || !q.outputs || q.outputs->empty()) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != {dt} || in[1].dtype != {dt} || in[2].dtype != {dt} ||
+                in[3].dtype != {dt} || in[4].dtype != {dt} || in[5].dtype != DType::INT32 ||
+                in[6].dtype != {dt} || in[7].dtype != {dt}) return false;
+            if (in.size() == 9 && in[8].dtype != DType::INT32) return false;
+            return (*q.outputs)[0].dtype == {dt};
+        }};
+"""
         if e.get("factory") == "linear_wmma":
             p = e["_active_params"]
             bm = 16 * int(p.get("reg_m", 2)) * int(p.get("waves_m", 2))
@@ -5752,10 +5989,10 @@ def main() -> int:
             extra_deps.append(inkling_file)
             if nvfp4_file:
                 extra_deps.append(nvfp4_file)
-        if lfm3_file and e.get("factory") == "lfm3_shortconv":
+        if lfm3_file and e.get("factory") in ("lfm3_shortconv", "lfm3_shortconv_tree"):
             extra_deps.append(lfm3_file)
         if dflash2_file and (str(e.get("factory", "")).startswith("dflash2_") or
-                             e.get("factory") == "lfm3_shortconv_commit"):
+                             e.get("factory") in ("lfm3_shortconv_commit", "kv_tree_compact")):
             extra_deps.append(dflash2_file)
         entry_deps = dep_files + extra_deps
         digest = _sha256_files(entry_deps, sig)

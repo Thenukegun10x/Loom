@@ -1024,7 +1024,11 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
                                 Graph& out_graph, std::vector<InputBind>& out_binds,
                                 void* d_greedy_tok = nullptr, void* d_emb_in = nullptr,
                                 const std::vector<int32_t>* tap_layers = nullptr,
-                                bool emit_conv_gated = false, bool m1_exact_attention = false) {
+                                bool emit_conv_gated = false, bool m1_exact_attention = false,
+                                bool tree_verify = false,
+                                void* d_tree_parent = nullptr,
+                                void* d_tree_depth = nullptr,
+                                void* d_tree_anc = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -1057,6 +1061,15 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
     uint32_t pos_tid = 0, seq_tid = 0;
     if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), kv.pos_ids_ptr(), pos_tid); !st) return st;
     if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_tid); !st) return st;
+    uint32_t tree_parent_tid = 0, tree_depth_tid = 0, tree_anc_tid = 0;
+    if (tree_verify) {
+        if (!d_tree_parent || !d_tree_depth || !d_tree_anc) {
+            return Status::error(StatusCode::InvalidArg, "LFM3 tree verify requires parent/depth/anc buffers");
+        }
+        if (Status st = bind_in("tree_parent", TensorDesc::make_dense(DType::INT32, {Mi}), d_tree_parent, tree_parent_tid); !st) return st;
+        if (Status st = bind_in("tree_depth", TensorDesc::make_dense(DType::INT32, {Mi}), d_tree_depth, tree_depth_tid); !st) return st;
+        if (Status st = bind_in("tree_anc", TensorDesc::make_dense(DType::INT32, {Mi}), d_tree_anc, tree_anc_tid); !st) return st;
+    }
     uint32_t cos_full = 0, sin_full = 0, cos_slide = 0, sin_slide = 0;
     if (Status st = bind_in("cos_full", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_cos_full, cos_full); !st) return st;
     if (Status st = bind_in("sin_full", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_sin_full, sin_full); !st) return st;
@@ -1207,7 +1220,12 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
             const std::string sname = "conv_state_l" + std::to_string(l);
             if (Status st = bind_in(sname, TensorDesc::make_dense(DType::BF16, {6, H}), conv_states[l], st_tid); !st) return st;
             std::vector<uint32_t> co;
-            if (Status st = gb.add_node("core", "lfm3_shortconv", {bx, w_conv, st_tid, pos_tid}, 1, AttrMap{}, {}, co); !st) return st;
+            if (tree_verify) {
+                if (Status st = gb.add_node("core", "lfm3_shortconv_tree",
+                                            {bx, w_conv, st_tid, tree_parent_tid, tree_depth_tid}, 1, AttrMap{}, {}, co); !st) return st;
+            } else {
+                if (Status st = gb.add_node("core", "lfm3_shortconv", {bx, w_conv, st_tid, pos_tid}, 1, AttrMap{}, {}, co); !st) return st;
+            }
             uint32_t y = 0;
             if (Status st = mul(sp[1], co[0], y); !st) return st;
             if (Status st = linear(y, p + "conv.out_proj.weight", op_out); !st) return st;
@@ -1263,17 +1281,27 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
             if (Status st = bind_in(vn, kv_desc, kv.layer_v(l), vc); !st) return st;
             const bool is_slide = (kind == 2);
             std::vector<uint32_t> q_rot;
-            if (Status st = gb.add_node("core", "rope_kv_append",
-                                        {q_n, k_n, v3, is_slide ? cos_slide : cos_full,
-                                         is_slide ? sin_slide : sin_full, pos_tid, kc, vc},
+            std::vector<uint32_t> rope_inputs = {q_n, k_n, v3, is_slide ? cos_slide : cos_full,
+                                                 is_slide ? sin_slide : sin_full, pos_tid, kc, vc};
+            if (tree_verify) rope_inputs.push_back(tree_depth_tid);
+            if (Status st = gb.add_node("core", "rope_kv_append", rope_inputs,
                                         1, rope_attrs, {}, q_rot); !st) return st;
-            AttrMap sdpa_attrs;
-            sdpa_attrs.set("scale", 0.0);
-            sdpa_attrs.set("causal", true);
-            sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
-            if (m1_exact_attention) sdpa_attrs.set("tiled", false);
             std::vector<uint32_t> so;
-            if (Status st = gb.add_node("core", "sdpa_kv", {q_rot[0], kc, vc, seq_tid}, 1, sdpa_attrs, {}, so); !st) return st;
+            if (tree_verify) {
+                AttrMap sdpa_attrs;
+                sdpa_attrs.set("scale", 0.0);
+                sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
+                if (Status st = gb.add_node("core", "sdpa_kv_tree",
+                                            {q_rot[0], kc, vc, seq_tid, tree_depth_tid, tree_anc_tid},
+                                            1, sdpa_attrs, {}, so); !st) return st;
+            } else {
+                AttrMap sdpa_attrs;
+                sdpa_attrs.set("scale", 0.0);
+                sdpa_attrs.set("causal", true);
+                sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
+                if (m1_exact_attention) sdpa_attrs.set("tiled", false);
+                if (Status st = gb.add_node("core", "sdpa_kv", {q_rot[0], kc, vc, seq_tid}, 1, sdpa_attrs, {}, so); !st) return st;
+            }
             uint32_t gate3 = 0, gated = 0, flat = 0;
             if (Status st = reshape(g_lin, {Mi, HQ, 1}, gate3); !st) return st;
             std::vector<uint32_t> gm;
@@ -3572,17 +3600,30 @@ Status build_dflash2_ctx_graph(const OpsetRegistry& opset, const ModelConfig& ta
                                const LoomContainer* draft_loom, KvCache& draft_kv, int64_t M,
                                const std::vector<void*>& tap_ptrs, void* pos_ptr,
                                void* cos_ptr, void* sin_ptr,
-                               Graph& out_graph, std::vector<InputBind>& out_binds) {
+                               Graph& out_graph, std::vector<InputBind>& out_binds,
+                               void* path_ptr = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
     const int64_t H = static_cast<int64_t>(target_cfg.hidden_size);
     const int64_t n_taps = static_cast<int64_t>(tap_ptrs.size());
     if (n_taps != dcfg.fc_split || n_taps <= 0) return Status::error(StatusCode::Internal, "DFlash2 tap count mismatch");
+    uint32_t path_tid = 0;
+    if (path_ptr) {
+        if (Status st = io.bind_in("ctx_rows", TensorDesc::make_dense(DType::INT32, {M}), path_ptr, path_tid); !st) return st;
+    }
     std::vector<uint32_t> tap_tids(static_cast<size_t>(n_taps));
     for (int64_t t = 0; t < n_taps; ++t) {
+        uint32_t raw_tid = 0;
         if (Status st = io.bind_in("tap" + std::to_string(t), TensorDesc::make_dense(DType::BF16, {M, H}),
-                                   tap_ptrs[static_cast<size_t>(t)], tap_tids[static_cast<size_t>(t)]); !st) return st;
+                                   tap_ptrs[static_cast<size_t>(t)], raw_tid); !st) return st;
+        if (path_ptr) {
+            std::vector<uint32_t> gathered;
+            if (Status st = gb.add_node("core", "dflash2_gather_rows", {raw_tid, path_tid}, 1, AttrMap{}, {}, gathered); !st) return st;
+            tap_tids[static_cast<size_t>(t)] = gathered[0];
+        } else {
+            tap_tids[static_cast<size_t>(t)] = raw_tid;
+        }
     }
     uint32_t pos_tid = 0, cos_tid = 0, sin_tid = 0;
     if (Status st = io.bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {M}), pos_ptr, pos_tid); !st) return st;
@@ -3801,29 +3842,38 @@ Status build_dflash2_head_graph(const OpsetRegistry& opset, const ModelConfig& t
     tka.set("start_row", static_cast<int64_t>(1));
     tka.set("top_k", static_cast<int64_t>(16));
     std::vector<uint32_t> cand_o;
-    if (Status st = gb.add_node("core", "dflash2_topk", {logits_o[0]}, 2, tka, {}, cand_o); !st) return st;
+    if (Status st = gb.add_node("core", "dflash2_topk", {logits_o[0]}, 3, tka, {}, cand_o); !st) return st;
     AttrMap la2;
     la2.set("start_row", static_cast<int64_t>(1));
     std::vector<uint32_t> scores_o;
     if (Status st = gb.add_node("core", "dflash2_lattice",
-                                {p_cb, s_cb, hp, cand_o[0], cand_o[1], anchor_tid}, 1, la2, {}, scores_o); !st) return st;
-    if (Status st = gb.mark_output(cand_o[0], "cand"); !st) return st;
-    if (Status st = gb.mark_output(scores_o[0], "scores"); !st) return st;
+                                {p_cb, s_cb, hp, cand_o[0], cand_o[1], cand_o[2], anchor_tid}, 1, la2, {}, scores_o); !st) return st;
+    AttrMap ta;
+    ta.set("nodes", static_cast<int64_t>(B - 1));
+    ta.set("max_depth", static_cast<int64_t>(B - 1));
+    std::vector<uint32_t> tree_o;
+    if (Status st = gb.add_node("core", "dflash2_tree",
+                                {scores_o[0], cand_o[0], anchor_tid}, 4, ta, {}, tree_o); !st) return st;
+    if (Status st = gb.mark_output(tree_o[0], "tree_tokens"); !st) return st;
+    if (Status st = gb.mark_output(tree_o[1], "tree_parent"); !st) return st;
+    if (Status st = gb.mark_output(tree_o[2], "tree_depth"); !st) return st;
+    if (Status st = gb.mark_output(tree_o[3], "tree_anc"); !st) return st;
     return gb.finalize(out_graph);
 }
 
 Status build_dflash2_commit_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
                                   const std::vector<void*>& conv_backup,
                                   const std::vector<void*>& conv_gated,
-                                  void* count_ptr,
+                                  void* count_ptr, void* path_ptr,
                                   Graph& out_graph, std::vector<InputBind>& out_binds,
                                   std::vector<uint32_t>* out_state_tids = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
     const int64_t H = static_cast<int64_t>(cfg.hidden_size);
-    uint32_t count_tid = 0;
+    uint32_t count_tid = 0, path_tid = 0;
     if (Status st = io.bind_in("count", TensorDesc::make_dense(DType::INT32, {1}), count_ptr, count_tid); !st) return st;
+    if (Status st = io.bind_in("path", TensorDesc::make_dense(DType::INT32, {16}), path_ptr, path_tid); !st) return st;
     if (out_state_tids) out_state_tids->clear();
     uint32_t idx = 0;
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -3837,7 +3887,7 @@ Status build_dflash2_commit_graph(const OpsetRegistry& opset, const ModelConfig&
         if (Status st = io.bind_in("gated" + std::to_string(l), TensorDesc::make_dense(DType::BF16, {16, H}),
                                    conv_gated[l], g_tid); !st) return st;
         std::vector<uint32_t> o;
-        if (Status st = gb.add_node("core", "lfm3_shortconv_commit", {b_tid, g_tid, count_tid}, 1, AttrMap{}, {}, o); !st) return st;
+        if (Status st = gb.add_node("core", "lfm3_shortconv_commit", {b_tid, g_tid, count_tid, path_tid}, 1, AttrMap{}, {}, o); !st) return st;
         if (Status st = gb.mark_output(o[0], "state_l" + std::to_string(l)); !st) return st;
         if (out_state_tids) out_state_tids->push_back(o[0]);
         ++idx;
@@ -4339,12 +4389,18 @@ struct LoomEngine::Impl {
     void* d_dflash_cand = nullptr;
     void* d_dflash_scores = nullptr;
     void* d_spec_count = nullptr;
+    void* d_tree_tokens = nullptr;
+    void* d_tree_parent = nullptr;
+    void* d_tree_depth = nullptr;
+    void* d_tree_anc = nullptr;
+    void* d_tree_path = nullptr;
+    void* d_compact_status = nullptr;
     int32_t* h_dflash_cand = nullptr;
     float* h_dflash_scores = nullptr;
     Executable dflash2_ctx_verify_exec, dflash2_block_exec, dflash2_head_exec;
-    Executable dflash2_verify_exec, dflash2_verify_lm_exec, dflash2_commit_exec;
+    Executable dflash2_verify_exec, dflash2_verify_lm_exec, dflash2_commit_exec, dflash2_compact_exec;
     std::unique_ptr<Bindings> dflash2_ctx_verify_b, dflash2_block_b, dflash2_head_b;
-    std::unique_ptr<Bindings> dflash2_verify_b, dflash2_verify_lm_b, dflash2_commit_b;
+    std::unique_ptr<Bindings> dflash2_verify_b, dflash2_verify_lm_b, dflash2_commit_b, dflash2_compact_b;
     struct DFlash2PrefillCtx {
         uint32_t m = 0;
         Executable exec;
@@ -5295,8 +5351,17 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             s.d_dflash_cand = draft_alloc(rows * 16u * sizeof(int32_t));
             s.d_dflash_scores = draft_alloc(rows * 16u * 16u * sizeof(float));
             s.d_spec_count = draft_alloc(sizeof(int32_t));
-            if (!s.d_dflash_cand || !s.d_dflash_scores || !s.d_spec_count) {
-                return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 selector buffers");
+            const size_t tree_rows = static_cast<size_t>(s.draft_B);
+            s.d_tree_tokens = draft_alloc(tree_rows * sizeof(int32_t));
+            s.d_tree_parent = draft_alloc(tree_rows * sizeof(int32_t));
+            s.d_tree_depth = draft_alloc(tree_rows * sizeof(int32_t));
+            s.d_tree_anc = draft_alloc(tree_rows * sizeof(int32_t));
+            s.d_tree_path = draft_alloc(tree_rows * sizeof(int32_t));
+            s.d_compact_status = draft_alloc(sizeof(int32_t));
+            if (!s.d_dflash_cand || !s.d_dflash_scores || !s.d_spec_count ||
+                !s.d_tree_tokens || !s.d_tree_parent || !s.d_tree_depth || !s.d_tree_anc ||
+                !s.d_tree_path || !s.d_compact_status) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 selector/tree buffers");
             }
             const size_t kv_row_bytes = static_cast<size_t>(s.cfg.num_key_value_heads) *
                                         static_cast<size_t>(s.cfg.head_dim) * sizeof(uint16_t);
@@ -6125,11 +6190,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         Graph vg;
         std::vector<InputBind> vbinds;
         if (Status st = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
-                                                 static_cast<uint32_t>(s.verify_M), false, s.d_verify_tok,
+                                                 static_cast<uint32_t>(s.verify_M), false, s.d_tree_tokens,
                                                  s.d_lfm3_cos_full, s.d_lfm3_sin_full,
                                                  s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
                                                  s.lfm3_conv, vg, vbinds, nullptr, nullptr,
-                                                 &s.dcfg.target_layer_ids, true, true); !st) return st;
+                                                 &s.dcfg.target_layer_ids, true, true,
+                                                 true, s.d_tree_parent, s.d_tree_depth, s.d_tree_anc); !st) return st;
         std::vector<void*> vouts = {s.d_verify_hidden};
         for (int64_t t = 0; t < n_taps; ++t) vouts.push_back(s.tap_verify[static_cast<size_t>(t)]);
         for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
@@ -6151,7 +6217,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = build_dflash2_ctx_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights,
                                                     s.draft_loom.get(), s.draft_kv, s.verify_M,
                                                     s.tap_verify, s.d_ctx_pos_verify,
-                                                    s.d_draft_cos, s.d_draft_sin, cg, cbinds); !st) return st;
+                                                    s.d_draft_cos, s.d_draft_sin, cg, cbinds,
+                                                    s.d_tree_path); !st) return st;
             if (Status st = compile_capture(cg, cbinds, {s.d_ctx_out_verify},
                                             s.dflash2_ctx_verify_exec, s.dflash2_ctx_verify_b); !st) return st;
         }
@@ -6188,14 +6255,15 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = build_dflash2_head_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights,
                                                      s.draft_loom.get(), *s.weights, s.loom_weights.get(),
                                                      s.d_draft_hn, s.d_prev_id, hg, hbinds); !st) return st;
-            if (Status st = compile_capture(hg, hbinds, {s.d_dflash_cand, s.d_dflash_scores},
+            if (Status st = compile_capture(hg, hbinds,
+                                            {s.d_tree_tokens, s.d_tree_parent, s.d_tree_depth, s.d_tree_anc},
                                             s.dflash2_head_exec, s.dflash2_head_b); !st) return st;
         }
         {
             Graph cmg;
             std::vector<InputBind> cmbinds;
             if (Status st = build_dflash2_commit_graph(s.opset, s.cfg, s.lfm3_conv_backup,
-                                                       s.dflash2_conv_gated, s.d_spec_count,
+                                                       s.dflash2_conv_gated, s.d_spec_count, s.d_tree_path,
                                                        cmg, cmbinds); !st) return st;
             std::vector<void*> couts;
             for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
@@ -6203,6 +6271,34 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             }
             if (Status st = compile_capture(cmg, cmbinds, couts,
                                             s.dflash2_commit_exec, s.dflash2_commit_b); !st) return st;
+        }
+        {
+            GraphBuilder kgb(s.opset, "core", 2);
+            Graph kg;
+            std::vector<InputBind> kbinds;
+            DraftGraphIo kio{kgb, kbinds};
+            uint32_t path_tid = 0, count_tid = 0, base_tid = 0;
+            if (Status st = kio.bind_in("path", TensorDesc::make_dense(DType::INT32, {16}), s.d_tree_path, path_tid); !st) return st;
+            if (Status st = kio.bind_in("count", TensorDesc::make_dense(DType::INT32, {1}), s.d_spec_count, count_tid); !st) return st;
+            if (Status st = kio.bind_in("base_pos", TensorDesc::make_dense(DType::INT32, {s.verify_M}), s.kv.pos_ids_ptr(), base_tid); !st) return st;
+            uint32_t last_status = kInvalidId;
+            for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+                if (s.cfg.lfm3_layer_kind(l) == 0u) continue;
+                uint32_t kc = 0, vc = 0;
+                if (Status st = kio.bind_in("l" + std::to_string(l) + ".k_cache", s.kv.kv_desc(),
+                                            s.kv.layer_k(l), kc); !st) return st;
+                if (Status st = kio.bind_in("l" + std::to_string(l) + ".v_cache", s.kv.kv_desc(),
+                                            s.kv.layer_v(l), vc); !st) return st;
+                std::vector<uint32_t> ko;
+                if (Status st = kgb.add_node("core", "kv_tree_compact", {kc, vc, path_tid, count_tid, base_tid}, 1, AttrMap{}, {}, ko); !st) return st;
+                last_status = ko[0];
+            }
+            if (last_status != kInvalidId) {
+                if (Status st = kgb.mark_output(last_status, "compact_status"); !st) return st;
+                if (Status st = kgb.finalize(kg); !st) return st;
+                if (Status st = compile_capture(kg, kbinds, {s.d_compact_status},
+                                                s.dflash2_compact_exec, s.dflash2_compact_b); !st) return st;
+            }
         }
     }
 
@@ -6301,14 +6397,6 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     } else if (req.draft_mode == DraftMode::Auto) {
         run_draft = impl_->use_draft || impl_->use_sf;
     }
-    if (impl_->use_dflash2 && sampling_req) {
-        if (req.draft_mode == DraftMode::ForceOn) {
-            return Status::error(StatusCode::Unsupported,
-                                 "DFlash2 speculative drafting currently supports greedy decoding only");
-        }
-        run_draft = false; // fall back to plain AR for sampled requests
-    }
-
     std::lock_guard<std::mutex> lock(impl_->mu);
     Impl& s = *impl_;
     if (s.expert_tier && s.expert_tier->active()) {
@@ -7387,33 +7475,31 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 if (stop_hit || cancelled) break;
             }
         } else if (run_dflash2) {
-            const int64_t B = s.draft_B;              // 16: anchor + 15 masked block rows
-            const int64_t rows = B - 1;               // drafted positions
+            const int64_t B = s.draft_B;              // 16: anchor + 15 tree rows
+            const int64_t rows = B - 1;
             const int64_t st_bytes = 6ull * static_cast<size_t>(s.cfg.hidden_size) * sizeof(uint16_t);
             const int32_t mask_id = static_cast<int32_t>(s.dcfg.mask_token_id);
             const int64_t proposed_limit = std::min<int64_t>(rows, s.draft_cap_limit);
-            std::vector<int32_t> local_ints(5u * static_cast<size_t>(B) + 1u, 0);
+            const int64_t Vrow = static_cast<int64_t>(s.cfg.vocab_size);
+            const int64_t Veff = static_cast<int64_t>(s.cfg.effective_vocab_size());
+            std::vector<int32_t> local_ints(7u * static_cast<size_t>(B) + 1u, 0);
             int32_t* host_ints = s.h_spec_pinned ? s.h_spec_pinned : local_ints.data();
             int32_t* host_block_tok = host_ints;
             int32_t* host_block_pos = host_block_tok + B;
-            int32_t* host_verify_tok = host_block_pos + B;
-            int32_t* host_draft_tok = host_verify_tok + B;
-            int32_t* host_ctx_pos = host_draft_tok + B;
+            int32_t* host_ctx_pos = host_block_pos + B;
             int32_t* host_anchor = host_ctx_pos + B;
+            int32_t* host_tree_tok = host_anchor + 1;
+            int32_t* host_tree_par = host_tree_tok + B;
+            int32_t* host_tree_path = host_tree_par + B;
             std::vector<int32_t> local_argmax(static_cast<size_t>(s.verify_M), 0);
+            const bool df2_trace = std::getenv("LOOM_DF2_TRACE") != nullptr;
+            std::vector<int32_t> dbg_depth, dbg_anc;
+            if (df2_trace) { dbg_depth.resize(static_cast<size_t>(B)); dbg_anc.resize(static_cast<size_t>(B)); }
             int32_t* host_verify_argmax = s.h_verify_argmax ? s.h_verify_argmax : local_argmax.data();
             std::vector<float> local_margin(static_cast<size_t>(s.verify_M), 0.0f);
             float* host_verify_margin = s.h_verify_margin ? s.h_verify_margin : local_margin.data();
-            int32_t* h_cand = s.h_dflash_cand;
-            float* h_scores = s.h_dflash_scores;
-            std::vector<int32_t> local_cand;
-            std::vector<float> local_scores;
-            if (!h_cand || !h_scores) {
-                local_cand.assign(static_cast<size_t>(rows) * 16u, 0);
-                local_scores.assign(static_cast<size_t>(rows) * 256u, 0.0f);
-                h_cand = local_cand.data();
-                h_scores = local_scores.data();
-            }
+            std::vector<uint16_t> h_dflash_logits;
+            if (sampling_req) h_dflash_logits.resize(static_cast<size_t>(B) * static_cast<size_t>(Vrow));
             int32_t p = pos;
             int32_t anchor_tok = next_tok;
             while (static_cast<int32_t>(out.generated_ids.size()) < req.max_new_tokens) {
@@ -7446,39 +7532,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return st;
                 }
-                if (!hip_ok(hipMemcpyAsync(h_cand, s.d_dflash_cand, static_cast<size_t>(rows) * 16u * sizeof(int32_t),
-                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 cand") ||
-                    !hip_ok(hipMemcpyAsync(h_scores, s.d_dflash_scores, static_cast<size_t>(rows) * 256u * sizeof(float),
-                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 scores") ||
-                    !hip_ok(hipStreamSynchronize(s.stream), "sync dflash2 draft")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "DFlash2 selector D2H/sync failed");
-                }
                 const auto t_dr1 = std::chrono::steady_clock::now();
                 out.spec_draft_ms += std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
 
-                // Greedy path selection through the candidate lattice.
-                int32_t pred = 0;
-                for (int64_t t = 0; t < rows; ++t) {
-                    float best_v = -3.402823466e38f;
-                    int32_t best_c = 0;
-                    for (int32_t c = 0; c < 16; ++c) {
-                        const float sc = h_scores[(static_cast<size_t>(t) * 16u + static_cast<size_t>(pred)) * 16u +
-                                                  static_cast<size_t>(c)];
-                        if (sc > best_v) { best_v = sc; best_c = c; }
-                    }
-                    host_draft_tok[t] = h_cand[static_cast<size_t>(t) * 16u + static_cast<size_t>(best_c)];
-                    pred = best_c;
-                }
-
                 const auto t_vf0 = std::chrono::steady_clock::now();
-                host_verify_tok[0] = anchor_tok;
-                for (int64_t i = 0; i < rows; ++i) host_verify_tok[i + 1] = host_draft_tok[i];
-                if (!hip_ok(hipMemcpyAsync(s.d_verify_tok, host_verify_tok, static_cast<size_t>(B) * sizeof(int32_t),
-                                           hipMemcpyHostToDevice, s.stream), "H2D dflash2 verify_tok")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "DFlash2 verify tok H2D failed");
-                }
                 for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
                     if (s.cfg.lfm3_layer_kind(l) != 0u) continue;
                     if (!hip_ok(hipMemcpyAsync(s.lfm3_conv_backup[l], s.lfm3_conv[l], st_bytes,
@@ -7506,30 +7563,121 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     !hip_ok(hipMemcpyAsync(host_verify_margin, s.d_verify_margin,
                                            static_cast<size_t>(B) * sizeof(float),
                                            hipMemcpyDeviceToHost, s.stream), "D2H dflash2 verify margin") ||
+                    !hip_ok(hipMemcpyAsync(host_tree_tok, s.d_tree_tokens,
+                                           static_cast<size_t>(B) * sizeof(int32_t),
+                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree tokens") ||
+                    !hip_ok(hipMemcpyAsync(host_tree_par, s.d_tree_parent,
+                                           static_cast<size_t>(B) * sizeof(int32_t),
+                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree parent") ||
+                    (df2_trace &&
+                     (!hip_ok(hipMemcpyAsync(dbg_depth.data(), s.d_tree_depth,
+                                             static_cast<size_t>(B) * sizeof(int32_t),
+                                             hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree depth") ||
+                      !hip_ok(hipMemcpyAsync(dbg_anc.data(), s.d_tree_anc,
+                                             static_cast<size_t>(B) * sizeof(int32_t),
+                                             hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree anc"))) ||
+                    (sampling_req &&
+                     !hip_ok(hipMemcpyAsync(h_dflash_logits.data(), s.d_verify_logits,
+                                            static_cast<size_t>(B) * static_cast<size_t>(Vrow) * sizeof(uint16_t),
+                                            hipMemcpyDeviceToHost, s.stream), "D2H dflash2 verify logits")) ||
                     !hip_ok(hipStreamSynchronize(s.stream), "sync dflash2 verify")) {
                     s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "DFlash2 verify argmax/margin D2H/sync failed");
+                    return Status::error(StatusCode::BackendError, "DFlash2 verify/tree D2H/sync failed");
                 }
-                int64_t m = 0;
-                while (m < proposed_limit && host_verify_argmax[m] == host_draft_tok[m]) ++m;
-                int32_t bonus = host_verify_argmax[m];
-                int32_t accepted_rows = static_cast<int32_t>(m + 1);
-                // M=16 verify and M=1 decode can differ numerically on near-tie logits.
-                // If any row used by this round has a small top1-top2 margin, discard the
-                // proposals and restore/replay an exact M=1 state before decoding the anchor.
-                constexpr float kDf2NearTieMargin = 0.5f;
+
+                int accepted_drafts = 0;
+                int32_t bonus = 0;
+                double bonus_lp = 0.0;
+                std::vector<int32_t> accepted_tokens;
+                std::vector<double> accepted_lps;
+                host_tree_path[0] = 0;
+                for (int64_t i = 1; i < B; ++i) host_tree_path[i] = 0;
                 bool near_tie = false;
-                for (int64_t i = 0; i <= m; ++i) {
-                    if (!(host_verify_margin[i] >= kDf2NearTieMargin)) {
-                        near_tie = true;
-                        break;
+                if (!sampling_req) {
+                    int row = 0;
+                    while (true) {
+                        const int32_t v = host_verify_argmax[row];
+                        int child = -1;
+                        if (accepted_drafts < s.draft_cap_limit) {
+                            for (int64_t r = 1; r < B; ++r) {
+                                if (host_tree_par[r] == row && host_tree_tok[r] == v) {
+                                    child = static_cast<int>(r);
+                                    break;
+                                }
+                            }
+                        }
+                        if (child < 0 || (child > 1 && std::getenv("LOOM_DF2_ROW1"))) {
+                            bonus = v;
+                            break;
+                        }
+                        host_tree_path[++accepted_drafts] = child;
+                        accepted_tokens.push_back(host_tree_tok[child]);
+                        row = child;
                     }
+                    const char* fbp = std::getenv("LOOM_DF2_FALLBACK_BEFORE");
+                    const bool force_fb = std::getenv("LOOM_DF2_FORCE_FALLBACK") ||
+                                          (fbp && p < static_cast<int32_t>(std::strtol(fbp, nullptr, 10)));
+                    const float kDf2NearTieMargin = force_fb ? 1e30f : 0.5f;
+                    for (int i = 0; i <= accepted_drafts; ++i) {
+                        const int r = host_tree_path[i];
+                        if (!(host_verify_margin[r] >= kDf2NearTieMargin)) {
+                            near_tie = true;
+                            break;
+                        }
+                    }
+                } else {
+                    std::vector<int32_t> sample_hist(penalty_history);
+                    int row = 0;
+                    while (true) {
+                        SampleResult sr;
+                        const uint16_t* row_lg = h_dflash_logits.data() +
+                                                 static_cast<size_t>(row) * static_cast<size_t>(Vrow);
+                        if (Status st = sampler.sample_bf16(row_lg, static_cast<size_t>(Veff),
+                                                            sample_hist.data(), sample_hist.size(), sr); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                        const int32_t v = sr.token;
+                        int child = -1;
+                        if (accepted_drafts < s.draft_cap_limit) {
+                            for (int64_t r = 1; r < B; ++r) {
+                                if (host_tree_par[r] == row && host_tree_tok[r] == v) {
+                                    child = static_cast<int>(r);
+                                    break;
+                                }
+                            }
+                        }
+                        if (child < 0) {
+                            bonus = v;
+                            bonus_lp = sr.logprob;
+                            break;
+                        }
+                        host_tree_path[++accepted_drafts] = child;
+                        accepted_tokens.push_back(v);
+                        accepted_lps.push_back(sr.logprob);
+                        sample_hist.push_back(v);
+                        row = child;
+                    }
+                }
+
+                int32_t accepted_rows = static_cast<int32_t>(accepted_drafts + 1);
+                if (df2_trace) {
+                    std::fprintf(stderr, "[df2] p=%d anchor=%d acc=%d near_tie=%d path:", p, anchor_tok,
+                                 accepted_drafts, near_tie ? 1 : 0);
+                    for (int i = 0; i <= accepted_drafts; ++i) {
+                        const int r = host_tree_path[i];
+                        std::fprintf(stderr, " %d(tok=%d,d=%d,a=%x,m=%.3f)", r, host_tree_tok[r],
+                                     dbg_depth.empty() ? 0 : dbg_depth[r],
+                                     dbg_anc.empty() ? 0 : dbg_anc[r],
+                                     (r < B) ? host_verify_margin[r] : 0.0f);
+                    }
+                    std::fprintf(stderr, " root_arg=%d bonus=%d\n", host_verify_argmax[0], bonus);
+                    std::fflush(stderr);
                 }
                 if (near_tie) {
                     // Discard all proposals for this round. Restore the last exact target
                     // snapshot, replay the already-emitted tokens with M=1 decode to reach
-                    // the current anchor, then take one exact M=1 greedy step. This prevents
-                    // M=16 verify rounding drift from flipping a near-tie against plain AR.
+                    // the current anchor, then take one exact M=1 greedy step.
                     if (s.dflash2_snap_pos < 0 || s.dflash2_snap_pos > p) {
                         s.clear_prefix_cache_unlocked();
                         return Status::error(StatusCode::BackendError, "DFlash2 snapshot state invalid");
@@ -7592,18 +7740,37 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     }
                     s.dflash2_snap_pos = new_snap_rows;
                     s.dflash2_snap_kv_rows = new_snap_rows;
-                    m = 0;
-                    bonus = bonus_exact;
+                    accepted_drafts = 0;
+                    accepted_tokens.clear();
+                    accepted_lps.clear();
                     accepted_rows = 1;
+                    bonus = bonus_exact;
+                    bonus_lp = 0.0;
+                    for (int64_t i = 0; i < B; ++i) host_tree_path[i] = 0;
                 } else {
                     if (!hip_ok(hipMemcpyAsync(s.d_spec_count, &accepted_rows, sizeof(int32_t),
-                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 commit count")) {
+                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 commit count") ||
+                        !hip_ok(hipMemcpyAsync(s.d_tree_path, host_tree_path,
+                                               static_cast<size_t>(B) * sizeof(int32_t),
+                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 tree path")) {
                         s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, "DFlash2 commit count H2D failed");
+                        return Status::error(StatusCode::BackendError, "DFlash2 commit/compact H2D failed");
+                    }
+                    if (Status st = s.dflash2_compact_exec.run(*s.dflash2_compact_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
                     }
                     if (Status st = s.dflash2_commit_exec.run(*s.dflash2_commit_b, s.stream); !st) {
                         s.clear_prefix_cache_unlocked();
                         return st;
+                    }
+                }
+                if (near_tie) {
+                    if (!hip_ok(hipMemcpyAsync(s.d_tree_path, host_tree_path,
+                                               static_cast<size_t>(B) * sizeof(int32_t),
+                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 fallback ctx path")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "DFlash2 fallback ctx path H2D failed");
                     }
                 }
                 for (int64_t i = 0; i < B; ++i) {
@@ -7622,20 +7789,22 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
 
                 out.spec_rounds += 1;
                 out.spec_proposed += static_cast<int>(proposed_limit);
-                out.spec_accepted += static_cast<int>(m);
+                out.spec_accepted += accepted_drafts;
                 out.spec_verify_ms += std::chrono::duration<double, std::milli>(t_vf1 - t_vf0).count();
                 s.cached_kv_tokens.push_back(anchor_tok);
-                for (int64_t i = 0; i < m && out.generated_ids.size() < static_cast<size_t>(req.max_new_tokens); ++i) {
-                    const int32_t dtok = host_draft_tok[i];
+                for (int i = 0; i < accepted_drafts && out.generated_ids.size() < static_cast<size_t>(req.max_new_tokens); ++i) {
+                    const int32_t dtok = accepted_tokens[static_cast<size_t>(i)];
                     s.cached_kv_tokens.push_back(dtok);
                     penalty_history.push_back(dtok);
-                    emit_tok(dtok, 0.0, stop_hit, cancelled);
+                    const double lp = (sampling_req && i < static_cast<int>(accepted_lps.size()))
+                                          ? accepted_lps[static_cast<size_t>(i)] : 0.0;
+                    emit_tok(dtok, lp, stop_hit, cancelled);
                     if (stop_hit || cancelled) break;
                 }
                 if (!stop_hit && !cancelled &&
                     out.generated_ids.size() < static_cast<size_t>(req.max_new_tokens)) {
                     penalty_history.push_back(bonus);
-                    emit_tok(bonus, 0.0, stop_hit, cancelled);
+                    emit_tok(bonus, bonus_lp, stop_hit, cancelled);
                 }
                 p += accepted_rows;
                 anchor_tok = bonus;

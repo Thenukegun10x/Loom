@@ -1783,6 +1783,7 @@ from zaya import (
     make_router_down_launcher,
     make_router_launcher,
     make_sdpa_kv_launcher,
+    make_sdpa_kv_tree_launcher,
     make_sdpa_kv_tiled_launcher,
     make_sdpa_kv_sf_launcher,
     make_sdpa_kv_sf_wmma_launcher,
@@ -1839,12 +1840,15 @@ from inkling import (
     make_inkling_shortconv_launcher,
     make_inkling_softcap_launcher,
 )
-from lfm3 import make_lfm3_shortconv_launcher
+from lfm3 import make_lfm3_shortconv_launcher, make_lfm3_shortconv_tree_launcher
 from dflash2 import (
     make_dflash2_dconv_launcher,
     make_dflash2_topk_launcher,
     make_dflash2_top2_launcher,
     make_dflash2_lattice_launcher,
+    make_dflash2_tree_launcher,
+    make_dflash2_gather_rows_launcher,
+    make_kv_tree_compact_launcher,
     make_lfm3_shortconv_commit_launcher,
 )
 from moe_v2 import (
@@ -1917,15 +1921,20 @@ FACTORIES = {
     "residual_merge": make_residual_merge_launcher,
     "residual_rmsnorm_quant_a8": make_residual_rmsnorm_quant_a8_launcher,
     "sdpa_kv": make_sdpa_kv_launcher,
+    "sdpa_kv_tree": make_sdpa_kv_tree_launcher,
     "sdpa_kv_tiled": make_sdpa_kv_tiled_launcher,
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
     "sdpa_kv_sf_wmma": make_sdpa_kv_sf_wmma_launcher,
     "lfm3_shortconv": make_lfm3_shortconv_launcher,
+    "lfm3_shortconv_tree": make_lfm3_shortconv_tree_launcher,
     "lfm3_shortconv_commit": make_lfm3_shortconv_commit_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
     "dflash2_topk": make_dflash2_topk_launcher,
     "dflash2_top2": make_dflash2_top2_launcher,
     "dflash2_lattice": make_dflash2_lattice_launcher,
+    "dflash2_tree": make_dflash2_tree_launcher,
+    "dflash2_gather_rows": make_dflash2_gather_rows_launcher,
+    "kv_tree_compact": make_kv_tree_compact_launcher,
     "cca": make_cca_launcher,
     "cca_state": make_cca_state_launcher,
     "zaya_router": make_router_launcher,

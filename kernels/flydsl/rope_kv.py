@@ -61,6 +61,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         COS: fx.Pointer,
         SIN: fx.Pointer,
         POS: fx.Pointer,
+        TREE_DEPTH: fx.Pointer,
         KC: fx.Pointer,
         VC: fx.Pointer,
         QO: fx.Pointer,
@@ -70,13 +71,16 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         D: fx.Int32,
         KV_CAP: fx.Int32,
         interleaved: fx.Int32,
+        tree_mode: fx.Int32,
     ):
         m = fx.block_idx.x
         tid = fx.thread_idx.x
         half_d = D // 2
         total_h = HQ + HKV
         pos = POS[m]
+        rot_pos = (tree_mode != 0).select(pos - m + TREE_DEPTH[m], pos)
         valid_pos = (pos >= 0) & (pos < KV_CAP)
+        valid_rot = (rot_pos >= 0) & (rot_pos < KV_CAP)
 
         if interleaved == 0 and half_d == 64:
             # Fast D=128 non-interleaved wave32 path (100% 128-bit BufferCopy128b, zero LDS, zero barriers).
@@ -91,7 +95,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
                 sin_t = fx.rocdl.make_buffer_tensor(fx.make_view(SIN, fx.make_layout(KV_CAP * 64, 1)))
                 cos_d = fx.logical_divide(cos_t, fx.make_layout(vec_w, 1))
                 sin_d = fx.logical_divide(sin_t, fx.make_layout(vec_w, 1))
-                cs_vidx = pos * vecs_per_half + vd
+                cs_vidx = rot_pos * vecs_per_half + vd
 
                 if h_idx < HQ:
                     q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(M * HQ * 128, 1)))
@@ -101,7 +105,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
                     base_v = (m * HQ + h_idx) * (2 * vecs_per_half) + vd
                     x0 = _load_vec(atom, vec_w, elem_ty, q_d, base_v)
                     x1 = _load_vec(atom, vec_w, elem_ty, q_d, base_v + vecs_per_half)
-                    if valid_pos:
+                    if valid_rot:
                         c = _load_vec(atom, vec_w, elem_ty, cos_d, cs_vidx)
                         s = _load_vec(atom, vec_w, elem_ty, sin_d, cs_vidx)
                         y0, y1 = _rope_vec_math(dtype_str, elem_ty, x0, x1, c, s)
@@ -138,7 +142,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
             # Generic scalar fallback (one head per CTA).
             h_idx = fx.block_idx.y
             if m < M and h_idx < total_h:
-                cs_base = pos * half_d
+                cs_base = rot_pos * half_d
                 if h_idx < HQ:
                     base = (m * HQ + h_idx) * D
                     for d in fx.range(tid, half_d, 32):
@@ -149,7 +153,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
                             i1 = base + d * 2 + 1
                         x0 = Q[i0]
                         x1 = Q[i1]
-                        if valid_pos:
+                        if valid_rot:
                             cf = COS[cs_base + d] if fx.const_expr(is_f32) else COS[cs_base + d].to(fx.Float32)
                             sf = SIN[cs_base + d] if fx.const_expr(is_f32) else SIN[cs_base + d].to(fx.Float32)
                             x0f = x0 if fx.const_expr(is_f32) else x0.to(fx.Float32)
@@ -190,6 +194,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         COS: fx.Pointer,
         SIN: fx.Pointer,
         POS: fx.Pointer,
+        TREE_DEPTH: fx.Pointer,
         KC: fx.Pointer,
         VC: fx.Pointer,
         QO: fx.Pointer,
@@ -199,6 +204,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         D: fx.Int32,
         KV_CAP: fx.Int32,
         interleaved: fx.Int32,
+        tree_mode: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         total_h = HQ + HKV
@@ -207,7 +213,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         fast_grid_y = (total_h + (heads_per_wave - 1)) // heads_per_wave
         grid_y = ((interleaved == 0) & (D == 128)).select(fast_grid_y, total_h)
         _rope_kv_append_kernel(
-            Q, K, V, COS, SIN, POS, KC, VC, QO, M, HQ, HKV, D, KV_CAP, interleaved
+            Q, K, V, COS, SIN, POS, TREE_DEPTH, KC, VC, QO, M, HQ, HKV, D, KV_CAP, interleaved, tree_mode
         ).launch(
             grid=(M, grid_y, 1),
             block=(32, 1, 1),
@@ -222,6 +228,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
             flyc.from_c_void_p(elem_ty, None, assumed_align=16),
             flyc.from_c_void_p(elem_ty, None, assumed_align=16),
             flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
+            flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
             flyc.from_c_void_p(elem_ty, None, assumed_align=16),
             flyc.from_c_void_p(elem_ty, None, assumed_align=16),
             flyc.from_c_void_p(elem_ty, None, assumed_align=16),
@@ -230,6 +237,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
             fx.Int32(2),
             fx.Int32(128),
             fx.Int32(4096),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Stream(None),
         )

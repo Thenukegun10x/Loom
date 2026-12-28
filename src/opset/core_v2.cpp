@@ -236,7 +236,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     rkva.name = "rope_kv_append";
     rkva.since_version = 2;
     rkva.min_inputs = 8;
-    rkva.max_inputs = 8;
+    rkva.max_inputs = 9;
     rkva.min_outputs = 1;
     rkva.max_outputs = 1;
     rkva.inputs = {
@@ -248,6 +248,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         {"pos_ids", dtype_bit(DType::INT32), false, false},
         {"k_cache", kFloatDTypes, false, true},
         {"v_cache", kFloatDTypes, false, true},
+        {"tree_depth", dtype_bit(DType::INT32), true, false},
     };
     rkva.outputs = {{"q_out", kFloatDTypes, false, false}};
     rkva.attrs = {
@@ -282,6 +283,12 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         }
         if (pos.dtype != DType::INT32 || pos.rank != 1 || pos.dims[0] != q.dims[0]) {
             return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: pos_ids must be INT32[M]");
+        }
+        if (c.inputs.size() == 9) {
+            const TensorDesc& rpos = c.inputs[8];
+            if (rpos.dtype != DType::INT32 || rpos.rank != 1 || rpos.dims[0] != q.dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: tree_depth must be INT32[M]");
+            }
         }
         if (!c.explicit_outputs.empty() && !q.same_shape_and_dtype(c.explicit_outputs[0])) {
             return Status::error(StatusCode::VerifyFailed, "core.rope_kv_append@v2: q_out must match q");
@@ -3223,6 +3230,43 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
     {
+        // Tree-verify GQA attention: per-row tree depth (RoPE position offset) and ancestor mask.
+        OpSchema s;
+        s.domain = "core"; s.name = "sdpa_kv_tree"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"q", dtype_bit(DType::BF16), false, false},
+                    {"k_cache", dtype_bit(DType::BF16), false, false},
+                    {"v_cache", dtype_bit(DType::BF16), false, false},
+                    {"seq_len", dtype_bit(DType::INT32), false, false},
+                    {"tree_depth", dtype_bit(DType::INT32), false, false},
+                    {"tree_anc", dtype_bit(DType::INT32), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"scale", AttrKind::F64, false, true, 0.0},
+                   {"sliding_window", AttrKind::I64, false, true, static_cast<int64_t>(0)}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& q = c.inputs[0];
+            const TensorDesc& k = c.inputs[1];
+            const TensorDesc& v = c.inputs[2];
+            if (q.rank != 3 || k.rank != 3 || v.rank != 3 || q.dims[2] != 128 || !k.same_shape(v) ||
+                k.dims[2] != 128 || (q.dims[1] % k.dims[1]) != 0 || q.dims[0] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv_tree@v2: q[M,HQ,128], k/v[KV,HKV,128] required");
+            if (c.inputs[3].dtype != DType::INT32 || c.inputs[3].rank != 1 || c.inputs[3].dims[0] != 1)
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv_tree@v2: seq_len INT32[1] required");
+            for (int i = 4; i <= 5; ++i) {
+                if (c.inputs[i].dtype != DType::INT32 || c.inputs[i].rank != 1 || c.inputs[i].dims[0] != q.dims[0])
+                    return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv_tree@v2: tree metadata INT32[M] required");
+            }
+            if (!c.explicit_outputs.empty() && !q.same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv_tree@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(c.inputs[0]); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
         OpSchema s;
         s.domain = "core"; s.name = "sdpa_kv_sf"; s.since_version = 2;
         s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
@@ -3751,6 +3795,54 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     }
 
     {
+        // Tree-verify LFM3 short convolution: each row's window follows tree parents into state.
+        OpSchema s;
+        s.domain = "core";
+        s.name = "lfm3_shortconv_tree";
+        s.since_version = 2;
+        s.min_inputs = 5;
+        s.max_inputs = 5;
+        s.min_outputs = 1;
+        s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"w", dtype_bit(DType::BF16), false, false},
+            {"state", dtype_bit(DType::BF16), false, false},
+            {"parent", dtype_bit(DType::INT32), false, false},
+            {"depth", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& st = c.inputs[2];
+            const TensorDesc& par = c.inputs[3];
+            const TensorDesc& dep = c.inputs[4];
+            if (x.rank != 2 || w.rank != 3 || st.rank != 2 || par.rank != 1 || dep.rank != 1 ||
+                par.dtype != DType::INT32 || dep.dtype != DType::INT32 ||
+                par.dims[0] != x.dims[0] || dep.dims[0] != x.dims[0]) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_tree@v2: rank mismatch");
+            }
+            if (x.dims[1] <= 0 || w.dims[0] != x.dims[1] || w.dims[1] != 1 || w.dims[2] != 7 ||
+                st.dims[0] != 6 || st.dims[1] != x.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_tree@v2: shape mismatch");
+            }
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {x.dims[0], x.dims[1]}).same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_tree@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
+    {
         // Additive v2 op: DFlash2 block-local dynamic causal depthwise convolution (2 taps).
         // y[m,c] = (base[side,0,c] + dyn[m,side,0,g])*x[m,c]
         //        + (base[side,1,c] + dyn[m,side,1,g])*x[m-1,c], g = c / group_size.
@@ -3809,10 +3901,11 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         // DFlash2 per-row exact top-k over BF16 logits.
         OpSchema s;
         s.domain = "core"; s.name = "dflash2_topk"; s.since_version = 2;
-        s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 2; s.max_outputs = 2;
+        s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 3; s.max_outputs = 3;
         s.inputs = {{"logits", dtype_bit(DType::BF16), false, false}};
         s.outputs = {{"cand", dtype_bit(DType::INT32), false, false},
-                     {"unary", dtype_bit(DType::FP32), false, false}};
+                     {"unary", dtype_bit(DType::FP32), false, false},
+                     {"mass", dtype_bit(DType::FP32), false, false}};
         s.attrs = {{"start_row", AttrKind::I64, false, true, static_cast<int64_t>(1)},
                    {"top_k", AttrKind::I64, false, true, static_cast<int64_t>(16)}};
         s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
@@ -3826,9 +3919,10 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                 return Status::error(StatusCode::VerifyFailed, "core.dflash2_topk@v2: unsupported start_row/top_k");
             const int64_t rows = lg.dims[0] - sr;
             if (!c.explicit_outputs.empty()) {
-                if (c.explicit_outputs.size() != 2 ||
+                if (c.explicit_outputs.size() != 3 ||
                     !TensorDesc::make_dense(DType::INT32, {rows, k}).same_shape_and_dtype(c.explicit_outputs[0]) ||
-                    !TensorDesc::make_dense(DType::FP32, {rows, k}).same_shape_and_dtype(c.explicit_outputs[1]))
+                    !TensorDesc::make_dense(DType::FP32, {rows, k}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::FP32, {rows}).same_shape_and_dtype(c.explicit_outputs[2]))
                     return Status::error(StatusCode::VerifyFailed, "core.dflash2_topk@v2: output mismatch");
             }
             return Status::ok();
@@ -3840,6 +3934,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             out.clear();
             out.push_back(TensorDesc::make_dense(DType::INT32, {rows, k}));
             out.push_back(TensorDesc::make_dense(DType::FP32, {rows, k}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {rows}));
             return Status::ok();
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
@@ -3878,13 +3973,14 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         // DFlash2 candidate-selector transition lattice (rank-256 codebooks).
         OpSchema s;
         s.domain = "core"; s.name = "dflash2_lattice"; s.since_version = 2;
-        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.min_inputs = 7; s.max_inputs = 7; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {
             {"predecessor_codebook", dtype_bit(DType::BF16), false, false},
             {"successor_codebook", dtype_bit(DType::BF16), false, false},
             {"hidden_proj", dtype_bit(DType::BF16), false, false},
             {"cand", dtype_bit(DType::INT32), false, false},
             {"unary", dtype_bit(DType::FP32), false, false},
+            {"mass", dtype_bit(DType::FP32), false, false},
             {"anchor_token", dtype_bit(DType::INT32), false, false},
         };
         s.outputs = {{"scores", dtype_bit(DType::FP32), false, false}};
@@ -3896,17 +3992,20 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             const TensorDesc& hp = c.inputs[2];
             const TensorDesc& cand = c.inputs[3];
             const TensorDesc& un = c.inputs[4];
-            const TensorDesc& anc = c.inputs[5];
+            const TensorDesc& mass = c.inputs[5];
+            const TensorDesc& anc = c.inputs[6];
             if (p.dtype != DType::BF16 || s.dtype != DType::BF16 || hp.dtype != DType::BF16 ||
                 p.rank != 2 || s.rank != 2 || hp.rank != 2 || cand.rank != 2 || un.rank != 2 ||
-                anc.rank != 1 || anc.dims[0] != 1 || cand.dtype != DType::INT32 || un.dtype != DType::FP32 ||
+                mass.rank != 1 || anc.rank != 1 || anc.dims[0] != 1 ||
+                cand.dtype != DType::INT32 || un.dtype != DType::FP32 || mass.dtype != DType::FP32 ||
                 anc.dtype != DType::INT32)
                 return Status::error(StatusCode::VerifyFailed, "core.dflash2_lattice@v2: invalid dtypes/ranks");
             const int64_t V = p.dims[0], R = p.dims[1];
             const int64_t sr = c.attrs.get_i64("start_row", 1);
             if (V <= 0 || R != 256 || s.dims[0] != V || s.dims[1] != R || hp.dims[1] != R ||
                 sr < 0 || sr >= hp.dims[0] || cand.dims[1] != 16 || un.dims[1] != 16 ||
-                cand.dims[0] != hp.dims[0] - sr || un.dims[0] != cand.dims[0])
+                cand.dims[0] != hp.dims[0] - sr || un.dims[0] != cand.dims[0] ||
+                mass.dims[0] != cand.dims[0])
                 return Status::error(StatusCode::VerifyFailed, "core.dflash2_lattice@v2: shape mismatch (rank 256, top_k 16)");
             if (!c.explicit_outputs.empty() &&
                 !TensorDesc::make_dense(DType::FP32, {cand.dims[0], 16, 16}).same_shape_and_dtype(c.explicit_outputs[0]))
@@ -3921,14 +4020,124 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
     {
+        // DFlash2 best-first draft tree selection from the normalized selector lattice.
+        OpSchema s;
+        s.domain = "core"; s.name = "dflash2_tree"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 4; s.max_outputs = 4;
+        s.inputs = {
+            {"lpo", dtype_bit(DType::FP32), false, false},
+            {"cand", dtype_bit(DType::INT32), false, false},
+            {"anchor_token", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {
+            {"tree_tokens", dtype_bit(DType::INT32), false, false},
+            {"tree_parent", dtype_bit(DType::INT32), false, false},
+            {"tree_depth", dtype_bit(DType::INT32), false, false},
+            {"tree_anc", dtype_bit(DType::INT32), false, false},
+        };
+        s.attrs = {{"nodes", AttrKind::I64, false, true, static_cast<int64_t>(15)},
+                   {"max_depth", AttrKind::I64, false, true, static_cast<int64_t>(15)}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& lpo = c.inputs[0];
+            const TensorDesc& cand = c.inputs[1];
+            const TensorDesc& anc = c.inputs[2];
+            if (lpo.dtype != DType::FP32 || lpo.rank != 3 || lpo.dims[2] != 16 ||
+                cand.dtype != DType::INT32 || cand.rank != 2 || cand.dims[1] != 16 ||
+                anc.dtype != DType::INT32 || anc.rank != 1 || anc.dims[0] != 1 ||
+                lpo.dims[0] != cand.dims[0] || lpo.dims[1] != 16 || lpo.dims[0] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_tree@v2: shape mismatch");
+            const int64_t B = cand.dims[0] + 1;
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 4)
+                    return Status::error(StatusCode::VerifyFailed, "core.dflash2_tree@v2: output mismatch");
+                for (int i = 0; i < 4; ++i) {
+                    if (!TensorDesc::make_dense(DType::INT32, {B}).same_shape_and_dtype(c.explicit_outputs[i]))
+                        return Status::error(StatusCode::VerifyFailed, "core.dflash2_tree@v2: output mismatch");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const int64_t B = c.inputs[1].dims[0] + 1;
+            out.clear();
+            for (int i = 0; i < 4; ++i) out.push_back(TensorDesc::make_dense(DType::INT32, {B}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        // DFlash2 row gather (BF16 [M,H] by INT32 [M] row map).
+        OpSchema s;
+        s.domain = "core"; s.name = "dflash2_gather_rows"; s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"src", dtype_bit(DType::BF16), false, false},
+            {"rows", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& src = c.inputs[0];
+            const TensorDesc& rows = c.inputs[1];
+            if (src.dtype != DType::BF16 || src.rank != 2 || rows.dtype != DType::INT32 ||
+                rows.rank != 1 || rows.dims[0] != src.dims[0] || src.dims[0] <= 0 || src.dims[1] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_gather_rows@v2: shape mismatch");
+            if (!c.explicit_outputs.empty() && !src.same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.dflash2_gather_rows@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(c.inputs[0]); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        // Tree verify KV compaction along an accepted path (in-place on k/v caches starting at base_pos[0]).
+        OpSchema s;
+        s.domain = "core"; s.name = "kv_tree_compact"; s.since_version = 2;
+        s.min_inputs = 5; s.max_inputs = 5; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"k_cache", dtype_bit(DType::BF16), false, true},
+            {"v_cache", dtype_bit(DType::BF16), false, true},
+            {"path", dtype_bit(DType::INT32), false, false},
+            {"count", dtype_bit(DType::INT32), false, false},
+            {"base_pos", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"status", dtype_bit(DType::INT32), false, false}};
+        s.flags = OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& k = c.inputs[0];
+            const TensorDesc& v = c.inputs[1];
+            const TensorDesc& path = c.inputs[2];
+            const TensorDesc& cnt = c.inputs[3];
+            const TensorDesc& base = c.inputs[4];
+            if (k.dtype != DType::BF16 || v.dtype != DType::BF16 || !k.same_shape(v) ||
+                k.rank != 3 || k.dims[0] <= 0 || k.dims[1] <= 0 || k.dims[2] <= 0 ||
+                path.dtype != DType::INT32 || path.rank != 1 || path.dims[0] <= 0 ||
+                cnt.dtype != DType::INT32 || cnt.rank != 1 || cnt.dims[0] != 1 ||
+                base.dtype != DType::INT32 || base.rank != 1 || base.dims[0] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.kv_tree_compact@v2: shape mismatch");
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::INT32, {1}).same_shape_and_dtype(c.explicit_outputs[0]))
+                return Status::error(StatusCode::VerifyFailed, "core.kv_tree_compact@v2: output mismatch");
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear(); out.push_back(TensorDesc::make_dense(DType::INT32, {1})); return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
         // LFM3 short-conv verify commit: state_out = last 6 of (backup_state, gated[0..n)).
         OpSchema s;
         s.domain = "core"; s.name = "lfm3_shortconv_commit"; s.since_version = 2;
-        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.min_inputs = 4; s.max_inputs = 4; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {
             {"state_backup", dtype_bit(DType::BF16), false, false},
             {"gated", dtype_bit(DType::BF16), false, false},
             {"count", dtype_bit(DType::INT32), false, false},
+            {"path", dtype_bit(DType::INT32), false, false},
         };
         s.outputs = {{"state_out", dtype_bit(DType::BF16), false, false}};
         s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
@@ -3940,6 +4149,13 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                 g.rank != 2 || g.dims[1] != b.dims[1] || g.dims[0] <= 0 ||
                 cnt.dtype != DType::INT32 || cnt.rank != 1 || cnt.dims[0] != 1)
                 return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_commit@v2: shape mismatch");
+            if (c.inputs.size() >= 4) {
+                const TensorDesc& path = c.inputs[3];
+                if (path.dtype != DType::INT32 || path.rank != 1 || path.dims[0] != g.dims[0])
+                    return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_commit@v2: path must be INT32[M]");
+            } else {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_commit@v2: missing path");
+            }
             if (!c.explicit_outputs.empty() && !b.same_shape_and_dtype(c.explicit_outputs[0]))
                 return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_commit@v2: output mismatch");
             return Status::ok();

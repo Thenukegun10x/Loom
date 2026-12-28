@@ -317,10 +317,15 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_inkling_shortconv_m1_nc_dyn_bf16
     flydsl_inkling_router_m1_bf16
     flydsl_lfm3_shortconv_bf16
+    flydsl_lfm3_shortconv_tree_bf16
+    flydsl_sdpa_kv_tree_bf16
     flydsl_dflash2_dconv_bf16
     flydsl_dflash2_topk_bf16
     flydsl_dflash2_top2_bf16
     flydsl_dflash2_lattice_bf16
+    flydsl_dflash2_tree_bf16
+    flydsl_dflash2_gather_rows_bf16
+    flydsl_kv_tree_compact_bf16
     flydsl_lfm3_shortconv_commit_bf16
   )
 
