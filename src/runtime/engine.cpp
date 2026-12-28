@@ -2944,6 +2944,13 @@ Status build_inkling_decoder_graph(const OpsetRegistry& opset,
             for (size_t k = 0; k < bs.size(); ++k) {
                 if (Status st = gb.mark_output(bs[k], "body_bs_" + std::to_string(k)); !st) return st;
             }
+            if (tap_layers && !tap_layers->empty()) {
+                for (size_t k = 0; k < tap_layers->size(); ++k) {
+                    if (tap_tids[k] != UINT32_MAX) {
+                        if (Status st = gb.mark_output(tap_tids[k], "tap_" + std::to_string(k)); !st) return st;
+                    }
+                }
+            }
             return gb.finalize(out_graph);
         }
     } else if (stage == InklingStage::EpiLayer) {
@@ -4697,6 +4704,8 @@ struct LoomEngine::Impl {
         std::vector<std::unique_ptr<Bindings>> epi_pre_bind;
         std::vector<Executable> epi_post_exec;
         std::vector<std::unique_ptr<Bindings>> epi_post_bind;
+        Executable final_norm_exec;
+        std::unique_ptr<Bindings> final_norm_bind;
     };
     std::vector<InklingLmBucket> lm_pf_buckets;
 
@@ -5070,7 +5079,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 tcfg.cpu_miss_threads = s.eng_cfg.cpu_miss_threads;
                 tcfg.gpu_paging = is_ink ? ((s.eng_cfg.gpu_paging == 0 || s.eng_cfg.cpu_miss) ? 0 : 1) : s.eng_cfg.gpu_paging;
                 bool ink_group_ok = false;
-                if (is_ink && s.eng_cfg.chunk_size >= 16u && s.eng_cfg.draft_model_path.empty()) {
+                if (is_ink && s.eng_cfg.chunk_size >= 16u) {
                     const uint32_t nl = static_cast<uint32_t>(peek.meta_u64("model.num_layers", peek.meta_u64("model.num_hidden_layers", 0)));
                     const uint32_t nve = static_cast<uint32_t>(peek.meta_u64("model.nvfp4_layer_end", 0));
                     const uint32_t lce = static_cast<uint32_t>(peek.meta_u64("model.loop_core_end", 0));
@@ -6140,7 +6149,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         const uint32_t n_blk_lm = s.cfg.n_layers_per_attn_res_block > 0 ? s.cfg.n_layers_per_attn_res_block : 6u;
         bool can_lm_pf = false;
         uint32_t lm_split = 0u, lm_n_epi = 0u, lm_n_bs = 0u;
-        if (s.use_inkling && has_tier && !s.use_draft) {
+        if (s.use_inkling && has_tier && (!s.use_draft || s.dcfg.dflare)) {
             lm_n_epi = s.expert_tier->n_moe_layers();
             lm_split = (s.cfg.num_hidden_layers > lm_n_epi) ? (s.cfg.num_hidden_layers - lm_n_epi) : 0u;
             can_lm_pf = (lm_n_epi > 0u && lm_split >= s.cfg.loop_core_end && lm_split < s.cfg.num_hidden_layers);
@@ -6221,7 +6230,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                             InklingStage::FinalNorm, lm_split, 0u,
                                                             s.d_lm_h_1, &s.d_lm_bs_1, nullptr, nullptr,
                                                             s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
-                                                           tap_layers_ptr); !st) return st;
+                                                           nullptr); !st) return st;
                 if (Status st = compile_capture(ng, nbinds, {s.d_h_last}, s.lm_norm_exec, s.lm_norm_bind, true); !st) return st;
             }
             // Build body + 1-layer epilogue graphs for {64, 256, 512, chunk_size}.
@@ -6247,6 +6256,17 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                            tap_layers_ptr); !st) return st;
                     std::vector<void*> bouts = {s.d_h_chunk};
                     for (uint32_t k = 0; k < lm_n_bs; ++k) bouts.push_back(s.d_lm_bs[k]);
+                    if (tap_layers_ptr) {
+                        const int32_t body_eff_end = static_cast<int32_t>(
+                            s.cfg.num_hidden_layers +
+                            (s.cfg.loop_num_passes > 1u ? (s.cfg.loop_num_passes - 1u) * (s.cfg.loop_core_end - s.cfg.loop_core_start) : 0u) -
+                            lm_n_epi);
+                        for (size_t tk = 0; tk < tap_layers_ptr->size() && tk < s.tap_chunk.size(); ++tk) {
+                            if ((*tap_layers_ptr)[tk] < body_eff_end) {
+                                bouts.push_back(s.tap_chunk[tk]);
+                            }
+                        }
+                    }
                     if (Status st = compile_capture(bg, bbinds, bouts, bk.body_exec, bk.body_bind, false,
                                                     TierHookMode::None, false, true); !st) return st;
                     if (!grp_stage && !bk.body_exec.nodes().empty()) {
@@ -6280,7 +6300,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                         InklingStage::EpiPre, lm_split, li,
                                                                         h_in_ptr, &s.d_lm_bs, nullptr, nullptr,
                                                                         s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
-                                                           tap_layers_ptr); !st) return st;
+                                                           nullptr); !st) return st;
                             if (Status st = compile_capture(preg, prebinds,
                                                             {s.d_ep_mlp_in, s.d_ep_res_f, s.d_ep_ids, s.d_ep_w},
                                                             bk.epi_pre_exec[mi], bk.epi_pre_bind[mi], false,
@@ -6296,7 +6316,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                         InklingStage::EpiPost, lm_split, li,
                                                                         s.d_ep_mlp_out, nullptr, nullptr, s.d_ep_res_f,
                                                                         s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
-                                                           tap_layers_ptr); !st) return st;
+                                                           nullptr); !st) return st;
                             if (Status st = compile_capture(postg, postbinds, {h_out_ptr},
                                                             bk.epi_post_exec[mi], bk.epi_post_bind[mi], false,
                                                             TierHookMode::None, false, true); !st) return st;
@@ -6318,7 +6338,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                                     InklingStage::EpiLayer, lm_split, li,
                                                                     h_in_ptr, &s.d_lm_bs, nullptr, nullptr,
                                                                     s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
-                                                           tap_layers_ptr); !st) return st;
+                                                           nullptr); !st) return st;
                         if (Status st = compile_capture(eg, ebinds, {h_out_ptr}, bk.epi_exec[mi], bk.epi_bind[mi], false,
                                                         TierHookMode::None, false, true); !st) return st;
                         const auto& enodes = bk.epi_exec[mi].nodes();
@@ -6340,6 +6360,20 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                         bk.epi_exec[mi].set_node_hooks(std::move(ehooks));
                         bk.epi_exec[mi].set_after_run_cleanup([tier_ptr]() { tier_ptr->release_all_layers(); });
                     }
+                }
+                if (s.use_draft && s.dcfg.dflare && s.tap_chunk.size() >= 4u) {
+                    void* final_h_buf = ((lm_n_epi & 1u) != 0u) ? s.d_lm_h_tmp : s.d_h_chunk;
+                    Graph fng;
+                    std::vector<InputBind> fnbinds;
+                    if (Status st = build_inkling_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                                s.kv, s.inkling_kv_k, s.inkling_kv_v, s.inkling_kv_caps,
+                                                                s.inkling_conv, bm, nullptr, fng, fnbinds,
+                                                                nullptr, nullptr, false, false,
+                                                                InklingStage::FinalNorm, lm_split, 0u,
+                                                                final_h_buf, &s.d_lm_bs, nullptr, nullptr,
+                                                                s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
+                                                                nullptr); !st) return st;
+                    if (Status st = compile_capture(fng, fnbinds, {s.tap_chunk[3]}, bk.final_norm_exec, bk.final_norm_bind, true); !st) return st;
                 }
                 s.lm_pf_buckets.push_back(std::move(bk));
             }
@@ -6505,6 +6539,20 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                     (has_tier && s.expert_tier->n_total() >=
                                                      std::min<uint32_t>(s.expert_tier->n_experts(),
                                                                         static_cast<uint32_t>(std::max<int64_t>(1, s.cfg.num_experts_per_tok) * mv)));
+            if (has_tier && !use_direct && !s.expert_tier->has_full_stage()) {
+                const int64_t max_mv = static_cast<int64_t>(
+                    std::max<uint32_t>(1u, s.expert_tier->n_total() / std::max<uint32_t>(1u, s.cfg.num_experts_per_tok)));
+                if (mv > max_mv) {
+                    const int64_t new_cap = std::max<int64_t>(0, max_mv - 1);
+                    if (new_cap < s.draft_cap_limit) {
+                        std::fprintf(stderr, "[loom_run] note: capping draft_cap %lld -> %lld (expert cache slots=%u, pf_stage=0)\n",
+                                     static_cast<long long>(s.draft_cap_limit), static_cast<long long>(new_cap),
+                                     s.expert_tier->n_total());
+                        s.draft_cap_limit = new_cap;
+                    }
+                    break;
+                }
+            }
             const bool vf_paged = use_gpu_page_exec && use_direct;
             s.vf_gpu_paged[static_cast<size_t>(mv - 1)] = vf_paged ? 1u : 0u;
             if (s.use_inkling) {
@@ -7558,11 +7606,13 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             size_t bkt_idx = 0;
             size_t m = 0;
             size_t real_tokens = 0;
+            size_t start_pos = 0;
             size_t slab_off = 0;
             size_t tok_off = 0;
             size_t pos_off = 0;
             size_t emb_off = 0;
             size_t res_off = 0;
+            size_t tap_off = 0;
             size_t h_bytes = 0;
             size_t bs_plane_bytes = 0;
             std::vector<int32_t> host_tok;
@@ -7584,6 +7634,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ch.bkt_idx = full_idx;
             ch.m = s.chunk_size;
             ch.real_tokens = s.chunk_size;
+            ch.start_pos = pf_pos;
             ch.h_bytes = ch.m * H * sizeof(uint16_t);
             ch.bs_plane_bytes = ch.m * H * sizeof(float);
             ch.slab_off = total_slab;
@@ -7591,7 +7642,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ch.pos_off = ch.tok_off + ch.m * sizeof(int32_t);
             ch.emb_off = ch.pos_off + ch.m * sizeof(int32_t);
             ch.res_off = ch.emb_off + (use_pin_emb ? ch.h_bytes : 0u);
-            total_slab = ch.res_off + (grp_stage ? ch.bs_plane_bytes : 0u);
+            ch.tap_off = ch.res_off + (grp_stage ? ch.bs_plane_bytes : 0u);
+            total_slab = ch.tap_off + ((run_companion && s.dcfg.dflare) ? 3u * ch.h_bytes : 0u);
             ch.host_tok.assign(req.prompt_ids.begin() + static_cast<ptrdiff_t>(pf_pos),
                                req.prompt_ids.begin() + static_cast<ptrdiff_t>(pf_pos + ch.m));
             ch.host_pos.resize(ch.m);
@@ -7609,6 +7661,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ch.bkt_idx = bi;
             ch.m = s.lm_pf_buckets[bi].m;
             ch.real_tokens = tail_tokens;
+            ch.start_pos = pf_pos;
             ch.h_bytes = ch.m * H * sizeof(uint16_t);
             ch.bs_plane_bytes = ch.m * H * sizeof(float);
             ch.slab_off = total_slab;
@@ -7616,7 +7669,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             ch.pos_off = ch.tok_off + ch.m * sizeof(int32_t);
             ch.emb_off = ch.pos_off + ch.m * sizeof(int32_t);
             ch.res_off = ch.emb_off + (use_pin_emb ? ch.h_bytes : 0u);
-            total_slab = ch.res_off + (grp_stage ? ch.bs_plane_bytes : 0u);
+            ch.tap_off = ch.res_off + (grp_stage ? ch.bs_plane_bytes : 0u);
+            total_slab = ch.tap_off + ((run_companion && s.dcfg.dflare) ? 3u * ch.h_bytes : 0u);
             ch.host_tok.assign(ch.m, req.prompt_ids[pf_pos]);
             std::memcpy(ch.host_tok.data(), req.prompt_ids.data() + pf_pos, tail_tokens * sizeof(int32_t));
             ch.host_pos.assign(ch.m, -1);
@@ -7773,6 +7827,16 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                             if (use_db) (void)s.expert_tier->sync_group_dma();
                             s.clear_prefix_cache_unlocked();
                             return Status::error(StatusCode::BackendError, "D2H lm bs failed");
+                        }
+                    }
+                    if (run_companion && s.dcfg.dflare && s.tap_chunk.size() >= 3u) {
+                        for (size_t tk = 0; tk < 3u; ++tk) {
+                            if (!hip_ok(hipMemcpyAsync(slab + ch.tap_off + tk * ch.h_bytes,
+                                                       s.tap_chunk[tk], ch.h_bytes, hipMemcpyDeviceToHost, s.stream), "D2H lm tap")) {
+                                if (use_db) (void)s.expert_tier->sync_group_dma();
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "D2H lm tap failed");
+                            }
                         }
                     }
                 }
@@ -8005,6 +8069,51 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                                     s.expert_tier->invalidate_vram_cache();
                                     s.clear_prefix_cache_unlocked();
                                     return Status::error(StatusCode::BackendError, "D2H lm h out failed");
+                                }
+                            }
+                            if (run_companion && s.dcfg.dflare && (mi + 1u) == n_epi &&
+                                static_cast<int64_t>(ch.start_pos + ch.real_tokens) > prompt_tail_start) {
+                                if (multi && s.tap_chunk.size() >= 3u) {
+                                    for (size_t tk = 0; tk < 3u; ++tk) {
+                                        if (!hip_ok(hipMemcpyAsync(s.tap_chunk[tk], slab + ch.tap_off + tk * ch.h_bytes,
+                                                                   ch.h_bytes, hipMemcpyHostToDevice, s.stream), "H2D lm tap")) {
+                                            s.expert_tier->invalidate_vram_cache();
+                                            s.clear_prefix_cache_unlocked();
+                                            return Status::error(StatusCode::BackendError, "H2D lm tap failed");
+                                        }
+                                    }
+                                }
+                                if (Status st = bk.final_norm_exec.run(*bk.final_norm_bind, s.stream); !st) {
+                                    s.expert_tier->invalidate_vram_cache();
+                                    s.clear_prefix_cache_unlocked();
+                                    return st;
+                                }
+                                const size_t cs = static_cast<size_t>(s.chunk_size);
+                                std::vector<int32_t> ctx_pos_h(cs, 0), ctx_app_h(cs, -1);
+                                for (size_t j = 0; j < ch.real_tokens; ++j) {
+                                    ctx_pos_h[j] = ctx_prompt_pos[ch.start_pos + j];
+                                    ctx_app_h[j] = ctx_prompt_slot[ch.start_pos + j];
+                                }
+                                if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_pos_h.data(), cs * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D lm ctx pos") ||
+                                    !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_app_h.data(), cs * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D lm ctx app")) {
+                                    s.expert_tier->invalidate_vram_cache();
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "H2D lm ctx failed");
+                                }
+                                if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
+                                    s.expert_tier->invalidate_vram_cache();
+                                    s.clear_prefix_cache_unlocked();
+                                    return st;
+                                }
+                                if (ci + 1u == n_chunks && pf_pos == req.prompt_ids.size()) {
+                                    const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                                    const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                                         (ch.real_tokens - 1u) * hb;
+                                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D lm dflare ctx")) {
+                                        s.expert_tier->invalidate_vram_cache();
+                                        s.clear_prefix_cache_unlocked();
+                                        return Status::error(StatusCode::BackendError, "D2D lm dflare ctx failed");
+                                    }
                                 }
                             }
                         }
