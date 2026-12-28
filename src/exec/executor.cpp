@@ -817,11 +817,12 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
         std::fprintf(stderr, "\n[ablate] full graph (no events) = %.3f ms, nodes=%zu (ABBA reps=%d pairs=%d)\n",
                      full_ms, nodes_.size(), ab_reps, ab_rounds * 2);
 
-        // Routing nodes produce expert indices consumed by MoE kernels; never skip them.
+        // Routing/remap nodes produce expert/slot indices consumed by MoE kernels; never skip them.
         auto is_pinned = [&](size_t i) {
             return node_lbl[i].find("topk_route") != std::string::npos ||
                    node_lbl[i].find("align_sort") != std::string::npos ||
-                   node_lbl[i].find("zaya_router") != std::string::npos;
+                   node_lbl[i].find("zaya_router") != std::string::npos ||
+                   node_lbl[i].find("moe_page_remap") != std::string::npos;
         };
         // Isolation baseline: graph with only the pinned routing nodes.
         std::vector<uint8_t> only_pinned(nodes_.size(), 1);

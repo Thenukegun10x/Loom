@@ -23,7 +23,12 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, llvm, rocdl, scf
 
 from linear_i4_w4a8 import _LOG2E, _i32_to_f32, _load_vec, _scf_for, _sdot4_i32, _shrui_i32, _silu
-from nvfp4_scale import load_packed_scale_word, packed_scale_offsets
+from nvfp4_scale import (
+    load_packed_scale_meta,
+    load_packed_scale_word,
+    load_packed_scale_word_with_meta,
+    packed_scale_offsets,
+)
 
 
 _LO_HI = 0x0C080604  # {4, 6, 8, 12}
@@ -48,14 +53,27 @@ def _cvt_fp8_f32(word: fx.Int32, byte_sel: int) -> fx.Float32:
     return fx.Float32(rocdl.cvt_f32_fp8(ir.F32Type.get(), word.ir_value(), byte_sel))
 
 
+def _bfi_b32(mask: fx.Int32, a: fx.Int32, b: fx.Int32) -> fx.Int32:
+    """Bitfield insert: (mask & a) | (~mask & b)."""
+    i32 = ir.IntegerType.get_signless(32)
+    res = llvm.inline_asm(
+        i32,
+        [mask.ir_value(), a.ir_value(), b.ir_value()],
+        "v_bfi_b32 $0, $1, $2, $3",
+        "=v,v,v,v",
+        has_side_effects=False,
+    )
+    return fx.Int32(res)
+
+
 def _decode_nvfp4_4(n4: fx.Int32, lo_hi: fx.Int32, lo_lo: fx.Int32,
                     hi_hi: fx.Int32, hi_lo: fx.Int32) -> fx.Int32:
     """Decodes 4 packed 4-bit E2M1 codes in low nibbles of bytes into 4 signed int8 (= 2*E2M1)."""
     m = n4 & fx.Int32(0x07070707)
-    sm = _shrui_i32(n4 & fx.Int32(0x08080808), 3) * fx.Int32(0xFF)
+    sm = _perm_b32(fx.Int32(-1), fx.Int32(0), _shrui_i32(n4 & fx.Int32(0x08080808), 1))
     ul = _perm_b32(lo_hi, lo_lo, m)
     uh = _perm_b32(hi_hi, hi_lo, m)
-    return (uh & sm) | (ul & (sm ^ fx.Int32(-1)))
+    return _bfi_b32(sm, uh, ul)
 
 
 def _deinterleave_x2(x0: fx.Int32, x1: fx.Int32):
@@ -220,6 +238,10 @@ def make_nvfp4_moe_w13_silu_launcher(
             ws_row_e0 = e * N + row_base
             if const_expr(packed != 0):
                 ws_base_w, ws_offs_w, ws_data_w = packed_scale_offsets(WS13)
+                ws_meta = [
+                    load_packed_scale_meta(WS13, ws_base_w, ws_offs_w, ws_row_e0 + fx.Int32(r))
+                    for r in range_constexpr(rows_per_group)
+                ]
             x_row_u4 = m * (k_chunks * fx.Int32(2))
             step = fx.Int32(lane_group)
             xs_row = m * (K // act_g) if const_expr(use_act_g != 0) else m
@@ -239,9 +261,9 @@ def make_nvfp4_moe_w13_silu_launcher(
                 for r in range_constexpr(rows_per_group):
                     wv_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, w_e_row0 + fx.Int32(r) * k_chunks + g))
                     if const_expr(packed != 0):
-                        ws_word = load_packed_scale_word(
-                            WS13, ws_base_w, ws_offs_w, ws_data_w,
-                            ws_row_e0 + fx.Int32(r), _shrui_i32(g, 1))
+                        mc, mo, mb = ws_meta[r]
+                        ws_word = load_packed_scale_word_with_meta(
+                            WS13, ws_data_w, mc, mo, mb, _shrui_i32(g, 1))
                     else:
                         ws_word = WS13[ws_e_row0 + fx.Int32(r) * k_s_u32 + _shrui_i32(g, 1)]
                     ws_list.append(ws_word)
@@ -277,12 +299,11 @@ def make_nvfp4_moe_w13_silu_launcher(
                     wa_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, rb + g))
                     wb_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, rb + g2))
                     if const_expr(packed != 0):
-                        wsa_list.append(load_packed_scale_word(
-                            WS13, ws_base_w, ws_offs_w, ws_data_w,
-                            ws_row_e0 + fx.Int32(r), _shrui_i32(g, 1)))
-                        wsb_list.append(load_packed_scale_word(
-                            WS13, ws_base_w, ws_offs_w, ws_data_w,
-                            ws_row_e0 + fx.Int32(r), _shrui_i32(g2, 1)))
+                        mc, mo, mb = ws_meta[r]
+                        wsa_list.append(load_packed_scale_word_with_meta(
+                            WS13, ws_data_w, mc, mo, mb, _shrui_i32(g, 1)))
+                        wsb_list.append(load_packed_scale_word_with_meta(
+                            WS13, ws_data_w, mc, mo, mb, _shrui_i32(g2, 1)))
                     else:
                         wsa_list.append(WS13[wsb + _shrui_i32(g, 1)])
                         wsb_list.append(WS13[wsb + _shrui_i32(g2, 1)])
@@ -452,6 +473,8 @@ def make_nvfp4_moe_w2_launcher(
             hi_hi = fx.Int32(_HI_HI)
             hi_lo = fx.Int32(_HI_LO)
             step = fx.Int32(lane_group)
+            if const_expr(packed != 0):
+                ws_base_w, ws_offs_w, ws_data_w = packed_scale_offsets(WS2)
 
             def _run_one_slot(mk_i, accs_in):
                 e = IDS[mk_i]
@@ -465,7 +488,10 @@ def make_nvfp4_moe_w2_launcher(
                 ws_e_row0 = (e * H + row_base) * k_s_u32
                 ws_row_e0 = e * H + row_base
                 if const_expr(packed != 0):
-                    ws_base_w, ws_offs_w, ws_data_w = packed_scale_offsets(WS2)
+                    ws_meta = [
+                        load_packed_scale_meta(WS2, ws_base_w, ws_offs_w, ws_row_e0 + fx.Int32(r))
+                        for r in range_constexpr(rows_per_group)
+                    ]
                 x_row_u4 = mk_i * (k_chunks * fx.Int32(2))
                 xs_row = mk_i * (K // act_g) if const_expr(use_act_g != 0) else mk_i
 
@@ -476,9 +502,9 @@ def make_nvfp4_moe_w2_launcher(
                     for r in range_constexpr(rows_per_group):
                         wv_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, w_e_row0 + fx.Int32(r) * k_chunks + g))
                         if const_expr(packed != 0):
-                            ws_list.append(load_packed_scale_word(
-                                WS2, ws_base_w, ws_offs_w, ws_data_w,
-                                ws_row_e0 + fx.Int32(r), _shrui_i32(g, 1)))
+                            mc, mo, mb = ws_meta[r]
+                            ws_list.append(load_packed_scale_word_with_meta(
+                                WS2, ws_data_w, mc, mo, mb, _shrui_i32(g, 1)))
                         else:
                             ws_list.append(WS2[ws_e_row0 + fx.Int32(r) * k_s_u32 + _shrui_i32(g, 1)])
                     xe0, xo0 = _deinterleave_x2(xg0[0], xg0[1])
@@ -515,12 +541,11 @@ def make_nvfp4_moe_w2_launcher(
                         wa_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, rb + g))
                         wb_list.append(_load_vec(w_atom, 4, fx.Int32, w_d, rb + g2))
                         if const_expr(packed != 0):
-                            wsa_list.append(load_packed_scale_word(
-                                WS2, ws_base_w, ws_offs_w, ws_data_w,
-                                ws_row_e0 + fx.Int32(r), _shrui_i32(g, 1)))
-                            wsb_list.append(load_packed_scale_word(
-                                WS2, ws_base_w, ws_offs_w, ws_data_w,
-                                ws_row_e0 + fx.Int32(r), _shrui_i32(g2, 1)))
+                            mc, mo, mb = ws_meta[r]
+                            wsa_list.append(load_packed_scale_word_with_meta(
+                                WS2, ws_data_w, mc, mo, mb, _shrui_i32(g, 1)))
+                            wsb_list.append(load_packed_scale_word_with_meta(
+                                WS2, ws_data_w, mc, mo, mb, _shrui_i32(g2, 1)))
                         else:
                             wsa_list.append(WS2[wsb + _shrui_i32(g, 1)])
                             wsb_list.append(WS2[wsb + _shrui_i32(g2, 1)])

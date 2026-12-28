@@ -43,26 +43,34 @@ def packed_scale_offsets(WS: fx.Pointer):
     return WS[4], WS[5], WS[6]
 
 
-def load_packed_scale_word(
+def load_packed_scale_meta(
     WS: fx.Pointer,
     base_w: fx.Int32,
     offs_w: fx.Int32,
-    data_w: fx.Int32,
     row: fx.Int32,
-    j: fx.Int32,
-) -> fx.Int32:
-    """Loads the 4 reconstructed FP8 scale bytes for (global row, word index j)."""
-    z = fx.Int32(0)
-    one = fx.Int32(1)
-
+):
+    """Loads row-invariant packed scale metadata: (code, off4, base)."""
     offw = WS[offs_w + row]
     code = offw & fx.Int32(3)
     # Clear low 2 bits via shifts (offsets are 4-byte aligned).
     off4 = _shli_k(_shrui_k(offw, 2), 2)
-
     bword = WS[base_w + _shrui_k(row, 2)]
     shb = _shli_k(row & fx.Int32(3), 3)
     base = _shrui_v(bword, shb) & fx.Int32(0xFF)
+    return code, off4, base
+
+
+def load_packed_scale_word_with_meta(
+    WS: fx.Pointer,
+    data_w: fx.Int32,
+    code: fx.Int32,
+    off4: fx.Int32,
+    base: fx.Int32,
+    j: fx.Int32,
+) -> fx.Int32:
+    """Loads the 4 reconstructed FP8 scale bytes for word index j using hoisted metadata."""
+    z = fx.Int32(0)
+    one = fx.Int32(1)
 
     def _add_pack(d0, d1, d2, d3):
         b0 = base + d0
@@ -114,3 +122,16 @@ def load_packed_scale_word(
             scf.yield_([_res8().ir_value()])
         scf.yield_([if1.results[0]])
     return fx.Int32(if0.results[0])
+
+
+def load_packed_scale_word(
+    WS: fx.Pointer,
+    base_w: fx.Int32,
+    offs_w: fx.Int32,
+    data_w: fx.Int32,
+    row: fx.Int32,
+    j: fx.Int32,
+) -> fx.Int32:
+    """Loads the 4 reconstructed FP8 scale bytes for (global row, word index j)."""
+    code, off4, base = load_packed_scale_meta(WS, base_w, offs_w, row)
+    return load_packed_scale_word_with_meta(WS, data_w, code, off4, base, j)
