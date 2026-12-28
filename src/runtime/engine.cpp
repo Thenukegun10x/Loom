@@ -4284,6 +4284,9 @@ struct LoomEngine::Impl {
     std::string dev_name;
     std::string dev_arch;
     std::string vision_summary;
+    std::string audio_summary;
+    bool has_vision = false;
+    bool has_audio = false;
     double load_ms = 0.0;
 
     std::unique_ptr<SafetensorsLoader> st_weights;
@@ -4894,8 +4897,17 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             LoomContainer vloom;
             if (Status st = LoomContainer::open_file(s.eng_cfg.vision_path, vloom); !st) return st;
             if (Status st = vloom.validate_companion(*s.loom_weights); !st) return st;
+            s.has_vision = true;
             s.vision_summary = s.eng_cfg.vision_path + " (role=" + vloom.role() + ", tensors=" +
                                std::to_string(vloom.tensor_count()) + ")";
+        }
+        if (!s.eng_cfg.audio_path.empty()) {
+            LoomContainer aloom;
+            if (Status st = LoomContainer::open_file(s.eng_cfg.audio_path, aloom); !st) return st;
+            if (Status st = aloom.validate_companion(*s.loom_weights); !st) return st;
+            s.has_audio = true;
+            s.audio_summary = s.eng_cfg.audio_path + " (role=" + aloom.role() + ", tensors=" +
+                              std::to_string(aloom.tensor_count()) + ")";
         }
     } else {
         if (s.eng_cfg.expert_cache_gb > 0.0) {
@@ -6504,6 +6516,25 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     out = GenerateResult{};
     if (req.prompt_ids.empty()) {
         return Status::error(StatusCode::InvalidArg, "empty prompt");
+    }
+    if (!req.media.empty()) {
+        bool want_img = false, want_aud = false;
+        for (const MediaAttachment& m : req.media) {
+            if (m.kind == MediaKind::Image) want_img = true;
+            else if (m.kind == MediaKind::Audio) want_aud = true;
+        }
+        if (want_img) {
+            return Status::error(StatusCode::Unsupported,
+                                 impl_->has_vision
+                                     ? "vision companion is loaded, but LFM3 vision encoder execution is not yet implemented"
+                                     : "image input requires a vision companion (--vision <path.vloom>) and vision encoder execution (not yet implemented)");
+        }
+        if (want_aud) {
+            return Status::error(StatusCode::Unsupported,
+                                 impl_->has_audio
+                                     ? "audio companion is loaded, but LFM3 audio encoder execution is not yet implemented"
+                                     : "audio input requires an audio companion (--audio <path.aloom>) and audio encoder execution (not yet implemented)");
+        }
     }
     if (req.max_new_tokens <= 0) {
         return Status::error(StatusCode::InvalidArg, "max_new_tokens must be positive");
@@ -8774,6 +8805,9 @@ int LoomEngine::device_index() const { return impl_->dev_idx; }
 const std::string& LoomEngine::device_name() const { return impl_->dev_name; }
 const std::string& LoomEngine::device_arch() const { return impl_->dev_arch; }
 const std::string& LoomEngine::vision_summary() const { return impl_->vision_summary; }
+bool LoomEngine::has_vision() const { return impl_->has_vision; }
+const std::string& LoomEngine::audio_summary() const { return impl_->audio_summary; }
+bool LoomEngine::has_audio() const { return impl_->has_audio; }
 size_t LoomEngine::decode_node_count() const { return impl_->exec.node_count(); }
 size_t LoomEngine::decode_arena_bytes() const { return impl_->exec.arena_bytes(); }
 size_t LoomEngine::decode_workspace_bytes() const { return impl_->exec.workspace_bytes(); }

@@ -33,6 +33,7 @@ struct EngineConfig {
     std::string model_path;
     std::string draft_model_path;
     std::string vision_path;
+    std::string audio_path;
     std::string kv_dtype = "bf16";      // "bf16" or "int8"
     uint32_t max_seq = 4096;
     uint32_t chunk_size = 1024;
@@ -81,8 +82,22 @@ struct TokenEvent {
     size_t step_index = 0;              // 0-based index in generated_ids
 };
 
+enum class MediaKind : uint8_t {
+    Image = 0,
+    Audio = 1,
+};
+
+struct MediaAttachment {
+    MediaKind kind = MediaKind::Image;
+    std::string mime_type;              // e.g. "image/png", "audio/wav"
+    std::string format;                 // e.g. "png", "jpeg", "wav", "mp3"
+    std::string url;                    // optional remote URL when bytes are empty
+    std::vector<uint8_t> bytes;         // decoded raw payload bytes
+};
+
 struct GenerateRequest {
     std::vector<int32_t> prompt_ids;
+    std::vector<MediaAttachment> media;
     int32_t max_new_tokens = 32;
     SamplerConfig sampler{};            // Default greedy when caller sets temperature=0
     bool ignore_eos = false;
@@ -180,6 +195,9 @@ public:
     const std::string& device_name() const;
     const std::string& device_arch() const;
     const std::string& vision_summary() const;
+    bool has_vision() const;
+    const std::string& audio_summary() const;
+    bool has_audio() const;
     size_t decode_node_count() const;
     size_t decode_arena_bytes() const;
     size_t decode_workspace_bytes() const;

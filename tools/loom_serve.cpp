@@ -440,6 +440,18 @@ struct ServerState {
         s.append(json_quote(model_id));
         s.append(",\"has_draft\":");
         s.append(engine->has_draft() ? "true" : "false");
+        s.append(",\"has_vision\":");
+        s.append(engine->has_vision() ? "true" : "false");
+        s.append(",\"has_audio\":");
+        s.append(engine->has_audio() ? "true" : "false");
+        if (!engine->vision_summary().empty()) {
+            s.append(",\"vision_summary\":");
+            s.append(json_quote(engine->vision_summary()));
+        }
+        if (!engine->audio_summary().empty()) {
+            s.append(",\"audio_summary\":");
+            s.append(json_quote(engine->audio_summary()));
+        }
         s.append(",\"requests_total\":");
         s.append(std::to_string(a.requests_total));
         s.append(",\"prompt_tokens_total\":");
@@ -648,8 +660,77 @@ bool send_sse(SocketFd fd, const char* event_name, int& seq, const std::string& 
     return send_str(fd, frame);
 }
 
-bool extract_content_text(const JsonValue& content_val, std::string& out_text, std::string& err) {
+constexpr size_t kMaxImageBytes = 20u * 1024u * 1024u;
+constexpr size_t kMaxAudioBytes = 25u * 1024u * 1024u;
+
+int base64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+bool base64_decode(std::string_view in, size_t max_bytes, std::vector<uint8_t>& out, std::string& err) {
+    out.clear();
+    out.reserve((in.size() / 4u) * 3u);
+    int val = 0;
+    int valb = -8;
+    for (char ch : in) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (ch == '=') break;
+        const int d = base64_val(static_cast<unsigned char>(ch));
+        if (d < 0) {
+            err = "invalid base64 character in media payload";
+            return false;
+        }
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+            if (out.size() >= max_bytes) {
+                err = "decoded media payload exceeds size limit";
+                return false;
+            }
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    if (out.empty()) {
+        err = "empty base64 media payload";
+        return false;
+    }
+    return true;
+}
+
+bool parse_data_uri(std::string_view uri, std::string& mime_out, std::string& fmt_out,
+                    size_t max_bytes, std::vector<uint8_t>& bytes_out, std::string& err) {
+    constexpr std::string_view kPrefix = "data:";
+    if (uri.rfind(kPrefix, 0) != 0) {
+        err = "data URI must start with 'data:'";
+        return false;
+    }
+    const size_t comma = uri.find(',');
+    if (comma == std::string_view::npos) {
+        err = "malformed data URI (missing ',')";
+        return false;
+    }
+    const std::string_view meta = uri.substr(kPrefix.size(), comma - kPrefix.size());
+    if (meta.find(";base64") == std::string_view::npos) {
+        err = "only base64 data URIs are supported";
+        return false;
+    }
+    const size_t semi = meta.find(';');
+    mime_out = std::string(meta.substr(0, semi));
+    const size_t slash = mime_out.find('/');
+    fmt_out = (slash != std::string::npos) ? mime_out.substr(slash + 1) : "";
+    return base64_decode(uri.substr(comma + 1), max_bytes, bytes_out, err);
+}
+
+bool extract_content_parts(const JsonValue& content_val, std::string& out_text,
+                           std::vector<MediaAttachment>& out_media, std::string& err, int& http_status) {
     out_text.clear();
+    http_status = 400;
     if (content_val.is_string()) {
         out_text = std::get<std::string>(content_val.v);
         return true;
@@ -663,8 +744,62 @@ bool extract_content_text(const JsonValue& content_val, std::string& out_text, s
             if (!part.is_object()) continue;
             const std::string ptype = json_get_str(part, "type", "input_text");
             if (ptype == "input_image" || ptype == "image_url") {
-                err = "input_image content parts are not yet supported by loom_serve";
-                return false;
+                MediaAttachment att;
+                att.kind = MediaKind::Image;
+                const JsonValue* iv = part.get("image_url");
+                std::string url;
+                if (iv && iv->is_string()) {
+                    url = std::get<std::string>(iv->v);
+                } else if (iv && iv->is_object()) {
+                    url = json_get_str(*iv, "url");
+                }
+                if (url.empty()) {
+                    err = "input_image/image_url part is missing a URL or data URI";
+                    return false;
+                }
+                if (url.rfind("data:", 0) == 0) {
+                    if (!parse_data_uri(url, att.mime_type, att.format, kMaxImageBytes, att.bytes, err)) {
+                        return false;
+                    }
+                    if (att.mime_type.rfind("image/", 0) != 0) {
+                        err = "input_image data URI must have an image/* MIME type (got " + att.mime_type + ")";
+                        return false;
+                    }
+                } else if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+                    att.url = url;
+                } else {
+                    err = "input_image image_url must be a base64 data URI or http(s) URL";
+                    return false;
+                }
+                out_media.push_back(std::move(att));
+                continue;
+            }
+            if (ptype == "input_audio") {
+                MediaAttachment att;
+                att.kind = MediaKind::Audio;
+                const JsonValue* av = part.get("input_audio");
+                const JsonValue& src = (av && av->is_object()) ? *av : part;
+                const std::string b64 = json_get_str(src, "data");
+                att.format = to_lower(json_get_str(src, "format"));
+                if (b64.empty()) {
+                    err = "input_audio part is missing 'input_audio.data' base64 payload";
+                    return false;
+                }
+                if (att.format.empty()) {
+                    err = "input_audio part is missing 'input_audio.format' (expected wav, mp3, flac, ogg, pcm16)";
+                    return false;
+                }
+                if (att.format != "wav" && att.format != "mp3" && att.format != "flac" &&
+                    att.format != "ogg" && att.format != "pcm16") {
+                    err = "unsupported input_audio format: " + att.format;
+                    return false;
+                }
+                att.mime_type = "audio/" + att.format;
+                if (!base64_decode(b64, kMaxAudioBytes, att.bytes, err)) {
+                    return false;
+                }
+                out_media.push_back(std::move(att));
+                continue;
             }
             const JsonValue* tv = part.get("text");
             if (tv && tv->is_string()) {
@@ -674,6 +809,12 @@ bool extract_content_text(const JsonValue& content_val, std::string& out_text, s
         return true;
     }
     return true;
+}
+
+bool extract_content_text(const JsonValue& content_val, std::string& out_text, std::string& err) {
+    std::vector<MediaAttachment> unused_media;
+    int unused_status = 400;
+    return extract_content_parts(content_val, out_text, unused_media, err, unused_status);
 }
 
 void parse_json_args_to_params(const std::string& args_json, std::vector<std::pair<std::string, std::string>>& params) {
@@ -716,6 +857,19 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     const bool store_resp = json_get_bool(root, "store", true);
 
     std::vector<ChatMessage> messages;
+    std::vector<MediaAttachment> request_media;
+    if (const JsonValue* mv = root.get("modalities"); mv && mv->is_array()) {
+        for (const JsonValue& m : std::get<JsonArray>(mv->v)) {
+            if (m.is_string() && to_lower(std::get<std::string>(m.v)) == "audio") {
+                send_http_error(fd, 501, "Not Implemented",
+                                state.engine->has_audio()
+                                    ? "audio companion is loaded, but audio output generation is not yet implemented"
+                                    : "audio output modality requires --audio <path.aloom> and audio decoder execution (not yet implemented)",
+                                "invalid_request_error", "unsupported_modality", "modalities");
+                return;
+            }
+        }
+    }
     if (!prev_id.empty()) {
         std::lock_guard<std::mutex> lock(state.store_mu);
         auto it = state.store.find(prev_id);
@@ -783,8 +937,10 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
                 const JsonValue* cv = item.get("content");
                 std::string txt;
                 std::string cerr;
-                if (cv && !extract_content_text(*cv, txt, cerr)) {
-                    send_http_error(fd, 400, "Bad Request", cerr, "invalid_request_error", "unsupported_content", "input");
+                int cstatus = 400;
+                if (cv && !extract_content_parts(*cv, txt, request_media, cerr, cstatus)) {
+                    send_http_error(fd, cstatus, cstatus == 501 ? "Not Implemented" : "Bad Request",
+                                    cerr, "invalid_request_error", "unsupported_content", "input");
                     return;
                 }
                 std::vector<ToolCallItem> msg_tcs;
@@ -813,6 +969,29 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     } else {
         send_http_error(fd, 400, "Bad Request", "'input' must be a string or array",
                         "invalid_request_error", "invalid_type", "input");
+        return;
+    }
+
+    if (!request_media.empty()) {
+        bool want_img = false, want_aud = false;
+        for (const MediaAttachment& m : request_media) {
+            if (m.kind == MediaKind::Image) want_img = true;
+            else if (m.kind == MediaKind::Audio) want_aud = true;
+        }
+        const std::string msg =
+            want_img
+                ? (state.engine->has_vision()
+                       ? "parsed " + std::to_string(request_media.size()) +
+                             " media attachment(s); vision companion is loaded, but LFM3 vision encoder execution is not yet implemented"
+                       : "parsed " + std::to_string(request_media.size()) +
+                             " media attachment(s); image input requires --vision <path.vloom> and vision encoder execution (not yet implemented)")
+                : (state.engine->has_audio()
+                       ? "parsed " + std::to_string(request_media.size()) +
+                             " media attachment(s); audio companion is loaded, but LFM3 audio encoder execution is not yet implemented"
+                       : "parsed " + std::to_string(request_media.size()) +
+                             " media attachment(s); audio input requires --audio <path.aloom> and audio encoder execution (not yet implemented)");
+        (void)want_aud;
+        send_http_error(fd, 501, "Not Implemented", msg, "invalid_request_error", "unsupported_content", "input");
         return;
     }
 
@@ -1372,7 +1551,9 @@ void handle_connection(SocketFd fd, ServerState& state) {
     if (req.method == "GET" && req.path == "/v1/models") {
         const std::string body =
             "{\"object\":\"list\",\"data\":[{\"id\":" + json_quote(state.model_id) +
-            ",\"object\":\"model\",\"owned_by\":\"loom\"}]}";
+            ",\"object\":\"model\",\"owned_by\":\"loom\",\"capabilities\":{\"vision\":" +
+            (state.engine->has_vision() ? "true" : "false") +
+            ",\"audio\":" + (state.engine->has_audio() ? "true" : "false") + "}}]}";
         send_http_json(fd, 200, "OK", body);
         close_sock(fd);
         return;
@@ -1455,6 +1636,8 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) ecfg.model_path = argv[++i];
         else if (a == "--draft" && i + 1 < argc) ecfg.draft_model_path = argv[++i];
+        else if (a == "--vision" && i + 1 < argc) ecfg.vision_path = argv[++i];
+        else if (a == "--audio" && i + 1 < argc) ecfg.audio_path = argv[++i];
         else if (a == "--kv-dtype" && i + 1 < argc) ecfg.kv_dtype = argv[++i];
         else if (a == "--expert-cache-gb" && i + 1 < argc) ecfg.expert_cache_gb = std::strtod(argv[++i], nullptr);
         else if (a == "--les-k" && i + 1 < argc) {
@@ -1515,7 +1698,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         else if (a == "--help" || a == "-h") {
-            std::printf("Usage: loom_serve --model <path> [--draft <path>] [--host 127.0.0.1] [--port 8000] "
+            std::printf("Usage: loom_serve --model <path> [--draft <path>] [--vision <path.vloom>] [--audio <path.aloom>] [--host 127.0.0.1] [--port 8000] "
                         "[--model-id name] [--kv-dtype bf16|int8] [--expert-cache-gb gb] [--les-k auto|0|n] [--les-max-copy n] [--gpu-paging auto|on|off] [--offload-embeddings] [--max-seq 4096] [--chunk-size 1024] "
                         "[--api-key key] [--default-sampling [auto|preset]] [--default-temperature 0.0] "
                         "[--default-top-p 1.0] [--default-top-k 0] [--default-min-p 0.0] "
@@ -1542,10 +1725,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[loom_serve] engine init failed: %s\n", st.message.c_str());
         return 1;
     }
-    std::fprintf(stderr, "[loom_serve] ready: model_id=%s device=%s (%s) max_seq=%u draft=%d load=%.1fms\n",
+    std::fprintf(stderr, "[loom_serve] ready: model_id=%s device=%s (%s) max_seq=%u draft=%d vision=%d audio=%d load=%.1fms\n",
                  state.model_id.c_str(), state.engine->device_name().c_str(),
                  state.engine->device_arch().c_str(), state.engine->max_seq(),
-                 state.engine->has_draft() ? 1 : 0, state.engine->load_ms());
+                 state.engine->has_draft() ? 1 : 0,
+                 state.engine->has_vision() ? 1 : 0,
+                 state.engine->has_audio() ? 1 : 0,
+                 state.engine->load_ms());
 
     if (state.use_default_sampling) {
         const std::string mode_l = to_lower(state.default_sampling_mode);
