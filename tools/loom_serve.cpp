@@ -948,7 +948,9 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
                         out_s = json_stringify(*ov);
                     }
                 }
-                messages.push_back(ChatMessage{"tool", std::move(out_s), "", {}});
+                const std::string cid = json_get_str(item, "call_id");
+                const std::string tname = json_get_str(item, "name");
+                messages.push_back(ChatMessage{"tool", std::move(out_s), "", {}, cid, tname});
             } else if (itype == "reasoning") {
                 // Skip echo of prior reasoning items unless caller folds them via previous_response_id.
                 continue;
@@ -1103,6 +1105,10 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     sc.seed = seed_found ? static_cast<uint64_t>(std::llround(seed_d)) : 0x4C4F4F4DULL;
 
     std::vector<std::string> stops = {"<|im_end|>", "</s>", "<|im_start|>"};
+    if (chat_kind == ChatTemplateKind::Inkling2) {
+        stops.push_back("<|content_model_end_sampling|>");
+        stops.push_back("<|message_user|>");
+    }
     if (const JsonValue* sv = root.get("stop")) {
         if (sv->is_string()) stops.push_back(std::get<std::string>(sv->v));
         else if (sv->is_array()) {
@@ -1156,8 +1162,9 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     ThinkStreamSplitter think_split("<think>", "</think>");
     // Match generation prompt state: if prompt ended inside "<think>" (or "<think>\n"), enter Reasoning mode.
     const bool starts_in_reasoning =
-        (enable_thinking == 1) ||
-        (enable_thinking == -1 && (chat_kind == ChatTemplateKind::Zaya || lfm3_default_think));
+        (chat_kind != ChatTemplateKind::Inkling2) &&
+        ((enable_thinking == 1) ||
+         (enable_thinking == -1 && (chat_kind == ChatTemplateKind::Zaya || lfm3_default_think)));
     if (starts_in_reasoning) {
         std::vector<StreamChunk> dummy;
         think_split.push("<think>", dummy);
@@ -1347,6 +1354,103 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         return;
     }
 
+    // Inkling-2 segment router: splits <|message_model|><|content_thinking|> /
+    // <|content_text|> / NAME<|content_invoke_tool_json|> ... <|end_message|>.
+    enum class InklingSeg { WaitTag, Thinking, Text, Tool };
+    InklingSeg ink_seg = InklingSeg::WaitTag;
+    std::string ink_buf;
+    auto inkling_hold_len = [](std::string_view s) -> size_t {
+        constexpr std::string_view kCtrl[] = {
+            "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+            "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>"
+        };
+        size_t hold = 0;
+        for (std::string_view tag : kCtrl) {
+            const size_t max_k = std::min(s.size(), tag.size() - 1);
+            for (size_t k = max_k; k > 0; --k) {
+                if (s.compare(s.size() - k, k, tag, 0, k) == 0) {
+                    hold = std::max(hold, k);
+                    break;
+                }
+            }
+        }
+        return hold;
+    };
+    auto route_inkling = [&](std::string_view piece, bool flush_all, std::vector<StreamChunk>& out) {
+        ink_buf.append(piece);
+        while (!ink_buf.empty()) {
+            if (ink_seg == InklingSeg::WaitTag) {
+                const size_t mm = ink_buf.find("<|message_model|>");
+                const size_t ct = ink_buf.find("<|content_thinking|>");
+                const size_t cx = ink_buf.find("<|content_text|>");
+                const size_t ci = ink_buf.find("<|content_invoke_tool_json|>");
+                const size_t es = ink_buf.find("<|content_model_end_sampling|>");
+                const size_t em = ink_buf.find("<|end_message|>");
+                size_t best = std::string::npos;
+                int which = -1;
+                auto upd = [&](size_t p, int w) { if (p < best) { best = p; which = w; } };
+                upd(ct, 1); upd(cx, 2); upd(ci, 3); upd(es, 4); upd(em, 5);
+                if (best != std::string::npos) {
+                    if (which == 3) {
+                        const size_t hdr = (mm != std::string::npos && mm < best) ? mm : best;
+                        full_raw_text.append(ink_buf.data() + hdr, best - hdr);
+                        full_raw_text.append("<|content_invoke_tool_json|>");
+                        ink_buf.erase(0, best + std::string_view("<|content_invoke_tool_json|>").size());
+                        ink_seg = InklingSeg::Tool;
+                    } else if (which == 1) {
+                        ink_buf.erase(0, best + std::string_view("<|content_thinking|>").size());
+                        ink_seg = InklingSeg::Thinking;
+                    } else if (which == 2) {
+                        ink_buf.erase(0, best + std::string_view("<|content_text|>").size());
+                        ink_seg = InklingSeg::Text;
+                    } else if (which == 4) {
+                        ink_buf.erase(0, best + std::string_view("<|content_model_end_sampling|>").size());
+                    } else {
+                        ink_buf.erase(0, best + std::string_view("<|end_message|>").size());
+                    }
+                    continue;
+                }
+                if (flush_all) {
+                    const std::string_view rem(ink_buf);
+                    if (mm == std::string::npos && !trim(rem).empty()) {
+                        out.push_back(StreamChunk{StreamChannel::Text, std::string(rem)});
+                    }
+                    ink_buf.clear();
+                }
+                break;
+            }
+            const size_t em = ink_buf.find("<|end_message|>");
+            if (em != std::string::npos) {
+                const std::string_view seg_txt(ink_buf.data(), em);
+                if (ink_seg == InklingSeg::Thinking) {
+                    if (!seg_txt.empty()) out.push_back(StreamChunk{StreamChannel::Reasoning, std::string(seg_txt)});
+                } else if (ink_seg == InklingSeg::Text) {
+                    if (!seg_txt.empty()) out.push_back(StreamChunk{StreamChannel::Text, std::string(seg_txt)});
+                } else if (ink_seg == InklingSeg::Tool) {
+                    full_raw_text.append(seg_txt);
+                    full_raw_text.append("<|end_message|>");
+                }
+                ink_buf.erase(0, em + std::string_view("<|end_message|>").size());
+                ink_seg = InklingSeg::WaitTag;
+                continue;
+            }
+            const size_t hold = flush_all ? 0 : inkling_hold_len(ink_buf);
+            if (ink_buf.size() > hold) {
+                const size_t safe_len = ink_buf.size() - hold;
+                const std::string_view seg_txt(ink_buf.data(), safe_len);
+                if (ink_seg == InklingSeg::Thinking) {
+                    out.push_back(StreamChunk{StreamChannel::Reasoning, std::string(seg_txt)});
+                } else if (ink_seg == InklingSeg::Text) {
+                    out.push_back(StreamChunk{StreamChannel::Text, std::string(seg_txt)});
+                } else if (ink_seg == InklingSeg::Tool) {
+                    full_raw_text.append(seg_txt);
+                }
+                ink_buf.erase(0, safe_len);
+            }
+            break;
+        }
+    };
+
     GenerateRequest greq;
     greq.prompt_ids = prompt_ids;
     greq.media = std::move(request_media);
@@ -1361,10 +1465,17 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         std::string safe;
         const bool hit_stop = stop_filter.push(delta, safe);
         if (!safe.empty()) {
-            const bool was_rs = think_split.in_reasoning();
             std::vector<StreamChunk> chunks;
-            think_split.push(safe, chunks);
-            if (was_rs || think_split.in_reasoning()) ++reasoning_tokens;
+            if (chat_kind == ChatTemplateKind::Inkling2) {
+                route_inkling(safe, false, chunks);
+                for (const auto& c : chunks) {
+                    if (c.channel == StreamChannel::Reasoning) ++reasoning_tokens;
+                }
+            } else {
+                const bool was_rs = think_split.in_reasoning();
+                think_split.push(safe, chunks);
+                if (was_rs || think_split.in_reasoning()) ++reasoning_tokens;
+            }
             emit_chunks(chunks);
         }
         if (hit_stop) {
@@ -1390,8 +1501,12 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             if (!stop_seq_matched) stop_filter.flush(safe);
         }
         std::vector<StreamChunk> chunks;
-        if (!safe.empty()) think_split.push(safe, chunks);
-        think_split.flush(chunks);
+        if (chat_kind == ChatTemplateKind::Inkling2) {
+            route_inkling(safe, true, chunks);
+        } else {
+            if (!safe.empty()) think_split.push(safe, chunks);
+            think_split.flush(chunks);
+        }
         emit_chunks(chunks);
     }
 
@@ -1400,7 +1515,11 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     std::vector<ToolCallItem> tool_calls;
     if (!tools_json.empty()) {
         std::string cleaned;
-        if (full_raw_text.find("<|tool_call_start|>") != std::string::npos) {
+        if (chat_kind == ChatTemplateKind::Inkling2 ||
+            full_raw_text.find("<|content_invoke_tool_json|>") != std::string::npos) {
+            parse_inkling2_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
+        }
+        if (tool_calls.empty() && full_raw_text.find("<|tool_call_start|>") != std::string::npos) {
             parse_lfm2_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
         }
         if (tool_calls.empty()) {

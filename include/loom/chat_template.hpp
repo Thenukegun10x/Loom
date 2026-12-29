@@ -21,6 +21,8 @@ struct ChatMessage {
     std::string content;
     std::string reasoning_content;
     std::vector<ToolCallItem> tool_calls;
+    std::string tool_call_id = {};
+    std::string tool_name = {};
 };
 
 enum class ChatTemplateKind : uint8_t {
@@ -78,5 +80,17 @@ size_t parse_lfm2_tool_calls(std::string_view text,
 size_t parse_lfm2_tool_calls(std::string_view text,
                              std::string& cleaned_text,
                              std::vector<ToolCallItem>& out_calls);
+
+// Parses Inkling-2 tool calls:
+//   <|message_model|>fn<|content_invoke_tool_json|>{"name":"fn","args":{...}}<|end_message|>
+// Strips matching message control headers from `cleaned_text`.
+size_t parse_inkling2_tool_calls(std::string_view text,
+                                 const std::vector<std::string>& tools_json,
+                                 std::string& cleaned_text,
+                                 std::vector<ToolCallItem>& out_calls);
+
+size_t parse_inkling2_tool_calls(std::string_view text,
+                                 std::string& cleaned_text,
+                                 std::vector<ToolCallItem>& out_calls);
 
 } // namespace loom

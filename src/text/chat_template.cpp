@@ -1108,6 +1108,76 @@ bool lfm3_default_enable_thinking(std::string_view hint) {
     return hint.find("enable_thinking | default(false)") == std::string_view::npos;
 }
 
+std::string format_inkling2_tool_declare(const std::vector<std::string>& tools_json) {
+    std::string out = "<|message_system|>tool_declare<|content_xml|>[";
+    for (size_t i = 0; i < tools_json.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        JsonValue root;
+        JsonParser parser(tools_json[i], 32u);
+        if (!parser.parse(root) || !root.is_object()) {
+            out.append(tools_json[i]);
+            continue;
+        }
+        const JsonValue* fn_v = &root;
+        if (const JsonValue* nested = root.get("function"); nested && nested->is_object()) {
+            fn_v = nested;
+        }
+        const std::string desc = (fn_v->get("description") && fn_v->get("description")->is_string())
+                                     ? std::get<std::string>(fn_v->get("description")->v)
+                                     : std::string();
+        const std::string name = (fn_v->get("name") && fn_v->get("name")->is_string())
+                                     ? std::get<std::string>(fn_v->get("name")->v)
+                                     : std::string();
+        const std::string params = (fn_v->get("parameters") && fn_v->get("parameters")->is_object())
+                                       ? json_compact_value(*fn_v->get("parameters"))
+                                       : std::string("{}");
+        const std::string type = (root.get("type") && root.get("type")->is_string() &&
+                                  !std::get<std::string>(root.get("type")->v).empty())
+                                     ? std::get<std::string>(root.get("type")->v)
+                                     : std::string("function");
+        out.append("{\"description\":");
+        out.append(json_quote(desc));
+        out.append(",\"name\":");
+        out.append(json_quote(name));
+        out.append(",\"parameters\":");
+        out.append(params);
+        out.append(",\"type\":");
+        out.append(json_quote(type));
+        out.push_back('}');
+    }
+    out.append("]<|end_message|>");
+    return out;
+}
+
+std::string format_inkling2_tool_call(const ToolCallItem& tc) {
+    std::string out = "<|message_model|>";
+    out.append(tc.name);
+    out.append("<|content_invoke_tool_json|>{\"name\":");
+    out.append(json_quote(tc.name));
+    out.append(",\"args\":");
+    bool wrote = false;
+    if (!tc.arguments_json.empty()) {
+        JsonValue parsed;
+        JsonParser ap(tc.arguments_json, 32u);
+        if (ap.parse(parsed) && parsed.is_object()) {
+            out.append(json_compact_value(parsed));
+            wrote = true;
+        }
+    }
+    if (!wrote) {
+        out.push_back('{');
+        for (size_t i = 0; i < tc.params.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            out.append(json_quote(tc.params[i].first));
+            out.push_back(':');
+            out.append(json_quote(tc.params[i].second));
+        }
+        out.push_back('}');
+    }
+    out.append("}<|end_message|>");
+    return out;
+}
+
 } // namespace
 
 ChatTemplateKind detect_chat_template_kind(std::string_view template_hint) {
@@ -1156,33 +1226,58 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
 
     if (kind == ChatTemplateKind::Inkling2) {
         std::string out;
+        if (!opts.tools_json.empty()) {
+            out.append(format_inkling2_tool_declare(opts.tools_json));
+        }
         auto emit_effort = [&]() {
             out.append("<|message_system|><|content_text|>Thinking effort level: ");
             out.append(opts.enable_thinking == 0 ? "0" : "0.9");
             out.append("<|end_message|>");
         };
         bool effort_emitted = false;
-        for (const ChatMessage& m : messages) {
+        for (size_t mi = 0; mi < messages.size(); ++mi) {
+            const ChatMessage& m = messages[mi];
             const std::string role = normalize_role(m.role);
             if (!effort_emitted && role != "system") {
                 emit_effort();
                 effort_emitted = true;
             }
-            const char* rtok = "<|message_user|>";
-            if (role == "system") rtok = "<|message_system|>";
-            else if (role == "assistant") rtok = "<|message_model|>";
-            else if (role == "tool") rtok = "<|message_tool|>";
+            std::string header = "<|message_user|>";
+            if (role == "system") header = "<|message_system|>";
+            else if (role == "assistant") header = "<|message_model|>";
+            else if (role == "tool") {
+                header = "<|message_tool|>";
+                std::string tname = m.tool_name;
+                if (tname.empty() && !m.tool_call_id.empty()) {
+                    for (size_t pi = 0; pi < mi; ++pi) {
+                        if (normalize_role(messages[pi].role) != "assistant") continue;
+                        for (const ToolCallItem& tc : messages[pi].tool_calls) {
+                            if (tc.call_id == m.tool_call_id && !tc.name.empty()) {
+                                tname = tc.name;
+                                break;
+                            }
+                        }
+                    }
+                }
+                header.append(tname);
+            }
             if (role == "assistant" && !m.reasoning_content.empty()) {
-                out.append(rtok);
+                out.append(header);
                 out.append("<|content_thinking|>");
                 out.append(m.reasoning_content);
                 out.append("<|end_message|>");
             }
-            out.append(rtok);
-            out.append("<|content_text|>");
-            out.append(m.content);
-            out.append("<|end_message|>");
+            if (!m.content.empty() ||
+                !(role == "assistant" && (!m.tool_calls.empty() || !m.reasoning_content.empty()))) {
+                out.append(header);
+                out.append("<|content_text|>");
+                out.append(m.content);
+                out.append("<|end_message|>");
+            }
             if (role == "assistant") {
+                for (const ToolCallItem& tc : m.tool_calls) {
+                    out.append(format_inkling2_tool_call(tc));
+                }
                 out.append("<|content_model_end_sampling|>");
             }
         }
@@ -1738,6 +1833,128 @@ size_t parse_lfm2_tool_calls(std::string_view text,
                              std::vector<ToolCallItem>& out_calls) {
     static const std::vector<std::string> kNoTools;
     return parse_lfm2_tool_calls(text, kNoTools, cleaned_text, out_calls);
+}
+
+size_t parse_inkling2_tool_calls(std::string_view text,
+                                 const std::vector<std::string>& tools_json,
+                                 std::string& cleaned_text,
+                                 std::vector<ToolCallItem>& out_calls) {
+    cleaned_text.clear();
+    out_calls.clear();
+    constexpr std::string_view kMsgModel = "<|message_model|>";
+    constexpr std::string_view kInvoke = "<|content_invoke_tool_json|>";
+    constexpr std::string_view kEndMsg = "<|end_message|>";
+    constexpr std::string_view kEndSamp = "<|content_model_end_sampling|>";
+    const ToolSchemaMap schemas = build_tool_schemas(tools_json);
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t inv = text.find(kInvoke, pos);
+        if (inv == std::string_view::npos) {
+            cleaned_text.append(text.substr(pos));
+            break;
+        }
+        const size_t body_start = inv + kInvoke.size();
+        const size_t end_m = text.find(kEndMsg, body_start);
+        if (end_m == std::string_view::npos) {
+            cleaned_text.append(text.substr(pos));
+            break;
+        }
+
+        // Trim optional preceding <|message_model|>NAME header.
+        size_t span_start = inv;
+        std::string hdr_name;
+        const size_t hdr = text.rfind(kMsgModel, inv);
+        if (hdr != std::string_view::npos && hdr >= pos &&
+            text.find(kEndMsg, hdr) == end_m) {
+            span_start = hdr;
+            hdr_name = std::string(trim_ws(text.substr(hdr + kMsgModel.size(), inv - (hdr + kMsgModel.size()))));
+        }
+
+        const std::string_view body = trim_ws(text.substr(body_start, end_m - body_start));
+        JsonValue parsed;
+        JsonParser jp(body, 32u);
+        if (!jp.parse(parsed) || !parsed.is_object()) {
+            const size_t next_pos = end_m + kEndMsg.size();
+            cleaned_text.append(text.substr(pos, next_pos - pos));
+            pos = next_pos;
+            continue;
+        }
+
+        std::string name = hdr_name;
+        if (const JsonValue* nv = parsed.get("name"); nv && nv->is_string() &&
+            !std::get<std::string>(nv->v).empty()) {
+            name = std::get<std::string>(nv->v);
+        }
+        if (name.empty()) {
+            const size_t next_pos = end_m + kEndMsg.size();
+            cleaned_text.append(text.substr(pos, next_pos - pos));
+            pos = next_pos;
+            continue;
+        }
+
+        const JsonValue* av = parsed.get("args");
+        if (!av) av = parsed.get("arguments");
+
+        ToolCallItem item;
+        item.call_id = make_call_id();
+        item.name = name;
+        const ParamSchemaMap* pschema = nullptr;
+        if (auto sit = schemas.find(item.name); sit != schemas.end()) pschema = &sit->second;
+
+        if (av && av->is_object()) {
+            const auto& obj = std::get<JsonObject>(av->v);
+            std::vector<std::string> keys;
+            keys.reserve(obj.size());
+            for (const auto& [k, _] : obj) keys.push_back(k);
+            std::sort(keys.begin(), keys.end());
+            std::string args = "{";
+            for (size_t ki = 0; ki < keys.size(); ++ki) {
+                if (ki > 0) args.push_back(',');
+                const std::string& k = keys[ki];
+                const JsonValue& v = obj.at(k);
+                args.append(json_quote(k));
+                args.push_back(':');
+                std::string vj = json_compact_value(v);
+                std::string vr = v.is_string() ? std::get<std::string>(v.v) : vj;
+                if (v.is_string() && pschema) {
+                    if (auto pit = pschema->find(k); pit != pschema->end()) {
+                        const uint32_t tm = pit->second;
+                        if ((tm & kTyString) == 0u && tm != 0u) vj = format_param_json_value(vr, tm);
+                    }
+                }
+                args.append(vj);
+                item.params.emplace_back(k, std::move(vr));
+            }
+            args.push_back('}');
+            item.arguments_json = std::move(args);
+        } else if (av && av->is_string()) {
+            item.arguments_json = std::get<std::string>(av->v);
+        } else {
+            item.arguments_json = "{}";
+        }
+
+        cleaned_text.append(text.substr(pos, span_start - pos));
+        out_calls.push_back(std::move(item));
+        pos = end_m + kEndMsg.size();
+    }
+
+    if (!out_calls.empty()) {
+        for (std::string_view tok : {kMsgModel, std::string_view("<|content_text|>"), kEndMsg, kEndSamp}) {
+            size_t p = 0;
+            while ((p = cleaned_text.find(tok, p)) != std::string::npos) {
+                cleaned_text.erase(p, tok.size());
+            }
+        }
+    }
+    return out_calls.size();
+}
+
+size_t parse_inkling2_tool_calls(std::string_view text,
+                                 std::string& cleaned_text,
+                                 std::vector<ToolCallItem>& out_calls) {
+    static const std::vector<std::string> kNoTools;
+    return parse_inkling2_tool_calls(text, kNoTools, cleaned_text, out_calls);
 }
 
 } // namespace loom

@@ -409,6 +409,69 @@ void test_lfm3_template_and_tool_parse() {
     }
 }
 
+void test_inkling2_template_and_tool_parse() {
+    const std::string hint =
+        "<|message_user|><|content_text|>Thinking effort level: <|content_invoke_tool_json|><|end_message|>";
+    check(detect_chat_template_kind(hint) == ChatTemplateKind::Inkling2, "detects Inkling-2 chat template");
+
+    ChatRenderOptions opts;
+    opts.kind = ChatTemplateKind::Auto;
+    opts.template_hint = hint;
+    opts.tools_json = {
+        R"({"type":"function","name":"shell","description":"Run shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}})"
+    };
+    ToolCallItem tc;
+    tc.call_id = "call_9";
+    tc.name = "shell";
+    tc.arguments_json = R"({"command":"echo hello","timeout":10})";
+    const std::vector<ChatMessage> msgs = {
+        {"user", "run echo hello", "", {}},
+        {"assistant", "", "Let me call shell.", {tc}},
+        {"tool", "hello", "", {}, "call_9", ""},
+    };
+    const std::string rendered = render_chat_prompt(msgs, opts);
+    const std::string expected =
+        "<|message_system|>tool_declare<|content_xml|>"
+        R"([{"description":"Run shell","name":"shell","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"type":"object"},"type":"function"}])"
+        "<|end_message|>"
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+        "<|message_user|><|content_text|>run echo hello<|end_message|>"
+        "<|message_model|><|content_thinking|>Let me call shell.<|end_message|>"
+        "<|message_model|>shell<|content_invoke_tool_json|>"
+        R"({"name":"shell","args":{"command":"echo hello","timeout":10}})"
+        "<|end_message|>"
+        "<|content_model_end_sampling|>"
+        "<|message_tool|>shell<|content_text|>hello<|end_message|>";
+    check(rendered == expected, "Inkling-2 multi-turn tools prompt matches jinja format");
+
+    // Parse native Inkling-2 tool invocation.
+    const std::string raw =
+        "<|message_model|>shell<|content_invoke_tool_json|>"
+        R"({"name":"shell","args":{"command":"echo hello","timeout":10}})"
+        "<|end_message|>";
+    std::string cleaned;
+    std::vector<ToolCallItem> calls;
+    check(parse_inkling2_tool_calls(raw, opts.tools_json, cleaned, calls) == 1,
+          "parses native Inkling-2 tool call");
+    check(cleaned.empty(), "strips Inkling-2 tool call headers cleanly");
+    if (calls.size() == 1) {
+        check(calls[0].name == "shell", "Inkling-2 tool call name");
+        check(calls[0].arguments_json == R"({"command":"echo hello","timeout":10})",
+              "Inkling-2 tool call JSON args");
+    }
+
+    // Multiple calls + surrounding text + unclosed left intact.
+    const std::string multi =
+        "Running."
+        "<|message_model|>shell<|content_invoke_tool_json|>{\"name\":\"shell\",\"args\":{\"command\":\"ls\"}}<|end_message|>"
+        "<|message_model|>shell<|content_invoke_tool_json|>{\"name\":\"shell\",\"args\":{\"command\":\"pwd\"}}<|end_message|>";
+    check(parse_inkling2_tool_calls(multi, opts.tools_json, cleaned, calls) == 2 && cleaned == "Running.",
+          "parses multiple Inkling-2 tool calls preserving text");
+    const std::string unclosed = "<|message_model|>shell<|content_invoke_tool_json|>{\"name\":\"shell\"";
+    check(parse_inkling2_tool_calls(unclosed, opts.tools_json, cleaned, calls) == 0 && cleaned == unclosed,
+          "leaves unclosed Inkling-2 tool call intact");
+}
+
 } // namespace
 
 int main() {
@@ -419,6 +482,7 @@ int main() {
     test_zaya_template();
     test_lfm2_template_and_tool_parse();
     test_lfm3_template_and_tool_parse();
+    test_inkling2_template_and_tool_parse();
     if (g_failures == 0) {
         std::printf("[test_chat_template] ALL CHECKS PASSED\n");
         return 0;
