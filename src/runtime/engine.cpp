@@ -4437,21 +4437,25 @@ std::vector<int32_t> make_profile_tokens(size_t n, int64_t vocab, uint32_t seed,
                                          const std::vector<int32_t>* prompt_ids = nullptr) {
     std::vector<int32_t> out(n, 0);
     if (n == 0) return out;
+    size_t filled = 0;
     if (prompt_ids && !prompt_ids->empty()) {
         const auto& p = *prompt_ids;
-        std::fill(out.begin(), out.end(), p[0]);
-        if (p.size() <= n) {
-            std::memcpy(out.data(), p.data(), p.size() * sizeof(int32_t));
-        } else {
+        if (p.size() >= n) {
             std::memcpy(out.data(), p.data() + (p.size() - n), n * sizeof(int32_t));
+            return out;
         }
-        return out;
+        std::memcpy(out.data(), p.data(), p.size() * sizeof(int32_t));
+        filled = p.size();
+        if (vocab <= 0) {
+            std::fill(out.begin() + static_cast<ptrdiff_t>(filled), out.end(), p[0]);
+            return out;
+        }
     }
     if (vocab <= 0) return out;
     const int64_t lo = std::min<int64_t>(64, vocab / 8);
     const uint32_t span = static_cast<uint32_t>(std::max<int64_t>(1, vocab - lo));
     uint32_t x = seed ? seed : 0x9e3779b9u;
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = filled; i < n; ++i) {
         x = x * 1664525u + 1013904223u;
         out[i] = static_cast<int32_t>(lo + static_cast<int64_t>(x % span));
     }
@@ -9735,15 +9739,9 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
                                       hipMemcpyHostToDevice, s.stream) != hipSuccess) {
                 return Status::error(StatusCode::BackendError, "profile H2D prefill tokens failed");
             }
-            if (have_prompt && s.last_prompt_ids.size() <= M) {
-                const size_t pn = s.last_prompt_ids.size();
-                std::vector<int32_t> pos(M, -1);
-                for (size_t i = 0; i < pn; ++i) pos[i] = static_cast<int32_t>(i);
-                return s.kv.prepare_explicit(pos.data(), static_cast<int32_t>(M),
-                                             static_cast<int32_t>(pn), s.stream);
-            }
-            (void)s.kv.prepare_step(0, static_cast<int32_t>(M), static_cast<int32_t>(M), s.stream);
-            return Status::ok();
+            // Always profile a full M-token chunk (matches prep_lm_pf) so short and long
+            // prompts report comparable SDPA and linear timings.
+            return s.kv.prepare_step(0, static_cast<int32_t>(M), static_cast<int32_t>(M), s.stream);
         };
         if (section_enabled("prefill M=chunk")) {
             if (Status st = prep_prefill(s.chunk_size, 0x5eedu); !st) return st;
@@ -9766,7 +9764,11 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
             }
         }
     }
-    if (section_enabled("decode M=1")) {
+    const char* explicit_prof_filter = std::getenv("LOOM_PROFILE_SECTIONS");
+    const bool has_prof_filter = (explicit_prof_filter != nullptr && explicit_prof_filter[0] != '\0');
+    // Under DFlash2, the M=1 graph uses m1_exact_attention (naive SDPA) and is unused by M=16 verify;
+    // skip it by default unless explicitly requested via LOOM_PROFILE_SECTIONS.
+    if ((!s.use_dflash2 || has_prof_filter) && section_enabled("decode M=1")) {
         std::vector<int32_t> dtok = make_profile_tokens(
             1, s.cfg.effective_vocab_size(), 0xdec0deu, s.last_prompt_ids.empty() ? nullptr : &s.last_prompt_ids);
         int32_t dval = dtok[0];
