@@ -366,6 +366,64 @@ void test_nvfp4_and_fp8_roundtrip() {
     }
 }
 
+void test_dory2_meta_roundtrip() {
+    const auto uuid = std::array<uint8_t, 16>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    std::vector<std::pair<std::string, LoomMetaValue>> meta = {
+        {"model.arch", LoomMetaValue::make_string("dory2")},
+        {"model.hidden_size", LoomMetaValue::make_u64(3072)},
+        {"model.intermediate_size", LoomMetaValue::make_u64(12288)},
+        {"model.num_layers", LoomMetaValue::make_u64(3)},
+        {"model.num_attention_heads", LoomMetaValue::make_u64(24)},
+        {"model.num_kv_heads", LoomMetaValue::make_u64(8)},
+        {"model.head_dim", LoomMetaValue::make_u64(128)},
+        {"model.vocab_size", LoomMetaValue::make_u64(131072)},
+        {"model.context_length", LoomMetaValue::make_u64(262144)},
+        {"model.layer_types", LoomMetaValue::make_string_array({"linear_attention", "full_attention", "mlp"})},
+        {"model.n_input_layers", LoomMetaValue::make_u64(14)},
+        {"model.n_recurrent_layers", LoomMetaValue::make_u64(24)},
+        {"model.n_output_layers", LoomMetaValue::make_u64(14)},
+        {"model.n_recurrent_loops", LoomMetaValue::make_u64(4)},
+        {"model.loop_conditioning_hidden_size", LoomMetaValue::make_u64(256)},
+        {"model.loop_conditioning_max_loops", LoomMetaValue::make_u64(4)},
+        {"model.loop_adapter_rank", LoomMetaValue::make_u64(256)},
+        {"model.loop_input_mixing", LoomMetaValue::make_bool(true)},
+        {"model.linear_num_value_heads", LoomMetaValue::make_u64(96)},
+        {"model.linear_value_head_dim", LoomMetaValue::make_u64(32)},
+        {"model.linear_num_key_heads", LoomMetaValue::make_u64(8)},
+        {"model.linear_key_head_dim", LoomMetaValue::make_u64(64)},
+        {"model.linear_conv_kernel_dim", LoomMetaValue::make_u64(4)},
+        {"model.linear_num_householder", LoomMetaValue::make_u64(3)},
+        {"model.recurrent_kv_cache_mode", LoomMetaValue::make_string("last_loop")},
+    };
+    LoomTensorEntry t{};
+    t.name = "model.embed_tokens.weight";
+    t.raw_dtype = 3; // BF16
+    t.rank = 2;
+    t.dims = {16, 8};
+    t.data_offset = 0;
+    t.byte_size = 16 * 8 * 2;
+    const std::vector<uint8_t> data(t.byte_size, 0u);
+    const auto p = temp_dir() / "dory2_meta.loom";
+    write_bytes(p, build_synthetic_loom(0u, 256u, uuid, meta, {t}, data));
+
+    LoomContainer c;
+    CHECK(LoomContainer::open_file(p.string(), c).is_ok());
+    ModelConfig cfg;
+    CHECK(c.to_model_config(cfg).is_ok());
+    CHECK(cfg.is_dory2());
+    CHECK(cfg.layer_kinds.size() == 3u);
+    CHECK(cfg.layer_kinds[0] == 3u && cfg.layer_kinds[1] == 1u && cfg.layer_kinds[2] == 0u);
+    CHECK(cfg.n_input_layers == 14u && cfg.n_recurrent_layers == 24u && cfg.n_output_layers == 14u);
+    CHECK(cfg.n_recurrent_loops == 4u && cfg.loop_conditioning_max_loops == 4u);
+    CHECK(cfg.loop_conditioning_hidden_size == 256u && cfg.loop_adapter_rank == 256u);
+    CHECK(cfg.loop_input_mixing);
+    CHECK(cfg.linear_num_value_heads == 96u && cfg.linear_value_head_dim == 32u);
+    CHECK(cfg.linear_num_key_heads == 8u && cfg.linear_key_head_dim == 64u);
+    CHECK(cfg.linear_conv_kernel_dim == 4u && cfg.linear_num_householder == 3u);
+    CHECK(cfg.recurrent_kv_cache_mode == "last_loop");
+    CHECK(cfg.dory2_layer_kind(0) == 3u);
+}
+
 } // namespace
 
 int main() {
@@ -373,6 +431,7 @@ int main() {
     test_roundtrip_loom_and_vloom_companion();
     test_malformed_and_security_rejections();
     test_nvfp4_and_fp8_roundtrip();
+    test_dory2_meta_roundtrip();
     std::filesystem::remove_all(temp_dir());
     TEST_MAIN_END();
 }

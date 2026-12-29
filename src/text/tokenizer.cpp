@@ -172,6 +172,7 @@ enum class SplitKind {
     LlamaPlusRegex, // \p{N}+ (MiniCPM5)
     Qwen2Regex,   // single \p{N}
     O200kRegex,   // OpenAI o200k / Inkling-2-Mini (upper/lower split + \p{N}{1,3})
+    Dory2Regex,   // NVIDIA Dory2 o200k variant (no contractions, single \p{N}, [/\\r\\n]* punct tail)
 };
 
 enum class DelimBehavior {
@@ -183,13 +184,16 @@ enum class DelimBehavior {
 };
 
 struct RegexSpec {
+    bool contraction_alt = true;       // (?i:'s|'t|...) alternative
     bool ci_contractions = true;
     bool letter_optional_class = true; // [^\r\n\p{L}\p{N}]?\p{L}+ vs " ?\p{L}+"
     enum class NumMode { Plus, OneToThree, Single } num_mode = NumMode::Plus;
     bool num_optional_space = false;
     bool punct_trailing_newlines = true;
-    bool newline_alt = true; // \s*[\r\n]+ alternative
+    bool punct_trailing_slash = false; // [/\r\n]* tail on punctuation
+    bool newline_alt = true;           // \s*[\r\n]+ alternative
     bool o200k = false;
+    bool o200k_contractions = true;    // optional contraction suffix on o200k letter words
 };
 
 RegexSpec spec_for(SplitKind kind) {
@@ -215,6 +219,13 @@ RegexSpec spec_for(SplitKind kind) {
     case SplitKind::O200kRegex:
         s.num_mode = RegexSpec::NumMode::OneToThree;
         s.o200k = true;
+        break;
+    case SplitKind::Dory2Regex:
+        s.contraction_alt = false;
+        s.num_mode = RegexSpec::NumMode::Single;
+        s.punct_trailing_slash = true;
+        s.o200k = true;
+        s.o200k_contractions = false;
         break;
     case SplitKind::Digits1to3:
         break;
@@ -262,7 +273,7 @@ size_t match_at(const std::vector<CpSpan>& v, size_t i, const RegexSpec& spec) {
     const uint32_t cp = v[i].cp;
 
     // 1. Contractions (?i:'s|'t|'re|'ve|'m|'ll|'d)
-    if (spec.ci_contractions || cp == '\'') {
+    if (spec.contraction_alt && (spec.ci_contractions || cp == '\'')) {
         const size_t m = contraction_len(v, i, spec.ci_contractions);
         if (m != 0) return m;
     }
@@ -282,7 +293,7 @@ size_t match_at(const std::vector<CpSpan>& v, size_t i, const RegexSpec& spec) {
                 const size_t body_start = j;
                 while (j < n && (is_lower(v[j].cp) || is_mark(v[j].cp))) ++j;
                 if (j > body_start) {
-                    if (j < n) j += contraction_len(v, j, true);
+                    if (spec.o200k_contractions && j < n) j += contraction_len(v, j, true);
                     return j - i;
                 }
             } else {
@@ -290,7 +301,7 @@ size_t match_at(const std::vector<CpSpan>& v, size_t i, const RegexSpec& spec) {
                 while (j < n && (is_upper(v[j].cp) || is_mark(v[j].cp))) ++j;
                 if (j > body_start) {
                     while (j < n && (is_lower(v[j].cp) || is_mark(v[j].cp))) ++j;
-                    if (j < n) j += contraction_len(v, j, true);
+                    if (spec.o200k_contractions && j < n) j += contraction_len(v, j, true);
                     return j - i;
                 }
             }
@@ -346,7 +357,7 @@ size_t match_at(const std::vector<CpSpan>& v, size_t i, const RegexSpec& spec) {
                     ++j;
                 }
                 if (spec.punct_trailing_newlines) {
-                    while (j < n && is_crlf(v[j].cp)) ++j;
+                    while (j < n && (is_crlf(v[j].cp) || (spec.punct_trailing_slash && v[j].cp == '/'))) ++j;
                 }
                 return j - i;
             }
@@ -776,6 +787,9 @@ struct Tokenizer::Impl {
         } else if (pattern ==
                    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)") {
             kind = SplitKind::O200kRegex;
+        } else if (pattern ==
+                   R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)") {
+            kind = SplitKind::Dory2Regex;
         } else {
             return Status::error(StatusCode::Unsupported,
                                  "unsupported Split regex pattern: " + json_snippet(pattern));

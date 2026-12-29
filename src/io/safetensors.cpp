@@ -366,6 +366,7 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
             const auto& s = std::get<std::string>(lv.v);
             if (s == "full_attention") cfg.layer_kinds.push_back(1u);
             else if (s == "sliding_attention") cfg.layer_kinds.push_back(2u);
+            else if (s == "linear_attention") cfg.layer_kinds.push_back(3u); // Dory2 GDP
             else cfg.layer_kinds.push_back(0u);
         }
     }
@@ -450,6 +451,26 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
         if (s == "float32" || s == "fp32") cfg.dtype = DType::FP32;
         else if (s == "float16" || s == "fp16") cfg.dtype = DType::FP16;
         else cfg.dtype = DType::BF16;
+    }
+    // Dory2 looped hybrid GDP/attention/MLP architecture fields.
+    (void)get_u32(obj, "n_input_layers", cfg.n_input_layers);
+    (void)get_u32(obj, "n_recurrent_layers", cfg.n_recurrent_layers);
+    (void)get_u32(obj, "n_output_layers", cfg.n_output_layers);
+    (void)get_u32(obj, "n_recurrent_loops", cfg.n_recurrent_loops);
+    (void)get_u32(obj, "loop_conditioning_hidden_size", cfg.loop_conditioning_hidden_size);
+    (void)get_u32(obj, "loop_conditioning_max_loops", cfg.loop_conditioning_max_loops);
+    (void)get_u32(obj, "loop_adapter_rank", cfg.loop_adapter_rank);
+    if (const JsonValue* v = root.get("loop_input_mixing"); v && v->is_bool()) {
+        cfg.loop_input_mixing = std::get<bool>(v->v);
+    }
+    (void)get_u32(obj, "linear_num_value_heads", cfg.linear_num_value_heads);
+    (void)get_u32(obj, "linear_value_head_dim", cfg.linear_value_head_dim);
+    (void)get_u32(obj, "linear_num_key_heads", cfg.linear_num_key_heads);
+    (void)get_u32(obj, "linear_key_head_dim", cfg.linear_key_head_dim);
+    (void)get_u32(obj, "linear_conv_kernel_dim", cfg.linear_conv_kernel_dim);
+    (void)get_u32(obj, "linear_num_householder", cfg.linear_num_householder);
+    if (const JsonValue* v = root.get("recurrent_kv_cache_mode"); v && v->is_string()) {
+        cfg.recurrent_kv_cache_mode = std::get<std::string>(v->v);
     }
     out = std::move(cfg);
     return Status::ok();

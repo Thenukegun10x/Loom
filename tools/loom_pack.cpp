@@ -168,6 +168,7 @@ struct PackQuantArgs {
     std::string quant_rules_path;
     std::vector<QuantRule> quant_rules;
     bool is_zaya = false;
+    bool is_dory2 = false;
     bool zaya_single_forward = false;
     uint32_t zaya_sf_block_size = 16;
     uint32_t zaya_sf_draft_steps = 7;
@@ -990,11 +991,16 @@ bool py_should_quantize(const std::string& name, const std::vector<int64_t>& sha
     if (name == "lm_head.weight") return quant_lm_head;
     if (name.rfind("model.layers.", 0) != 0 || !ends_with(name, ".weight")) return false;
     // Zaya fused router MLP and LFM2/2.5 MoE routers are kept BF16.
+    // Dory2 loop-conditioning heads/adapters are precomputed per loop, not per token.
     if (name.find(".mlp.gate.") != std::string::npos ||
-        name.find(".feed_forward.gate.") != std::string::npos) return false;
+        name.find(".feed_forward.gate.") != std::string::npos ||
+        name.find(".loop_conditioning.") != std::string::npos ||
+        name.find(".state_update.") != std::string::npos) return false;
     static const char* const kPatterns[] = {
         "q_proj", "k_proj", "v_proj", "o_proj", "out_proj", "in_proj",
         "gate_proj", "up_proj", "down_proj",
+        // Dory2 GDP projections (z/a/b gates share the mixer's token pathway).
+        "z_proj", "a_proj", "b_proj",
     };
     for (const char* p : kPatterns) {
         if (name.find(p) != std::string::npos) return true;
@@ -1034,6 +1040,15 @@ PyQuantTarget py_target_dtype(const std::string& name, const std::vector<int64_t
     if (name == "lm_head.weight") {
         if (!quant_lm_head || qa.lm_head_dtype == "bf16") return PyQuantTarget::Dense;
         return qa.lm_head_dtype == "int8" ? PyQuantTarget::Int8 : PyQuantTarget::Int4;
+    }
+    // Dory2 mixers use ".mixer." rather than ".self_attn."/".mlp." segments.
+    // GDP + GQA projections follow attn_dtype; ReLU2 MLP follows dense_dtype.
+    if (qa.is_dory2 && name.find(".mixer.") != std::string::npos) {
+        if (!py_should_quantize(name, shape, quant_lm_head)) return PyQuantTarget::Dense;
+        const bool is_mlp = ends_with(name, ".up_proj.weight") || ends_with(name, ".down_proj.weight");
+        const std::string& dt = is_mlp ? qa.dense_dtype : qa.attn_dtype;
+        if (dt == "bf16") return PyQuantTarget::Dense;
+        return dt == "int8" ? PyQuantTarget::Int8 : PyQuantTarget::Int4;
     }
     if (!py_should_quantize(name, shape, quant_lm_head)) return PyQuantTarget::Dense;
     if (name.find(".self_attn.") != std::string::npos &&
@@ -4220,6 +4235,7 @@ int main(int argc, char** argv) {
         qa.int8_mode = false;
         const std::string model_type = raw_str("model_type", "llama");
         qa.is_zaya = (model_type == "zaya");
+        qa.is_dory2 = (model_type == "dory2");
         int64_t num_experts_cfg = 0;
         bool is_moe_model = false;
         if (const auto* v = raw_find("n_routed_experts")) {
@@ -4233,12 +4249,12 @@ int main(int argc, char** argv) {
             if (quant_mode == "int8") return "int8";
             return auto_val;
         };
-        const std::string auto_layer_dtype = is_moe_model ? "int8" : "int4";
+        const std::string auto_layer_dtype = (is_moe_model || qa.is_dory2) ? "int8" : "int4";
         qa.attn_dtype = resolve_eff(attn_dtype_arg, auto_layer_dtype);
         qa.dense_dtype = resolve_eff(dense_dtype_arg, auto_layer_dtype);
         if (lm_head_dtype_arg != "auto") {
             qa.lm_head_dtype = lm_head_dtype_arg;
-        } else if (model_type == "zaya" || model_type == "lfm2_moe") {
+        } else if (model_type == "zaya" || model_type == "lfm2_moe" || qa.is_dory2) {
             qa.lm_head_dtype = "int8";
         } else if (quant_mode == "int4") {
             qa.lm_head_dtype = qa.quant_lm_head ? "int4" : "bf16";
@@ -4292,9 +4308,12 @@ int main(int argc, char** argv) {
         meta.emplace_back("model.name", LoomMetaValue::make_string(name));
         meta.emplace_back("model.arch", LoomMetaValue::make_string(raw_str("model_type", "llama")));
         meta.emplace_back("model.dtype", LoomMetaValue::make_string("bf16"));
-        const std::string codec_tag = qa.group_size == 0u
-                                          ? "int4_sym_pc_fp16"
-                                          : ("int4_sym_g" + std::to_string(qa.group_size) + "_fp16");
+        const std::string codec_tag =
+            (qa.is_dory2 && qa.attn_dtype == "int8" && qa.dense_dtype == "int8")
+                ? "int8_sym_pc_fp16"
+                : (qa.group_size == 0u
+                       ? "int4_sym_pc_fp16"
+                       : ("int4_sym_g" + std::to_string(qa.group_size) + "_fp16"));
         meta.emplace_back("model.quant_codec", LoomMetaValue::make_string(codec_tag));
         meta.emplace_back("model.quant_attn_dtype", LoomMetaValue::make_string(qa.attn_dtype));
         meta.emplace_back("model.quant_dense_dtype", LoomMetaValue::make_string(qa.dense_dtype));
@@ -4321,6 +4340,30 @@ int main(int argc, char** argv) {
             }
         } else {
             eos_list.push_back(1);
+        }
+        // Dory2 lists an additional EOS (2 = </s>) in generation_config.json.
+        if (qa.is_dory2) {
+            const fs::path gen_path = fs::path(model_dir) / "generation_config.json";
+            std::string gtext;
+            io_internal::JsonValue groot;
+            if (io_internal::read_file_text(gen_path.string(), gtext, 4u * 1024u * 1024u) &&
+                io_internal::JsonParser(gtext).parse(groot).is_ok() && groot.is_object()) {
+                if (const auto* gev = json_find(std::get<io_internal::JsonObject>(groot.v), "eos_token_id")) {
+                    auto append_gen_eos = [&](const io_internal::JsonValue& e) {
+                        if (!e.is_number()) return;
+                        int64_t ev = 0;
+                        raw_to_i64(e, ev);
+                        if (std::find(eos_list.begin(), eos_list.end(), ev) == eos_list.end()) {
+                            eos_list.push_back(ev);
+                        }
+                    };
+                    if (gev->is_array()) {
+                        for (const auto& e : std::get<io_internal::JsonArray>(gev->v)) append_gen_eos(e);
+                    } else {
+                        append_gen_eos(*gev);
+                    }
+                }
+            }
         }
         if (eos_list.empty()) {
             std::fprintf(stderr, "[loom_pack] config.json eos_token_id list is empty\n");
@@ -4450,6 +4493,41 @@ int main(int argc, char** argv) {
                 meta.emplace_back("draft.mask_token_id", LoomMetaValue::make_u64(qa.zaya_sf_mask_token_id));
                 meta.emplace_back("draft.vocab_size", LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("vocab_size", cfg.vocab_size))));
                 meta.emplace_back("draft.temperature_scale", LoomMetaValue::make_f64(qa.zaya_sf_temperature_scale));
+            }
+        }
+        if (qa.is_dory2) {
+            if (raw_cfg) add_json_str_array_meta(*raw_cfg, "layer_types", "model.layer_types", meta);
+            meta.emplace_back("model.n_input_layers",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("n_input_layers", 0))));
+            meta.emplace_back("model.n_recurrent_layers",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("n_recurrent_layers", 0))));
+            meta.emplace_back("model.n_output_layers",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("n_output_layers", 0))));
+            meta.emplace_back("model.n_recurrent_loops",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("n_recurrent_loops", 1))));
+            meta.emplace_back("model.loop_conditioning_hidden_size",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("loop_conditioning_hidden_size", 0))));
+            meta.emplace_back("model.loop_conditioning_max_loops",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("loop_conditioning_max_loops", 4))));
+            meta.emplace_back("model.loop_adapter_rank",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("loop_adapter_rank", 0))));
+            meta.emplace_back("model.loop_input_mixing",
+                              LoomMetaValue::make_bool(raw_bool("loop_input_mixing", false)));
+            meta.emplace_back("model.linear_num_value_heads",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("linear_num_value_heads", 0))));
+            meta.emplace_back("model.linear_value_head_dim",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("linear_value_head_dim", 0))));
+            meta.emplace_back("model.linear_num_key_heads",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("linear_num_key_heads", 0))));
+            meta.emplace_back("model.linear_key_head_dim",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("linear_key_head_dim", 0))));
+            meta.emplace_back("model.linear_conv_kernel_dim",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("linear_conv_kernel_dim", 0))));
+            meta.emplace_back("model.linear_num_householder",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("linear_num_householder", 0))));
+            if (const auto* v = raw_find("recurrent_kv_cache_mode"); v && v->is_string()) {
+                meta.emplace_back("model.recurrent_kv_cache_mode",
+                                  LoomMetaValue::make_string(std::get<std::string>(v->v)));
             }
         }
         if (!vision_config_path.empty()) {

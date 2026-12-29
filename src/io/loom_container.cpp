@@ -1639,6 +1639,24 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     cfg.conv_bias = meta_bool("model.conv_bias", false);
     cfg.use_sandwich_norm = meta_bool("model.use_sandwich_norm", false);
     cfg.rope_theta_sliding = meta_f64("model.rope_theta_sliding", 10000.0);
+    // Dory2 looped hybrid GDP/attention/MLP extensions.
+    cfg.n_input_layers = static_cast<uint32_t>(meta_u64("model.n_input_layers", 0));
+    cfg.n_recurrent_layers = static_cast<uint32_t>(meta_u64("model.n_recurrent_layers", 0));
+    cfg.n_output_layers = static_cast<uint32_t>(meta_u64("model.n_output_layers", 0));
+    cfg.n_recurrent_loops = static_cast<uint32_t>(meta_u64("model.n_recurrent_loops", 1));
+    cfg.loop_conditioning_hidden_size =
+        static_cast<uint32_t>(meta_u64("model.loop_conditioning_hidden_size", 0));
+    cfg.loop_conditioning_max_loops =
+        static_cast<uint32_t>(meta_u64("model.loop_conditioning_max_loops", 4));
+    cfg.loop_adapter_rank = static_cast<uint32_t>(meta_u64("model.loop_adapter_rank", 0));
+    cfg.loop_input_mixing = meta_bool("model.loop_input_mixing", false);
+    cfg.linear_num_value_heads = static_cast<uint32_t>(meta_u64("model.linear_num_value_heads", 0));
+    cfg.linear_value_head_dim = static_cast<uint32_t>(meta_u64("model.linear_value_head_dim", 0));
+    cfg.linear_num_key_heads = static_cast<uint32_t>(meta_u64("model.linear_num_key_heads", 0));
+    cfg.linear_key_head_dim = static_cast<uint32_t>(meta_u64("model.linear_key_head_dim", 0));
+    cfg.linear_conv_kernel_dim = static_cast<uint32_t>(meta_u64("model.linear_conv_kernel_dim", 0));
+    cfg.linear_num_householder = static_cast<uint32_t>(meta_u64("model.linear_num_householder", 0));
+    cfg.recurrent_kv_cache_mode = meta_string("model.recurrent_kv_cache_mode", "");
     cfg.layer_kinds.clear();
     if (const LoomMetaValue* lt = find_meta("model.layer_types");
         lt && lt->type == LoomMetaType::Array && lt->array_elem_type == LoomMetaType::String) {
@@ -1646,6 +1664,7 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
             const std::string& s = std::get<std::string>(lv.scalar);
             if (s == "full_attention") cfg.layer_kinds.push_back(1u);
             else if (s == "sliding_attention") cfg.layer_kinds.push_back(2u);
+            else if (s == "linear_attention") cfg.layer_kinds.push_back(3u); // Dory2 GDP
             else cfg.layer_kinds.push_back(0u);
         }
     }

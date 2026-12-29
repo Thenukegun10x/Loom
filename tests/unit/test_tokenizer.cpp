@@ -81,7 +81,9 @@ std::string json_quote(std::string_view s) {
     return out;
 }
 
-std::string make_toy_tokenizer_json() {
+std::string make_toy_tokenizer_json(
+    const std::string& split_regex =
+        R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)") {
     const std::vector<uint32_t> cp = gpt2_byte_to_cp();
     std::map<std::string, int> vocab;
     vocab["<s>"] = 0;
@@ -140,8 +142,7 @@ std::string make_toy_tokenizer_json() {
     j += "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[";
     j += "{\"type\":\"Split\",\"pattern\":{\"Regex\":" + json_quote(R"(\p{N}{1,3})") +
          "},\"behavior\":\"Isolated\",\"invert\":false},";
-    j += "{\"type\":\"Split\",\"pattern\":{\"Regex\":" +
-         json_quote(R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)") +
+    j += "{\"type\":\"Split\",\"pattern\":{\"Regex\":" + json_quote(split_regex) +
          "},\"behavior\":\"Isolated\",\"invert\":false},";
     j += "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":false}";
     j += "]},";
@@ -213,6 +214,16 @@ int main() {
         Status st = Tokenizer::from_json(toy_json, tok);
         CHECK(st.is_ok());
         if (!st.is_ok()) std::fprintf(stderr, "toy load error: %s\n", st.message.c_str());
+    }
+
+    // Dory2 o200k-variant Split regex: single \p{N} digit, no contractions, [/\r\n]* punct tail.
+    {
+        const std::string dory2_regex =
+            R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+        Tokenizer dtok;
+        CHECK(Tokenizer::from_json(make_toy_tokenizer_json(dory2_regex), dtok).is_ok());
+        CHECK(encode_is(dtok, "123", false, {149, 150, 151}));
+        CHECK(encode_is(dtok, "hello world", false, {403, 408}));
     }
 
     const int32_t id_hello = tok.token_to_id("hello");

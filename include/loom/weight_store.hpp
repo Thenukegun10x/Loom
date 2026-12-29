@@ -71,12 +71,33 @@ struct ModelConfig {
     int32_t bos_token_id = 0;
     std::vector<int32_t> eos_token_ids;
     DType dtype = DType::BF16;
+    // Dory2 looped hybrid GDP/attention/MLP extensions.
+    uint32_t n_input_layers = 0;
+    uint32_t n_recurrent_layers = 0;
+    uint32_t n_output_layers = 0;
+    uint32_t n_recurrent_loops = 1;
+    uint32_t loop_conditioning_hidden_size = 0;
+    uint32_t loop_conditioning_max_loops = 4;
+    uint32_t loop_adapter_rank = 0;
+    bool loop_input_mixing = false;
+    uint32_t linear_num_value_heads = 0;
+    uint32_t linear_value_head_dim = 0;
+    uint32_t linear_num_key_heads = 0;
+    uint32_t linear_key_head_dim = 0;
+    uint32_t linear_conv_kernel_dim = 0;
+    uint32_t linear_num_householder = 0;
+    std::string recurrent_kv_cache_mode; // "" = per_loop, "per_loop", "last_loop"
 
     bool is_zaya() const { return model_type == "zaya"; }
     bool is_inkling2_loop() const { return model_type == "inkling2_loop"; }
     bool is_lfm3() const { return model_type == "lfm3"; }
     bool is_lfm2_moe() const { return model_type == "lfm2_moe"; }
+    bool is_dory2() const { return model_type == "dory2"; }
     bool is_lfm_hybrid() const { return is_lfm3() || is_lfm2_moe(); }
+    // layer_kinds value 3 is Dory2's GDP linear_attention sublayer.
+    uint8_t dory2_layer_kind(uint32_t l) const {
+        return l < layer_kinds.size() ? layer_kinds[l] : static_cast<uint8_t>(0);
+    }
     uint8_t lfm3_layer_kind(uint32_t l) const {
         return l < layer_kinds.size() ? layer_kinds[l] : static_cast<uint8_t>(0);
     }
