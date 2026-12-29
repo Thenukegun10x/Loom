@@ -673,6 +673,9 @@ if(LOOM_BUILD_TESTS)
     target_include_directories(test_dflash2_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_dflash2_gpu COMMAND test_dflash2_gpu)
 
+    add_executable(bench_attn tools/bench_attn.cpp)
+    target_link_libraries(bench_attn PRIVATE loom_flydsl_kernels loom_core hip::host)
+
     add_executable(test_lfm3_vision tests/unit/test_lfm3_vision.cpp)
     target_link_libraries(test_lfm3_vision PRIVATE loom_engine loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_lfm3_vision PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
