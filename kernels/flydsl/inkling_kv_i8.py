@@ -809,14 +809,16 @@ def make_inkling_sdpa_wmma_i8_launcher(
                                 fx.copy(kv_bf16_atom, fx.slice(kin_div, (None, src)), kr[st])
                                 fx.copy(kv_bf16_atom, fx.slice(vin_div, (None, src)), vr[st])
                     elif all_cache:
+                        base_slot = base_row % kv_cap
                         for st in range_constexpr(load_steps):
                             vid = fx.Int32(st * block_size) + tid
                             if vid < fx.Int32(n_vecs):
                                 tk = _shrui_i32(vid, 4)
                                 c8 = vid & fx.Int32(15)
                                 raw = base_row + tk
-                                kv_r = (raw < t_end).select(raw, last_vc)
-                                slot = kv_r % kv_cap
+                                tk_c = (raw < t_end).select(tk, last_vc - base_row)
+                                s_raw = base_slot + tk_c
+                                slot = (s_raw < kv_cap).select(s_raw, s_raw - kv_cap)
                                 kv_row = slot * KVH + hkv
                                 src = kv_row * fx.Int32(16) + c8
                                 s_idx = kv_row * fx.Int32(4) + _shrui_i32(c8, 2)
@@ -827,6 +829,7 @@ def make_inkling_sdpa_wmma_i8_launcher(
                                 fx.memref_store_vec(_dequant_8_i8_to_bf16(kw[0], kw[1], ks_f), kr[st])
                                 fx.memref_store_vec(_dequant_8_i8_to_bf16(vw[0], vw[1], vs_f), vr[st])
                     else:
+                        base_slot = base_row % kv_cap
                         for st in range_constexpr(load_steps):
                             vid = fx.Int32(st * block_size) + tid
                             if vid < fx.Int32(n_vecs):
@@ -840,7 +843,8 @@ def make_inkling_sdpa_wmma_i8_launcher(
                                     fx.copy(kv_bf16_atom, fx.slice(kin_div, (None, src)), kr[st])
                                     fx.copy(kv_bf16_atom, fx.slice(vin_div, (None, src)), vr[st])
                                 else:
-                                    slot = kv_r % kv_cap
+                                    s_raw = base_slot + (kv_r - base_row)
+                                    slot = (s_raw < kv_cap).select(s_raw, s_raw - kv_cap)
                                     kv_row = slot * KVH + hkv
                                     src = kv_row * fx.Int32(16) + c8
                                     s_idx = kv_row * fx.Int32(4) + _shrui_i32(c8, 2)
@@ -995,17 +999,32 @@ def make_inkling_sdpa_wmma_i8_launcher(
                             scf.yield_(y_none)
                         sacc_b = [fx.Vector(rp_if.results[t]) for t in range_constexpr(n_k16)]
 
+                        is_interior = (
+                            q_valid
+                            & (blk_base >= q_lo)
+                            & ((blk_base + fx.Int32(blk)) <= q_hi)
+                            & ((blk_base + fx.Int32(blk)) <= t_end)
+                        )
                         lmax = neg
-                        for t in range_constexpr(n_k16):
-                            vs = []
-                            kp_t = blk_base + fx.Int32(t * 16) + lg * fx.Int32(8)
-                            for e in range_constexpr(8):
-                                kp = kp_t + fx.Int32(e)
-                                ok = q_valid & (kp >= q_lo) & (kp < q_hi) & (kp < t_end)
-                                v = ok.select(sacc_b[t][e], neg)
-                                vs.append(v)
-                                lmax = fx.max(lmax, v)
-                            sacc[t] = fx.Vector.from_elements(vs, fx.Float32)
+                        if is_interior:
+                            for t in range_constexpr(n_k16):
+                                vs = []
+                                for e in range_constexpr(8):
+                                    v = sacc_b[t][e]
+                                    vs.append(v)
+                                    lmax = fx.max(lmax, v)
+                                sacc[t] = fx.Vector.from_elements(vs, fx.Float32)
+                        else:
+                            for t in range_constexpr(n_k16):
+                                vs = []
+                                kp_t = blk_base + fx.Int32(t * 16) + lg * fx.Int32(8)
+                                for e in range_constexpr(8):
+                                    kp = kp_t + fx.Int32(e)
+                                    ok = q_valid & (kp >= q_lo) & (kp < q_hi) & (kp < t_end)
+                                    v = ok.select(sacc_b[t][e], neg)
+                                    vs.append(v)
+                                    lmax = fx.max(lmax, v)
+                                sacc[t] = fx.Vector.from_elements(vs, fx.Float32)
 
                         m_blk = fx.max(lmax, fx.shuffle_xor(lmax, 16, width=32))
                         blk_valid = m_blk > fx.Float32(-1e20)
