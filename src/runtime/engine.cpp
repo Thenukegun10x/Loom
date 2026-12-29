@@ -1264,6 +1264,7 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
         return Status::ok();
     };
 
+    uint32_t next_kv_slot = 0u;
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
         const uint8_t kind = cfg.lfm3_layer_kind(l);
         const std::string p = "model.layers." + std::to_string(l) + ".";
@@ -1397,10 +1398,14 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
             if (Status st = rmsnorm(q3, p + "self_attn.q_norm.weight", q_n); !st) return st;
             if (Status st = rmsnorm(k3, p + "self_attn.k_norm.weight", k_n); !st) return st;
             uint32_t kc = 0, vc = 0;
+            const uint32_t kv_slot = next_kv_slot++;
+            if (kv_slot >= kv.config().num_layers) {
+                return Status::error(StatusCode::Internal, "LFM3 KV slot out of bounds");
+            }
             const std::string kn = "l" + std::to_string(l) + ".k_cache";
             const std::string vn = "l" + std::to_string(l) + ".v_cache";
-            if (Status st = bind_in(kn, kv_desc, kv.layer_k(l), kc); !st) return st;
-            if (Status st = bind_in(vn, kv_desc, kv.layer_v(l), vc); !st) return st;
+            if (Status st = bind_in(kn, kv_desc, kv.layer_k(kv_slot), kc); !st) return st;
+            if (Status st = bind_in(vn, kv_desc, kv.layer_v(kv_slot), vc); !st) return st;
             const bool is_slide = (kind == 2);
             const bool is_kv_i8 = (kv_desc.dtype == DType::INT8);
             std::vector<uint32_t> q_rot;
@@ -1408,8 +1413,8 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
             if (is_kv_i8 && !tree_verify) {
                 uint32_t ks = 0, vs = 0;
                 const TensorDesc kvs_desc = kv.kv_scale_desc();
-                if (Status st = bind_in("l" + std::to_string(l) + ".k_scale", kvs_desc, kv.layer_k_scale(l), ks); !st) return st;
-                if (Status st = bind_in("l" + std::to_string(l) + ".v_scale", kvs_desc, kv.layer_v_scale(l), vs); !st) return st;
+                if (Status st = bind_in("l" + std::to_string(l) + ".k_scale", kvs_desc, kv.layer_k_scale(kv_slot), ks); !st) return st;
+                if (Status st = bind_in("l" + std::to_string(l) + ".v_scale", kvs_desc, kv.layer_v_scale(kv_slot), vs); !st) return st;
                 if (Status st = gb.add_node("core", "rope_kv_append_i8",
                                             {q_n, k_n, v3, is_slide ? cos_slide : cos_full,
                                              is_slide ? sin_slide : sin_full, pos_tid, kc, vc, ks, vs},
@@ -1815,6 +1820,7 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
         return Status::ok();
     };
 
+    uint32_t next_kv_slot = 0u;
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
         const uint8_t kind = cfg.lfm3_layer_kind(l);
         const std::string p = "model.layers." + std::to_string(l) + ".";
@@ -1943,8 +1949,12 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
             if (Status st = rmsnorm(q3, qn_name, q_n); !st) return st;
             if (Status st = rmsnorm(k3, kn_name, k_n); !st) return st;
             uint32_t kc = 0, vc = 0;
-            if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, kv.layer_k(l), kc); !st) return st;
-            if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, kv.layer_v(l), vc); !st) return st;
+            const uint32_t kv_slot = next_kv_slot++;
+            if (kv_slot >= kv.config().num_layers) {
+                return Status::error(StatusCode::Internal, "LFM2 MoE KV slot out of bounds");
+            }
+            if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, kv.layer_k(kv_slot), kc); !st) return st;
+            if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, kv.layer_v(kv_slot), vc); !st) return st;
             const bool is_slide = (kind == 2);
             std::vector<uint32_t> q_rot;
             if (Status st = gb.add_node("core", "rope_kv_append",
@@ -4893,6 +4903,10 @@ bool prefix_cache_save(const std::string& path, const KvCache& kv, const ModelCo
         std::fprintf(stderr, "[loom_engine] prefix cache save unsupported for int8 target KV cache\n");
         return false;
     }
+    if (kv.config().num_layers != cfg.num_hidden_layers) {
+        std::fprintf(stderr, "[loom_engine] prefix cache save unsupported for compact hybrid KV cache\n");
+        return false;
+    }
     struct Header {
         char magic[8];
         uint32_t version;
@@ -4993,7 +5007,7 @@ bool prefix_cache_load(const std::string& path, KvCache& kv, const ModelConfig& 
     hit_len_out = 0;
     draft_ctx_len_out = 0;
     if (path.empty() || prompt_ids.empty()) return false;
-    if (kv.is_int8()) return false;
+    if (kv.is_int8() || kv.config().num_layers != cfg.num_hidden_layers) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     struct Header {
@@ -6097,7 +6111,15 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         kv_cfg.dtype = s.cfg.dtype;
         kv_cfg.max_batch_tokens = std::max<uint32_t>(16u, s.chunk_size);
     } else {
-        kv_cfg.num_layers = s.cfg.num_hidden_layers;
+        if (s.use_lfm3 || s.use_lfm2_moe) {
+            uint32_t kv_layers = 0u;
+            for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+                if (s.cfg.lfm3_layer_kind(l) != 0u) ++kv_layers;
+            }
+            kv_cfg.num_layers = kv_layers > 0u ? kv_layers : 1u;
+        } else {
+            kv_cfg.num_layers = s.cfg.num_hidden_layers;
+        }
         kv_cfg.max_seq_len = s.kv_seq_cap;
         kv_cfg.num_kv_heads = s.cfg.num_key_value_heads;
         kv_cfg.head_dim = s.cfg.head_dim;
@@ -7658,13 +7680,18 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = kio.bind_in("count", TensorDesc::make_dense(DType::INT32, {1}), s.d_spec_count, count_tid); !st) return st;
             if (Status st = kio.bind_in("base_pos", TensorDesc::make_dense(DType::INT32, {s.verify_M}), s.kv.pos_ids_ptr(), base_tid); !st) return st;
             uint32_t last_status = kInvalidId;
+            uint32_t next_kv_slot = 0u;
             for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
                 if (s.cfg.lfm3_layer_kind(l) == 0u) continue;
+                const uint32_t kv_slot = next_kv_slot++;
+                if (kv_slot >= s.kv.config().num_layers) {
+                    return Status::error(StatusCode::Internal, "LFM3 DFlash2 KV compact slot out of bounds");
+                }
                 uint32_t kc = 0, vc = 0;
                 if (Status st = kio.bind_in("l" + std::to_string(l) + ".k_cache", s.kv.kv_desc(),
-                                            s.kv.layer_k(l), kc); !st) return st;
+                                            s.kv.layer_k(kv_slot), kc); !st) return st;
                 if (Status st = kio.bind_in("l" + std::to_string(l) + ".v_cache", s.kv.kv_desc(),
-                                            s.kv.layer_v(l), vc); !st) return st;
+                                            s.kv.layer_v(kv_slot), vc); !st) return st;
                 std::vector<uint32_t> ko;
                 if (Status st = kgb.add_node("core", "kv_tree_compact", {kc, vc, path_tid, count_tid, base_tid}, 1, AttrMap{}, {}, ko); !st) return st;
                 last_status = ko[0];
