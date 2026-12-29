@@ -1,161 +1,211 @@
 # AGENTS.md — Working in the Loom repository
 
-This file tells coding agents what this repository is, how it is organized, and how to build, test, and change it safely.
+This file tells coding agents what Loom is, how the repository is organized, and how to build, test, benchmark, release, and extend it safely.
 
 ## What Loom is
 
-**Loom Inference Engine** is a C++20 + HIP inference engine for AMD GPUs. GPU kernels are written in FlyDSL (`@flyc.kernel` / `@flyc.jit`) and compiled **ahead of time (AOT)** into native `.obj` files with embedded HSACO. Production binaries (`loom_run`, `loom_serve`, etc.) have **no Python/PyTorch/FlyDSL dependency at runtime**.
+**Loom Inference Engine** (`v0.0.6-alpha`) is a standalone C++20 + HIP inference engine for AMD GPUs (`gfx1201`, RX 9070 XT). GPU kernels are written in FlyDSL (`@flyc.kernel` / `@flyc.jit`) and compiled **ahead of time (AOT)** into native `.obj` files with embedded HSACO (`250` manifest kernel entries in `kernels/flydsl/manifest.json` and `LOOM_AOT_KERNEL_IDS`). Production binaries (`loom_run`, `loom_serve`, `loom_pack`, `loom_inspect`, `loom_tokenize`, `loom_bench`) are statically linked (`/MT`) with **no Python, PyTorch, FlyDSL, or VC++ Redistributable dependency at runtime** (only `amdhip64_7.dll` and the AMD GPU driver).
 
-Current status: **alpha**, focused on autoregressive (AR) and single-forward self-speculative diffusion inference for Zaya-1.5-8B on `gfx1201` (RX 9070 XT), while retaining earlier MiniCPM5/DSpark paths.
+Validated models (all 7):
+- **LFM2.5-8B-A1B** (`lfm2_moe` hybrid: 18 shortconv `K=3` / 6 attn `D=64`, `E=32` top-4) + companion **DSpark** draft (`rope_interleaved=true`, BF16 KV, INT8 `lm_head`).
+- **Inkling-2-Mini** (looped MoE: resident NVFP4 `L0–19`, offloaded INT8 `L20–23`, AttnRes, MessageGate, shortconv, GPU `hLFU32` paging, AVX-512 `--cpu-miss`, built-in DFlare MTP `inkling2_loop_mtp`, 128k INT8 KV).
+- **LFM3-VL-2B** (tri-hybrid: 13 conv / 6 full / 5 sliding attn, sandwich norms, tied 128k embeddings, BF16 & INT8 KV up to 128k+) + companion **DFlash2** draft (`DFlash2DraftLfm3`).
+- **LFM3-Omni-2B** (LFM3 text + `.vloom` vision tower + `.aloom` audio encoder / depth decoder / 24 kHz LiquidCodec BF16 trio, AR).
+- **Zaya-1.5-8B** (CCA + router EDA + top-1 MoE, AR + single-forward self-speculative diffusion).
+- **MiniCPM5-15B-A2.5B** (Llama-style MoE + optional DSpark draft; generic CPU-hook offloading + LES).
+- **MiniCPM5-2B** (Llama-style dense + optional DSpark draft).
 
-Read `README.md` first for user-facing usage and alpha limitations. `docs/DESIGN.md` is a historical v0 design document (some details are stale); `docs/LOOM_CONTAINER_SPEC.md` describes the `.loom` file format; `docs/SLOW_KERNELS_CHECKLIST.md` tracks known kernel performance gaps.
+In progress / upcoming: `LFM2.5-24B-A2B-FP8` (`lfm2_moe`, 40 layers, `E=64` top-4, `moe_intermediate=1536`, `compressed-tensors` block-FP8 source; see FP8 packer note below).
+
+Read `README.md` for user-facing usage and alpha limitations, `RELEASE_NOTES.md` for `v0.0.6-alpha` notes, `docs/LOOM_CONTAINER_SPEC.md` for `.loom`/`.vloom`/`.aloom`, `docs/DFLASH2.md` for DFlash2, `docs/SLOW_KERNELS_CHECKLIST.md` for open kernel performance gaps, and `docs/DESIGN.md` (historical v0 draft).
 
 ## Environment (Windows dev box)
 
-- Platform: Windows x64, ROCm 7.2 at `C:/Program Files/AMD/ROCm/7.2`.
-- Primary build directory: `build/windows-release` (Ninja + clang-cl). Configured by `CMakePresets.json`.
+- OS / SDK: Windows x64, ROCm 7.2 at `C:/Program Files/AMD/ROCm/7.2`, VS 2022 Build Tools (`vcvars64.bat`).
+- Multi-GPU box note: **device `0` is an integrated `gfx1036` iGPU; device `1` is the RX 9070 XT (`gfx1201`).** Any standalone microbenchmark or new runtime entry point must explicitly pick/set the `gfx1201` device (never assume device `0`!).
+- Primary build directory: `build/windows-release` (Ninja + `clang-cl`, configured by `CMakePresets.json`).
 - Repo Python venv: `.venv/Scripts/python.exe` (Python 3.12) with FlyDSL, CPU PyTorch, NumPy. **Use `.venv` for anything importing `flydsl` or running build/pack scripts.**
-- FlyDSL wheel in this environment is a local dev wheel (`flydsl 0.5.4.dev359`) from `C:/flyb/wheels`, not PyPI. Do not blindly upgrade FlyDSL/LLVM without rebuilding/testing the AOT pipeline.
-- System Python has CPU Torch + Transformers 5.27.1; it is useful for Hugging Face reference/tokenizer comparisons (`.venv` does not have Transformers).
-- Model checkpoints and packed `.loom` files live outside the repo (for example `G:\Models Hip Inference\Zaya-1.5-8b`). Never commit models, `.loom` files, `build/`, or `MiniCPM5-Raw/`.
+- FlyDSL wheel is a local dev wheel (`flydsl 0.5.4.dev359`) from `C:/flyb/wheels`, not PyPI. Do not blindly upgrade FlyDSL/LLVM without rebuilding/testing the AOT pipeline.
+- System Python has CPU Torch + Transformers (useful for HF reference/tokenizer comparisons; `.venv` does not have Transformers).
+- Model checkpoints and packed `.loom`/`.vloom`/`.aloom` files live outside the repo under `G:\Models Hip Inference\`. Never commit models, `.loom`/`.vloom`/`.aloom`, `*.safetensors`, `build/`, `dist/`, `.venv/`, or generated AOT artifacts.
 
 ## Build and test
 
+When invoking CMake/Ninja from PowerShell without an already-initialized VS developer shell, wrap with `vcvars64.bat`:
+
 ```powershell
-# Build everything in the configured release preset
-cmake --build build\windows-release -j 8
+# Build release targets (-j 8 on Windows, not unbounded parallelism)
+cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build\windows-release -j 8'
 
-# Build one target
-cmake --build build\windows-release --target loom_run -j 8
+# Build specific targets
+cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build\windows-release --target loom_run loom_serve -j 8'
 
-# Targeted tests (fast path while iterating)
+# Fast targeted CTest suite
 ctest --test-dir build\windows-release --output-on-failure `
-  -R "test_tokenizer|test_chat_template|test_loom_pack_cli|test_loom_container|test_opset|test_engine_session|test_flydsl_gpu|test_linear_i8_w8a8|test_moe_v2|test_stream_parser|test_sampler"
+  -R "test_opset|test_tokenizer|test_sampler|test_stream_parser|test_chat_template|test_flydsl_gpu|test_loom_decode|test_linear_i8_w8a8|test_moe_v2|test_engine_session|test_cpu_w4a8|test_cpu_w8a8"
 
 # Full CTest suite
 ctest --preset windows-release --output-on-failure
 
-# CPU-only build preset
+# CPU-only build preset (matches GitHub Actions CI)
 cmake --preset windows-cpu
 cmake --build --preset windows-cpu --parallel
 ctest --preset windows-cpu --output-on-failure
 ```
 
-Notes:
-- On Windows, prefer `-j 8` rather than unbounded parallelism.
-- **Never run two GPU jobs in parallel**: loading two 9 GB models or benchmarking simultaneously causes VRAM spill/contention and invalid timings.
-- For benchmark numbers, run sequentially with no competing GPU processes. Rotate/pollute weight buffers or use adequate batch sizes when microbenchmarking small kernels (see `docs/SLOW_KERNELS_CHECKLIST.md`).
+CI & AVX-512 rules:
+- GitHub Actions CI (`.github/workflows/ci.yml`) runs a **CPU-only build on `windows-latest`, whose runners do NOT have AVX-512**.
+- In `CMakeLists.txt`, AVX-512 compiler flags (`/arch:AVX512` / `-mavx512*`) are scoped via `set_source_files_properties` strictly to `src/cpu/linear_i4_w4a8_avx512.cpp` and `src/cpu/linear_i8_w8a8_avx512.cpp` — keep `src/cpu/cpu_thread_pool.cpp` portable.
+- Keep the runtime CPUID + XGETBV `cpu_has_avx512_vnni()` guard at the very top of `main()` in `tests/unit/test_cpu_w4a8.cpp` and `tests/unit/test_cpu_w8a8.cpp` (before constructing `CpuThreadPool`), so non-AVX-512 runners print `[SKIP]` and exit `0` instead of crashing with `Illegal`.
 
-## Zaya quick commands
+GPU execution rule:
+- **Never run two GPU jobs in parallel** (concurrent model loads, benchmarks, or server + CLI runs cause VRAM spill/contention and invalid timings).
+- Always run benchmarks sequentially with no competing GPU processes, and report whether runs are cold or warmed.
 
-Pack the real checkpoint (requires ~17 GB source safetensors and ~9.3 GB output):
+## Quick model commands (`G:\Models Hip Inference`)
 
-```powershell
-.\build\windows-release\loom_pack.exe `
-  --model-dir "G:\Models Hip Inference\Zaya-1.5-8b" `
-  --out "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
-  --embed-tokenizer --no-checksums
-```
-
-Run a clean chat completion:
-
-```powershell
-.\build\windows-release\loom_run.exe `
-  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
-  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
-  --prompt "The capital of France is" --no-thinking --max-new 24 --temperature 0
-```
-
-Serve:
-
-```powershell
-.\build\windows-release\loom_serve.exe `
-  --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
-  --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 --port 8000
-```
-
-`loom_run --prompt` applies the embedded/model chat template automatically; `--raw-prompt` bypasses it, and `--no-thinking`/`--enable-thinking` control Zaya's `enable_thinking` template mode.
-
-Synthetic tiny Zaya test model and reference logits live in `build/zaya_tiny/` (generated locally, not tracked).
+- **LFM2.5-8B-A1B + DSpark (`BF16` KV only, INT8 `lm_head`):**
+  ```powershell
+  .\build\windows-release\loom_serve.exe `
+    --model "G:\Models Hip Inference\LFM2.5-8B-A1B\lfm2.5-8b-a1b-i4-lmh8.loom" `
+    --draft "G:\Models Hip Inference\LFM2.5-8B-A1B-DSpark\lfm2.5-8b-a1b-dspark-i8.loom" `
+    --kv-dtype bf16 --max-seq 65536 --chunk-size 1024 --host 0.0.0.0 --port 12345
+  ```
+- **LFM3-VL-2B INT8 + DFlash2:**
+  ```powershell
+  .\build\windows-release\loom_serve.exe `
+    --model "G:\Models Hip Inference\LFM3-VL-2B\lfm3-vl-2b-i8.loom" `
+    --draft "G:\Models Hip Inference\LFM3-VL-2B-DFlash2\lfm3-vl-2b-dflash2-vl-i8.loom" `
+    --kv-dtype bf16 --max-seq 65536 --chunk-size 768 --host 0.0.0.0 --port 12345
+  ```
+  *(Use `--kv-dtype int8 --no-draft` for 128k–256k context.)*
+- **LFM3-Omni-2B BF16 multimodal trio (text + vision + audio in/out):**
+  ```powershell
+  .\build\windows-release\loom_serve.exe `
+    --model  "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.loom" `
+    --vision "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.vloom" `
+    --audio  "G:\Models Hip Inference\LFM3-Omni-2B\lfm3-omni-2b.aloom" `
+    --kv-dtype bf16 --max-seq 4096 --chunk-size 768 --port 8000
+  ```
+- **Inkling-2-Mini (16 GB VRAM offloaded AR; omit `--draft` at `0.42 GB` cache):**
+  ```powershell
+  .\build\windows-release\loom_serve.exe `
+    --model "G:\Models Hip Inference\Inkling-2-Mini\inkling-2-mini-nvfp4-rwht-packed.loom" `
+    --expert-cache-gb 0.42 --offload-embeddings --kv-dtype int8 `
+    --max-seq 65536 --chunk-size 768 --host 0.0.0.0 --port 12345
+  ```
+  *(With `--expert-cache-gb 0.42` / `13` slots, DFlare MTP caps `draft_cap 8 -> 0`; passing `--draft` in that config wastes a zero-proposal draft forward and halves decode speed!)*
+- **Zaya-1.5-8B (`BF16` or `INT8` KV; single-forward diffusion built into `.loom`):**
+  ```powershell
+  .\build\windows-release\loom_run.exe `
+    --model "G:\Models Hip Inference\Zaya-1.5-8b\zaya-1.5-8b-ar-int8.loom" `
+    --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
+    --prompt "The capital of France is" --no-thinking --max-new 24 --temperature 0
+  ```
+- **Useful debugging tools:**
+  - `.\build\windows-release\loom_inspect.exe <model.loom> --verify --tensors` (add `--check-companion <path>` for `.vloom`/`.aloom`/draft UUID checks)
+  - `.\build\windows-release\loom_tokenize.exe --tokenizer <tokenizer.json> encode --text "hello"`
+  - `.\build\windows-release\bench_attn.exe --json` (deterministic fixed-shape attention microbenchmark, auto-selects discrete `gfx1201`)
+  - Per-node GPU profiling: `loom_run.exe ... --profile` (optional `LOOM_PROFILE_SECTIONS="draft,verify"`, `LOOM_PROFILE_VERIFY_M=9`, `LOOM_PROFILE_ABLATE=1`)
 
 ## Code map
 
-- `include/loom/`: public runtime headers — `engine.hpp`, `weight_store.hpp`, `loom_container.hpp`, `tokenizer.hpp`, `chat_template.hpp`, graph/opset/registry headers.
-- `src/runtime/engine.cpp`: engine lifecycle, weight/KV/state allocation, graph builders (`build_decoder_graph`, `build_zaya_decoder_graph`, `build_lm_head_graph`), prefill/decode/speculative loops, profiling.
-- `src/opset/core_v1.cpp`, `src/opset/core_v2.cpp`: versioned op schemas and shape/dtype verification. Ops are additive: add v2 ops/attrs without breaking v1.
-- `src/io/`: safetensors + `.loom` container reading/writing, config parsing.
-- `src/text/`: tokenizer (BPE, byte fallback, literal split, ChatML), chat template rendering, tool parsing, streaming parsers.
-- `kernels/flydsl/`: FlyDSL kernels. `core_v1_kernels.py`, `moe_v2.py`, `linear_i8_w8a8.py`, `linear_i4_w4a8.py`, `kv_i8.py`, `zaya.py`, etc.
-- `kernels/flydsl/manifest.json`: AOT kernel specializations (op, variant, dtype, params, matching dtypes, internal-only flag).
-- `tools/compile_aot.py`: compiles manifest entries with `flyc.compile(...).export_to_c(...)`, emits generated headers/objects and `register_kernels_<arch>.cpp`. Also emits custom wrappers for composite/workspace ops (including Zaya and INT8 MoE).
-- `tools/loom_pack.cpp`: native C++ safetensors → `.loom` packer (default `--quant auto` mixed INT8/INT4 policy, expert stacking, synthetic tied LM head, tokenizer/chat template embedding).
-- `tools/loom_pack_i4.py`: deprecated Python reference packer retained for parity checks (prints a deprecation warning; use `loom_pack`).
-- `tools/loom_run.cpp`, `tools/loom_serve.cpp`: CLI generation and HTTP server.
-- `tests/unit/`: C++ CTests. `tests/parity/`: CPU Torch parity scripts.
+- `include/loom/`: public headers (`engine.hpp`, `weight_store.hpp`, `loom_container.hpp`, `tokenizer.hpp`, `chat_template.hpp`, `stream_parser.hpp`, `sampler.hpp`, `cpu_w4a8.hpp`, `cpu_w8a8.hpp`, `graph`, `opset`, `registry`).
+- `src/runtime/`:
+  - `engine.cpp`: engine lifecycle, weight/KV/state allocation, model graph builders (`decoder`, `lfm2_moe`, `lfm3`, `inkling`, `zaya`, `dspark`, `dflash2`, `dflare`), prefill/decode/speculative loops, profiling.
+  - `expert_tier.cpp`: offloaded expert pinning, VRAM cache, layer-major group-staged prefill, GPU paging / CPU-hook paging, LES.
+  - `lfm3_vision.cpp`, `lfm3_audio.cpp`, `lfm3_audio_out.cpp`: LFM3-Omni vision tower (WIC + 14-layer hybrid), audio STT (WAV + Slaney log-mel + 17-layer LFM2 encoder), audio TTS (3-layer MaskGIT depth decoder + 8-layer LiquidCodec 24 kHz WAV).
+- `src/cpu/`: `cpu_thread_pool.cpp`, `linear_i4_w4a8_avx512.cpp`, `linear_i8_w8a8_avx512.cpp` (zero-copy `--cpu-miss` + CPU W4A8/W8A8).
+- `src/core/`, `src/exec/`, `src/kv/`, `src/registry/`, `src/capi/`: arena planner, types, graph/executor/`hip_runtime.hpp`/IR dump, `kv_cache.cpp`, kernel registry, C API.
+- `src/opset/`: `core_v1.cpp`, `core_v2.cpp`, `opset.cpp` (ops are additive: add v2 ops/attrs without breaking v1).
+- `src/io/`: `loom_container.cpp`, `loom_quant.cpp`, `loom_json.hpp`, `safetensors.cpp`.
+- `src/text/`: `tokenizer.cpp`, `chat_template.cpp` (`ChatML`, `Plain`, `Zaya`, `Inkling2`, `Lfm2`, `Lfm3`), `stream_parser.cpp`, `sampler.cpp`, `sampler_presets.cpp`, `unicode_tables.{cpp,hpp}`.
+- `kernels/flydsl/`:
+  - Registry & dispatch: `core_v1_kernels.py`, `manifest.json`.
+  - Linear / MoE: `linear_i8_w8a8.py`, `linear_i4_w4a8.py`, `moe_v2.py`, `nvfp4.py`, `nvfp4_wmma.py`, `nvfp4_fp8_wmma.py`, `nvfp4_scale.py`.
+  - Attention / KV / RoPE: `sdpa_d64.py`, `kv_cache.py`, `kv_i8.py`, `rope_kv.py`, `loom_decode.py`, `loom_prefill_i8.py`.
+  - Offloading / Paging / Speculative: `expert_copy.py`, `expert_les.py`, `expert_page.py`, `dflare.py`, `dflash2.py`.
+  - Model-specific: `lfm3.py`, `vision_v2.py`, `audio_v2.py`, `inkling.py`, `inkling_decode_opt.py`, `inkling_i8_wmma.py`, `inkling_kv_i8.py`, `inkling_msg_gate.py`, `inkling_sdpa.py`, `zaya.py`, `embedding.py`.
+- `tools/`:
+  - Runtime CLIs: `loom_run.cpp`, `loom_serve.cpp`, `loom_inspect.cpp`, `loom_tokenize.cpp`, `loom_pack.cpp` (native C++ packer; `loom_pack_i4.py` is deprecated).
+  - AOT / tuning: `compile_aot.py`, `autotune.py`, `autotune_specs.py`, `tuning/gfx1201/dispatch_v2.json`.
+  - Benchmarks / release: `bench_attn.cpp`, `loom_bench.cpp`, `bench_i4_w4a8.cpp`, `bench_cpu_w4a8.cpp`, `bench_cpu_w8a8.cpp`, `run_perf_dashboard.ps1`, `package_release.ps1`.
+- `docs/perf/`: `history.json` (schema 2), `index.html` (GitHub Pages dashboard with live regression banner).
+- `tests/unit/` (`30` tests across CPU, IO, text, GPU kernels, speculative, multimodal) and `tests/parity/` (CPU Torch parity scripts).
 
 ## AOT kernel workflow
 
 When adding or changing a kernel:
-
 1. Define the kernel/factory in `kernels/flydsl/<file>.py`.
 2. Import and expose it in `FACTORIES` in `kernels/flydsl/core_v1_kernels.py`.
 3. Add the manifest entry in `kernels/flydsl/manifest.json` (`id`, `domain`, `op_name`, `since_version`, `factory`, `dtype`, `abi_kind`, `in_dtypes`, `out_dtypes`, `params`).
 4. Add the kernel ID to `LOOM_AOT_KERNEL_IDS` in `CMakeLists.txt`.
-5. Add any new source file to both the CMake custom-command `DEPENDS` list in `CMakeLists.txt` and `dep_files` in `tools/compile_aot.py` (otherwise AOT cache will miss changes).
+5. Add any new `.py` source file to **both** the CMake custom-command `DEPENDS` list in `CMakeLists.txt` and `dep_files` / `extra_deps` in `tools/compile_aot.py` (otherwise AOT cache misses edits).
 6. Implement/update the op schema in `src/opset/core_v2.cpp` and engine wiring in `src/runtime/engine.cpp`.
-7. For ops with custom wrappers/workspace/registration (e.g., Zaya ops, INT8 MoE), update `_emit_zaya_cpp` / `_emit_zaya_reg` or the appropriate `_emit_*` functions in `tools/compile_aot.py`. Remember to set `workspace_fn` on `KernelEntry` when a wrapper uses `ctx.workspace`.
-8. Rebuild `loom_run` (AOT recompilation is driven by CMake). Check the AOT compile log for warnings/cache hits.
-9. Test correctness on a tiny model or focused GPU test, then benchmark.
+7. Update custom wrappers/workspace/registration (`_emit_*` functions in `tools/compile_aot.py`), setting `workspace_fn` on `KernelEntry` whenever a wrapper uses `ctx.workspace`.
+8. **Always pass `--dispatch tuning/gfx1201/dispatch_v2.json`** if invoking `tools/compile_aot.py` manually (omitting `--dispatch` silently recompiles tuned entries with defaults!).
+9. Rebuild via CMake, verify numerical parity (`tests/unit/` or standalone check), and benchmark sequentially.
 
-AOT cache notes:
-- Content-hash caching skips unchanged entries based on dependency files + manifest params. If you edit a kernel helper (e.g., `zaya.py`), the dependency hash changes and affected entries recompile.
-- Generated files under `build/windows-release/aot/gfx1201/` are build artifacts. Do not hand-edit them; fix the generator/kernel instead.
-- Stale `dispatch_v2.json` hash warnings are informational unless you are retuning; do not silently rewrite tuning tables.
+AOT notes:
+- Do not hand-edit `build/windows-release/aot/gfx1201/*`; fix the generator or kernel source instead.
+- Do not silently rewrite `tuning/gfx1201/dispatch_v2.json`.
+- AOT compile failures on `ocml.bc` or `C:\Users\armor\.flydsl` inside a restricted sandbox indicate filesystem access limits — re-run only the `compile_aot.py` step outside the sandbox if needed.
 
-## Model/runtime conventions
+## Model, runtime & kernel conventions
 
-- C++20, exceptions disabled in runtime paths; use `Status::error(StatusCode::..., "message")` and propagate.
-- Ops should be model-agnostic where practical (`affine_scale`, `residual_merge`, `rmsnorm_mixed`, `sdpa_kv`, generic MoE ops, etc.). Zaya-only semantics belong behind explicit ops/graphs only when needed.
-- Keep model definitions outside the core executor; graph builders construct ops and bind external buffers/weights.
-- Fabricated/quantized tensors use `WeightStore` names and QMET descriptors; e.g., tied Zaya embeddings keep BF16 `model.embed_tokens.weight` while a separate quantized `lm_head.weight` is preferred by `choose_lm_head_weight_name()`.
-- INT8 linear ops (`linear_i8_w8a8`) expect BF16 activation input, BF16/weight buffers as declared, and produce BF16 output. Wrapper handles activation A8 quantization and workspace.
-- Zaya experts are stacked 3D tensors `[E, N, K]` INT8 with FP16 per-row scales `[E, N]`, no rotation. The `moe_gu_i8`/`moe_down_i8` wrappers quantize BF16 activations to A8, then run vectorized sdot4 kernels with `rows_per_warp=4`.
-- Zaya has CCA recurrent state buffers (`state_conv` ring `[16,C]`, `state_v` ring `[16,KVHALF]` per layer) reset per request; prefix cache/disk prefix reuse is disabled for Zaya. Single-forward mixed steps use ring state indexed by absolute position so rejected drafts do not require rollback; canvas rows branch from the anchor row's CCA state and never write state/KV.
-- Single-forward graph: fixed `M = (draft_steps+1) + block_size` rows per request (24 at defaults), custom `sdpa_kv_sf` mask (verify rows causal; canvas rows bidirectional with prefix through anchor and skip drafts), `cca_mix/cca_state` attrs `verify_rows/canvas_rows`/`write_rows`, INT8 diffusion head + `markov_i8_w8a8_chain` seeded from the newly committed token. AR fallback graph remains `M=1` with ring state.
-- Zaya requires `--kv-dtype bf16`; single-forward diffusion uses `draft-heads.safetensors` packed into the main `.loom` (`draft.single_forward` metadata; `diffusion_output_layer.weight` INT8, `diffusion_markov_head.w1` BF16, `diffusion_markov_head.w2` transposed `[vocab,256]` INT8). `--no-draft` forces AR; `--draft-cap N` sets drafts/step (1..7). Companion `--draft` DSpark models are still unsupported for Zaya.
+- C++20, exceptions disabled in runtime paths; return and propagate `Status::error(StatusCode::..., "message")`.
+- **Multi-threading & HIP device safety (critical):** `loom_serve` spawns a fresh `std::thread` per HTTP connection. On Windows with `gfx1036` (`dev 0`) + `gfx1201` (`dev 1`), each new thread defaults to `dev 0`, causing eager AOT launches to fail with `FLYDSL_AOT_ERR_NOT_LOADED (rc=-2)`. Every `LoomEngine` entry point that runs GPU work (`generate()`, `generate_audio()`, etc.) **must call `hipSetDevice(s.dev_idx)`** under the engine mutex.
+- **LFM2.5 (`lfm2_moe`) conventions:**
+  - `D=64` attention, `K=3` shortconv, INT8 `lm_head` preferred, INT4 `g32/r128` stacked experts, BF16 KV only.
+  - `linear_i8_w8a8` routes `M=9..15` (`gemm`, `qkv`, `gu_silu`) and `lm_head` (`M<=16`) to `wmma_m16` (eliminates `m_tile=8` double weight reads).
+  - `sdpa_kv_wmma_d64_splitk` (`M=2..15`, priority `350`, below `sdpa_kv_wmma_d64` `400`, above `sdpa_kv_d64` `150`) reuses `loom_decode_d64_combine` (`1 / 16 / 32` splits).
+  - `g32_a128` MoE routes `M<=15` to dynamic `rem==1/2/4` streaming `fastgrp` kernels (`cache_mod=3`, zero K-loop barriers; `gu_q8_grp`: `132` VGPRs / `2 KB` LDS / `0` spills; `down_grp`: `87` VGPRs / `0` LDS / `0` spills) and keeps `wmma` for `M>=16` prefill (`~10k tok/s` at `6.8k`). Do not replace `gu_wmma` with `BK=256` or shared `b_lds` (both regressed prefill).
+- **Inkling-2-Mini conventions:**
+  - `LOOM_VRAM_HEADROOM_MB` (default `1920`) clamps `expert_cache` via `hipMemGetInfo` to prevent WDDM spills at `64k`/`128k`.
+  - `LOOM_LM_MAX_SLAB_MB` (default `1024`) caps `lm_prefill` pinned host slab into outer windows (fixes `64k`/`128k` `rc=719`).
+  - `LOOM_NVFP4_FP8_WMMA=1` is experimental and off by default (slower + higher error on `gfx1201` than BF16 WMMA).
+  - LES is disabled on Inkling (`tcfg.les_k = 0`) and bypassed under `gpu_paging=1`; active decode eviction is GPU `hLFU32`.
+- **LFM3 (`VL`/`Omni`) conventions:**
+  - `DraftGraphIo::linear` must honor explicit `qe->rot_kind == "none"` QMET entries instead of overriding with container-level `model.quant_rot_block`.
+  - `LFM3-VL-2B` uses `DFlash2`; `LFM3-Omni-2B` runs the BF16 `.loom`/`.vloom`/`.aloom` trio (quantized companions pack via `--vision-quant`/`--audio-quant` but runtime validates BF16 trio).
+- **Zaya conventions:**
+  - CCA ring state (`[16, C]`, `[16, KVHALF]`) resets per request; prefix cache/disk reuse disabled.
+  - Single-forward uses fixed `M = (draft_steps+1) + block_size` (`24` default), `sdpa_kv_sf` BF16 WMMA Split-K, INT8 diffusion head + `markov_i8_w8a8_chain`. `--no-draft` forces AR (`M=1`).
+- **FP8 source packing note (`tools/loom_pack.cpp`):**
+  - Block-scaled FP8 decoding (`decode_fp8_chunk`) currently looks only for `<weight>_scale_inv` (Qwen FP8 naming). `compressed-tensors` FP8 checkpoints (such as `LFM2.5-24B-A2B-FP8`) may use `<prefix>.weight_scale`; check `model.safetensors.index.json` before packing and add a fallback if needed.
 
-## Tokenizer/chat template notes
+## Chat templates, tool calling & `loom_serve`
 
-- Zaya tokenizer requires: normalizer `Replace(" " -> "▁")`, `Split(" ", MergedWithPrevious)`, byte fallback, `fuse_unk`, added special tokens, BOS template prefix, and decode replacements (`▁` -> space, byte fallback).
-- `render_chat_prompt` supports `ChatML` (MiniCPM5) and `Zaya` (mandatory system block, `enable_thinking` hybrid/true/false, `<zyphra_tool_call>` / `<zyphra_tool_response>`). Keep template detection (`detect_chat_template_kind`) aligned with the real `chat_template.jinja`.
-- If you change tokenizer/chat behavior, validate IDs against Hugging Face `AutoTokenizer` on several ASCII/non-ASCII strings (feed UTF-8 via stdin on Windows; narrow argv may mangle non-ASCII).
+`detect_chat_template_kind()` dispatches 6 kinds (`src/text/chat_template.cpp`):
+- **`Inkling2`**: `<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>`, `<|message_model|>NAME<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>`, resolved `<|message_tool|>NAME` headers, `parse_inkling2_tool_calls`, stops `<|content_model_end_sampling|>` / `<|message_user|>`, `starts_in_reasoning = false`, inline `Inkling2` stream router in `loom_serve.cpp` splitting `<|content_thinking|>`, `<|content_text|>`, and tool invocations.
+- **`Zaya`**: mandatory system turn, hybrid thinking (`<think>` / `<think></think>`), `<zyphra_tool_call>` / `<zyphra_tool_response>`.
+- **`Lfm2`**: `List of tools: [...]`, Pythonic `<|tool_call_start|>[fn(k='v')]<|tool_call_end|>`, `parse_lfm2_tool_calls`, streaming hold-back/suppression in `loom_serve.cpp`.
+- **`Lfm3`**: detected via `<tool_call>\n<function=`, `<parameter=`, `render_tool_calls` (must stay **before** `ChatML`!). Renders `<tools>` JSON lines (unwraps `tool.function`, skips `defer_loading`), `<tool_call><function=...><parameter=...>`, `<|im_start|>tool\n<tool_response>`, strips thinking before the last user message, and honors per-model default `enable_thinking` (`true` `<think>` on `LFM3-VL-2B`, `false` `<think></think>` on `LFM3-Omni-2B`).
+- **`ChatML`**: MiniCPM5/Qwen fallback (`<function name="..."><param name="...">`, `parse_xml_tool_calls` also parses `<function=NAME><parameter=ARG>` and strips `<tool_call>`/`<zyphra_tool_call>` wrappers).
+- **`Plain`**: `role: content\n`.
 
-## Zaya alpha limitations to preserve/document
+Validate tokenizer/template edits against Hugging Face `AutoTokenizer` (feed UTF-8 via stdin on Windows; narrow argv may mangle non-ASCII) and run `test_chat_template`, `test_stream_parser`, and `test_tokenizer`. When testing `loom_serve` live, test **both** `stream=false` and `stream=true` against `/v1/responses`.
 
-- AR fallback works; companion DSpark/diffusion draft-head models are not used for Zaya (self-drafting single-forward only; no double-forward / AR-seed / confidence head). Sampled draft verification uses one-hot greedy drafts on host (correct, slower); greedy draft is the fast path. Naive attention kernel scales poorly past ~1k context; mixed 24-row kernel numerics can differ from AR M=1 near ties.
-- BF16 KV only.
-- Prefill uses `--chunk-size 1024` with grouped INT8 WMMA MoE kernels (`moe_gu_i8_preq`, `moe_down_i8`) for prefill; Zaya prompt tails use padded tail buckets (64/256/512 tokens) so short prompts do not fall back to per-token M=1 steps. Measured ~11.4k tok/s at 1k tokens (was ~2.7k at chunk 64 scalar MoE).
-- Tool calling: generic parser exists; full Zaya tool behavior is not complete.
-- Full logit parity against HF on the real 8B checkpoint is not automated; synthetic Zaya parity + coherent real generations are current validation.
+## Perf dashboard & release workflow
 
-## Useful debugging commands
+- **Dashboard benchmarker (`tools/run_perf_dashboard.ps1`, schema 2):**
+  - Runs sequentially: `bench_attn --json`, `LFM3-VL-2B` (`3×` warmed median + warmed `--max-new 16 --profile`), and `LFM2.5-8B-A1B + DSpark` (`3×` warmed median + optional `-Prompt6k` + `verify M=9` profile).
+  - Checks regressions against `-BaselineCommit` (or latest prior run) at `-WarnPct` (default `5.0%`), flagging `[REG]` / `[GAIN]` / `[NOISY]` / `[OK]`. Supports `-NoWrite`, `-FailOnRegression` (exit `2`), `-StrictTiny`, `-Reps`, `-Notes`, `-Publish`.
+  - **Keep `docs/perf/history.json` formatted as clean 2-space UTF-8 without BOM** (PowerShell 5.1 `Set-Content -Encoding UTF8` writes a BOM + 4-space-per-level indent; normalize via Python `json.dumps(..., indent=2, ensure_ascii=False) + '\n'` before committing).
+  - `docs/perf/index.html` renders a live regression warning banner comparing `sel-run` vs `sel-prev`. Pushing to `main` triggers `Deploy Perf Dashboard` (GitHub Pages).
+- **PowerShell 5.1 gotcha:** with `$ErrorActionPreference = "Stop"`, capturing native stderr via `2>&1` throws `NativeCommandError`. Always wrap native capture with `Invoke-NativeCapture` (temporarily `$ErrorActionPreference = "Continue"` and check `$LASTEXITCODE`).
+- **Release checklist:**
+  1. Bump `VERSION` in `CMakeLists.txt` (sets `LOOM_VERSION_STRING="${PROJECT_VERSION}-alpha"`).
+  2. Update `RELEASE_NOTES.md` and `README.md` (status banner, table, quick start, measured numbers, kernel count, doc link).
+  3. Rebuild `loom_run loom_serve loom_pack loom_inspect loom_tokenize loom_bench` and run targeted CTest suite.
+  4. Run `tools/run_perf_dashboard.ps1` (if kernels/models changed), inspect regression output, normalize `history.json`.
+  5. Commit, create annotated tag `vX.Y.Z-alpha`, push `main` and tag, wait for `CI` + `Deploy Perf Dashboard` green.
+  6. Pack ZIP matching prior releases: `powershell -ExecutionPolicy Bypass -File ".\tools\package_release.ps1" -IncludeHipRuntime` (verifies zero dynamic CRT imports and writes `.sha256`).
+  7. Publish prerelease via `gh release create vX.Y.Z-alpha "dist/loom-X.Y.Z-alpha-windows-x64-gfx1201.zip" --title "Loom X.Y.Z-alpha" --prerelease --notes-file "RELEASE_NOTES.md"`.
 
-```powershell
-# Per-node GPU profile (prefill M=chunk + decode M=1)
-.\build\windows-release\loom_run.exe --model <model.loom> --kv-dtype bf16 --max-seq 4096 --chunk-size 1024 `
-  --prompt "What is 2+2? Answer briefly." --no-thinking --max-new 3 --temperature 0 --profile
+## Git hygiene
 
-# Inspect a .loom container
-.\build\windows-release\loom_inspect.exe <model.loom> --verify --tensors
-
-# Tokenizer encode/decode parity check
-.\build\windows-release\loom_tokenize.exe --tokenizer <tokenizer.json> encode --text "hello"
-```
-
-When comparing timings, always run one GPU process at a time and report whether the run is cold (first process/request) or warm.
-
-## Git / release hygiene
-
-- Keep commits focused and descriptive (e.g., `perf(zaya): ...`, `docs: ...`).
-- Do not commit: `.venv/`, `build/`, `*.safetensors`, `*.loom`, `*.vloom`, model directories, binaries/DLLs, or generated AOT artifacts.
-- `LICENSE` is MIT; keep documentation/alpha limitations honest in `README.md`.
+- Keep commits focused and descriptive (`feat(...)`, `fix(...)`, `perf(...)`, `chore(release): ...`).
+- Never commit `.venv/`, `build/`, `dist/`, `*.safetensors`, `*.loom`, `*.vloom`, `*.aloom`, binaries/DLLs, or generated AOT artifacts.
+- Do not commit, push, or publish releases without user confirmation.
+- `LICENSE` is MIT; keep alpha limitations honest in `README.md` and `RELEASE_NOTES.md`.
