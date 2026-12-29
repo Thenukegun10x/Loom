@@ -8035,6 +8035,11 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     }
     std::lock_guard<std::mutex> lock(impl_->mu);
     Impl& s = *impl_;
+    if (s.dev_idx >= 0) {
+        if (!hip_ok(hipSetDevice(s.dev_idx), "generate hipSetDevice")) {
+            return Status::error(StatusCode::BackendError, "failed selecting HIP device for generation");
+        }
+    }
     if (s.expert_tier && s.expert_tier->active()) {
         s.expert_tier->reset_stats();
     }
