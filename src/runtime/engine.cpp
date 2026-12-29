@@ -3329,12 +3329,10 @@ struct DraftGraphIo {
             }
             uint32_t ws_tid = 0;
             if (Status st = bind_weight(weights, sn, ws_tid); !st) return st;
-            const int64_t rb = (qe && qe->rot_kind == "rwht")
-                                   ? static_cast<int64_t>(qe->rot_block)
-                                   : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_block", 0));
-            const int64_t rs = (qe && qe->rot_kind == "rwht")
-                                   ? static_cast<int64_t>(qe->rot_seed)
-                                   : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_seed", 0));
+            const int64_t rb = qe ? ((qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0)
+                                  : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_block", 0));
+            const int64_t rs = qe ? ((qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_seed) : 0)
+                                  : static_cast<int64_t>(loom_c->meta_u64("model.quant_rot_seed", 0));
             AttrMap qa;
             qa.set("trans_b", true);
             qa.set("rot_block", rb);
