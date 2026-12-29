@@ -381,7 +381,7 @@
         {
           "id": "lfm3vl_short_bf16_ar",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 BF16 KV AR",
+          "name": "Short Code · BF16 KV AR",
           "pf_toks": 4359.4,
           "dec_toks": 262.4,
           "ms_tok": 3.81,
@@ -391,7 +391,7 @@
         {
           "id": "lfm3vl_short_i8_ar",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 INT8 KV AR",
+          "name": "Short Code · INT8 KV AR",
           "pf_toks": 4379.8,
           "dec_toks": 265.7,
           "ms_tok": 3.76,
@@ -401,7 +401,7 @@
         {
           "id": "lfm3vl_short_df2_code",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 BF16 DFlash2",
+          "name": "Short Code · BF16 DFlash2",
           "pf_toks": 3878.9,
           "dec_toks": 1037.8,
           "ms_tok": 0.96,
@@ -411,7 +411,7 @@
         {
           "id": "lfm3vl_short_df2_json",
           "group": "LFM3-VL-2B",
-          "name": "Short JSON \u00b7 BF16 DFlash2",
+          "name": "Short JSON · BF16 DFlash2",
           "pf_toks": 4790.6,
           "dec_toks": 1298.9,
           "ms_tok": 0.77,
@@ -421,7 +421,7 @@
         {
           "id": "lfm3vl_128k_bf16_ar",
           "group": "LFM3-VL-2B",
-          "name": "128k ctx \u00b7 BF16 KV AR",
+          "name": "128k ctx · BF16 KV AR",
           "pf_toks": 12635.6,
           "dec_toks": 149.3,
           "ms_tok": 6.7,
@@ -431,7 +431,7 @@
         {
           "id": "lfm3vl_128k_i8_ar",
           "group": "LFM3-VL-2B",
-          "name": "128k ctx \u00b7 INT8 KV AR",
+          "name": "128k ctx · INT8 KV AR",
           "pf_toks": 16722.3,
           "dec_toks": 169.0,
           "ms_tok": 5.92,
@@ -441,7 +441,7 @@
         {
           "id": "lfm3vl_128k_df2",
           "group": "LFM3-VL-2B",
-          "name": "128k ctx \u00b7 BF16 DFlash2",
+          "name": "128k ctx · BF16 DFlash2",
           "pf_toks": 12462.4,
           "dec_toks": 129.2,
           "ms_tok": 7.74,
@@ -885,7 +885,7 @@
         {
           "id": "lfm3vl_short_bf16_ar",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 BF16 KV AR",
+          "name": "Short Code · BF16 KV AR",
           "pf_toks": 3947.7,
           "dec_toks": 270.3,
           "ms_tok": 3.7,
@@ -895,7 +895,7 @@
         {
           "id": "lfm3vl_short_i8_ar",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 INT8 KV AR",
+          "name": "Short Code · INT8 KV AR",
           "pf_toks": 3887.6,
           "dec_toks": 271.7,
           "ms_tok": 3.68,
@@ -905,7 +905,7 @@
         {
           "id": "lfm3vl_short_df2_code",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 BF16 DFlash2",
+          "name": "Short Code · BF16 DFlash2",
           "pf_toks": 4184.5,
           "dec_toks": 1084.6,
           "ms_tok": 0.92,
@@ -915,7 +915,7 @@
         {
           "id": "lfm3vl_short_df2_json",
           "group": "LFM3-VL-2B",
-          "name": "Short JSON \u00b7 BF16 DFlash2",
+          "name": "Short JSON · BF16 DFlash2",
           "pf_toks": 4752.3,
           "dec_toks": 1359.2,
           "ms_tok": 0.74,
@@ -925,7 +925,7 @@
         {
           "id": "lfm3vl_128k_bf16_ar",
           "group": "LFM3-VL-2B",
-          "name": "108k ctx \u00b7 BF16 KV AR",
+          "name": "108k ctx · BF16 KV AR",
           "pf_toks": 14430.9,
           "dec_toks": 160.9,
           "ms_tok": 6.22,
@@ -935,7 +935,7 @@
         {
           "id": "lfm3vl_128k_i8_ar",
           "group": "LFM3-VL-2B",
-          "name": "108k ctx \u00b7 INT8 KV AR",
+          "name": "108k ctx · INT8 KV AR",
           "pf_toks": 18758.5,
           "dec_toks": 184.5,
           "ms_tok": 5.42,
@@ -975,7 +975,7 @@
         {
           "id": "inkling_128k_i8",
           "group": "Inkling-2-Mini",
-          "name": "128k ctx \u00b7 INT8 KV (0.26 GB cache)",
+          "name": "128k ctx · INT8 KV (0.26 GB cache)",
           "pf_toks": 2988.6,
           "dec_toks": 50.3,
           "ms_tok": 19.87,
@@ -1369,7 +1369,7 @@
         {
           "id": "lfm3vl_short_bf16_ar",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 BF16 KV AR",
+          "name": "Short Code · BF16 KV AR",
           "pf_toks": 3947.7,
           "dec_toks": 270.3,
           "ms_tok": 3.7,
@@ -1379,7 +1379,7 @@
         {
           "id": "lfm3vl_short_i8_ar",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 INT8 KV AR",
+          "name": "Short Code · INT8 KV AR",
           "pf_toks": 3887.6,
           "dec_toks": 271.7,
           "ms_tok": 3.68,
@@ -1389,7 +1389,7 @@
         {
           "id": "lfm3vl_short_df2_code",
           "group": "LFM3-VL-2B",
-          "name": "Short Code \u00b7 BF16 DFlash2",
+          "name": "Short Code · BF16 DFlash2",
           "pf_toks": 4184.5,
           "dec_toks": 1084.6,
           "ms_tok": 0.92,
@@ -1399,7 +1399,7 @@
         {
           "id": "lfm3vl_short_df2_json",
           "group": "LFM3-VL-2B",
-          "name": "Short JSON \u00b7 BF16 DFlash2",
+          "name": "Short JSON · BF16 DFlash2",
           "pf_toks": 4752.3,
           "dec_toks": 1359.2,
           "ms_tok": 0.74,
@@ -1409,7 +1409,7 @@
         {
           "id": "lfm3vl_128k_bf16_ar",
           "group": "LFM3-VL-2B",
-          "name": "108k ctx \u00b7 BF16 KV AR",
+          "name": "108k ctx · BF16 KV AR",
           "pf_toks": 14430.9,
           "dec_toks": 160.9,
           "ms_tok": 6.22,
@@ -1419,7 +1419,7 @@
         {
           "id": "lfm3vl_128k_i8_ar",
           "group": "LFM3-VL-2B",
-          "name": "108k ctx \u00b7 INT8 KV AR",
+          "name": "108k ctx · INT8 KV AR",
           "pf_toks": 18758.5,
           "dec_toks": 184.5,
           "ms_tok": 5.42,
@@ -1459,7 +1459,7 @@
         {
           "id": "inkling_128k_i8",
           "group": "Inkling-2-Mini",
-          "name": "128k ctx \u00b7 INT8 KV (0.26 GB cache)",
+          "name": "128k ctx · INT8 KV (0.26 GB cache)",
           "pf_toks": 2988.6,
           "dec_toks": 50.3,
           "ms_tok": 19.87,
@@ -1847,6 +1847,299 @@
           "tflops": null,
           "gbs": 4.8,
           "note": "event-inflated (256 KB)"
+        }
+      ]
+    },
+    {
+      "commit": "65e6733",
+      "tag": "v0.0.6-alpha",
+      "date": "2026-12-29T13:36:37Z",
+      "gpu": "AMD Radeon RX 9070 XT",
+      "arch": "gfx1201",
+      "notes": "v0.0.6-alpha: LFM2.5-8B-A1B + DSpark M=9..15 speedups, LFM2/LFM3/Inkling2 tool-call fixes, hipSetDevice worker fix, kv_i8 split-k",
+      "regression_threshold_pct": 5,
+      "regressions": [
+        {
+          "kind": "model",
+          "id": "lfm3vl_short_df2_code",
+          "metric": "pf_toks",
+          "baseline_commit": "c7b9730",
+          "baseline": 4184.5,
+          "current": 3637.7,
+          "delta_pct": -13.1
+        },
+        {
+          "kind": "model",
+          "id": "lfm3vl_short_df2_json",
+          "metric": "pf_toks",
+          "baseline_commit": "c7b9730",
+          "baseline": 4752.3,
+          "current": 4318.7,
+          "delta_pct": -9.1
+        }
+      ],
+      "kernels": [
+        {
+          "id": "pf_sdpa_wmma_768_short",
+          "phase": "Attention",
+          "op": "core.sdpa_kv@v2",
+          "variant": "flydsl_sdpa_kv_wmma_bf16",
+          "shape": "M=768, S_k=768 (BF16)",
+          "calls": 11,
+          "us": 67.68,
+          "tflops": 35.74,
+          "gbs": 116.2,
+          "note": "fixed S_k=768 causal (spread 17.3%)"
+        },
+        {
+          "id": "pf_sdpa_wmma_768_128k",
+          "phase": "Attention",
+          "op": "core.sdpa_kv@v2",
+          "variant": "flydsl_sdpa_kv_wmma_bf16",
+          "shape": "M=768, S_k=131072 (BF16)",
+          "calls": 11,
+          "us": 14097.97,
+          "tflops": 58.32,
+          "gbs": 19.5,
+          "note": "fixed S_k=128k causal (spread 1.4%)"
+        },
+        {
+          "id": "pf_sdpa_wmma_zaya_1024",
+          "phase": "Attention",
+          "op": "core.sdpa_kv@v2",
+          "variant": "flydsl_sdpa_kv_wmma_bf16",
+          "shape": "M=1024, S_k=1024 (BF16)",
+          "calls": 40,
+          "us": 109.32,
+          "tflops": 39.33,
+          "gbs": 86.3,
+          "note": "Zaya fixed S_k=1024 (spread 3.1%)"
+        },
+        {
+          "id": "pf_sdpa_splitk_16_128k",
+          "phase": "Attention",
+          "op": "core.sdpa_kv@v2",
+          "variant": "flydsl_sdpa_kv_splitk_g4_bf16",
+          "shape": "M=16, S_k=131072 (BF16)",
+          "calls": 11,
+          "us": 470.07,
+          "tflops": 36.55,
+          "gbs": 571.3,
+          "note": "DFlash2 Split-K 128k (spread 1.0%)"
+        },
+        {
+          "id": "dec_sdpa_bf16_128k",
+          "phase": "Attention",
+          "op": "core.sdpa_kv@v2",
+          "variant": "flydsl_loom_decode_kv_bf16",
+          "shape": "M=1, S_k=131072 (BF16)",
+          "calls": 6,
+          "us": 457.65,
+          "tflops": 2.35,
+          "gbs": 586.6,
+          "note": "LFM3 decode 128k BF16 (spread 1.9%)"
+        },
+        {
+          "id": "dec_sdpa_slide_short",
+          "phase": "Attention",
+          "op": "core.sdpa_kv@v2",
+          "variant": "flydsl_sdpa_kv_bf16",
+          "shape": "M=1, S_k=256 (BF16)",
+          "calls": 5,
+          "us": 44.22,
+          "tflops": 0.05,
+          "gbs": 12,
+          "note": "LFM3 sliding=256 (spread 3.3%)"
+        },
+        {
+          "id": "pf_sdpa_i8_128k",
+          "phase": "Attention",
+          "op": "core.sdpa_kv_i8@v2",
+          "variant": "flydsl_loom_prefill_i8_kv_i8_bf16",
+          "shape": "M=768, S_k=131072 (INT8)",
+          "calls": 11,
+          "us": 7781.11,
+          "tflops": 105.67,
+          "gbs": 19.1,
+          "note": "fixed S_k=128k INT8 (spread 3.6%)"
+        },
+        {
+          "id": "dec_sdpa_i8_128k",
+          "phase": "Attention",
+          "op": "core.sdpa_kv_i8@v2",
+          "variant": "flydsl_loom_decode_i8_g4_bf16",
+          "shape": "M=1, S_k=131072 (INT8)",
+          "calls": 11,
+          "us": 251.75,
+          "tflops": 4.27,
+          "gbs": 566.5,
+          "note": "LFM3 decode 128k INT8 (spread 0.9%)"
+        },
+        {
+          "id": "dec_lmhead_1x2048x128k",
+          "phase": "Decode GEMV",
+          "op": "core.linear_i8_w8a8@v2",
+          "variant": "flydsl_linear_i8_w8a8_gemv_bf16",
+          "shape": "1x2048->128000",
+          "calls": 1,
+          "us": 428.52,
+          "tflops": 1.22,
+          "gbs": 611.7,
+          "note": "LFM3 lm_head"
+        },
+        {
+          "id": "dec_down_1x7680x2048",
+          "phase": "Decode GEMV",
+          "op": "core.linear_i8_w8a8@v2",
+          "variant": "flydsl_linear_i8_w8a8_gemv_bf16",
+          "shape": "1x7680->2048",
+          "calls": 24,
+          "us": 27.86,
+          "tflops": 1.13,
+          "gbs": 564.6,
+          "note": "LFM3 down FFN"
+        },
+        {
+          "id": "dec_preq_1x512x6144",
+          "phase": "Decode GEMV",
+          "op": "core.linear_i8_w8a8_preq@v2",
+          "variant": "flydsl_linear_i8_w8a8_preq_bf16",
+          "shape": "1x2048->6144",
+          "calls": 13,
+          "us": 25.05,
+          "tflops": 1,
+          "gbs": 502.3,
+          "note": "LFM3 conv in_proj preq"
+        },
+        {
+          "id": "dec_gu_silu_1x512x7680",
+          "phase": "Decode GEMV",
+          "op": "core.linear_i8_w8a8_gu_silu_preq@v2",
+          "variant": "flydsl_linear_i8_w8a8_gu_silu_preq_bf16",
+          "shape": "1x2048->2x7680",
+          "calls": 24,
+          "us": 69.86,
+          "tflops": 0.9,
+          "gbs": 450.3,
+          "note": "LFM3 fused gate+up+SiLU"
+        },
+        {
+          "id": "dec_o_1x2048x2048",
+          "phase": "Decode GEMV",
+          "op": "core.linear_i8_w8a8@v2",
+          "variant": "flydsl_linear_i8_w8a8_gemv_bf16",
+          "shape": "1x2048->2048",
+          "calls": 24,
+          "us": 26.83,
+          "tflops": 0.31,
+          "gbs": 156.3,
+          "note": "tiny (event-inflated)"
+        },
+        {
+          "id": "lfm25_ver9_moe_gu",
+          "phase": "MoE / CCA",
+          "op": "core.moe_i4_w4a8_gu_silu_q8@v2",
+          "variant": "flydsl_moe_i4_gu_q8_grouped_bf16",
+          "shape": "M=9, I=1792, K=2048",
+          "calls": 22,
+          "us": 165.78,
+          "tflops": null,
+          "gbs": null,
+          "note": "LFM2.5 verify M=9 fastgrp"
+        },
+        {
+          "id": "lfm25_ver9_moe_down",
+          "phase": "MoE / CCA",
+          "op": "core.moe_i4_w4a8_down@v2",
+          "variant": "flydsl_moe_i4_down_grouped_bf16",
+          "shape": "M=9, I=1792->2048",
+          "calls": 22,
+          "us": 56.94,
+          "tflops": null,
+          "gbs": null,
+          "note": "LFM2.5 verify M=9 fastgrp"
+        }
+      ],
+      "models": [
+        {
+          "id": "lfm3vl_short_bf16_ar",
+          "group": "LFM3-VL-2B",
+          "name": "Short Code · BF16 AR",
+          "pf_toks": 3991.4,
+          "dec_toks": 266.7,
+          "ms_tok": 3.75,
+          "kv_mb": 192,
+          "notes": "56 tok"
+        },
+        {
+          "id": "lfm3vl_short_i8_ar",
+          "group": "LFM3-VL-2B",
+          "name": "Short Code · INT8 KV AR",
+          "pf_toks": 3981.1,
+          "dec_toks": 268.9,
+          "ms_tok": 3.72,
+          "kv_mb": 102,
+          "notes": "110 tok"
+        },
+        {
+          "id": "lfm3vl_short_df2_code",
+          "group": "LFM3-VL-2B",
+          "name": "Short Code · BF16 DFlash2",
+          "pf_toks": 3637.7,
+          "dec_toks": 1187.3,
+          "ms_tok": 0.84,
+          "kv_mb": 192.8,
+          "notes": "7.29 tok/rnd, 48.6% acc"
+        },
+        {
+          "id": "lfm3vl_short_df2_json",
+          "group": "LFM3-VL-2B",
+          "name": "Short JSON · BF16 DFlash2",
+          "pf_toks": 4318.7,
+          "dec_toks": 1425.6,
+          "ms_tok": 0.7,
+          "kv_mb": 192.8,
+          "notes": "8.45 tok/rnd, 56.4% acc"
+        },
+        {
+          "id": "lfm25_capital_ar",
+          "group": "LFM2.5-8B-A1B",
+          "name": "Capital (in=14) · BF16 AR",
+          "pf_toks": 315.7,
+          "dec_toks": 319.8,
+          "ms_tok": 3.13,
+          "kv_mb": 3072,
+          "notes": "31 tok"
+        },
+        {
+          "id": "lfm25_capital_dspark",
+          "group": "LFM2.5-8B-A1B",
+          "name": "Capital (in=14) · BF16 DSpark",
+          "pf_toks": 265.5,
+          "dec_toks": 367.6,
+          "ms_tok": 2.72,
+          "kv_mb": 3072.5,
+          "notes": "2.3 tok/rnd, 32.9% acc, round=8.39 ms"
+        },
+        {
+          "id": "lfm25_python_dspark",
+          "group": "LFM2.5-8B-A1B",
+          "name": "Python (in=23) · BF16 DSpark",
+          "pf_toks": 276,
+          "dec_toks": 339.3,
+          "ms_tok": 2.95,
+          "kv_mb": 3072.5,
+          "notes": "1.92 tok/rnd, 27.4% acc, round=8.53 ms"
+        },
+        {
+          "id": "lfm25_6k_dspark",
+          "group": "LFM2.5-8B-A1B",
+          "name": "6k ctx · BF16 DSpark",
+          "pf_toks": 10089.4,
+          "dec_toks": 427,
+          "ms_tok": 2.34,
+          "kv_mb": 3072.5,
+          "notes": "6848 tok, 2.85 tok/rnd, 40.3% acc, round=8.99 ms"
         }
       ]
     }

@@ -116,6 +116,9 @@
     .badge.good { background: rgba(52, 211, 153, 0.16); color: var(--good); }
     .badge.bad { background: rgba(248, 113, 113, 0.16); color: var(--bad); }
     .badge.flat { background: rgba(139, 152, 184, 0.16); color: var(--muted); }
+    .reg-banner { background: rgba(248, 113, 113, 0.10); border: 1px solid rgba(248, 113, 113, 0.45); border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; color: #fecaca; font-size: 12.5px; }
+    .reg-banner strong { color: var(--bad); }
+    .reg-banner ul { margin: 6px 0 0 18px; padding: 0; }
     .note-box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; color: var(--muted); font-size: 12.5px; margin-bottom: 16px; }
     a { color: var(--accent); text-decoration: none; }
     footer { color: var(--muted); font-size: 12px; margin-top: 24px; text-align: center; }
@@ -141,6 +144,7 @@
       <label>Compare vs <select id="sel-prev"></select></label>
       <div class="run-notes" id="run-notes"></div>
     </div>
+    <div id="reg-banner" class="reg-banner hidden"></div>
 
     <div class="tabs">
       <button class="tab active" data-tab="kernels">Kernels (timings · TFLOP/s · GB/s)</button>
@@ -303,6 +307,44 @@
           el.querySelectorAll(".pill").forEach(b => b.onclick = () => { activePhase = b.dataset.p; renderPhases(); renderKernels(); });
         };
         const prevK = new Map(((prev && prev.kernels) || []).map(k => [k.id, k]));
+        const prevM = new Map(((prev && prev.models) || []).map(m => [m.id, m]));
+        // Live regression warning banner (>= threshold%, excluding noisy high-spread/tiny entries).
+        const regEl = document.getElementById("reg-banner");
+        const regThresh = Number(latest.regression_threshold_pct || 5.0);
+        const regHits = [];
+        const spreadOf = (n) => { const m = String(n || "").match(/spread\s+([0-9.]+)%/); return m ? Number(m[1]) : 0; };
+        if (prev) {
+          for (const k of kernels) {
+            const p = prevK.get(k.id);
+            if (!p || !p.us || p.us <= 0 || !shapesCompatible(p.shape, k.shape) || p.variant !== k.variant || p.calls !== k.calls) continue;
+            if (p.us < 20 || spreadOf(k.note) > 15 || spreadOf(p.note) > 15) continue;
+            const pct = ((k.us - p.us) / p.us) * 100;
+            if (pct >= regThresh) regHits.push({ sort: pct, text: `kernel ${k.id} (${k.shape}): ${fmt(p.us, 2)} → ${fmt(k.us, 2)} µs (+${pct.toFixed(1)}%)` });
+          }
+          for (const m of models) {
+            const p = prevM.get(m.id);
+            if (!p || !workloadsCompatible(p.name, m.name)) continue;
+            if (p.pf_toks >= 600 && m.pf_toks > 0) {
+              const pct = ((m.pf_toks - p.pf_toks) / p.pf_toks) * 100;
+              if (pct <= -regThresh) regHits.push({ sort: -pct, text: `model ${m.group} ${m.name} prefill: ${fmt(p.pf_toks, 1)} → ${fmt(m.pf_toks, 1)} tok/s (${pct.toFixed(1)}%)` });
+            }
+            if (p.dec_toks > 0 && m.dec_toks > 0) {
+              const pct = ((m.dec_toks - p.dec_toks) / p.dec_toks) * 100;
+              if (pct <= -regThresh) regHits.push({ sort: -pct, text: `model ${m.group} ${m.name} decode: ${fmt(p.dec_toks, 1)} → ${fmt(m.dec_toks, 1)} tok/s (${pct.toFixed(1)}%)` });
+            }
+          }
+        }
+        regHits.sort((a, b) => b.sort - a.sort);
+        if (regHits.length) {
+          regEl.classList.remove("hidden");
+          const shown = regHits.slice(0, 8);
+          regEl.innerHTML = `<strong>⚠ ${regHits.length} regression${regHits.length === 1 ? "" : "s"} ≥ ${regThresh}% vs ${esc(prev.commit)}:</strong><ul>` +
+            shown.map(r => `<li>${esc(r.text)}</li>`).join("") +
+            (regHits.length > shown.length ? `<li>…and ${regHits.length - shown.length} more</li>` : "") + `</ul>`;
+        } else {
+          regEl.classList.add("hidden");
+          regEl.innerHTML = "";
+        }
         const renderKernels = () => {
           const list = kernels.filter(k =>
             (activePhase === "All" || k.phase === activePhase) &&
@@ -355,7 +397,6 @@
           el.innerHTML = groups.map(g => `<button class="pill ${g === activeGroup ? "active" : ""}" data-g="${esc(g)}">${esc(g)}</button>`).join("");
           el.querySelectorAll(".pill").forEach(b => b.onclick = () => { activeGroup = b.dataset.g; renderGroups(); renderModels(); });
         };
-        const prevM = new Map(((prev && prev.models) || []).map(m => [m.id, m]));
         const renderModels = () => {
           const list = models.filter(m =>
             (activeGroup === "All" || m.group === activeGroup) &&
