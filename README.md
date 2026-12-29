@@ -21,7 +21,7 @@
 - **LES (Look-ahead Expert Prefetch):** Speculative next-layer expert prefetching overlapped behind layer compute and auto-tuned against PCIe H2D bandwidth, compute shadow, and online hit precision (see [Expert offloading & LES](#expert-offloading--les-look-ahead-expert-prefetch)).
 - **HIP Graph decode:** Static graph capture/replay for decode; chunked prefill with padded-tail graph reuse.
 - **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with chat templates, streaming, stop sequences, and reasoning/answer splitting.
-- **Inkling-2-Mini support:** Looped transformer with resident NVFP4 `L0–19` experts, offloaded INT8 `L20–23` epilogue with double-buffered layer-major group-staged prefill, Attention Residuals, MessageGate, shortconv, GQA-3 Split-K SDPA, and optional `g32_fp16` INT8 KV cache (`1.88×` compression).
+- **Inkling-2-Mini support:** Looped transformer with resident NVFP4 `L0–19` experts (`96×128` BF16 WMMA prefill, packed-scale metadata hoisting, `v_bfi_b32` decode, optional opt-in `LOOM_NVFP4_FP8_WMMA=1`), offloaded INT8 `L20–23` epilogue with double-buffered layer-major group-staged prefill, **zero-copy AVX-512 `--cpu-miss`** expert compute, **DFlare MTP (`inkling2_loop_mtp`)** speculative decoding, Attention Residuals, MessageGate, fused shortconv (`M=1..16`), GQA-3 Split-K SDPA, and `g32_fp16` INT8 KV cache validated cleanly up to **128k (`131,072` max-seq)**.
 - **Zaya support (AR + single-forward diffusion):** CCA projection/ring state, fused router with cross-layer EDA state, top-1 MoE experts, partial RoPE, custom chat template, INT8 experts/attention/LM head, plus Zaya single-forward self-speculative decoding (16-row mask canvas, 8 causal verify rows, INT8 diffusion head + rank-256 Markov chain).
 - **LFM3-Omni-2B / LFM3-VL-2B (multimodal + DFlash2 + 128k+ KV):** Full end-to-end **vision** (`.vloom`: WIC decode, 14-layer hybrid conv/attn tower with axial 2D RoPE), **audio input** (`.aloom`: WAV decode, Slaney 128-bin log-mel, 17-layer LFM2 encoder), and **audio output** (`.aloom`: 3-layer bidirectional depth decoder with MaskGIT `[4,4,4]` + 8-layer `LiquidCodec` 24 kHz WAV). Supports both BF16 and sliding-window INT8 KV (`1.88×` smaller), BF16 WMMA FlashAttention prefill, and DFlash2 tree speculative decoding with BF16 WMMA Split-K draft/verify.
 
@@ -32,7 +32,7 @@
 | Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.3-alpha`) |
 |---|---|---|---|---|
 | **Zaya-1.5-8B** | Zaya decoder (CCA + router EDA + top-1 MoE) | `zaya-1.5-8b-mtp-i8.loom` (~10.0 GiB) or `zaya-1.5-8b-ar-i8.loom` (~9.3 GiB) | Built-in single-forward diffusion (16-row canvas, 8 verify rows) | Tested (AR + MTP) |
-| **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht.loom` (~16.5 GiB; ~11.8 GB resident, experts/embed offloaded) | AR only | Tested (16 GB VRAM w/ offload + INT8 KV) |
+| **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht-packed.loom` (~16.0–16.5 GiB; experts/embed offloaded) | Built-in DFlare MTP (`inkling2_loop_mtp`, GPU `dflare_emb_i8` + Markov step) | Tested (16 GB VRAM w/ offload, `--cpu-miss`, & 128k INT8 KV) |
 | **MiniCPM5-15B-A2.5B** | Generic Llama-style MoE decoder (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-15b-a2.5b-i4.loom` (~8.7 GiB) + `minicpm5-15b-a2.5b-dspark-i8.loom` (~441 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 | **MiniCPM5-2B** | Generic Llama-style dense transformer (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-2b-i8.loom` (~2.6 GiB) + `minicpm5-2b-dspark-i8.loom` (~341 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 | **LFM3-VL-2B** | LFM3 tri-hybrid text backbone (13 conv / 6 full / 5 sliding attention, sandwich norms, tied 128k embeddings) | `lfm3-vl-2b-i8.loom` (~2.1 GiB) + `lfm3-vl-2b-dflash2-vl-i8.loom` (~386 MiB) | Companion DFlash2 draft (`--draft`, tree verify + BF16 WMMA Split-K) | Tested (AR + INT8 KV + DFlash2 up to 128k+) |
@@ -224,9 +224,12 @@ On a 32 GB card (e.g. Radeon AI PRO R9700) the same file can run fully resident:
 
 Useful flags for long-context / offloaded runs:
 - `--prompt-file <path>` — read a UTF-8 prompt directly from disk (avoids Windows CLI length limits)
-- `--kv-dtype int8` — `g32_fp16` INT8 KV cache (`136 B` vs `256 B` BF16 per head/token = `1.88×` smaller KV)
-- `--expert-cache-gb 0.42` — `13` VRAM slots per offloaded `L20–23` layer (~395 MiB); use `0.26` (`8` slots) for `16k–30k` context on 16 GB cards
+- `--kv-dtype int8` — `g32_fp16` INT8 KV cache (`136 B` vs `256 B` BF16 per head/token = `1.88×` smaller KV; `2.29 GiB` vs `4.24 GiB` at `max-seq=131072`)
+- `--expert-cache-gb 0.42` — `13` VRAM slots per offloaded `L20–23` layer (~395 MiB); automatically clamped by the `hipMemGetInfo` VRAM headroom guard (`LOOM_VRAM_HEADROOM_MB`, default `1920`) to prevent WDDM spilling at long context (`1.15 → 0.33 GB` at `131k`)
+- `--cpu-miss` / `--cpu-miss-threads <N>` — zero-copy row-major AVX-512 CPU compute for missed `L20–23` INT8 experts during decode (fused `parallel_for`, masked `w2` skip, repeat-miss promotion)
 - `--offload-embeddings` — pins the untied BF16 embedding table in RAM (works on all models, even resident ones)
+- `LOOM_LM_MAX_SLAB_MB=<MiB>` (env var, default `1024`) — caps `lm_prefill` pinned host slab into outer windows to prevent `64k`/`128k` `rc=719` crashes
+- `LOOM_NVFP4_FP8_WMMA=1` (env var, experimental, default `0`) — opt-in native FP8 WMMA (`wmma_f32_16x16x16_fp8_fp8`) path for `M>=384` NVFP4 prefill (currently slower and higher error than default BF16 WMMA; kept for benchmarking)
 - `LOOM_TRACE_EXPERTS=<file>` (env var) — dumps per-layer router logits/IDs and hidden taps during Inkling decode for offline cache/LES ablation (zero overhead when unset)
 
 ---
@@ -351,6 +354,16 @@ Measured on `main` (`55c2c83` for `2.6k`/short; `fc59b93` before decode fusions 
 | C++20 SPSC prompt (`56` tok, `ms=4096`, `c768`, 255 dec, `--gpu-paging off`) | `0.42 GB` (`13`, host-hooked) | 306.6 tok/s (182.6 ms) | 67.46 tok/s (14.82 ms/tok) | 59.8% / 174.5 MB |
 | Long ctx (`14,978` tok, `ms=16384`, `c768`, `fc59b93`, 23 dec) | `0.26 GB` (`8`, LRU) | **4,228.5 tok/s** (3,542.2 ms) | 56.06 tok/s (17.84 ms/tok) | 41.4% / 384.5 MB *(vs 699.5 MB BF16)* |
 | Ultra-long (`29,954` tok, `ms=32768`, `c512`, `fc59b93`, 23 dec) | `0.26 GB` (`8`, LRU) | 1,009.5 tok/s *(WDDM prefill spill)* | 51.62 tok/s (19.37 ms/tok) | 41.4% / 664.5 MB |
+| `20.7k` ctx (`--max-seq 131072`, `--kv-dtype i8`, `e10d051`, `1920 MiB` guard) | `0.33 GB` (`10`) | **4,130.5 tok/s** (5.02 s) | **63.34 tok/s** (15.79 ms/tok) | No spill (`1.15 → 0.33 GB` clamp) |
+| `64k` ctx (`--max-seq 131072`, `--kv-dtype i8`, `--expert-cache-gb 0.26`) | `0.26 GB` (`8`) | **3,665 tok/s** (17.36 s) | **56.0 tok/s** (17.87 ms/tok) | Clean no-spill (1 GiB `lm_prefill` slab cap) |
+| `128k` ctx (`125,802` tok, `--max-seq 131072`, `--kv-dtype i8`, `--expert-cache-gb 0.26`) | `0.26 GB` (`8`) | **2,988 tok/s** (42.11 s) | **50.6 tok/s** (19.77 ms/tok) | `+0.031 ms/tok` per 1k ctx / 2.29 GiB KV |
+| DFlare MTP (`cap=1`, `M=3`, `e56efc4` / `4cfd15f`) | `1.15 GB` | — | **83.16–86.26 tok/s** | Code workloads (vs `~80.6–85.3 tok/s` AR) |
+
+Recent Inkling & NVFP4 kernel highlights:
+- **Zero-copy AVX-512 `--cpu-miss` (`1cc91f9`, `147a3ed`):** computes missed `L20–23` INT8 experts directly on CPU from row-major weights with a fused `parallel_for`, masked `w2` skip, and repeat-miss promotion.
+- **DFlare MTP (`486433d`–`b98a887`):** wired `inkling2_loop_mtp` speculative decoding with group-staged `lm_prefill` (freeing `973 MiB` `pf_stage`), GPU `dflare_emb_i8` + fused Markov step, tuned `M=3` verify block (`cap=1`), and fused shortconv generalized to `M=1..16`.
+- **Long-context 128k fixes (`d9315d4`–`e10d051`):** skipped `s_rp` barriers when `rp_active=false` (`+9.6%` decode at 20.7k), hoisted `kv_cap` modulo + 64 splits for `i8` decode SDPA, added interior fast-path for `i8` prefill WMMA SDPA, capped `lm_prefill` pinned host slab to `1 GiB` windows (fixing `64k`/`128k` `rc=719`), and added a `hipMemGetInfo` VRAM headroom guard (`1920 MiB` default, turning `20.7k` at `max-seq=131k` from `968 → 4,130.5 tok/s`, **4.26×**).
+- **NVFP4 WMMA (`0352899`, `0e6d451`):** hoisted packed-scale metadata + switched `M>=384` tile to `96×128` (`102.31 → 99.1–99.8 ms` for `M=1024` across 44 layers, `relL2=0.00233`). An opt-in native FP8 WMMA kernel (`LOOM_NVFP4_FP8_WMMA=1`) was also prototyped (`234.48 → 125.70 ms`, `116/115` VGPRs, 0 spills, `relL2=0.03782`) and kept off by default because RDNA4 lacks hardware microscaling for NVFP4's `g16` block scales.
 
 On the `14,978`-token prompt, switching KV from BF16 to `g32_fp16` INT8 saved `315 MB` of VRAM and eliminated WDDM prefill spilling (`859.5 → 4,228.5 tok/s`, **4.92×** faster prefill). On `APACHE-2.0.txt`, `24/24` greedy tokens matched BF16 KV. Across both 255-token decode workloads, switching `gpu_paging=1` from pure LRU to `hLFU32` dropped H2D transfers by `3.77 GB` (`-12.7%`) on `APACHE-2.0.txt` and `2.34 GB` (`-8.5%`) on the C++20 prompt (`-0.33 ms/tok`).
 
@@ -421,10 +434,11 @@ Closed-loop TTS → STT round-trip matches verbatim on tested prompts (e.g., `"T
 ## Known limitations
 
 ### Inkling-2-Mini alpha
-- **Decoding mode:** AR only (no companion draft / MTP head yet).
+- **Decoding mode:** AR + built-in DFlare MTP (`inkling2_loop_mtp`, default `M=3` for `cap=1`); prose with low acceptance can match or slightly trail AR while structured/code outputs see `+7%` speedups.
 - **LES status:** LES is currently disabled on Inkling (`tcfg.les_k = 0`) and bypassed under `gpu_paging=1`; the active decode cache optimization is GPU-side `hLFU32` eviction without speculative prefetching. Single-graph idle-bus prefetch (`online_sgd` over `L0–15` router logits into non-polluting prefetch slots) is not wired yet.
-- **Host-hooked paging (`--gpu-paging off`):** works on Inkling (hooks attach only to the offloaded INT8 `L20–23` routes, not the resident NVFP4 `L0–19` routes); it synchronizes per offloaded layer on the host and is slower than GPU-managed paging. LES remains disabled on Inkling.
-- **30k WDDM headroom:** At `29,954` tokens (`chunk=512`, `664.50 MB` INT8 KV) on Windows 16 GB cards, prefill sits at the WDDM spill boundary (`~1,010 tok/s`); `15k` tokens (`chunk=768`, `384.50 MB` INT8 KV) runs cleanly unspilled (`4,228.5 tok/s`).
+- **Host-hooked paging (`--gpu-paging off`) & `--cpu-miss`:** works on Inkling (hooks attach only to the offloaded INT8 `L20–23` routes, not the resident NVFP4 `L0–19` routes). `--cpu-miss` accelerates missed `L20–23` INT8 experts on AVX-512 CPUs during decode; host-hooked mode still synchronizes per offloaded layer on the host.
+- **Long-context VRAM guard:** With `--kv-dtype int8`, `--max-seq 131072` runs cleanly without WDDM spilling up to `125,802` tokens when using the default `1920 MiB` `LOOM_VRAM_HEADROOM_MB` guard and `1 GiB` `LOOM_LM_MAX_SLAB_MB` window cap.
+- **Experimental FP8 WMMA (`LOOM_NVFP4_FP8_WMMA=1`):** kept opt-in behind an env var. On `gfx1201`, lack of hardware microscaling for NVFP4's `g16` block scales makes FP8 WMMA slower (`125.70 ms` vs `99.11 ms` BF16 WMMA) with higher quantization error (`relL2=0.0378` vs `0.0023`).
 - **Validation:** Parity verified against standalone kernel references (INT8 KV, `qkv_m1`, `msg_gate`, `shortconv`, `router_bf16`) and `24/24` greedy match vs BF16 KV on `APACHE-2.0.txt`; full end-to-end eval suite vs Hugging Face is not automated.
 
 ### Zaya alpha
