@@ -23,6 +23,20 @@ from flydsl._mlir.dialects import arith, gpu, math as mmath, rocdl
 _BLK = 64
 _KV_SPLITS = 16
 
+_FMF_FAST = (
+    arith.FastMathFlags.afn
+    | arith.FastMathFlags.nnan
+    | arith.FastMathFlags.ninf
+    | arith.FastMathFlags.nsz
+    | arith.FastMathFlags.contract
+    | arith.FastMathFlags.reassoc
+)
+
+
+def _fast_exp2(x: fx.Float32) -> fx.Float32:
+    """Single-instruction v_exp_f32 on gfx1201 (avoids ~15-insn fmath.exp2 guard)."""
+    return fx.Float32(mmath.exp2(x.ir_value(), fastmath=_FMF_FAST))
+
 
 def _wg_barrier():
     attr = ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")])
@@ -322,10 +336,14 @@ def make_loom_decode_i8_splitk_launcher(
 
     @fx.struct
     class DecodeI8Shared:
-        s_k: fx.Array[fx.Int32, lds_i32_elems, 16]
-        s_v: fx.Array[fx.Int32, lds_i32_elems, 16]
-        s_ks: fx.Array[fx.Float16, tile_k * 4, 16]
-        s_vs: fx.Array[fx.Float16, tile_k * 4, 16]
+        s_k0: fx.Array[fx.Int32, lds_i32_elems, 16]
+        s_k1: fx.Array[fx.Int32, lds_i32_elems, 16]
+        s_v0: fx.Array[fx.Int32, lds_i32_elems, 16]
+        s_v1: fx.Array[fx.Int32, lds_i32_elems, 16]
+        s_ks0: fx.Array[fx.Float16, tile_k * 4, 16]
+        s_ks1: fx.Array[fx.Float16, tile_k * 4, 16]
+        s_vs0: fx.Array[fx.Float16, tile_k * 4, 16]
+        s_vs1: fx.Array[fx.Float16, tile_k * 4, 16]
 
     @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
     def _loom_decode_i8_splitk_kernel(
@@ -393,10 +411,10 @@ def make_loom_decode_i8_splitk_launcher(
                     _store_vec(out_atom, 8, elem_ty, z8, y_div, hq * 16 + lane_k)
         else:
             smem = fx.SharedAllocator().allocate(DecodeI8Shared).peek()
-            s_k = smem.s_k
-            s_v = smem.s_v
-            s_ks = smem.s_ks
-            s_vs = smem.s_vs
+            sk_bufs = (smem.s_k0, smem.s_k1)
+            sv_bufs = (smem.s_v0, smem.s_v1)
+            sks_bufs = (smem.s_ks0, smem.s_ks1)
+            svs_bufs = (smem.s_vs0, smem.s_vs1)
 
             q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(HQ * 128, 1)))
             k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(KV_CAP * HKV * 32, 1)))
@@ -405,10 +423,14 @@ def make_loom_decode_i8_splitk_launcher(
             k_div = fx.logical_divide(k_t, fx.make_layout(2, 1))
             v_div = fx.logical_divide(v_t, fx.make_layout(2, 1))
 
-            sk_v = fx.make_view(s_k.ptr, fx.make_layout(lds_i32_elems, 1))
-            sv_v = fx.make_view(s_v.ptr, fx.make_layout(lds_i32_elems, 1))
-            sk_div = fx.logical_divide(sk_v, fx.make_layout(2, 1))
-            sv_div = fx.logical_divide(sv_v, fx.make_layout(2, 1))
+            sk_divs = (
+                fx.logical_divide(fx.make_view(sk_bufs[0].ptr, fx.make_layout(lds_i32_elems, 1)), fx.make_layout(2, 1)),
+                fx.logical_divide(fx.make_view(sk_bufs[1].ptr, fx.make_layout(lds_i32_elems, 1)), fx.make_layout(2, 1)),
+            )
+            sv_divs = (
+                fx.logical_divide(fx.make_view(sv_bufs[0].ptr, fx.make_layout(lds_i32_elems, 1)), fx.make_layout(2, 1)),
+                fx.logical_divide(fx.make_view(sv_bufs[1].ptr, fx.make_layout(lds_i32_elems, 1)), fx.make_layout(2, 1)),
+            )
 
             q_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
             kv_atom = fx.make_copy_atom(fx.rocdl.BufferCopy64b(cache_mod), 32)
@@ -436,58 +458,197 @@ def make_loom_decode_i8_splitk_launcher(
 
             load_row = tid // chunks_per_row
             load_c8 = tid % chunks_per_row
+            last_row = fx.max(t_end - fx.Int32(1), zero_i)
+            tk_c = fx.Int32(tile_k)
 
-            for t_base in fx.range(t_begin, t_end, tile_k):
+            def _issue_loads(base_row):
+                kg = []
+                vg = []
+                ksg = []
+                vsg = []
+                s_c = fx.min(load_c8, fx.Int32(3))
                 for st in range_constexpr(load_steps):
-                    tk_idx = st * rows_per_load + load_row
-                    kv_row = t_base + tk_idx
-                    if kv_row < t_end:
-                        src_vidx = (kv_row * HKV + hkv) * chunks_per_row + load_c8
-                        dst_vidx = tk_idx * ld_chunks + load_c8
-                        kv_g = _load_vec(kv_atom, 2, fx.Int32, k_div, src_vidx)
-                        vv_g = _load_vec(kv_atom, 2, fx.Int32, v_div, src_vidx)
-                        _store_vec(uni64, 2, fx.Int32, kv_g, sk_div, dst_vidx)
-                        _store_vec(uni64, 2, fx.Int32, vv_g, sv_div, dst_vidx)
-                        if load_c8 < 4:
-                            s_src = (kv_row * HKV + hkv) * 4 + load_c8
-                            s_dst = tk_idx * 4 + load_c8
-                            s_ks[s_dst] = KS[s_src]
-                            s_vs[s_dst] = VS[s_src]
-                _wg_barrier()
+                    tk_idx = fx.Int32(st * rows_per_load) + load_row
+                    kv_row = fx.min(base_row + tk_idx, last_row)
+                    src_vidx = (kv_row * HKV + hkv) * chunks_per_row + load_c8
+                    kg.append(_load_vec(kv_atom, 2, fx.Int32, k_div, src_vidx))
+                    vg.append(_load_vec(kv_atom, 2, fx.Int32, v_div, src_vidx))
+                    s_src = (kv_row * HKV + hkv) * 4 + s_c
+                    ksg.append(KS[s_src])
+                    vsg.append(VS[s_src])
+                return kg, vg, ksg, vsg
 
-                rem = t_end - t_base
-                tk_c = fx.Int32(tile_k)
+            def _store_lds(kg, vg, ksg, vsg, sk_d, sv_d, sks_p, svs_p):
+                for st in range_constexpr(load_steps):
+                    tk_idx = fx.Int32(st * rows_per_load) + load_row
+                    dst_vidx = tk_idx * ld_chunks + load_c8
+                    _store_vec(uni64, 2, fx.Int32, kg[st], sk_d, dst_vidx)
+                    _store_vec(uni64, 2, fx.Int32, vg[st], sv_d, dst_vidx)
+                    if load_c8 < 4:
+                        s_dst = tk_idx * 4 + load_c8
+                        sks_p[s_dst] = ksg[st]
+                        svs_p[s_dst] = vsg[st]
+
+            def _compute_tile(base_row, sk_d, sv_d, sks_p, svs_p, m_in, l_in, a0, a1, a2, a3, a4, a5, a6, a7):
+                rem = t_end - base_row
                 k_count = (rem < tk_c).select(rem, tk_c)
+                mp = m_in
+                lp = l_in
+                c0, c1, c2, c3, c4, c5, c6, c7 = a0, a1, a2, a3, a4, a5, a6, a7
+                if k_count == tk_c:
+                    for grp_k in fx.range(0, tile_k, 8):
+                        tk0 = grp_k + sub_k
+                        b0 = tk0 * ld_chunks + lane_k
+                        # Issue all 4 K LDS loads and scales back-to-back.
+                        kv0 = _load_vec(uni64, 2, fx.Int32, sk_d, b0)
+                        kv1 = _load_vec(uni64, 2, fx.Int32, sk_d, b0 + 2 * ld_chunks)
+                        kv2 = _load_vec(uni64, 2, fx.Int32, sk_d, b0 + 4 * ld_chunks)
+                        kv3 = _load_vec(uni64, 2, fx.Int32, sk_d, b0 + 6 * ld_chunks)
+                        ks_base = tk0 * 4 + g_id
+                        ks0 = sks_p[ks_base].to(fx.Float32)
+                        ks1 = sks_p[ks_base + 8].to(fx.Float32)
+                        ks2 = sks_p[ks_base + 16].to(fx.Float32)
+                        ks3 = sks_p[ks_base + 24].to(fx.Float32)
 
-                for tk in fx.range(sub_k, k_count, 2):
-                    kv_lds_idx = tk * ld_chunks + lane_k
-                    kv2 = _load_vec(uni64, 2, fx.Int32, sk_div, kv_lds_idx)
-                    vv2 = _load_vec(uni64, 2, fx.Int32, sv_div, kv_lds_idx)
-                    ks_f = s_ks[tk * 4 + g_id].to(fx.Float32)
-                    vs_f = s_vs[tk * 4 + g_id].to(fx.Float32)
+                        i0 = _sdot4_i32(qw1, kv0[1], _sdot4_i32(qw0, kv0[0], zero_i))
+                        i1 = _sdot4_i32(qw1, kv1[1], _sdot4_i32(qw0, kv1[0], zero_i))
+                        i2 = _sdot4_i32(qw1, kv2[1], _sdot4_i32(qw0, kv2[0], zero_i))
+                        i3 = _sdot4_i32(qw1, kv3[1], _sdot4_i32(qw0, kv3[0], zero_i))
 
-                    acc_i = _sdot4_i32(qw0, kv2[0], zero_i)
-                    acc_i = _sdot4_i32(qw1, kv2[1], acc_i)
-                    dot = _i32_to_f32(acc_i) * (ks_f * q_s_l2)
-                    score = fx.coop.warp_sum(dot, width=16)
+                        d0 = _i32_to_f32(i0) * ks0
+                        d1 = _i32_to_f32(i1) * ks1
+                        d2 = _i32_to_f32(i2) * ks2
+                        d3 = _i32_to_f32(i3) * ks3
 
-                    m_new = (score > m_prev).select(score, m_prev)
-                    alpha = (l_prev > zero).select(fmath.exp2(m_prev - m_new), zero)
-                    p = fmath.exp2(score - m_new)
-                    l_prev = l_prev * alpha + p
-                    m_prev = m_new
+                        # Interleave width-16 butterfly reductions across all 4 scores.
+                        for off in (8, 4, 2, 1):
+                            d0 = d0 + fx.gpu.shuffle_xor(d0, off, 32)
+                            d1 = d1 + fx.gpu.shuffle_xor(d1, off, 32)
+                            d2 = d2 + fx.gpu.shuffle_xor(d2, off, 32)
+                            d3 = d3 + fx.gpu.shuffle_xor(d3, off, 32)
 
-                    p_vs = p * vs_f
-                    vw0 = vv2[0]; vw1 = vv2[1]
-                    o0 = o0 * alpha + p_vs * _unpack_i8_f32(vw0, 0)
-                    o1 = o1 * alpha + p_vs * _unpack_i8_f32(vw0, 1)
-                    o2 = o2 * alpha + p_vs * _unpack_i8_f32(vw0, 2)
-                    o3 = o3 * alpha + p_vs * _unpack_i8_f32(vw0, 3)
-                    o4 = o4 * alpha + p_vs * _unpack_i8_f32(vw1, 0)
-                    o5 = o5 * alpha + p_vs * _unpack_i8_f32(vw1, 1)
-                    o6 = o6 * alpha + p_vs * _unpack_i8_f32(vw1, 2)
-                    o7 = o7 * alpha + p_vs * _unpack_i8_f32(vw1, 3)
-                _wg_barrier()
+                        s0 = d0 * q_s_l2
+                        s1 = d1 * q_s_l2
+                        s2 = d2 * q_s_l2
+                        s3 = d3 * q_s_l2
+
+                        m01 = (s0 > s1).select(s0, s1)
+                        m23 = (s2 > s3).select(s2, s3)
+                        mc = (m01 > m23).select(m01, m23)
+                        m_new = (mc > mp).select(mc, mp)
+                        alpha = (lp > zero).select(_fast_exp2(mp - m_new), zero)
+                        p0 = _fast_exp2(s0 - m_new)
+                        p1 = _fast_exp2(s1 - m_new)
+                        p2 = _fast_exp2(s2 - m_new)
+                        p3 = _fast_exp2(s3 - m_new)
+                        lp = lp * alpha + (p0 + p1 + p2 + p3)
+                        mp = m_new
+
+                        # Sequential V loads (keep register pressure low).
+                        vv = _load_vec(uni64, 2, fx.Int32, sv_d, b0)
+                        pv = p0 * svs_p[ks_base].to(fx.Float32)
+                        vw0 = vv[0]; vw1 = vv[1]
+                        c0 = c0 * alpha + pv * _unpack_i8_f32(vw0, 0)
+                        c1 = c1 * alpha + pv * _unpack_i8_f32(vw0, 1)
+                        c2 = c2 * alpha + pv * _unpack_i8_f32(vw0, 2)
+                        c3 = c3 * alpha + pv * _unpack_i8_f32(vw0, 3)
+                        c4 = c4 * alpha + pv * _unpack_i8_f32(vw1, 0)
+                        c5 = c5 * alpha + pv * _unpack_i8_f32(vw1, 1)
+                        c6 = c6 * alpha + pv * _unpack_i8_f32(vw1, 2)
+                        c7 = c7 * alpha + pv * _unpack_i8_f32(vw1, 3)
+
+                        vv = _load_vec(uni64, 2, fx.Int32, sv_d, b0 + 2 * ld_chunks)
+                        pv = p1 * svs_p[ks_base + 8].to(fx.Float32)
+                        vw0 = vv[0]; vw1 = vv[1]
+                        c0 = c0 + pv * _unpack_i8_f32(vw0, 0)
+                        c1 = c1 + pv * _unpack_i8_f32(vw0, 1)
+                        c2 = c2 + pv * _unpack_i8_f32(vw0, 2)
+                        c3 = c3 + pv * _unpack_i8_f32(vw0, 3)
+                        c4 = c4 + pv * _unpack_i8_f32(vw1, 0)
+                        c5 = c5 + pv * _unpack_i8_f32(vw1, 1)
+                        c6 = c6 + pv * _unpack_i8_f32(vw1, 2)
+                        c7 = c7 + pv * _unpack_i8_f32(vw1, 3)
+
+                        vv = _load_vec(uni64, 2, fx.Int32, sv_d, b0 + 4 * ld_chunks)
+                        pv = p2 * svs_p[ks_base + 16].to(fx.Float32)
+                        vw0 = vv[0]; vw1 = vv[1]
+                        c0 = c0 + pv * _unpack_i8_f32(vw0, 0)
+                        c1 = c1 + pv * _unpack_i8_f32(vw0, 1)
+                        c2 = c2 + pv * _unpack_i8_f32(vw0, 2)
+                        c3 = c3 + pv * _unpack_i8_f32(vw0, 3)
+                        c4 = c4 + pv * _unpack_i8_f32(vw1, 0)
+                        c5 = c5 + pv * _unpack_i8_f32(vw1, 1)
+                        c6 = c6 + pv * _unpack_i8_f32(vw1, 2)
+                        c7 = c7 + pv * _unpack_i8_f32(vw1, 3)
+
+                        vv = _load_vec(uni64, 2, fx.Int32, sv_d, b0 + 6 * ld_chunks)
+                        pv = p3 * svs_p[ks_base + 24].to(fx.Float32)
+                        vw0 = vv[0]; vw1 = vv[1]
+                        c0 = c0 + pv * _unpack_i8_f32(vw0, 0)
+                        c1 = c1 + pv * _unpack_i8_f32(vw0, 1)
+                        c2 = c2 + pv * _unpack_i8_f32(vw0, 2)
+                        c3 = c3 + pv * _unpack_i8_f32(vw0, 3)
+                        c4 = c4 + pv * _unpack_i8_f32(vw1, 0)
+                        c5 = c5 + pv * _unpack_i8_f32(vw1, 1)
+                        c6 = c6 + pv * _unpack_i8_f32(vw1, 2)
+                        c7 = c7 + pv * _unpack_i8_f32(vw1, 3)
+                else:
+                    for tk in fx.range(sub_k, k_count, 2):
+                        kv_lds_idx = tk * ld_chunks + lane_k
+                        kv2 = _load_vec(uni64, 2, fx.Int32, sk_d, kv_lds_idx)
+                        vv2 = _load_vec(uni64, 2, fx.Int32, sv_d, kv_lds_idx)
+                        ks_f = sks_p[tk * 4 + g_id].to(fx.Float32)
+                        vs_f = svs_p[tk * 4 + g_id].to(fx.Float32)
+
+                        acc_i = _sdot4_i32(qw0, kv2[0], zero_i)
+                        acc_i = _sdot4_i32(qw1, kv2[1], acc_i)
+                        dot = _i32_to_f32(acc_i) * (ks_f * q_s_l2)
+                        score = fx.coop.warp_sum(dot, width=16)
+
+                        m_new = (score > mp).select(score, mp)
+                        alpha = (lp > zero).select(_fast_exp2(mp - m_new), zero)
+                        p = _fast_exp2(score - m_new)
+                        lp = lp * alpha + p
+                        mp = m_new
+
+                        p_vs = p * vs_f
+                        vw0 = vv2[0]; vw1 = vv2[1]
+                        c0 = c0 * alpha + p_vs * _unpack_i8_f32(vw0, 0)
+                        c1 = c1 * alpha + p_vs * _unpack_i8_f32(vw0, 1)
+                        c2 = c2 * alpha + p_vs * _unpack_i8_f32(vw0, 2)
+                        c3 = c3 * alpha + p_vs * _unpack_i8_f32(vw0, 3)
+                        c4 = c4 * alpha + p_vs * _unpack_i8_f32(vw1, 0)
+                        c5 = c5 * alpha + p_vs * _unpack_i8_f32(vw1, 1)
+                        c6 = c6 * alpha + p_vs * _unpack_i8_f32(vw1, 2)
+                        c7 = c7 * alpha + p_vs * _unpack_i8_f32(vw1, 3)
+                return mp, lp, c0, c1, c2, c3, c4, c5, c6, c7
+
+            # Software-pipelined double-buffered K-loop (1 barrier per tile_k=32 chunk).
+            k0, v0, ks0, vs0 = _issue_loads(t_begin)
+            _store_lds(k0, v0, ks0, vs0, sk_divs[0], sv_divs[0], sks_bufs[0], svs_bufs[0])
+            _wg_barrier()
+
+            st_idx = zero_i
+            for t_base in fx.range(t_begin, t_end, tile_k):
+                t_next = t_base + tk_c
+                has_next = t_next < t_end
+                cur_s = st_idx & fx.Int32(1)
+                kn, vn, ksn, vsn = _issue_loads(fx.min(t_next, last_row))
+                if cur_s == zero_i:
+                    m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7 = _compute_tile(
+                        t_base, sk_divs[0], sv_divs[0], sks_bufs[0], svs_bufs[0],
+                        m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7)
+                else:
+                    m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7 = _compute_tile(
+                        t_base, sk_divs[1], sv_divs[1], sks_bufs[1], svs_bufs[1],
+                        m_prev, l_prev, o0, o1, o2, o3, o4, o5, o6, o7)
+                if has_next:
+                    if cur_s == zero_i:
+                        _store_lds(kn, vn, ksn, vsn, sk_divs[1], sv_divs[1], sks_bufs[1], svs_bufs[1])
+                    else:
+                        _store_lds(kn, vn, ksn, vsn, sk_divs[0], sv_divs[0], sks_bufs[0], svs_bufs[0])
+                    _wg_barrier()
+                st_idx = st_idx + fx.Int32(1)
 
             m_other = fx.gpu.shuffle_xor(m_prev, 16, 32)
             l_other = fx.gpu.shuffle_xor(l_prev, 16, 32)
