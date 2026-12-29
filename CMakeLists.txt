@@ -292,6 +292,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_nvfp4_w2_wmma_packed_bf16
     flydsl_moe_nvfp4_w2_wmma_small_bf16
     flydsl_moe_nvfp4_w2_wmma_small_packed_bf16
+    flydsl_moe_nvfp4_w13_silu_fp8_wmma_bf16
+    flydsl_moe_nvfp4_w13_silu_fp8_wmma_packed_bf16
+    flydsl_moe_nvfp4_w2_fp8_wmma_bf16
+    flydsl_moe_nvfp4_w2_fp8_wmma_packed_bf16
     flydsl_inkling_attn_res_fp32
     flydsl_inkling_msg_gate_fp32
     flydsl_inkling_msg_gate_norm_cat_fp32
@@ -410,6 +414,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/expert_les.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4_wmma.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4_fp8_wmma.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/nvfp4_scale.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_i8_wmma.py"

@@ -1813,6 +1813,10 @@ from nvfp4_wmma import (
     make_nvfp4_moe_w13_silu_bf16_wmma_launcher,
     make_nvfp4_moe_w2_bf16_wmma_launcher,
 )
+from nvfp4_fp8_wmma import (
+    make_nvfp4_moe_w13_silu_fp8_wmma_launcher,
+    make_nvfp4_moe_w2_fp8_wmma_launcher,
+)
 from inkling_i8_wmma import (
     make_inkling_moe_i8_w13_silu_wmma_launcher,
     make_inkling_moe_i8_w2_acc_wmma_launcher,
@@ -1999,6 +2003,8 @@ FACTORIES = {
     "moe_build_tiles": make_moe_build_tiles_launcher,
     "nvfp4_moe_w13_silu_bf16_wmma": make_nvfp4_moe_w13_silu_bf16_wmma_launcher,
     "nvfp4_moe_w2_bf16_wmma": make_nvfp4_moe_w2_bf16_wmma_launcher,
+    "nvfp4_moe_w13_silu_fp8_wmma": make_nvfp4_moe_w13_silu_fp8_wmma_launcher,
+    "nvfp4_moe_w2_fp8_wmma": make_nvfp4_moe_w2_fp8_wmma_launcher,
     "inkling_attn_res": make_inkling_attn_res_launcher,
     "inkling_msg_gate": make_inkling_msg_gate_launcher,
     "inkling_shortconv": make_inkling_shortconv_launcher,
