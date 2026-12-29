@@ -65,6 +65,17 @@
     }
     .tab.active { background: var(--panel-2); color: #fff; border-color: var(--border); }
     .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+    .run-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+    .run-controls label { color: var(--muted); font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
+    select {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: 7px;
+      font-size: 12.5px;
+    }
+    .run-notes { color: var(--muted); font-size: 12px; flex: 1 1 280px; }
     .pill {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -125,16 +136,23 @@
   <main>
     <section class="kpis" id="kpis"></section>
 
+    <div class="run-controls">
+      <label>Run <select id="sel-run"></select></label>
+      <label>Compare vs <select id="sel-prev"></select></label>
+      <div class="run-notes" id="run-notes"></div>
+    </div>
+
     <div class="tabs">
       <button class="tab active" data-tab="kernels">Kernels (timings · TFLOP/s · GB/s)</button>
       <button class="tab" data-tab="models">Model Results (end-to-end)</button>
     </div>
 
     <div id="view-kernels">
-      <div class="note-box">
-        Measured on <strong>AMD Radeon RX 9070 XT (gfx1201)</strong> via <code>loom_run --profile</code>.
-        Reference ceilings: <strong>640 GB/s</strong> HBM/GDDR6 bandwidth · <strong>~390 TFLOP/s</strong> INT8 peak.
-        Tiny <code>M=1</code> kernels include ~5–15 µs HIP event overhead (flagged as <em>event-inflated</em>).
+      <div class="note-box" id="kernel-note">
+        Measured on <strong>AMD Radeon RX 9070 XT (gfx1201)</strong> via <code>loom_run --profile</code> (with optional <code>LOOM_PROFILE_ABLATE=1</code> ABBA delta / isolation).
+        Reference ceilings: <strong>640 GB/s</strong> GDDR6 bandwidth · <strong>~390 TFLOP/s</strong> INT8 peak.
+        Tiny <code>M=1</code> kernels include ~5–15 µs HIP event overhead; prefer <em>Ablate (µs)</em> when available.
+        Percentage badges are only shown when <code>shape</code> (within 1% on <code>S_k</code>), <code>variant</code>, and <code>calls</code> match — otherwise a neutral <code>shape Δ</code> badge is shown.
       </div>
       <div class="toolbar">
         <div id="phases"></div>
@@ -147,7 +165,8 @@
             <th>Op / Variant</th>
             <th>Shape</th>
             <th class="num">Calls</th>
-            <th class="num">Avg (µs)</th>
+            <th class="num">Event (µs)</th>
+            <th class="num">Ablate (µs)</th>
             <th class="num">TFLOP/s</th>
             <th class="num">GB/s</th>
             <th class="num">% Peak BW</th>
@@ -183,32 +202,62 @@
   </main>
   <script>
     const fmt = (v, d = 1) => (v === null || v === undefined || Number.isNaN(v)) ? "—" :
-      (v >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: d }) : v.toFixed(d));
+      (Math.abs(v) >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: d }) : v.toFixed(d));
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+    const runLabel = (r) => r.label || `${r.tag || r.commit} (${r.commit})`;
+
+    // Treat identical shapes as comparable; allow ±1% tolerance on exact S_k=<num> (e.g. 128710 vs 128713).
+    function shapesCompatible(a, b) {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      const re = /S_k=(\d+)/;
+      const ma = a.match(re), mb = b.match(re);
+      if (!ma || !mb) return false;
+      if (a.replace(re, "S_k=#") !== b.replace(re, "S_k=#")) return false;
+      const na = Number(ma[1]), nb = Number(mb[1]);
+      return na > 0 && nb > 0 && Math.abs(na - nb) / Math.max(na, nb) <= 0.01;
+    }
+
+    // Treat identical workload names as comparable; allow ±1% tolerance when prefixed by context length (e.g. 128k vs 108k fails).
+    function workloadsCompatible(a, b) {
+      return a === b;
+    }
+
+    function pctBadge(cur, prev, lowerIsBetter, tip = "") {
+      if (cur === null || cur === undefined || prev === null || prev === undefined || prev <= 0) return "";
+      const pct = ((cur - prev) / prev) * 100;
+      if (Math.abs(pct) < 1.0) return "";
+      const good = lowerIsBetter ? (pct < 0) : (pct > 0);
+      const t = tip ? ` title="${esc(tip)}"` : "";
+      return `<span class="badge ${good ? "good" : "bad"}"${t}>${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%</span>`;
+    }
 
     async function init() {
       const res = await fetch("history.json", { cache: "no-store" });
       const data = await res.json();
       const runs = data.runs || [];
       const peakBw = data.hardware?.peak_bw_gbs || 640.0;
-      const latest = runs[runs.length - 1];
-      const prev = runs.length > 1 ? runs[runs.length - 2] : null;
-      const kernels = latest.kernels || [];
-      const models = latest.models || [];
+      if (!runs.length) {
+        document.getElementById("header-meta").textContent = "No runs found in history.json";
+        return;
+      }
 
-      document.getElementById("header-meta").textContent =
-        `Latest: ${latest.tag || latest.commit} (${latest.commit}) · ${latest.gpu} (${latest.arch}) · ${kernels.length} kernels · ${models.length} model runs`;
+      const selRun = document.getElementById("sel-run");
+      const selPrev = document.getElementById("sel-prev");
+      selRun.innerHTML = runs.map((r, i) => `<option value="${i}">${esc(runLabel(r))}</option>`).join("");
+      selPrev.innerHTML = `<option value="-1">None</option>` + runs.map((r, i) => `<option value="${i}">${esc(runLabel(r))}</option>`).join("");
 
-      const maxTflops = Math.max(...kernels.map(k => k.tflops || 0));
-      const maxGbs = Math.max(...kernels.map(k => k.gbs || 0));
-      const bestDf2 = Math.max(...models.map(m => m.dec_toks || 0));
-      const best128k = (models.find(m => m.id === "lfm3vl_128k_i8_ar") || {}).pf_toks;
+      const defaultRunIdx = runs.length - 1;
+      let defaultPrevIdx = runs.length > 1 ? runs.length - 2 : -1;
+      if (runs.length > 1 && runs[defaultRunIdx].tag && runs[defaultPrevIdx].tag === runs[defaultRunIdx].tag) {
+        for (let i = runs.length - 2; i >= 0; --i) {
+          if (runs[i].tag !== runs[defaultRunIdx].tag) { defaultPrevIdx = i; break; }
+        }
+      }
+      selRun.value = String(defaultRunIdx);
+      selPrev.value = String(defaultPrevIdx);
 
-      document.getElementById("kpis").innerHTML = [
-        { label: "Peak Kernel Compute", value: `${fmt(maxTflops, 1)} TFLOP/s`, sub: "INT8 768×2048→7680" },
-        { label: "Peak Kernel Bandwidth", value: `${fmt(maxGbs, 1)} GB/s`, sub: `${fmt(maxGbs / peakBw * 100, 1)}% of ${peakBw} GB/s` },
-        { label: "Best Decode (DFlash2)", value: `${fmt(bestDf2, 1)} tok/s`, sub: "LFM3-VL-2B Short JSON" },
-        { label: "Best 128k Prefill", value: `${fmt(best128k, 1)} tok/s`, sub: "LFM3-VL-2B INT8 KV" },
-      ].map(k => `<div class="kpi"><div class="label">${k.label}</div><div class="value">${k.value}</div><div class="sub">${k.sub}</div></div>`).join("");
+      let activePhase = "All", kQuery = "", activeGroup = "All", mQuery = "";
 
       // Tabs
       document.querySelectorAll(".tab").forEach(btn => {
@@ -221,72 +270,131 @@
         };
       });
 
-      // Kernels view
-      const phases = ["All", ...new Set(kernels.map(k => k.phase))];
-      let activePhase = "All", kQuery = "";
-      const renderPhases = () => {
-        const el = document.getElementById("phases");
-        el.innerHTML = phases.map(p => `<button class="pill ${p === activePhase ? "active" : ""}" data-p="${p}">${p}</button>`).join("");
-        el.querySelectorAll(".pill").forEach(b => b.onclick = () => { activePhase = b.dataset.p; renderPhases(); renderKernels(); });
-      };
-      const prevK = new Map(((prev && prev.kernels) || []).map(k => [k.id, k.us]));
-      const renderKernels = () => {
-        const list = kernels.filter(k =>
-          (activePhase === "All" || k.phase === activePhase) &&
-          (!kQuery || `${k.op} ${k.variant} ${k.shape} ${k.phase} ${k.note || ""}`.toLowerCase().includes(kQuery))
-        );
-        document.getElementById("k-rows").innerHTML = list.map(k => {
-          const pctBw = k.gbs ? Math.min(100, (k.gbs / peakBw) * 100) : null;
-          let delta = "";
-          if (prevK.has(k.id)) {
-            const p = prevK.get(k.id);
-            const pct = ((k.us - p) / p) * 100;
-            if (Math.abs(pct) >= 1.0) delta = `<span class="badge ${pct < 0 ? "good" : "bad"}">${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%</span>`;
-          }
-          return `<tr>
-            <td>${k.phase}</td>
-            <td><div class="mono">${k.op}</div><div class="sub-txt mono">${k.variant}</div></td>
-            <td class="mono">${k.shape}</td>
-            <td class="num">${k.calls}×</td>
-            <td class="num"><strong>${fmt(k.us, 2)}</strong>${delta}</td>
-            <td class="num">${k.tflops !== null ? `<strong>${fmt(k.tflops, 2)}</strong>` : "—"}</td>
-            <td class="num">${k.gbs !== null ? `<strong>${fmt(k.gbs, 1)}</strong>` : "—"}</td>
-            <td class="num">${pctBw !== null ? `${fmt(pctBw, 0)}%<span class="bar-wrap"><span class="bar" style="width:${pctBw.toFixed(0)}%"></span></span>` : "—"}</td>
-            <td class="sub-txt">${k.note || ""}</td>
-          </tr>`;
-        }).join("");
-      };
-      document.getElementById("k-search").oninput = (e) => { kQuery = e.target.value.trim().toLowerCase(); renderKernels(); };
+      function render() {
+        const curIdx = Number(selRun.value);
+        const prevIdx = Number(selPrev.value);
+        const latest = runs[curIdx];
+        const prev = (prevIdx >= 0 && prevIdx !== curIdx) ? runs[prevIdx] : null;
+        const kernels = latest.kernels || [];
+        const models = latest.models || [];
 
-      // Models view
-      const groups = ["All", ...new Set(models.map(m => m.group))];
-      let activeGroup = "All", mQuery = "";
-      const renderGroups = () => {
-        const el = document.getElementById("m-groups");
-        el.innerHTML = groups.map(g => `<button class="pill ${g === activeGroup ? "active" : ""}" data-g="${g}">${g}</button>`).join("");
-        el.querySelectorAll(".pill").forEach(b => b.onclick = () => { activeGroup = b.dataset.g; renderGroups(); renderModels(); });
-      };
-      const renderModels = () => {
-        const list = models.filter(m =>
-          (activeGroup === "All" || m.group === activeGroup) &&
-          (!mQuery || `${m.group} ${m.name} ${m.notes || ""}`.toLowerCase().includes(mQuery))
-        );
-        document.getElementById("m-rows").innerHTML = list.map(m => `<tr>
-          <td>${m.group}</td>
-          <td><strong>${m.name}</strong></td>
-          <td class="num">${fmt(m.pf_toks, 1)}</td>
-          <td class="num"><strong>${fmt(m.dec_toks, 1)}</strong></td>
-          <td class="num">${fmt(m.ms_tok, 2)}</td>
-          <td class="num">${fmt(m.kv_mb, 1)}</td>
-          <td class="sub-txt">${m.notes || ""}</td>
-        </tr>`).join("");
-      };
-      document.getElementById("m-search").oninput = (e) => { mQuery = e.target.value.trim().toLowerCase(); renderModels(); };
+        document.getElementById("header-meta").textContent =
+          `Showing: ${runLabel(latest)} · ${latest.gpu} (${latest.arch}) · ${kernels.length} kernels · ${models.length} model runs`;
+        document.getElementById("run-notes").textContent = latest.notes || "";
 
-      renderPhases();
-      renderKernels();
-      renderGroups();
-      renderModels();
+        const maxTflopsK = kernels.reduce((best, k) => (k.tflops || 0) > (best?.tflops || 0) ? k : best, null);
+        const maxGbsK = kernels.reduce((best, k) => (k.gbs || 0) > (best?.gbs || 0) ? k : best, null);
+        const bestDecM = models.reduce((best, m) => (m.dec_toks || 0) > (best?.dec_toks || 0) ? m : best, null);
+        const best128kM = models.find(m => m.id === "lfm3vl_128k_i8_ar") || null;
+
+        document.getElementById("kpis").innerHTML = [
+          { label: "Peak Kernel Compute", value: `${fmt(maxTflopsK?.tflops, 1)} TFLOP/s`, sub: maxTflopsK ? `${maxTflopsK.shape}` : "—" },
+          { label: "Peak Kernel Bandwidth", value: `${fmt(maxGbsK?.gbs, 1)} GB/s`, sub: maxGbsK ? `${fmt(maxGbsK.gbs / peakBw * 100, 1)}% of ${peakBw} GB/s (${maxGbsK.shape})` : "—" },
+          { label: "Best Decode", value: `${fmt(bestDecM?.dec_toks, 1)} tok/s`, sub: bestDecM ? `${bestDecM.group} · ${bestDecM.name}` : "—" },
+          { label: "Best Long-Ctx Prefill", value: `${fmt(best128kM?.pf_toks, 1)} tok/s`, sub: best128kM ? `${best128kM.group} · ${best128kM.name}` : "—" },
+        ].map(k => `<div class="kpi"><div class="label">${esc(k.label)}</div><div class="value">${esc(k.value)}</div><div class="sub">${esc(k.sub)}</div></div>`).join("");
+
+        // Kernels view
+        const phases = ["All", ...new Set(kernels.map(k => k.phase))];
+        if (!phases.includes(activePhase)) activePhase = "All";
+        const renderPhases = () => {
+          const el = document.getElementById("phases");
+          el.innerHTML = phases.map(p => `<button class="pill ${p === activePhase ? "active" : ""}" data-p="${esc(p)}">${esc(p)}</button>`).join("");
+          el.querySelectorAll(".pill").forEach(b => b.onclick = () => { activePhase = b.dataset.p; renderPhases(); renderKernels(); });
+        };
+        const prevK = new Map(((prev && prev.kernels) || []).map(k => [k.id, k]));
+        const renderKernels = () => {
+          const list = kernels.filter(k =>
+            (activePhase === "All" || k.phase === activePhase) &&
+            (!kQuery || `${k.op} ${k.variant} ${k.shape} ${k.phase} ${k.note || ""}`.toLowerCase().includes(kQuery))
+          );
+          document.getElementById("k-rows").innerHTML = list.map(k => {
+            const pctBw = k.gbs ? Math.min(100, (k.gbs / peakBw) * 100) : null;
+            let delta = "";
+            if (prev && prevK.has(k.id)) {
+              const p = prevK.get(k.id);
+              const tip = `Prev (${prev.commit}): ${fmt(p.us, 2)} µs · ${p.shape} · ${p.calls}×`;
+              if (shapesCompatible(p.shape, k.shape) && p.variant === k.variant && p.calls === k.calls) {
+                delta = pctBadge(k.us, p.us, true, tip);
+              } else {
+                delta = `<span class="badge flat" title="${esc(tip)}">shape Δ</span>`;
+              }
+            }
+            const hasAbl = (k.ablate_us !== null && k.ablate_us !== undefined) || (k.ablate_iso_us !== null && k.ablate_iso_us !== undefined);
+            let ablDelta = "";
+            if (prev && prevK.has(k.id)) {
+              const p = prevK.get(k.id);
+              if (p.ablate_us > 0 && k.ablate_us > 0 && shapesCompatible(p.shape, k.shape) && p.variant === k.variant && p.calls === k.calls) {
+                ablDelta = pctBadge(k.ablate_us, p.ablate_us, true, `Prev ablate (${prev.commit}): ${fmt(p.ablate_us, 2)} µs`);
+              }
+            }
+            const ablCell = hasAbl
+              ? `<span title="ABBA delta / isolation via LOOM_PROFILE_ABLATE=1">${fmt(k.ablate_us, 2)}</span>${ablDelta}<div class="sub-txt">iso ${fmt(k.ablate_iso_us, 2)}</div>`
+              : "—";
+            return `<tr>
+              <td>${esc(k.phase)}</td>
+              <td><div class="mono">${esc(k.op)}</div><div class="sub-txt mono">${esc(k.variant)}</div></td>
+              <td class="mono">${esc(k.shape)}</td>
+              <td class="num">${k.calls}×</td>
+              <td class="num"><strong>${fmt(k.us, 2)}</strong>${delta}</td>
+              <td class="num">${ablCell}</td>
+              <td class="num">${k.tflops !== null && k.tflops !== undefined ? `<strong>${fmt(k.tflops, 2)}</strong>` : "—"}</td>
+              <td class="num">${k.gbs !== null && k.gbs !== undefined ? `<strong>${fmt(k.gbs, 1)}</strong>` : "—"}</td>
+              <td class="num">${pctBw !== null ? `${fmt(pctBw, 0)}%<span class="bar-wrap"><span class="bar" style="width:${pctBw.toFixed(0)}%"></span></span>` : "—"}</td>
+              <td class="sub-txt">${esc(k.note || "")}</td>
+            </tr>`;
+          }).join("");
+        };
+        document.getElementById("k-search").oninput = (e) => { kQuery = e.target.value.trim().toLowerCase(); renderKernels(); };
+
+        // Models view
+        const groups = ["All", ...new Set(models.map(m => m.group))];
+        if (!groups.includes(activeGroup)) activeGroup = "All";
+        const renderGroups = () => {
+          const el = document.getElementById("m-groups");
+          el.innerHTML = groups.map(g => `<button class="pill ${g === activeGroup ? "active" : ""}" data-g="${esc(g)}">${esc(g)}</button>`).join("");
+          el.querySelectorAll(".pill").forEach(b => b.onclick = () => { activeGroup = b.dataset.g; renderGroups(); renderModels(); });
+        };
+        const prevM = new Map(((prev && prev.models) || []).map(m => [m.id, m]));
+        const renderModels = () => {
+          const list = models.filter(m =>
+            (activeGroup === "All" || m.group === activeGroup) &&
+            (!mQuery || `${m.group} ${m.name} ${m.notes || ""}`.toLowerCase().includes(mQuery))
+          );
+          document.getElementById("m-rows").innerHTML = list.map(m => {
+            let pfDelta = "", decDelta = "";
+            if (prev && prevM.has(m.id)) {
+              const p = prevM.get(m.id);
+              const tip = `Prev (${prev.commit}): ${p.name} · pf ${fmt(p.pf_toks, 1)} · dec ${fmt(p.dec_toks, 1)}`;
+              if (workloadsCompatible(p.name, m.name)) {
+                pfDelta = pctBadge(m.pf_toks, p.pf_toks, false, tip);
+                decDelta = pctBadge(m.dec_toks, p.dec_toks, false, tip);
+              } else {
+                decDelta = `<span class="badge flat" title="${esc(tip)}">ctx Δ</span>`;
+              }
+            }
+            return `<tr>
+              <td>${esc(m.group)}</td>
+              <td><strong>${esc(m.name)}</strong></td>
+              <td class="num">${fmt(m.pf_toks, 1)}${pfDelta}</td>
+              <td class="num"><strong>${fmt(m.dec_toks, 1)}</strong>${decDelta}</td>
+              <td class="num">${fmt(m.ms_tok, 2)}</td>
+              <td class="num">${fmt(m.kv_mb, 1)}</td>
+              <td class="sub-txt">${esc(m.notes || "")}</td>
+            </tr>`;
+          }).join("");
+        };
+        document.getElementById("m-search").oninput = (e) => { mQuery = e.target.value.trim().toLowerCase(); renderModels(); };
+
+        renderPhases();
+        renderKernels();
+        renderGroups();
+        renderModels();
+      }
+
+      selRun.onchange = render;
+      selPrev.onchange = render;
+      render();
     }
     init().catch(err => {
       document.getElementById("header-meta").textContent = "Failed to load history.json: " + err.message;
