@@ -1656,6 +1656,7 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     cfg.linear_key_head_dim = static_cast<uint32_t>(meta_u64("model.linear_key_head_dim", 0));
     cfg.linear_conv_kernel_dim = static_cast<uint32_t>(meta_u64("model.linear_conv_kernel_dim", 0));
     cfg.linear_num_householder = static_cast<uint32_t>(meta_u64("model.linear_num_householder", 0));
+    cfg.no_rope = meta_bool("model.no_rope", cfg.is_dory2());
     cfg.recurrent_kv_cache_mode = meta_string("model.recurrent_kv_cache_mode", "");
     cfg.layer_kinds.clear();
     if (const LoomMetaValue* lt = find_meta("model.layer_types");

@@ -420,8 +420,18 @@ void test_dory2_meta_roundtrip() {
     CHECK(cfg.linear_num_value_heads == 96u && cfg.linear_value_head_dim == 32u);
     CHECK(cfg.linear_num_key_heads == 8u && cfg.linear_key_head_dim == 64u);
     CHECK(cfg.linear_conv_kernel_dim == 4u && cfg.linear_num_householder == 3u);
+    CHECK(cfg.no_rope);
     CHECK(cfg.recurrent_kv_cache_mode == "last_loop");
     CHECK(cfg.dory2_layer_kind(0) == 3u);
+
+    // Explicit model.no_rope = false overrides the dory2 default.
+    meta.emplace_back("model.no_rope", LoomMetaValue::make_bool(false));
+    write_bytes(p, build_synthetic_loom(0u, 256u, uuid, meta, {t}, data));
+    LoomContainer c2;
+    CHECK(LoomContainer::open_file(p.string(), c2).is_ok());
+    ModelConfig cfg2;
+    CHECK(c2.to_model_config(cfg2).is_ok());
+    CHECK(!cfg2.no_rope);
 }
 
 } // namespace

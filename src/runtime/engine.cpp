@@ -619,7 +619,16 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         }
 
         std::vector<uint32_t> q_rot;
-        if (kv.is_int8()) {
+        if (cfg.no_rope) {
+            std::vector<uint32_t> no_out;
+            if (kv.is_int8()) {
+                if (Status st = gb.add_node("core", "kv_append_i8", {k3, v3, kc, vc, ks, vs, pos_ids}, 0, AttrMap{}, {}, no_out); !st) return st;
+                if (Status st = gb.add_node("core", "sdpa_kv_i8", {q_in, kc, vc, ks, vs, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
+            } else {
+                if (Status st = gb.add_node("core", "kv_append", {k3, v3, kc, vc, pos_ids}, 0, AttrMap{}, {}, no_out); !st) return st;
+                if (Status st = gb.add_node("core", "sdpa", {q_in, kc, vc, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
+            }
+        } else if (kv.is_int8()) {
             if (Status st = gb.add_node("core", "rope_kv_append_i8", {q_in, k3, v3, cos_t, sin_t, pos_ids, kc, vc, ks, vs}, 1, rope_attrs, {}, q_rot); !st) return st;
             if (Status st = gb.add_node("core", "sdpa_kv_i8", {q_rot[0], kc, vc, ks, vs, seq_len}, 1, sdpa_attrs, {}, tmp); !st) return st;
         } else {
@@ -6144,7 +6153,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     std::vector<uint16_t> h_cos, h_sin;
     if (s.use_zaya) {
         build_rope_tables_bf16_partial(s.kv_seq_cap, s.cfg.effective_rotary_dim(), s.cfg.rope_theta, h_cos, h_sin);
-    } else if (s.use_inkling) {
+    } else if (s.use_inkling || s.cfg.no_rope) {
         h_cos.assign(64u, 0u);
         h_sin.assign(64u, 0u);
     } else {

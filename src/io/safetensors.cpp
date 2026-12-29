@@ -469,6 +469,11 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     (void)get_u32(obj, "linear_key_head_dim", cfg.linear_key_head_dim);
     (void)get_u32(obj, "linear_conv_kernel_dim", cfg.linear_conv_kernel_dim);
     (void)get_u32(obj, "linear_num_householder", cfg.linear_num_householder);
+    if (const JsonValue* v = root.get("no_rope"); v && v->is_bool()) {
+        cfg.no_rope = std::get<bool>(v->v);
+    } else if (cfg.is_dory2()) {
+        cfg.no_rope = true;
+    }
     if (const JsonValue* v = root.get("recurrent_kv_cache_mode"); v && v->is_string()) {
         cfg.recurrent_kv_cache_mode = std::get<std::string>(v->v);
     }

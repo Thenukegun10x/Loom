@@ -86,6 +86,7 @@ struct ModelConfig {
     uint32_t linear_key_head_dim = 0;
     uint32_t linear_conv_kernel_dim = 0;
     uint32_t linear_num_householder = 0;
+    bool no_rope = false; // NoPE: bypass RoPE on full attention layers (use kv_append directly).
     std::string recurrent_kv_cache_mode; // "" = per_loop, "per_loop", "last_loop"
 
     bool is_zaya() const { return model_type == "zaya"; }

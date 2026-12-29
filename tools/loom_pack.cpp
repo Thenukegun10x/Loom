@@ -4525,10 +4525,13 @@ int main(int argc, char** argv) {
                               LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("linear_conv_kernel_dim", 0))));
             meta.emplace_back("model.linear_num_householder",
                               LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("linear_num_householder", 0))));
+            meta.emplace_back("model.no_rope", LoomMetaValue::make_bool(raw_bool("no_rope", true)));
             if (const auto* v = raw_find("recurrent_kv_cache_mode"); v && v->is_string()) {
                 meta.emplace_back("model.recurrent_kv_cache_mode",
                                   LoomMetaValue::make_string(std::get<std::string>(v->v)));
             }
+        } else if (const auto* v = raw_find("no_rope"); v && v->is_bool()) {
+            meta.emplace_back("model.no_rope", LoomMetaValue::make_bool(std::get<bool>(v->v)));
         }
         if (!vision_config_path.empty()) {
             std::string vtxt;
