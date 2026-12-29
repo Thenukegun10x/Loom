@@ -366,6 +366,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_loom_decode_d64_combine_bf16
     flydsl_sdpa_kv_wmma_d64_bf16
     flydsl_sdpa_kv_wmma_d64_splitk_bf16
+    flydsl_dory2_gdp_decode_bf16
+    flydsl_dory2_gdp_wy_s0_bf16
+    flydsl_dory2_gdp_wy_s1_bf16
+    flydsl_dory2_gdp_wy_s2_bf16
   )
 
   if(WIN32)
@@ -439,6 +443,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/lfm3.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/sdpa_d64.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dflash2.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dory2_gdp.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -687,6 +692,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_dflash2_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_dflash2_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_dflash2_gpu COMMAND test_dflash2_gpu)
+
+    add_executable(test_dory2_gdp tests/unit/test_dory2_gdp.cpp)
+    target_link_libraries(test_dory2_gdp PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_dory2_gdp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_dory2_gdp COMMAND test_dory2_gdp)
 
     add_executable(bench_attn tools/bench_attn.cpp)
     target_link_libraries(bench_attn PRIVATE loom_flydsl_kernels loom_core hip::host)

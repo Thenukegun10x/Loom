@@ -4579,6 +4579,72 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    // Additive v2 op: core.dory2_gdp@v2 runs Dory2's Gated DeltaProduct recurrence
+    // (L2-normed Q/K, fused softplus/exp/sigmoid gates, m=3 Householder updates, in-place FP32 state).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_gdp"; s.since_version = 2;
+        s.min_inputs = 8; s.max_inputs = 8;
+        s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"q", dtype_bit(DType::BF16), false, false},
+            {"k", dtype_bit(DType::BF16), false, false},
+            {"v", dtype_bit(DType::BF16), false, false},
+            {"a", dtype_bit(DType::BF16), false, false},
+            {"b", dtype_bit(DType::BF16), false, false},
+            {"a_log", dtype_bit(DType::BF16), false, false},
+            {"dt_bias", dtype_bit(DType::BF16), false, false},
+            {"state", dtype_bit(DType::FP32), false, true},
+        };
+        s.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::HipGraphSafe; // Not Pure: mutates FP32 state in-place.
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& q = c.inputs[0];
+            const TensorDesc& k = c.inputs[1];
+            const TensorDesc& v = c.inputs[2];
+            const TensorDesc& a = c.inputs[3];
+            const TensorDesc& b = c.inputs[4];
+            const TensorDesc& al = c.inputs[5];
+            const TensorDesc& dt = c.inputs[6];
+            const TensorDesc& st = c.inputs[7];
+            if (q.dtype != DType::BF16 || k.dtype != DType::BF16 || v.dtype != DType::BF16 ||
+                a.dtype != DType::BF16 || b.dtype != DType::BF16 || al.dtype != DType::BF16 ||
+                dt.dtype != DType::BF16 || st.dtype != DType::FP32) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp@v2: expected BF16 activations/gates and FP32 state");
+            }
+            if (q.rank != 3 || k.rank != 4 || v.rank != 4 || a.rank != 2 || b.rank != 3 ||
+                al.rank != 1 || dt.rank != 1 || st.rank != 3) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp@v2: rank mismatch");
+            }
+            const int64_t M = q.dims[0], KH = q.dims[1], DK = q.dims[2];
+            const int64_t m = k.dims[1];
+            const int64_t VH = v.dims[2], DV = v.dims[3];
+            if (M < 0 || KH <= 0 || VH <= 0 || (VH % KH) != 0 || DK != 64 || DV != 32 || m != 3) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp@v2: requires DK=64, DV=32, m=3, VH % KH == 0");
+            }
+            if (k.dims[0] != M || k.dims[2] != KH || k.dims[3] != DK ||
+                v.dims[0] != M || v.dims[1] != m ||
+                a.dims[0] != M || a.dims[1] != VH ||
+                b.dims[0] != M || b.dims[1] != m || b.dims[2] != VH ||
+                al.dims[0] != VH || dt.dims[0] != VH ||
+                st.dims[0] != VH || st.dims[1] != DK || st.dims[2] != DV) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp@v2: dimension mismatch across inputs");
+            }
+            if (!c.explicit_outputs.empty()) {
+                const TensorDesc exp = TensorDesc::make_dense(DType::BF16, {M, VH, DV});
+                if (!exp.same_shape_and_dtype(c.explicit_outputs[0])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp@v2: output must be BF16 [M, VH, 32]");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[2].dims[2], c.inputs[2].dims[3]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
 
     return registry.register_op(std::move(mred));
 }

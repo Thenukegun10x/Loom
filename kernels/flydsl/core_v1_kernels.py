@@ -1868,6 +1868,12 @@ from sdpa_d64 import (
     make_sdpa_kv_wmma_d64_launcher,
     make_sdpa_kv_wmma_d64_splitk_launcher,
 )
+from dory2_gdp import (
+    make_dory2_gdp_decode_launcher,
+    make_dory2_gdp_wy_s0_launcher,
+    make_dory2_gdp_wy_s1_launcher,
+    make_dory2_gdp_wy_s2_launcher,
+)
 from dflash2 import (
     make_dflash2_dconv_launcher,
     make_dflash2_topk_launcher,
@@ -1980,6 +1986,10 @@ FACTORIES = {
     "lfm3_shortconv_tree": make_lfm3_shortconv_tree_launcher,
     "lfm3_shortconv_commit": make_lfm3_shortconv_commit_launcher,
     "lfm3_shortconv_commit_k3": make_lfm3_shortconv_commit_k3_launcher,
+    "dory2_gdp_decode": make_dory2_gdp_decode_launcher,
+    "dory2_gdp_wy_s0": make_dory2_gdp_wy_s0_launcher,
+    "dory2_gdp_wy_s1": make_dory2_gdp_wy_s1_launcher,
+    "dory2_gdp_wy_s2": make_dory2_gdp_wy_s2_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
     "dflash2_topk": make_dflash2_topk_launcher,
     "dflash2_top2": make_dflash2_top2_launcher,

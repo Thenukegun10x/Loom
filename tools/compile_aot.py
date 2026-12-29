@@ -5403,6 +5403,181 @@ def _emit_vision_reg(entry_ids: set, arch: str) -> str:
     return "\n".join(parts)
 
 
+def _emit_dory2_gdp_cpp(entry_ids: set, arch: str) -> str:
+    parts = []
+    if "flydsl_dory2_gdp_decode_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_dory2_gdp_decode_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dory2_gdp_decode_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& q = ctx.inputs[0];
+    const TensorDesc& v = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(q.dims[0]);
+    const int32_t KH = static_cast<int32_t>(q.dims[1]);
+    const int32_t VH = static_cast<int32_t>(v.dims[2]);
+    if (M <= 0 || KH <= 0 || VH <= 0) return Status::ok();
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+        bufs[oi], M, KH, VH, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_gdp_decode failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    s0_id = "flydsl_dory2_gdp_wy_s0_bf16"
+    s1_id = "flydsl_dory2_gdp_wy_s1_bf16"
+    s2_id = "flydsl_dory2_gdp_wy_s2_bf16"
+    if s0_id in entry_ids and s1_id in entry_ids and s2_id in entry_ids:
+        s0_sym = f"loom_aot_{s0_id}_{arch}"
+        s1_sym = f"loom_aot_{s1_id}_{arch}"
+        s2_sym = f"loom_aot_{s2_id}_{arch}"
+        parts.append(f"""
+static constexpr int64_t kDory2GdpWyWin = 512;
+static constexpr size_t dory2_gdp_align256(size_t n) {{ return (n + 255u) & ~size_t(255u); }}
+
+static size_t dory2_gdp_wy_ws_bytes(int64_t M, int64_t KH, int64_t VH) {{
+    if (M <= 0 || KH <= 0 || VH <= 0) return 0;
+    const int64_t win = M < kDory2GdpWyWin ? M : kDory2GdpWyWin;
+    const size_t nc = static_cast<size_t>((win + 15) / 16);
+    const size_t vh = static_cast<size_t>(VH);
+    const size_t kh = static_cast<size_t>(KH);
+    return dory2_gdp_align256(nc * vh * 48u * 64u * 2u) +
+           dory2_gdp_align256(nc * vh * 48u * 32u * 2u) +
+           dory2_gdp_align256(nc * vh * 16u * 48u * 2u) +
+           dory2_gdp_align256(nc * vh * 16u * 4u) +
+           dory2_gdp_align256(nc * kh * 16u * 64u * 2u) +
+           dory2_gdp_align256(nc * kh * 48u * 64u * 2u) +
+           dory2_gdp_align256(nc * kh * 6u * 256u * 2u) +
+           dory2_gdp_align256(nc * kh * 3u * 256u * 2u);
+}}
+
+static size_t workspace_dory2_gdp_prefill(const KernelMatchQuery& q) {{
+    if (!q.inputs || q.inputs->size() != 8) return 0;
+    return dory2_gdp_wy_ws_bytes((*q.inputs)[0].dims[0], (*q.inputs)[0].dims[1], (*q.inputs)[2].dims[2]);
+}}
+
+static void init_flydsl_dory2_gdp_prefill_bundle() {{
+    init_{s0_id}();
+    init_{s1_id}();
+    init_{s2_id}();
+}}
+
+static void unload_flydsl_dory2_gdp_prefill_bundle() {{
+    unload_{s0_id}();
+    unload_{s1_id}();
+    unload_{s2_id}();
+}}
+
+static Status launch_flydsl_dory2_gdp_prefill_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& q = ctx.inputs[0];
+    const TensorDesc& v = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(q.dims[0]);
+    const int32_t KH = static_cast<int32_t>(q.dims[1]);
+    const int32_t VH = static_cast<int32_t>(v.dims[2]);
+    if (M <= 0 || KH <= 0 || VH <= 0) return Status::ok();
+    const size_t need = dory2_gdp_wy_ws_bytes(M, KH, VH);
+    if (!ctx.workspace || ctx.workspace_bytes < need) {{
+        return Status::error(StatusCode::InvalidArg, "dory2_gdp_prefill workspace too small");
+    }}
+    const int64_t win = M < kDory2GdpWyWin ? M : kDory2GdpWyWin;
+    const size_t nc = static_cast<size_t>((win + 15) / 16);
+    const size_t vh = static_cast<size_t>(VH);
+    const size_t kh = static_cast<size_t>(KH);
+    const size_t sw = dory2_gdp_align256(nc * vh * 48u * 64u * 2u);
+    const size_t su = dory2_gdp_align256(nc * vh * 48u * 32u * 2u);
+    const size_t sa = dory2_gdp_align256(nc * vh * 16u * 48u * 2u);
+    const size_t sg = dory2_gdp_align256(nc * vh * 16u * 4u);
+    const size_t sq = dory2_gdp_align256(nc * kh * 16u * 64u * 2u);
+    const size_t sk = dory2_gdp_align256(nc * kh * 48u * 64u * 2u);
+    const size_t skk = dory2_gdp_align256(nc * kh * 6u * 256u * 2u);
+    uint8_t* base = static_cast<uint8_t*>(ctx.workspace);
+    size_t off = 0;
+    void* ws_w = base + off; off += sw;
+    void* ws_u = base + off; off += su;
+    void* ws_a = base + off; off += sa;
+    void* ws_g = base + off; off += sg;
+    void* ws_qn = base + off; off += sq;
+    void* ws_kn = base + off; off += sk;
+    void* ws_kk = base + off; off += skk;
+    void* ws_qk = base + off;
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    for (int32_t m_off = 0; m_off < M; m_off += static_cast<int32_t>(kDory2GdpWyWin)) {{
+        const int32_t mw = (M - m_off) < static_cast<int32_t>(kDory2GdpWyWin) ? (M - m_off) : static_cast<int32_t>(kDory2GdpWyWin);
+        int32_t rc = {s0_sym}_call(bufs[0], bufs[1], ws_qn, ws_kn, ws_kk, ws_qk, m_off, mw, M, KH, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "dory2_gdp_wy_s0 failed (rc=" + std::to_string(rc) + ")");
+        }}
+        rc = {s1_sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+                            ws_w, ws_u, ws_a, ws_g, ws_qn, ws_kn, ws_kk, ws_qk,
+                            m_off, mw, M, KH, VH, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "dory2_gdp_wy_s1 failed (rc=" + std::to_string(rc) + ")");
+        }}
+        rc = {s2_sym}_call(ws_w, ws_u, ws_a, ws_g, ws_qn, ws_kn, bufs[7], bufs[oi],
+                            m_off, mw, M, KH, VH, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "dory2_gdp_wy_s2 failed (rc=" + std::to_string(rc) + ")");
+        }}
+    }}
+    return Status::ok();
+}}
+""")
+    return "".join(parts)
+
+
+def _emit_dory2_gdp_reg(entry_ids: set, arch: str) -> str:
+    parts = []
+    has_prefill = (
+        "flydsl_dory2_gdp_wy_s0_bf16" in entry_ids
+        and "flydsl_dory2_gdp_wy_s1_bf16" in entry_ids
+        and "flydsl_dory2_gdp_wy_s2_bf16" in entry_ids
+    )
+    entries = []
+    if "flydsl_dory2_gdp_decode_bf16" in entry_ids:
+        entries.append(("flydsl_dory2_gdp_decode_bf16", 200, False))
+    if has_prefill:
+        entries.append(("flydsl_dory2_gdp_prefill_bf16", 300, True))
+    for kid, prio, is_prefill in entries:
+        m_cond = "q_d.dims[0] >= 16" if is_prefill else "q_d.dims[0] >= 1"
+        ws_line = "        ke.workspace_fn = workspace_dory2_gdp_prefill;\n" if is_prefill else ""
+        init_fn = "init_flydsl_dory2_gdp_prefill_bundle" if is_prefill else f"init_{kid}"
+        unload_fn = "unload_flydsl_dory2_gdp_prefill_bundle" if is_prefill else f"unload_{kid}"
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_gdp", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "{kid}";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = {prio};
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::FP32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 8 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& q_d = (*q.inputs)[0];
+            const TensorDesc& k_d = (*q.inputs)[1];
+            const TensorDesc& v_d = (*q.inputs)[2];
+            const TensorDesc& st_d = (*q.inputs)[7];
+            if (q_d.dtype != DType::BF16 || st_d.dtype != DType::FP32 || (*q.outputs)[0].dtype != DType::BF16) return false;
+            if (q_d.rank != 3 || k_d.rank != 4 || v_d.rank != 4 || st_d.rank != 3) return false;
+            if (q_d.dims[2] != 64 || v_d.dims[3] != 32 || k_d.dims[1] != 3) return false;
+            const int64_t kh = q_d.dims[1];
+            const int64_t vh = v_d.dims[2];
+            if (kh <= 0 || vh <= 0 || (vh % kh) != 0) return false;
+            return {m_cond};
+        }};
+{ws_line}        ke.launch = launch_{kid};
+        ke.init_module = {init_fn};
+        ke.unload_module = {unload_fn};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    return "".join(parts)
+
+
 def _emit_lfm3_cpp(entry_ids: set, arch: str) -> str:
     parts = []
     for kid, label in (
@@ -6954,6 +7129,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_moe_v2_cpp(entry_ids, arch)
         + _emit_zaya_cpp(entry_ids, arch)
         + _emit_lfm3_cpp(entry_ids, arch)
+        + _emit_dory2_gdp_cpp(entry_ids, arch)
         + _emit_sdpa_d64_cpp(entry_ids, arch)
         + _emit_vision_cpp(entry_ids, arch)
         + _emit_dflash2_cpp(entry_ids, arch)
@@ -6976,6 +7152,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_zaya_reg(entry_ids, arch)
         + "\n"
         + _emit_lfm3_reg(entry_ids, arch)
+        + "\n"
+        + _emit_dory2_gdp_reg(entry_ids, arch)
         + "\n"
         + _emit_sdpa_d64_reg(entry_ids, arch)
         + "\n"
@@ -7083,6 +7261,8 @@ def main() -> int:
     inkling_dec_opt_file = inkling_dec_opt_file.resolve() if inkling_dec_opt_file.is_file() else None
     lfm3_file = kernels_dir / "lfm3.py"
     lfm3_file = lfm3_file.resolve() if lfm3_file.is_file() else None
+    dory2_gdp_file = kernels_dir / "dory2_gdp.py"
+    dory2_gdp_file = dory2_gdp_file.resolve() if dory2_gdp_file.is_file() else None
     sdpa_d64_file = kernels_dir / "sdpa_d64.py"
     sdpa_d64_file = sdpa_d64_file.resolve() if sdpa_d64_file.is_file() else None
     dflash2_file = kernels_dir / "dflash2.py"
@@ -7215,6 +7395,13 @@ def main() -> int:
                 extra_deps.append(nvfp4_file)
         if lfm3_file and e.get("factory") in ("lfm3_shortconv", "lfm3_shortconv_k3", "lfm3_shortconv_tree"):
             extra_deps.append(lfm3_file)
+        if dory2_gdp_file and e.get("factory") in (
+            "dory2_gdp_decode",
+            "dory2_gdp_wy_s0",
+            "dory2_gdp_wy_s1",
+            "dory2_gdp_wy_s2",
+        ):
+            extra_deps.append(dory2_gdp_file)
         if sdpa_d64_file and e.get("factory") in (
             "sdpa_kv_d64",
             "loom_decode_d64_splitk",
