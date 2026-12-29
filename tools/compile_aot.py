@@ -2757,9 +2757,10 @@ static Status launch_moe_i4_gu_q8_bf16(void* const* bufs, const LaunchContext& c
     const bool use_wmma = grouped && ((k_dim % 128) == 0) && ((i_dim % 128) == 0) && (m_i >= 4);
     int32_t rc = 0;
     if (wg == 32 && ag == 128) {{
+        const bool fast_grp = !use_wmma || (m_i <= 15);
         rc = grouped
-            ? (use_wmma ? {wgg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
-                        : {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream))
+            ? (fast_grp ? {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream)
+                        : {wgg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream))
             : {dg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], bufs[6], bufs[7], bufs[ob], bufs[ob+1], bufs[ob+2], m_i, e_i, i_dim, k_dim, top_k, wg, ag, sg, rot_seed, ctx.stream);
     }} else if (wg == 32 && ag == 32) {{
         rc = grouped
@@ -2822,9 +2823,10 @@ static Status launch_moe_i4_down_bf16(void* const* bufs, const LaunchContext& ct
     const bool use_wmma = grouped && ((k_dim % 128) == 0) && ((h_dim % 128) == 0) && (m_i >= 4);
     int32_t rc = 0;
     if (wg == 32 && ag == 128) {{
+        const bool fast_grp = !use_wmma || (m_i <= 15);
         rc = grouped
-            ? (use_wmma ? {wgg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
-                        : {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
+            ? (fast_grp ? {gg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream)
+                        : {wgg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream))
             : {dg128}_call(bufs[0], bufs[1], bufs[2], bufs[3], p_sts, p_eo, bufs[4], bufs[5], p_y, m_i, e_i, h_dim, k_dim, top_k, wg, ag, sg, ctx.stream);
     }} else if (wg == 32 && ag == 32) {{
         rc = grouped
@@ -3440,11 +3442,11 @@ static int32_t linear_i8_w8a8_run_gemm(
         return {sk8_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
     }} else if (M == 1) {{
         return {coal_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
-    }} else if (M >= 16) {{
+    }} else if (M >= 9) {{
         const int64_t grid_l = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(N) + 255) / 256);
         if (M >= 768 && grid_l >= 128) {{
             return {wmma_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
-        }} else if (M <= 32 && N >= 32 && N < 16384 && (K % 128) == 0 && {int(has_wmma_m16)}) {{
+        }} else if (((M <= 32 && N < 16384) || M <= 16) && N >= 32 && (K % 128) == 0 && {int(has_wmma_m16)}) {{
             return {wmma_m16_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
         }} else if (M <= 32 && N < 16384 && {int(has_m16)}) {{
             return {m16_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
@@ -3538,7 +3540,7 @@ static int32_t linear_i8_w8a8_run_qkv(
     void* yq, void* yk, void* yv,
     int32_t M, int32_t NQ, int32_t NK, int32_t NV, int32_t K, void* stream) {{
     int32_t rc = FLYDSL_AOT_SUCCESS;
-    if (M >= 16) {{
+    if (M >= 9 && (K % 128) == 0) {{
         {"if (M < 768) {" if has_qkv_wmma else ""}
         {"    rc = " + qkv_wmma_sym + "_call(x_q, x_s, wq, wsq, wk, wsk, wv, wsv, yq, yk, yv, M, NQ, NK, NV, K, stream);" if has_qkv_wmma else ""}
         {"} else {" if has_qkv_wmma else ""}
@@ -3722,7 +3724,7 @@ static int32_t linear_i8_w8a8_run_gu_silu(
         return {gu_m1_sym}_call(x_q, x_s, wg, wsg, wu, wsu, y, M, N, K, stream);
     }} else if (M == 7) {{
         return {gu_base_sym}_call(x_q, x_s, wg, wsg, wu, wsu, y, M, N, K, stream);
-    }} else if (M >= 16 && M <= 32 && (K % 128) == 0 && {int(has_gu_wmma_m16)}) {{
+    }} else if (M >= 9 && M <= 32 && (K % 128) == 0 && {int(has_gu_wmma_m16)}) {{
         return {gu_wmma_m16_sym}_call(x_q, x_s, wg, wsg, wu, wsu, y, M, N, K, stream);
     }} else if (M >= 12) {{
         return {gu_m16_sym}_call(x_q, x_s, wg, wsg, wu, wsu, y, M, N, K, stream);
@@ -5493,6 +5495,71 @@ static Status launch_flydsl_sdpa_kv_d64_bf16(void* const* bufs, const LaunchCont
     return Status::ok();
 }}
 """)
+    if "flydsl_sdpa_kv_wmma_d64_splitk_bf16" in entry_ids and "flydsl_loom_decode_d64_combine_bf16" in entry_ids:
+        sk_sym = f"loom_aot_flydsl_sdpa_kv_wmma_d64_splitk_bf16_{arch}"
+        cb_sym = f"loom_aot_flydsl_loom_decode_d64_combine_bf16_{arch}"
+        parts.append(f"""
+static int32_t loom_sdpa_d64_m_pick_splits(int32_t kv_cap) {{
+    if (kv_cap <= 256) return 1;
+    if (kv_cap <= 4096) return 16;
+    return 32;
+}}
+static void init_sdpa_kv_wmma_d64_splitk_pair_bf16() {{
+    init_flydsl_sdpa_kv_wmma_d64_splitk_bf16();
+    init_flydsl_loom_decode_d64_combine_bf16();
+}}
+static void unload_sdpa_kv_wmma_d64_splitk_pair_bf16() {{
+    unload_flydsl_loom_decode_d64_combine_bf16();
+    unload_flydsl_sdpa_kv_wmma_d64_splitk_bf16();
+}}
+static Status launch_sdpa_kv_wmma_d64_splitk_pair_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
+    const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t splits = loom_sdpa_d64_m_pick_splits(KV_CAP);
+    const int32_t total_r = M * HQ;
+    void* out_ptr = bufs[ctx.num_inputs];
+    float* p_acc = nullptr;
+    float* p_m = nullptr;
+    float* p_l = nullptr;
+    if (splits > 1) {{
+        const size_t acc_b = static_cast<size_t>(splits) * static_cast<size_t>(total_r) * 64u * sizeof(float);
+        const size_t ml_b = (static_cast<size_t>(splits) * static_cast<size_t>(total_r) * sizeof(float) + 255u) & ~size_t{{255u}};
+        if (!ctx.workspace || ctx.workspace_bytes < acc_b + 2u * ml_b) {{
+            return Status::error(StatusCode::OutOfMemory, "sdpa_kv_wmma_d64_splitk workspace too small");
+        }}
+        uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
+        p_acc = reinterpret_cast<float*>(ws);
+        p_m = reinterpret_cast<float*>(ws + acc_b);
+        p_l = reinterpret_cast<float*>(ws + acc_b + ml_b);
+    }}
+    void* pa_arg = splits > 1 ? static_cast<void*>(p_acc) : out_ptr;
+    void* pm_arg = splits > 1 ? static_cast<void*>(p_m) : out_ptr;
+    void* pl_arg = splits > 1 ? static_cast<void*>(p_l) : out_ptr;
+    int32_t rc = {sk_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], out_ptr, pa_arg, pm_arg, pl_arg,
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, splits, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "sdpa_kv_wmma_d64_splitk failed (rc=" + std::to_string(rc) + ")");
+    }}
+    if (splits > 1) {{
+        rc = {cb_sym}_call(p_acc, p_m, p_l, out_ptr, total_r, splits, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "sdpa_kv_wmma_d64_splitk combine failed (rc=" + std::to_string(rc) + ")");
+        }}
+    }}
+    return Status::ok();
+}}
+""")
     if "flydsl_sdpa_kv_wmma_d64_bf16" in entry_ids:
         sym = f"loom_aot_flydsl_sdpa_kv_wmma_d64_bf16_{arch}"
         parts.append(f"""
@@ -5653,6 +5720,49 @@ def _emit_sdpa_d64_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_loom_decode_d64_pair_bf16;
         ke.init_module = init_loom_decode_d64_pair_bf16;
         ke.unload_module = unload_loom_decode_d64_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    if "flydsl_sdpa_kv_wmma_d64_splitk_bf16" in entry_ids and "flydsl_loom_decode_d64_combine_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_wmma_d64_splitk_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 350;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            const TensorDesc& vd = (*q.inputs)[2];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::BF16 || vd.dtype != DType::BF16) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
+            if (qd.dims[0] < 2 || qd.dims[0] > 15 || qd.dims[2] != 64 || !kd.same_shape(vd) || kd.dims[2] != 64) return false;
+            if (q.attrs && !q.attrs->get_bool("tiled", true)) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const int64_t total_r = (*q.inputs)[0].dims[0] * (*q.inputs)[0].dims[1];
+            const int32_t kv_cap = static_cast<int32_t>((*q.inputs)[1].dims[0]);
+            const int32_t splits = loom_sdpa_d64_m_pick_splits(kv_cap);
+            if (splits <= 1) return 0;
+            const size_t acc_b = static_cast<size_t>(splits) * static_cast<size_t>(total_r) * 64u * sizeof(float);
+            const size_t ml_b = (static_cast<size_t>(splits) * static_cast<size_t>(total_r) * sizeof(float) + 255u) & ~size_t{{255u}};
+            return acc_b + 2u * ml_b;
+        }};
+        ke.launch = launch_sdpa_kv_wmma_d64_splitk_pair_bf16;
+        ke.init_module = init_sdpa_kv_wmma_d64_splitk_pair_bf16;
+        ke.unload_module = unload_sdpa_kv_wmma_d64_splitk_pair_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
 """)
@@ -7110,6 +7220,7 @@ def main() -> int:
             "loom_decode_d64_splitk",
             "loom_decode_d64_combine",
             "sdpa_kv_wmma_d64",
+            "sdpa_kv_wmma_d64_splitk",
         ):
             extra_deps.append(sdpa_d64_file)
         if dflash2_file and (str(e.get("factory", "")).startswith("dflash2_") or

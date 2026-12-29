@@ -1866,6 +1866,7 @@ from sdpa_d64 import (
     make_loom_decode_d64_splitk_launcher,
     make_sdpa_kv_d64_launcher,
     make_sdpa_kv_wmma_d64_launcher,
+    make_sdpa_kv_wmma_d64_splitk_launcher,
 )
 from dflash2 import (
     make_dflash2_dconv_launcher,
@@ -1975,6 +1976,7 @@ FACTORIES = {
     "loom_decode_d64_splitk": make_loom_decode_d64_splitk_launcher,
     "loom_decode_d64_combine": make_loom_decode_d64_combine_launcher,
     "sdpa_kv_wmma_d64": make_sdpa_kv_wmma_d64_launcher,
+    "sdpa_kv_wmma_d64_splitk": make_sdpa_kv_wmma_d64_splitk_launcher,
     "lfm3_shortconv_tree": make_lfm3_shortconv_tree_launcher,
     "lfm3_shortconv_commit": make_lfm3_shortconv_commit_launcher,
     "lfm3_shortconv_commit_k3": make_lfm3_shortconv_commit_k3_launcher,

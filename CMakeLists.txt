@@ -358,6 +358,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_loom_decode_d64_splitk_bf16
     flydsl_loom_decode_d64_combine_bf16
     flydsl_sdpa_kv_wmma_d64_bf16
+    flydsl_sdpa_kv_wmma_d64_splitk_bf16
   )
 
   if(WIN32)
