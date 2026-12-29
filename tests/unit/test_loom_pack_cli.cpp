@@ -891,5 +891,144 @@ int main(int argc, char** argv) {
         CHECK(!std::filesystem::exists(std::filesystem::path(out_bad_model.string() + ".tmp")));
     }
 
+    // --- 4. Per-tensor JSON --quant-rules / --tensor-types overrides.
+    {
+        const std::filesystem::path rules_path = root / "quant_rules.json";
+        const std::string kRulesJson =
+            "{"
+            "  \"version\": 1,"
+            "  \"rules\": ["
+            "    {\"pattern\": \"self_attn\\\\.q_proj\\\\.weight$\", \"dtype\": \"bf16\", \"comment\": \"keep q dense\"},"
+            "    {\"pattern\": \"self_attn\\\\.k_proj\\\\.weight$\", \"dtype\": \"int4\", \"group_size\": 0, \"rot_block\": 0, \"qmin\": -7, \"mse_clip\": true},"
+            "    {\"pattern\": \"self_attn\\\\.v_proj\\\\.weight$\", \"dtype\": \"int4\", \"group_size\": 32, \"rot_block\": 128, \"rot_seed\": 42},"
+            "    {\"pattern\": \"experts\\\\.gate_proj\\\\.weight$\", \"dtype\": \"int8\", \"rot_block\": 0},"
+            "    {\"pattern\": \"experts\\\\.up_proj\\\\.weight$\", \"dtype\": \"bf16\"},"
+            "    {\"pattern\": \"experts\\\\.down_proj\\\\.weight$\", \"dtype\": \"int4\", \"group_size\": 0, \"rot_block\": 128, \"rot_seed\": 99, \"mse_clip\": true},"
+            "    {\"pattern\": \"^lm_head\\\\.weight$\", \"dtype\": \"int8\", \"rot_block\": 128, \"rot_seed\": 7}"
+            "  ]"
+            "}";
+        CHECK(write_text(rules_path, kRulesJson));
+
+        const std::filesystem::path out_rules = root / "packed_rules.loom";
+        std::vector<std::string> args = {
+            "--model-dir", model_dir.string(), "--out", out_rules.string(),
+            "--quant", "int4", "--quant-rules", rules_path.string(),
+        };
+        CHECK(run_packer(packer_exe, args) == 0);
+
+        LoomContainer c;
+        const Status st = LoomContainer::open_file(out_rules.string(), c);
+        CHECK(st.is_ok());
+        if (st.is_ok()) {
+            CHECK(c.verify_checksums().is_ok());
+            CHECK(c.meta_u64("model.quant_rules_count") == 7u);
+
+            // q_proj forced BF16 dense
+            const LoomTensorEntry* q = find_entry(c, "model.layers.0.self_attn.q_proj.weight");
+            CHECK(q && q->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            CHECK(c.find_quant_for_tensor("model.layers.0.self_attn.q_proj.weight") == nullptr);
+
+            // k_proj forced per-channel INT4, rot_block=0, qmin=-7, mse_clip=true
+            const LoomTensorEntry* k = find_entry(c, "model.layers.0.self_attn.k_proj.weight");
+            CHECK(k && k->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+            const LoomQuantEntry* kq = c.find_quant_for_tensor("model.layers.0.self_attn.k_proj.weight");
+            CHECK(kq && kq->codec == "int4_sym_pc_fp16");
+            CHECK(kq && kq->group_size == 128u);
+            CHECK(kq && kq->qmin == -7);
+            CHECK(kq && kq->rot_kind == "none");
+
+            // v_proj forced g32 INT4, rot_block=128, rot_seed=42
+            const LoomQuantEntry* vq = c.find_quant_for_tensor("model.layers.0.self_attn.v_proj.weight");
+            CHECK(vq && vq->codec == "int4_sym_g32_fp16");
+            CHECK(vq && vq->group_size == 32u);
+            CHECK(vq && vq->rot_kind == "rwht");
+            CHECK(vq && vq->rot_block == 128u);
+            CHECK(vq && vq->rot_seed == 42u);
+
+            // o_proj falls through to default CLI int4 g32 rot_block=128 seed=1337
+            const LoomQuantEntry* oq = c.find_quant_for_tensor("model.layers.0.self_attn.o_proj.weight");
+            CHECK(oq && oq->codec == "int4_sym_g32_fp16");
+            CHECK(oq && oq->rot_kind == "rwht");
+            CHECK(oq && oq->rot_seed == 1337u);
+
+            // Stacked experts: gate_proj -> 3D INT8 [2,128,128], scales [2,128], rot=none
+            const LoomTensorEntry* eg = find_entry(c, "model.layers.0.mlp.experts.gate_proj.weight");
+            CHECK(eg && eg->raw_dtype == static_cast<uint32_t>(DType::INT8));
+            CHECK(eg && eg->rank == 3u && eg->dims[0] == 2 && eg->dims[1] == 128 && eg->dims[2] == 128);
+            const LoomTensorEntry* egs = find_entry(c, "model.layers.0.mlp.experts.gate_proj.weight.scales");
+            CHECK(egs && egs->rank == 2u && egs->dims[0] == 2 && egs->dims[1] == 128);
+            const LoomQuantEntry* egq = c.find_quant_for_tensor("model.layers.0.mlp.experts.gate_proj.weight");
+            CHECK(egq && egq->codec == "int8_sym_pc_fp16");
+            CHECK(egq && egq->rot_kind == "none");
+
+            // Stacked experts: up_proj -> 3D BF16 dense
+            const LoomTensorEntry* eu = find_entry(c, "model.layers.0.mlp.experts.up_proj.weight");
+            CHECK(eu && eu->raw_dtype == static_cast<uint32_t>(DType::BF16));
+            CHECK(eu && eu->rank == 3u && eu->dims[0] == 2 && eu->dims[1] == 128 && eu->dims[2] == 128);
+            CHECK(c.find_quant_for_tensor("model.layers.0.mlp.experts.up_proj.weight") == nullptr);
+
+            // Stacked experts: down_proj -> 3D per-channel INT4 with RWHT seed 99
+            const LoomTensorEntry* ed = find_entry(c, "model.layers.0.mlp.experts.down_proj.weight");
+            CHECK(ed && ed->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G));
+            CHECK(ed && ed->rank == 3u && ed->dims[0] == 2 && ed->dims[1] == 128 && ed->dims[2] == 128);
+            const LoomQuantEntry* edq = c.find_quant_for_tensor("model.layers.0.mlp.experts.down_proj.weight");
+            CHECK(edq && edq->codec == "int4_sym_pc_fp16");
+            CHECK(edq && edq->rot_kind == "rwht" && edq->rot_seed == 99u);
+
+            // lm_head forced INT8 with RWHT seed 7
+            const LoomTensorEntry* lh = find_entry(c, "lm_head.weight");
+            CHECK(lh && lh->raw_dtype == static_cast<uint32_t>(DType::INT8));
+            const LoomQuantEntry* lhq = c.find_quant_for_tensor("lm_head.weight");
+            CHECK(lhq && lhq->codec == "int8_sym_pc_fp16");
+            CHECK(lhq && lhq->rot_kind == "rwht" && lhq->rot_seed == 7u);
+        }
+
+        // Bare JSON array format + --tensor-types alias.
+        const std::filesystem::path arr_rules_path = root / "quant_rules_arr.json";
+        CHECK(write_text(arr_rules_path,
+                         "[{\"pattern\": \"q_proj\", \"dtype\": \"int8\", \"rot_block\": 0},"
+                         " {\"pattern\": \"q_proj\", \"dtype\": \"bf16\"}]"));
+        const std::filesystem::path out_alias = root / "packed_rules_alias.loom";
+        args = {
+            "--model-dir", model_dir.string(), "--out", out_alias.string(),
+            "--tensor-types", arr_rules_path.string(), "--no-checksums",
+        };
+        CHECK(run_packer(packer_exe, args) == 0);
+        LoomContainer ca;
+        const Status cas = LoomContainer::open_file(out_alias.string(), ca);
+        CHECK(cas.is_ok());
+        if (cas.is_ok()) {
+            // First match wins: int8 beats subsequent bf16 rule.
+            const LoomTensorEntry* q = find_entry(ca, "model.layers.0.self_attn.q_proj.weight");
+            CHECK(q && q->raw_dtype == static_cast<uint32_t>(DType::INT8));
+            const LoomQuantEntry* qq = ca.find_quant_for_tensor("model.layers.0.self_attn.q_proj.weight");
+            CHECK(qq && qq->rot_kind == "none");
+        }
+
+        // Negative checks: invalid regex, unknown key, invalid dtype, option mismatch, --quant none.
+        auto check_bad_rules = [&](const std::string& label, const std::string& json,
+                                   const std::string& extra_flag = "") {
+            const std::filesystem::path rp = root / ("bad_" + label + ".json");
+            const std::filesystem::path op = root / ("bad_" + label + ".loom");
+            CHECK(write_text(rp, json));
+            std::vector<std::string> bargs = {
+                "--model-dir", model_dir.string(), "--out", op.string(),
+                "--quant-rules", rp.string(),
+            };
+            if (!extra_flag.empty()) {
+                bargs.push_back("--quant");
+                bargs.push_back(extra_flag);
+            }
+            CHECK(run_packer(packer_exe, bargs) != 0);
+            CHECK(!std::filesystem::exists(op));
+            CHECK(!std::filesystem::exists(std::filesystem::path(op.string() + ".tmp")));
+        };
+        check_bad_rules("regex", "[{\"pattern\": \"[unclosed\", \"dtype\": \"int8\"}]");
+        check_bad_rules("key", "[{\"pattern\": \"q_proj\", \"dtype\": \"int8\", \"bogus\": 1}]");
+        check_bad_rules("dtype", "[{\"pattern\": \"q_proj\", \"dtype\": \"fp4\"}]");
+        check_bad_rules("opt", "[{\"pattern\": \"q_proj\", \"dtype\": \"bf16\", \"mse_clip\": true}]");
+        check_bad_rules("none", "[{\"pattern\": \"q_proj\", \"dtype\": \"int8\"}]", "none");
+    }
+
     TEST_MAIN_END();
 }

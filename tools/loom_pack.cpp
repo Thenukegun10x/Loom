@@ -30,6 +30,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -129,6 +130,25 @@ Status decode_fp8_chunk(const uint8_t* raw, int64_t rows, int64_t k, int64_t row
     return Status::ok();
 }
 
+enum class QuantRuleDtype { Dense, Int4, Int8 };
+
+struct QuantRule {
+    std::string pattern;
+    std::regex regex;
+    QuantRuleDtype dtype = QuantRuleDtype::Dense;
+    bool has_group_size = false;
+    uint32_t group_size = 0;
+    bool has_rot_block = false;
+    uint32_t rot_block = 0;
+    bool has_rot_seed = false;
+    uint64_t rot_seed = 0;
+    bool has_qmin = false;
+    int32_t qmin = -8;
+    bool has_mse_clip = false;
+    bool mse_clip = false;
+    mutable uint64_t match_count = 0;
+};
+
 struct PackQuantArgs {
     uint32_t group_size = 32;
     uint32_t rot_block = 128;
@@ -144,6 +164,9 @@ struct PackQuantArgs {
     std::string attn_dtype = "int4";      // eff: bf16 / int4 / int8
     std::string dense_dtype = "int4";     // eff: bf16 / int4 / int8
     std::string lm_head_dtype = "bf16";   // eff: bf16 / int4 / int8
+    // Optional per-tensor regex override rules (first match wins).
+    std::string quant_rules_path;
+    std::vector<QuantRule> quant_rules;
     bool is_zaya = false;
     bool zaya_single_forward = false;
     uint32_t zaya_sf_block_size = 16;
@@ -213,9 +236,9 @@ struct PlanJob {
     bool int8_job = false;
     bool int8_transpose = false;
     bool stacked = false;
-    // Source is FP8 E4M3 with block scales (e.g. Qwen FP8 checkpoints).
+    // Source is FP8 E4M3 with block scales (e.g. Qwen or compressed-tensors FP8 checkpoints).
     bool src_fp8 = false;
-    SourceSlice fp8_scale{};
+    std::vector<SourceSlice> fp8_scales;
     DType fp8_scale_dtype = DType::FP16;
     int64_t fp8_scale_rows = 0;
     int64_t fp8_scale_cols = 0;
@@ -233,6 +256,9 @@ struct PlanJob {
     uint32_t stack_total = 0;
     uint32_t job_rot_block = 0;
     uint64_t job_rot_seed = 1337;
+    bool has_job_qopt = false;
+    int32_t job_qmin = -8;
+    bool job_mse_clip = false;
     std::string name;
     // Optional row-strided source read (for column-sliced derived tensors such as split fc).
     uint64_t src_row_stride = 0; // 0 = contiguous rows
@@ -783,6 +809,179 @@ void normalize_draft_entries(const std::vector<SafetensorsFileEntry>& entries, c
     }
 }
 
+const char* quant_rule_dtype_name(QuantRuleDtype dt) {
+    switch (dt) {
+        case QuantRuleDtype::Dense: return "bf16";
+        case QuantRuleDtype::Int4: return "int4";
+        case QuantRuleDtype::Int8: return "int8";
+    }
+    return "unknown";
+}
+
+bool json_exact_u64(const io_internal::JsonValue& v, uint64_t& out) {
+    if (!v.is_number()) return false;
+    const double d = std::get<double>(v.v);
+    if (!std::isfinite(d) || d < 0.0 || std::floor(d) != d || d > 9007199254740992.0) return false;
+    out = static_cast<uint64_t>(d);
+    return true;
+}
+
+bool json_exact_i32(const io_internal::JsonValue& v, int32_t& out) {
+    if (!v.is_number()) return false;
+    const double d = std::get<double>(v.v);
+    if (!std::isfinite(d) || std::floor(d) != d ||
+        d < static_cast<double>(INT32_MIN) || d > static_cast<double>(INT32_MAX)) {
+        return false;
+    }
+    out = static_cast<int32_t>(d);
+    return true;
+}
+
+Status load_quant_rules(const std::string& path, std::vector<QuantRule>& out_rules) {
+    out_rules.clear();
+    std::string text;
+    if (!io_internal::read_file_text(path, text, 4u * 1024u * 1024u)) {
+        return Status::error(StatusCode::InvalidArg, "failed reading --quant-rules file: " + path);
+    }
+    io_internal::JsonValue root;
+    if (Status st = io_internal::JsonParser(text).parse(root); !st) {
+        return Status::error(StatusCode::InvalidArg, "invalid --quant-rules JSON: " + st.message);
+    }
+    const io_internal::JsonArray* arr = nullptr;
+    if (root.is_array()) {
+        arr = &std::get<io_internal::JsonArray>(root.v);
+    } else if (root.is_object()) {
+        const auto& obj = std::get<io_internal::JsonObject>(root.v);
+        for (const auto& [k, v] : obj) {
+            (void)v;
+            if (k != "rules" && k != "version" && k != "comment" && k != "note" && k != "description") {
+                return Status::error(StatusCode::InvalidArg,
+                                     "unknown top-level key in --quant-rules JSON: " + k);
+            }
+        }
+        auto rit = obj.find("rules");
+        if (rit == obj.end() || !rit->second.is_array()) {
+            return Status::error(StatusCode::InvalidArg,
+                                 "--quant-rules JSON object must contain a 'rules' array");
+        }
+        arr = &std::get<io_internal::JsonArray>(rit->second.v);
+    } else {
+        return Status::error(StatusCode::InvalidArg,
+                             "--quant-rules JSON must be an array or an object with a 'rules' array");
+    }
+
+    out_rules.reserve(arr->size());
+    for (size_t i = 0; i < arr->size(); ++i) {
+        const std::string ctx = "quant rule[" + std::to_string(i) + "]: ";
+        if (!(*arr)[i].is_object()) {
+            return Status::error(StatusCode::InvalidArg, ctx + "entry must be a JSON object");
+        }
+        const auto& obj = std::get<io_internal::JsonObject>((*arr)[i].v);
+        for (const auto& [k, v] : obj) {
+            (void)v;
+            if (k != "pattern" && k != "dtype" && k != "group_size" && k != "rot_block" &&
+                k != "rot_seed" && k != "qmin" && k != "mse_clip" && k != "comment" && k != "note") {
+                return Status::error(StatusCode::InvalidArg, ctx + "unknown key '" + k + "'");
+            }
+        }
+        QuantRule rule;
+        auto pit = obj.find("pattern");
+        if (pit == obj.end() || !pit->second.is_string() ||
+            std::get<std::string>(pit->second.v).empty()) {
+            return Status::error(StatusCode::InvalidArg, ctx + "'pattern' must be a non-empty string");
+        }
+        rule.pattern = std::get<std::string>(pit->second.v);
+        try {
+            rule.regex = std::regex(rule.pattern, std::regex::ECMAScript);
+        } catch (const std::regex_error& e) {
+            return Status::error(StatusCode::InvalidArg,
+                                 ctx + "invalid regex '" + rule.pattern + "': " + e.what());
+        }
+
+        auto dit = obj.find("dtype");
+        if (dit == obj.end() || !dit->second.is_string()) {
+            return Status::error(StatusCode::InvalidArg, ctx + "'dtype' must be bf16|dense|int8|int4");
+        }
+        const std::string& ds = std::get<std::string>(dit->second.v);
+        if (ds == "bf16" || ds == "dense") rule.dtype = QuantRuleDtype::Dense;
+        else if (ds == "int8") rule.dtype = QuantRuleDtype::Int8;
+        else if (ds == "int4") rule.dtype = QuantRuleDtype::Int4;
+        else {
+            return Status::error(StatusCode::InvalidArg,
+                                 ctx + "unsupported dtype '" + ds + "' (expected bf16|dense|int8|int4)");
+        }
+
+        if (auto it = obj.find("group_size"); it != obj.end()) {
+            if (rule.dtype != QuantRuleDtype::Int4) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'group_size' is only valid for dtype=int4");
+            }
+            uint64_t g = 0;
+            if (!json_exact_u64(it->second, g) || g > UINT32_MAX) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'group_size' must be a non-negative uint32");
+            }
+            rule.has_group_size = true;
+            rule.group_size = static_cast<uint32_t>(g);
+        }
+        if (auto it = obj.find("rot_block"); it != obj.end()) {
+            if (rule.dtype == QuantRuleDtype::Dense) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'rot_block' is not valid for dtype=bf16/dense");
+            }
+            uint64_t rb = 0;
+            if (!json_exact_u64(it->second, rb) || (rb != 0u && rb != 128u)) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'rot_block' must be 0 or 128");
+            }
+            rule.has_rot_block = true;
+            rule.rot_block = static_cast<uint32_t>(rb);
+        }
+        if (auto it = obj.find("rot_seed"); it != obj.end()) {
+            if (rule.dtype == QuantRuleDtype::Dense) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'rot_seed' is not valid for dtype=bf16/dense");
+            }
+            uint64_t rs = 0;
+            if (!json_exact_u64(it->second, rs)) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'rot_seed' must be a non-negative integer");
+            }
+            rule.has_rot_seed = true;
+            rule.rot_seed = rs;
+        }
+        if (auto it = obj.find("qmin"); it != obj.end()) {
+            if (rule.dtype != QuantRuleDtype::Int4) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'qmin' is only valid for dtype=int4");
+            }
+            int32_t qm = 0;
+            if (!json_exact_i32(it->second, qm) || (qm != -8 && qm != -7)) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'qmin' must be -8 or -7");
+            }
+            rule.has_qmin = true;
+            rule.qmin = qm;
+        }
+        if (auto it = obj.find("mse_clip"); it != obj.end()) {
+            if (rule.dtype != QuantRuleDtype::Int4) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'mse_clip' is only valid for dtype=int4");
+            }
+            if (!it->second.is_bool()) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'mse_clip' must be a boolean");
+            }
+            rule.has_mse_clip = true;
+            rule.mse_clip = std::get<bool>(it->second.v);
+        }
+        out_rules.push_back(std::move(rule));
+    }
+    return Status::ok();
+}
+
+const QuantRule* match_quant_rule(const PackQuantArgs& qa, const std::string& name,
+                                  const std::string& alt_name) {
+    for (const QuantRule& rule : qa.quant_rules) {
+        if (std::regex_search(name, rule.regex) ||
+            (!alt_name.empty() && std::regex_search(alt_name, rule.regex))) {
+            ++rule.match_count;
+            return &rule;
+        }
+    }
+    return nullptr;
+}
+
 enum class PyQuantTarget { Dense, Int4, Int8 };
 
 bool py_should_quantize(const std::string& name, const std::vector<int64_t>& shape, bool quant_lm_head) {
@@ -875,11 +1074,16 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
                 return Status::error(StatusCode::Unsupported,
                                      "FP8 quantized tensor must be 2D: " + entries[i].name);
             }
-            const std::string scale_name = entries[i].name + "_scale_inv";
+            std::string scale_name = entries[i].name + "_scale_inv";
             auto sit = by_name.find(scale_name);
+            if (sit == by_name.end() && entries[i].name.size() > 7 &&
+                entries[i].name.compare(entries[i].name.size() - 7, 7, ".weight") == 0) {
+                scale_name = entries[i].name.substr(0, entries[i].name.size() - 7) + ".weight_scale";
+                sit = by_name.find(scale_name);
+            }
             if (sit == by_name.end()) {
                 return Status::error(StatusCode::Unsupported,
-                                     "FP8 tensor missing " + scale_name);
+                                     "FP8 tensor missing _scale_inv or .weight_scale: " + entries[i].name);
             }
             const SafetensorsFileEntry& sc = entries[sit->second];
             if ((sc.desc.dtype != DType::FP16 && sc.desc.dtype != DType::FP32 &&
@@ -949,23 +1153,35 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
     auto attach_fp8_scale = [&](PlanJob& job, const std::vector<size_t>& members,
                                 bool transpose = false) -> Status {
         if (members.empty()) return Status::ok();
-        const size_t idx = members[0];
-        if (entries[idx].desc.dtype != DType::FP8_E4M3) return Status::ok();
-        if (members.size() != 1u || transpose) {
+        const size_t idx0 = members[0];
+        if (entries[idx0].desc.dtype != DType::FP8_E4M3) return Status::ok();
+        if (transpose) {
             return Status::error(StatusCode::Unsupported,
                                  "FP8 source only supported for non-transposed 2D units: " + job.name);
         }
-        auto it = fp8_scale_of.find(idx);
-        if (it == fp8_scale_of.end()) {
-            return Status::error(StatusCode::Unsupported,
-                                 "FP8 weight missing block scale: " + entries[idx].name);
+        job.fp8_scales.clear();
+        job.fp8_scales.reserve(members.size());
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+            const size_t idx = members[mi];
+            auto it = fp8_scale_of.find(idx);
+            if (it == fp8_scale_of.end()) {
+                return Status::error(StatusCode::Unsupported,
+                                     "FP8 weight missing block scale: " + entries[idx].name);
+            }
+            const SafetensorsFileEntry& sc = entries[it->second];
+            if (mi == 0) {
+                job.fp8_scale_dtype = sc.desc.dtype;
+                job.fp8_scale_rows = sc.desc.dims[0];
+                job.fp8_scale_cols = sc.desc.dims[1];
+            } else if (sc.desc.dtype != job.fp8_scale_dtype ||
+                       sc.desc.dims[0] != job.fp8_scale_rows ||
+                       sc.desc.dims[1] != job.fp8_scale_cols) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "mismatched FP8 block scale metadata in stacked unit: " + job.name);
+            }
+            job.fp8_scales.push_back(SourceSlice{sc.shard_path, sc.file_offset, sc.byte_size});
         }
-        const SafetensorsFileEntry& sc = entries[it->second];
         job.src_fp8 = true;
-        job.fp8_scale = SourceSlice{sc.shard_path, sc.file_offset, sc.byte_size};
-        job.fp8_scale_dtype = sc.desc.dtype;
-        job.fp8_scale_rows = sc.desc.dims[0];
-        job.fp8_scale_cols = sc.desc.dims[1];
         job.fp8_block_n = static_cast<int64_t>(qa.fp8_block_n);
         job.fp8_block_k = static_cast<int64_t>(qa.fp8_block_k);
         return Status::ok();
@@ -1054,7 +1270,8 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
 
     auto append_int4_unit = [&](const std::string& unit_name,
                                 const std::vector<size_t>& members, bool is_stacked,
-                                uint32_t stack_index) -> Status {
+                                uint32_t stack_index,
+                                const QuantRule* rule = nullptr) -> Status {
         if (members.empty()) return Status::error(StatusCode::Internal, "empty tensor unit");
         const SafetensorsFileEntry& first = entries[members[0]];
         const std::vector<int64_t> shape = tensor_shape(first.desc);
@@ -1065,14 +1282,19 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
             first.desc.dtype != DType::FP32 && first.desc.dtype != DType::FP8_E4M3) {
             return Status::error(StatusCode::Unsupported, "INT4 quantization requires BF16/FP16/FP32/FP8 source: " + unit_name);
         }
+        const uint32_t eff_group_arg = (rule && rule->has_group_size) ? rule->group_size : qa.group_size;
+        const uint32_t eff_rot_block = (rule && rule->has_rot_block) ? rule->rot_block : qa.rot_block;
+        const uint64_t eff_rot_seed = (rule && rule->has_rot_seed) ? rule->rot_seed : qa.rot_seed;
+        const int32_t eff_qmin = (rule && rule->has_qmin) ? rule->qmin : qa.qmin;
+        const bool eff_mse_clip = (rule && rule->has_mse_clip) ? rule->mse_clip : qa.mse_clip;
         const int64_t n = shape[0], k = shape[1];
         if (n <= 0 || k <= 0) return Status::error(StatusCode::InvalidArg, "INT4 requires positive shape: " + unit_name);
-        const int64_t k_req = qa.rot_block == 128u ? 128 : 32;
+        const int64_t k_req = eff_rot_block == 128u ? 128 : 32;
         if ((k % k_req) != 0) {
             return Status::error(StatusCode::InvalidArg,
                                  unit_name + ": K=" + std::to_string(k) + " must be divisible by " + std::to_string(k_req));
         }
-        const int64_t eff_g = qa.group_size == 0u ? k : static_cast<int64_t>(qa.group_size);
+        const int64_t eff_g = eff_group_arg == 0u ? k : static_cast<int64_t>(eff_group_arg);
         if (eff_g <= 0 || (k % eff_g) != 0) {
             return Status::error(StatusCode::InvalidArg, unit_name + ": K not divisible by group size");
         }
@@ -1143,8 +1365,8 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
 
         const std::string codec = (eff_g == k) ? "int4_sym_pc_fp16"
                                                : ("int4_sym_g" + std::to_string(eff_g) + "_fp16");
-        plan.qmet_entries.push_back(qmet_entry_json(codec, static_cast<uint32_t>(eff_g), qa.qmin,
-                                                    qa.rot_block, qa.rot_seed, s_name));
+        plan.qmet_entries.push_back(qmet_entry_json(codec, static_cast<uint32_t>(eff_g), eff_qmin,
+                                                    eff_rot_block, eff_rot_seed, s_name));
 
         PlanJob job;
         job.quantized = true;
@@ -1165,6 +1387,11 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.eff_g = static_cast<uint32_t>(eff_g);
         job.stack_index = stack_index;
         job.stack_total = stack_total;
+        job.has_job_qopt = true;
+        job.job_rot_block = eff_rot_block;
+        job.job_rot_seed = eff_rot_seed;
+        job.job_qmin = eff_qmin;
+        job.job_mse_clip = eff_mse_clip;
         if (Status st = attach_fp8_scale(job, members); !st) return st;
         plan.jobs.push_back(std::move(job));
 
@@ -1185,7 +1412,13 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
                                 const std::vector<int64_t>& w_dims,
                                 const std::vector<int64_t>& s_dims,
                                 uint32_t rot_block, uint64_t rot_seed,
-                                bool transpose) -> Status {
+                                bool transpose,
+                                bool is_stacked = false,
+                                uint32_t stack_index = 0u) -> Status {
+        if (members.empty()) return Status::error(StatusCode::Internal, "empty tensor unit");
+        if (is_stacked && transpose) {
+            return Status::error(StatusCode::Unsupported, "stacked INT8 transpose is unsupported: " + unit_name);
+        }
         const SafetensorsFileEntry& first = entries[members[0]];
         if (first.desc.dtype != DType::BF16 && first.desc.dtype != DType::FP16 &&
             first.desc.dtype != DType::FP32 && first.desc.dtype != DType::FP8_E4M3) {
@@ -1196,11 +1429,14 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
                                  unit_name + ": INT8 linear K=" + std::to_string(src_cols) +
                                      " must be divisible by 128");
         }
-        uint64_t elems = 0, with_scale = 0;
+        const uint64_t e_cnt = is_stacked ? static_cast<uint64_t>(members.size()) : 1u;
+        uint64_t elems_per = 0, elems = 0, scales_per = 0, with_scale = 0;
         const int64_t scale_count = transpose ? static_cast<int64_t>(src_cols) : static_cast<int64_t>(src_rows);
         const int64_t qmet_group = transpose ? static_cast<int64_t>(src_rows) : static_cast<int64_t>(src_cols);
-        if (!safe_mul_u64(static_cast<uint64_t>(src_rows), static_cast<uint64_t>(src_cols), elems) ||
-            !safe_mul_u64(static_cast<uint64_t>(scale_count), 2u, with_scale)) {
+        if (!safe_mul_u64(static_cast<uint64_t>(src_rows), static_cast<uint64_t>(src_cols), elems_per) ||
+            !safe_mul_u64(elems_per, e_cnt, elems) ||
+            !safe_mul_u64(static_cast<uint64_t>(scale_count), e_cnt, scales_per) ||
+            !safe_mul_u64(scales_per, 2u, with_scale)) {
             return Status::error(StatusCode::InvalidArg, "quantized tensor size overflow: " + unit_name);
         }
         uint64_t w_off = 0, s_off = 0, w_end = 0;
@@ -1248,9 +1484,13 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.quantized = true;
         job.int8_job = true;
         job.int8_transpose = transpose;
+        job.stacked = is_stacked;
         job.name = unit_name;
         for (size_t mi : members) {
             const SafetensorsFileEntry& fe = entries[mi];
+            if (fe.desc.dtype != first.desc.dtype) {
+                return Status::error(StatusCode::InvalidArg, "mixed source dtypes in unit: " + unit_name);
+            }
             job.sources.push_back(SourceSlice{fe.shard_path, fe.file_offset, fe.byte_size});
         }
         job.src_dtype = first.desc.dtype;
@@ -1258,11 +1498,13 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.tndx_index = w_idx;
         job.scale_tndx_index = s_idx;
         job.eff_g = static_cast<uint32_t>(qmet_group);
+        job.stack_index = stack_index;
+        job.stack_total = stack_total;
         job.job_rot_block = rot_block;
         job.job_rot_seed = rot_seed;
         if (Status st = attach_fp8_scale(job, members, transpose); !st) return st;
         plan.jobs.push_back(std::move(job));
-        plan.q_count += 1u;
+        plan.q_count += e_cnt;
         plan.total_w_elems += elems;
         plan.total_w_bytes += elems + with_scale;
         return Status::ok();
@@ -1295,26 +1537,38 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
                 !st) return st;
             continue;
         }
-        const PyQuantTarget target = py_target_dtype(fe.name, shape, qa.quant_lm_head, qa);
+        const QuantRule* rule = match_quant_rule(qa, fe.name, std::string());
+        PyQuantTarget target = PyQuantTarget::Dense;
+        if (rule) {
+            if (rule->dtype == QuantRuleDtype::Int4) target = PyQuantTarget::Int4;
+            else if (rule->dtype == QuantRuleDtype::Int8) target = PyQuantTarget::Int8;
+            else target = PyQuantTarget::Dense;
+        } else {
+            target = py_target_dtype(fe.name, shape, qa.quant_lm_head, qa);
+        }
         if (target == PyQuantTarget::Int4) {
             if (shape.size() != 2u) {
                 return Status::error(StatusCode::InvalidArg, "INT4 quantization requires 2D weights: " + fe.name);
             }
-            if (Status st = append_int4_unit(fe.name, one, false, 0u); !st) return st;
+            if (Status st = append_int4_unit(fe.name, one, false, 0u, rule); !st) return st;
         } else if (target == PyQuantTarget::Int8) {
             if (shape.size() == 3u) {
                 const uint32_t e_cnt = static_cast<uint32_t>(shape[0]);
                 const uint32_t n_out = static_cast<uint32_t>(shape[1]);
                 const uint32_t k_in = static_cast<uint32_t>(shape[2]);
+                const uint32_t eff_rot = (rule && rule->has_rot_block) ? rule->rot_block : 0u;
+                const uint64_t eff_seed = (rule && rule->has_rot_seed) ? rule->rot_seed : qa.rot_seed;
                 if (Status st = append_int8_unit(fe.name, one, e_cnt * n_out, k_in, shape,
                                                  {static_cast<int64_t>(e_cnt), static_cast<int64_t>(n_out)},
-                                                 0u, qa.rot_seed, false);
+                                                 eff_rot, eff_seed, false);
                     !st) return st;
             } else if (shape.size() == 2u) {
                 const uint32_t n_out = static_cast<uint32_t>(shape[0]);
                 const uint32_t k_in = static_cast<uint32_t>(shape[1]);
+                const uint32_t eff_rot = (rule && rule->has_rot_block) ? rule->rot_block : qa.rot_block;
+                const uint64_t eff_seed = (rule && rule->has_rot_seed) ? rule->rot_seed : qa.rot_seed;
                 if (Status st = append_int8_unit(fe.name, one, n_out, k_in, shape,
-                                                 {static_cast<int64_t>(n_out)}, qa.rot_block, qa.rot_seed, false);
+                                                 {static_cast<int64_t>(n_out)}, eff_rot, eff_seed, false);
                     !st) return st;
             } else {
                 return Status::error(StatusCode::InvalidArg, "INT8 tensor must be 2D or 3D: " + fe.name);
@@ -1326,9 +1580,35 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
     for (uint32_t gi = 0; gi < stacked_groups.size(); ++gi) {
         const StackedGroup& sg = stacked_groups[gi];
         const std::vector<int64_t> base_shape = tensor_shape(entries[sg.members[0]].desc);
-        const bool quant = py_should_quantize(entries[sg.members[0]].name, base_shape, qa.quant_lm_head);
-        if (quant) {
-            if (Status st = append_int4_unit(sg.name, sg.members, true, gi); !st) return st;
+        const QuantRule* rule = match_quant_rule(qa, sg.name, entries[sg.members[0]].name);
+        PyQuantTarget target = PyQuantTarget::Dense;
+        if (rule) {
+            if (rule->dtype == QuantRuleDtype::Int4) target = PyQuantTarget::Int4;
+            else if (rule->dtype == QuantRuleDtype::Int8) target = PyQuantTarget::Int8;
+            else target = PyQuantTarget::Dense;
+        } else {
+            const bool quant = py_should_quantize(entries[sg.members[0]].name, base_shape, qa.quant_lm_head);
+            target = quant ? PyQuantTarget::Int4 : PyQuantTarget::Dense;
+        }
+        if (target == PyQuantTarget::Int4) {
+            if (base_shape.size() != 2u) {
+                return Status::error(StatusCode::InvalidArg, "INT4 stacked experts require 2D member weights: " + sg.name);
+            }
+            if (Status st = append_int4_unit(sg.name, sg.members, true, gi, rule); !st) return st;
+        } else if (target == PyQuantTarget::Int8) {
+            if (base_shape.size() != 2u) {
+                return Status::error(StatusCode::InvalidArg, "INT8 stacked experts require 2D member weights: " + sg.name);
+            }
+            const int64_t e_cnt = static_cast<int64_t>(sg.members.size());
+            const int64_t n_out = base_shape[0];
+            const int64_t k_in = base_shape[1];
+            const uint32_t eff_rot = (rule && rule->has_rot_block) ? rule->rot_block : qa.rot_block;
+            const uint64_t eff_seed = (rule && rule->has_rot_seed) ? rule->rot_seed : qa.rot_seed;
+            if (Status st = append_int8_unit(sg.name, sg.members,
+                                             static_cast<uint32_t>(n_out), static_cast<uint32_t>(k_in),
+                                             {e_cnt, n_out, k_in}, {e_cnt, n_out},
+                                             eff_rot, eff_seed, false, true, gi);
+                !st) return st;
         } else {
             if (Status st = append_dense_unit(sg.name, sg.members, true, gi); !st) return st;
         }
@@ -2037,19 +2317,23 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
     uint64_t written = 0;
     uint32_t crc = 0;
 
-    auto load_fp8_scales = [&](const PlanJob& job, std::vector<uint8_t>& out) -> Status {
+    auto load_fp8_scales = [&](const PlanJob& job, size_t member_idx, std::vector<uint8_t>& out) -> Status {
         out.clear();
         if (!job.src_fp8) return Status::ok();
-        const uint64_t sbytes = job.fp8_scale.byte_size;
+        if (member_idx >= job.fp8_scales.size()) {
+            return Status::error(StatusCode::Internal, "FP8 scale member index out of range: " + job.name);
+        }
+        const SourceSlice& sc_slice = job.fp8_scales[member_idx];
+        const uint64_t sbytes = sc_slice.byte_size;
         if (sbytes == 0 || sbytes > 64ull * 1024ull * 1024ull) {
             return Status::error(StatusCode::VerifyFailed, "invalid FP8 scale byte size: " + job.name);
         }
         SourceReader* sin = nullptr;
-        if (Status st = get_source_reader(readers, job.fp8_scale.shard_path, sin); !st) return st;
+        if (Status st = get_source_reader(readers, sc_slice.shard_path, sin); !st) return st;
         AlignedBuffer sbuf;
         size_t spad = 0;
         std::string err;
-        if (!sin->read_at(job.fp8_scale.file_offset, sbytes, sbuf, spad, err)) {
+        if (!sin->read_at(sc_slice.file_offset, sbytes, sbuf, spad, err)) {
             return Status::error(StatusCode::VerifyFailed,
                                  "failed reading FP8 scales: " + job.name +
                                      (err.empty() ? "" : " (" + err + ")"));
@@ -2129,15 +2413,18 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
                 const bool fp8_dense = job.src_fp8;
                 int64_t fp8_n = 0, fp8_k = 0;
                 if (fp8_dense) {
-                    if (job.shape.size() != 2u || job.sources.size() != 1u) {
-                        return Status::error(StatusCode::Unsupported, "FP8 dense tensor must be single 2D: " + job.name);
+                    if (job.shape.size() != 2u) {
+                        return Status::error(StatusCode::Unsupported, "FP8 dense tensor must have 2D members: " + job.name);
                     }
                     fp8_n = job.shape[0];
                     fp8_k = job.shape[1];
                 }
-                if (Status st = load_fp8_scales(job, fp8_scales); !st) return st;
                 AlignedBuffer in_buf;
-                for (const SourceSlice& src : job.sources) {
+                for (size_t si = 0; si < job.sources.size(); ++si) {
+                    const SourceSlice& src = job.sources[si];
+                    if (fp8_dense) {
+                        if (Status st = load_fp8_scales(job, si, fp8_scales); !st) return st;
+                    }
                     SourceReader* in = nullptr;
                     if (Status st = get_source_reader(readers, src.shard_path, in); !st) return st;
                     if (fp8_dense) {
@@ -2351,13 +2638,16 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
         const bool streamed = job_task_begin[job_index] != SIZE_MAX;
         size_t next_stream_task = streamed ? job_task_begin[job_index] : 0u;
         if (job.src_fp8) {
-            if (job.sources.size() != 1u || src_stride != row_out_bytes) {
-                return Status::error(StatusCode::Unsupported, "FP8 quantized job requires contiguous single source: " + job.name);
+            if (job.fp8_scales.size() != job.sources.size() || src_stride != row_out_bytes) {
+                return Status::error(StatusCode::Unsupported, "FP8 quantized job requires contiguous per-member sources: " + job.name);
             }
-            if (Status st = load_fp8_scales(job, fp8_scales); !st) return st;
         }
 
-        for (const SourceSlice& src : job.sources) {
+        for (size_t si = 0; si < job.sources.size(); ++si) {
+            const SourceSlice& src = job.sources[si];
+            if (job.src_fp8) {
+                if (Status st = load_fp8_scales(job, si, fp8_scales); !st) return st;
+            }
             SourceReader* in = nullptr;
             if (!streamed) {
                 if (Status st = get_source_reader(readers, src.shard_path, in); !st) return st;
@@ -2444,7 +2734,12 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
                     r += rows;
                     continue;
                 }
-                if (Status st = int4_quantize_chunk(quant_ptr, quant_dtype, rows, k, qopt,
+                const Int4QuantOptions job_qopt =
+                    job.has_job_qopt
+                        ? Int4QuantOptions{job.eff_g, job.job_rot_block, job.job_rot_seed,
+                                           job.job_qmin, 7, job.job_mse_clip}
+                        : qopt;
+                if (Status st = int4_quantize_chunk(quant_ptr, quant_dtype, rows, k, job_qopt,
                                                     packed_words, scales_f16);
                     !st) {
                     if (acquired) prefetcher.release(slot_idx);
@@ -2660,6 +2955,7 @@ void print_usage() {
         "  --embed-graph                (embeds core@v2 decode/prefill GRPH JSON)\n"
         "  --no-checksums               (disable CRC32C)\n"
         "  --quant <auto|none|int4|int8> (auto=Python-compatible mixed policy; default auto)\n"
+        "  --quant-rules <file.json>    (per-tensor regex overrides, alias --tensor-types; first match wins)\n"
         "  --attn-dtype <auto|bf16|int4|int8>   (attention projections; default auto)\n"
         "  --dense-dtype <auto|bf16|int4|int8>  (dense MLP projections; default auto)\n"
         "  --lm-head-dtype <auto|bf16|int4|int8>(LM head precision; default auto)\n"
@@ -3578,6 +3874,10 @@ int main(int argc, char** argv) {
                 quant_mode = argv[++i];
                 quant_mode_given = true;
             }
+            else if (a == "--quant-rules" || a == "--tensor-types") {
+                if (i + 1 >= argc) { print_usage(); return 2; }
+                qa.quant_rules_path = argv[++i];
+            }
             else if (a == "--attn-dtype" && i + 1 < argc) attn_dtype_arg = argv[++i];
             else if (a == "--dense-dtype" && i + 1 < argc) dense_dtype_arg = argv[++i];
             else if (a == "--lm-head-dtype" && i + 1 < argc) lm_head_dtype_arg = argv[++i];
@@ -3653,8 +3953,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (split_mode && (attn_dtype_arg != "auto" || dense_dtype_arg != "auto" ||
-                       lm_head_dtype_arg != "auto" || qa.quant_lm_head)) {
-        std::fprintf(stderr, "[loom_pack] split packing does not accept global dtype flags yet; use --vision-quant/--audio-quant\n");
+                       lm_head_dtype_arg != "auto" || qa.quant_lm_head ||
+                       !qa.quant_rules_path.empty())) {
+        std::fprintf(stderr, "[loom_pack] split packing does not accept global dtype flags or --quant-rules yet; use --vision-quant/--audio-quant\n");
         return 2;
     }
     if (tensor_align < 256u || !is_pow2(tensor_align)) {
@@ -3871,10 +4172,24 @@ int main(int argc, char** argv) {
     }
     const bool draft_mode = (role == "draft") || draft_info.is_dspark;
     const bool any_new_dtype_flag = (attn_dtype_arg != "auto" || dense_dtype_arg != "auto" ||
-                                     lm_head_dtype_arg != "auto");
+                                     lm_head_dtype_arg != "auto" || !qa.quant_rules_path.empty());
     if (is_companion && !quant_mode_given && !any_new_dtype_flag && !qa.quant_lm_head) {
         // Preserve legacy dense default for vision/audio/adapter/companion packs.
         quant_mode = "none";
+    }
+    if (!qa.quant_rules_path.empty()) {
+        if (draft_mode) {
+            std::fprintf(stderr, "[loom_pack] --quant-rules is not supported in draft/DSpark mode\n");
+            return 2;
+        }
+        if (quant_mode == "none") {
+            std::fprintf(stderr, "[loom_pack] --quant-rules cannot be combined with --quant none\n");
+            return 2;
+        }
+        if (Status st = load_quant_rules(qa.quant_rules_path, qa.quant_rules); !st) {
+            std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+            return 2;
+        }
     }
     qa.draft_mode = draft_mode;
     qa.draft_markov_head_type = draft_mode ? draft_info.markov_head_type : std::string();
@@ -3985,6 +4300,10 @@ int main(int argc, char** argv) {
         meta.emplace_back("model.quant_dense_dtype", LoomMetaValue::make_string(qa.dense_dtype));
         meta.emplace_back("model.quant_rot_block", LoomMetaValue::make_u64(qa.rot_block));
         meta.emplace_back("model.quant_rot_seed", LoomMetaValue::make_u64(qa.rot_seed));
+        if (!qa.quant_rules.empty()) {
+            meta.emplace_back("model.quant_rules_count",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(qa.quant_rules.size())));
+        }
         std::vector<int64_t> eos_list;
         if (const auto* eosv = raw_find("eos_token_id")) {
             if (eosv->is_number()) {
@@ -4187,6 +4506,10 @@ int main(int argc, char** argv) {
         meta.emplace_back("model.quant_codec", LoomMetaValue::make_string(codec_tag));
         meta.emplace_back("model.quant_rot_block", LoomMetaValue::make_u64(qa.rot_block));
         meta.emplace_back("model.quant_rot_seed", LoomMetaValue::make_u64(qa.rot_seed));
+        if (!qa.quant_rules.empty()) {
+            meta.emplace_back("model.quant_rules_count",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(qa.quant_rules.size())));
+        }
     }
 
     if (!vision_config_path.empty()) {
@@ -4280,7 +4603,16 @@ int main(int argc, char** argv) {
             }
         } else {
             plan_entries = st_entries;
-            if (python_mode && qa.quant_lm_head && raw_bool("tie_word_embeddings", false)) {
+            bool want_synth_lm_head = qa.quant_lm_head;
+            if (!qa.quant_rules.empty()) {
+                for (const QuantRule& rule : qa.quant_rules) {
+                    if (std::regex_search("lm_head.weight", rule.regex)) {
+                        want_synth_lm_head = (rule.dtype != QuantRuleDtype::Dense);
+                        break;
+                    }
+                }
+            }
+            if (python_mode && want_synth_lm_head && raw_bool("tie_word_embeddings", false)) {
                 bool has_lm_head = false;
                 for (const auto& fe : plan_entries) {
                     if (fe.name == "lm_head.weight") { has_lm_head = true; break; }
@@ -4303,6 +4635,14 @@ int main(int argc, char** argv) {
             if (Status st = build_python_plan(plan_entries, qa, plan); !st) {
                 std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
                 return 1;
+            }
+            if (!qa.quant_rules.empty()) {
+                for (size_t ri = 0; ri < qa.quant_rules.size(); ++ri) {
+                    const QuantRule& r = qa.quant_rules[ri];
+                    std::printf("[loom_pack] quant rule %zu (%s /%s/): %llu unit(s) matched\n",
+                                ri, quant_rule_dtype_name(r.dtype), r.pattern.c_str(),
+                                static_cast<unsigned long long>(r.match_count));
+                }
             }
         }
 
@@ -4488,9 +4828,10 @@ int main(int argc, char** argv) {
             if (qe.find("\"codec\": \"int8_sym_pc_fp16\"") != std::string::npos) ++n_i8_units;
         }
         if (python_mode) {
-            std::printf("[loom_pack] mixed auto: attn=%s dense=%s lm_head=%s rot=%u g=%u q=[%d,7] clip=%d (%llu quantized)\n",
+            std::printf("[loom_pack] mixed auto: attn=%s dense=%s lm_head=%s rot=%u g=%u q=[%d,7] clip=%d rules=%zu (%llu quantized)\n",
                         qa.attn_dtype.c_str(), qa.dense_dtype.c_str(), qa.lm_head_dtype.c_str(),
                         qa.rot_block, qa.group_size, qa.qmin, qa.mse_clip ? 1 : 0,
+                        qa.quant_rules.size(),
                         static_cast<unsigned long long>(plan.q_count));
         } else if (quant_i8) {
             std::printf("[loom_pack] INT8 %llu matrices @ %.3f bpw, per-channel\n",
