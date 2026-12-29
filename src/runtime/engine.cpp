@@ -5115,6 +5115,50 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                ? false
                                                : ((s.eng_cfg.chunk_size >= 16u) || (!is_ink && !s.eng_cfg.draft_model_path.empty()));
                 s.expert_tier = std::make_unique<ExpertTier>();
+                if (is_ink) {
+                    size_t free_b = 0, total_b = 0;
+                    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
+                        const uint32_t n_loop = s.cfg.loop_core_end > s.cfg.loop_core_start
+                                                    ? (s.cfg.loop_core_end - s.cfg.loop_core_start) : 0u;
+                        const uint32_t n_extra = (s.cfg.loop_num_passes > 1u) ? (s.cfg.loop_num_passes - 1u) * n_loop : 0u;
+                        const uint32_t n_slots = s.cfg.num_hidden_layers + n_extra;
+                        const bool is_i8 = (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8");
+                        const size_t kv_row = static_cast<size_t>(s.cfg.num_key_value_heads) * static_cast<size_t>(s.cfg.head_dim);
+                        const size_t elem_sz = is_i8 ? sizeof(int8_t) : sizeof(uint16_t);
+                        size_t est_kv = 0;
+                        for (uint32_t slot = 0; slot < n_slots; ++slot) {
+                            const uint32_t li = (slot < s.cfg.num_hidden_layers)
+                                                    ? slot
+                                                    : (s.cfg.loop_core_start + ((slot - s.cfg.num_hidden_layers) % n_loop));
+                            const bool is_sl = s.cfg.is_inkling_local_layer(li);
+                            const size_t cap = is_sl ? static_cast<size_t>(s.cfg.sliding_window_size)
+                                                     : static_cast<size_t>(s.eng_cfg.max_seq);
+                            est_kv += 2u * cap * kv_row * elem_sz;
+                            if (is_i8) {
+                                est_kv += 2u * cap * static_cast<size_t>(s.cfg.num_key_value_heads) * 4u * sizeof(uint16_t);
+                            }
+                        }
+                        size_t headroom_b = 1920ull * 1024ull * 1024ull;
+                        if (const char* hr = std::getenv("LOOM_VRAM_HEADROOM_MB")) {
+                            const long mb = std::strtol(hr, nullptr, 10);
+                            if (mb >= 0) headroom_b = static_cast<size_t>(mb) * 1024ull * 1024ull;
+                        }
+                        const size_t reserve_b = est_kv + headroom_b;
+                        const size_t avail_b = (free_b > reserve_b) ? (free_b - reserve_b) : 0u;
+                        const double max_gb = static_cast<double>(avail_b) / (1024.0 * 1024.0 * 1024.0);
+                        if (tcfg.cache_budget_gb > max_gb) {
+                            const double clamped = std::max(0.26, max_gb);
+                            std::fprintf(stderr,
+                                         "[expert_tier] VRAM guard: clamping expert_cache_gb %.2f -> %.2f "
+                                         "(free=%.1f MiB, est_kv=%.1f MiB, headroom=%.1f MiB)\n",
+                                         tcfg.cache_budget_gb, clamped,
+                                         static_cast<double>(free_b) / (1024.0 * 1024.0),
+                                         static_cast<double>(est_kv) / (1024.0 * 1024.0),
+                                         static_cast<double>(headroom_b) / (1024.0 * 1024.0));
+                            tcfg.cache_budget_gb = clamped;
+                        }
+                    }
+                }
                 if (Status st = s.expert_tier->init(*s.loom_weights, s.cfg, tcfg, nullptr); !st) return st;
             }
         } else {
