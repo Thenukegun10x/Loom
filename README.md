@@ -5,7 +5,7 @@
 
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-> **Status: 0.0.5-alpha.** Current focus is **Inkling-2-Mini** (looped MoE transformer with NVFP4/INT8 offloading, AVX-512 `--cpu-miss`, DFlare MTP, and 128k INT8 KV), **LFM3-Omni-2B** (end-to-end text, vision, audio input, and 24 kHz speech output), **LFM3-VL-2B** (AR + DFlash2 speculative decoding, BF16 & INT8 KV up to 128k+), Zaya-1.5-8B (AR + single-forward diffusion), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+> **Status: 0.0.6-alpha.** Current focus is **LFM2.5-8B-A1B** (`lfm2_moe` + DSpark, flat `8.5–9.0 ms/round` across `14–6.8k` ctx), **Inkling-2-Mini** (looped MoE transformer with NVFP4/INT8 offloading, AVX-512 `--cpu-miss`, DFlare MTP, and 128k INT8 KV), **LFM3-Omni-2B** (end-to-end text, vision, audio input, and 24 kHz speech output), **LFM3-VL-2B** (AR + DFlash2 speculative decoding, BF16 & INT8 KV up to 128k+), Zaya-1.5-8B (AR + single-forward diffusion), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
 >
 > *Note: Loom is an independent project and is not affiliated with AMD's HRX ("Loom") compiler/IR stack.*
 
@@ -13,14 +13,15 @@
 
 ## Highlights
 
-- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`260` kernel objects).
+- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`250` manifest kernel entries).
 - **Zero-runtime-Python execution:** `loom_run` and `loom_serve` are standalone statically-linked (`/MT`) binaries (~4.4–4.6 MB). No Python, FlyDSL, or VC++ Redistributable required at runtime — only `amdhip64_7.dll` (bundled in the release ZIP or from ROCm 7.2) and the AMD GPU driver.
 - **Single-file `.loom` models:** Metadata, tensor index, quant descriptors, tokenizer, chat template, and aligned tensor data in one file.
 - **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation), grouped INT4 W4A8 kernels, and lossless NVFP4 MoE kernels (BF16 WMMA prefill + decode), plus vectorized INT8 MoE and quantized LM head paths.
 - **MoE expert offloading & GPU-managed paging:** Offload routed experts to pinned host RAM with a configurable VRAM cache (`--expert-cache-gb`), optional pinned input embeddings (`--offload-embeddings`), mapped zero-bounce H2D DMA, and single-graph **halving-LFU (`hl=32`, LRU tie-break)** GPU-side paging (`gpu_paging=1`).
 - **LES (Look-ahead Expert Prefetch):** Speculative next-layer expert prefetching overlapped behind layer compute and auto-tuned against PCIe H2D bandwidth, compute shadow, and online hit precision (see [Expert offloading & LES](#expert-offloading--les-look-ahead-expert-prefetch)).
 - **HIP Graph decode:** Static graph capture/replay for decode; chunked prefill with padded-tail graph reuse.
-- **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with chat templates, streaming, stop sequences, and reasoning/answer splitting.
+- **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with native tool-call rendering, parsing, streaming hold-back, and reasoning/answer splitting for **LFM2/LFM2.5**, **LFM3-VL/Omni**, **Inkling-2-Mini**, and MiniCPM5/ChatML models.
+- **LFM2.5-8B-A1B + DSpark:** Hybrid shortconv (`K=3`) + attention (`D=64`) MoE (`lfm2_moe`), INT8 attn/dense/conv/`lm_head`, INT4 `g32/r128` experts, companion DSpark draft (`rope_interleaved=true`), `D=64` split-KV WMMA attention (`M=2..15`), and dynamic `rem=1/2/4` streaming grouped MoE kernels (`fastgrp`, `cache_mod=3`) reaching `97.4%` of `hipMemcpy` peak (`489.8 GB/s` GU, `548.5 GB/s` DN) while keeping `M>=16` prefill at `~10k tok/s`.
 - **Inkling-2-Mini support:** Looped transformer with resident NVFP4 `L0–19` experts (`96×128` BF16 WMMA prefill, packed-scale metadata hoisting, `v_bfi_b32` decode, optional opt-in `LOOM_NVFP4_FP8_WMMA=1`), offloaded INT8 `L20–23` epilogue with double-buffered layer-major group-staged prefill, **zero-copy AVX-512 `--cpu-miss`** expert compute, **DFlare MTP (`inkling2_loop_mtp`)** speculative decoding, Attention Residuals, MessageGate, fused shortconv (`M=1..16`), GQA-3 Split-K SDPA, and `g32_fp16` INT8 KV cache validated cleanly up to **128k (`131,072` max-seq)**.
 - **Zaya support (AR + single-forward diffusion):** CCA projection/ring state, fused router with cross-layer EDA state, top-1 MoE experts, partial RoPE, custom chat template, INT8 experts/attention/LM head, plus Zaya single-forward self-speculative decoding (16-row mask canvas, 8 causal verify rows, INT8 diffusion head + rank-256 Markov chain).
 - **LFM3-Omni-2B / LFM3-VL-2B (multimodal + DFlash2 + 128k+ KV):** Full end-to-end **vision** (`.vloom`: WIC decode, 14-layer hybrid conv/attn tower with axial 2D RoPE), **audio input** (`.aloom`: WAV decode, Slaney 128-bin log-mel, 17-layer LFM2 encoder), and **audio output** (`.aloom`: 3-layer bidirectional depth decoder with MaskGIT `[4,4,4]` + 8-layer `LiquidCodec` 24 kHz WAV). Supports both BF16 and sliding-window INT8 KV (`1.88×` smaller), BF16 WMMA FlashAttention prefill, and DFlash2 tree speculative decoding with BF16 WMMA Split-K draft/verify.
@@ -29,16 +30,17 @@
 
 ## Supported models
 
-| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.5-alpha`) |
+| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.6-alpha`) |
 |---|---|---|---|---|
+| **LFM2.5-8B-A1B** | LFM2 MoE hybrid (`18` shortconv `K=3` / `6` attn `D=64`, `E=32` top-4) | `lfm2.5-8b-a1b-i4-lmh8.loom` (~5.22 GiB) + `lfm2.5-8b-a1b-dspark-i8.loom` (~344 MiB) | Companion DSpark draft (`--draft`, `rope_interleaved=true`) | Tested (AR + DSpark, BF16 KV, tool calls) |
 | **Zaya-1.5-8B** | Zaya decoder (CCA + router EDA + top-1 MoE) | `zaya-1.5-8b-mtp-i8.loom` (~10.0 GiB) or `zaya-1.5-8b-ar-i8.loom` (~9.3 GiB) | Built-in single-forward diffusion (16-row canvas, 8 verify rows) | Tested (AR + MTP) |
-| **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht-packed.loom` (~16.0–16.5 GiB; experts/embed offloaded) | Built-in DFlare MTP (`inkling2_loop_mtp`, GPU `dflare_emb_i8` + Markov step) | Tested (16 GB VRAM w/ offload, `--cpu-miss`, & 128k INT8 KV) |
+| **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht-packed.loom` (~16.0–16.5 GiB; experts/embed offloaded) | Built-in DFlare MTP (`inkling2_loop_mtp`, GPU `dflare_emb_i8` + Markov step) | Tested (16 GB VRAM w/ offload, `--cpu-miss`, 128k INT8 KV, tool calls) |
 | **MiniCPM5-15B-A2.5B** | Generic Llama-style MoE decoder (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-15b-a2.5b-i4.loom` (~8.7 GiB) + `minicpm5-15b-a2.5b-dspark-i8.loom` (~441 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
 | **MiniCPM5-2B** | Generic Llama-style dense transformer (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-2b-i8.loom` (~2.6 GiB) + `minicpm5-2b-dspark-i8.loom` (~341 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
-| **LFM3-VL-2B** | LFM3 tri-hybrid text backbone (13 conv / 6 full / 5 sliding attention, sandwich norms, tied 128k embeddings) | `lfm3-vl-2b-i8.loom` (~2.1 GiB) + `lfm3-vl-2b-dflash2-vl-i8.loom` (~386 MiB) | Companion DFlash2 draft (`--draft`, tree verify + BF16 WMMA Split-K) | Tested (AR + INT8 KV + DFlash2 up to 128k+) |
-| **LFM3-Omni-2B** | LFM3 tri-hybrid text + hybrid vision tower + LFM2 audio encoder + depth decoder + LiquidCodec 24 kHz | `lfm3-omni-2b.loom` + `.vloom` (~361 MiB) + `.aloom` (~615 MiB) (BF16 trio) | AR (text/vision/audio in/out) | Tested (E2E vision, STT, and closed-loop TTS→STT) |
+| **LFM3-VL-2B** | LFM3 tri-hybrid text backbone (13 conv / 6 full / 5 sliding attention, sandwich norms, tied 128k embeddings) | `lfm3-vl-2b-i8.loom` (~2.1 GiB) + `lfm3-vl-2b-dflash2-vl-i8.loom` (~386 MiB) | Companion DFlash2 draft (`--draft`, tree verify + BF16 WMMA Split-K) | Tested (AR + INT8 KV + DFlash2 up to 128k+, tool calls) |
+| **LFM3-Omni-2B** | LFM3 tri-hybrid text + hybrid vision tower + LFM2 audio encoder + depth decoder + LiquidCodec 24 kHz | `lfm3-omni-2b.loom` + `.vloom` (~361 MiB) + `.aloom` (~615 MiB) (BF16 trio) | AR (text/vision/audio in/out) | Tested (E2E vision, STT, closed-loop TTS→STT, tool calls) |
 
-Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the six models above are validated.
+Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the seven models above are validated.
 
 ---
 
@@ -82,7 +84,7 @@ CMakeLists.txt         Build and AOT kernel codegen
 
 ## Requirements
 
-### Prebuilt binaries (`0.0.5-alpha`)
+### Prebuilt binaries (`0.0.6-alpha`)
 
 - Windows x64, AMD RDNA 4 (`gfx1201`, tested on RX 9070 XT; Radeon AI PRO R9700 32 GB uses the same `gfx1201` silicon and should be binary-compatible, no VRAM hard caps, untested on hardware)
 - AMD GPU driver installed; `amdhip64_7.dll` (from ROCm 7.2) bundled next to the `.exe`s or available on `PATH`
@@ -285,6 +287,27 @@ MiniCPM5-2B runs on Loom's generic Llama-style dense decoder (`RMSNorm`, `RoPE`,
 
 ---
 
+## Quick start: LFM2.5-8B-A1B (+ DSpark)
+
+With `lfm2.5-8b-a1b-i4-lmh8.loom` (5.22 GiB: INT8 attn/dense/conv/`lm_head`, INT4 `g32/r128` experts) and companion INT8 DSpark draft `lfm2.5-8b-a1b-dspark-i8.loom` (344 MiB):
+
+```powershell
+# Run with DSpark speculative decoding (BF16 KV)
+.\build\windows-release\loom_run.exe `
+  --model "G:\Models Hip Inference\LFM2.5-8B-A1B\lfm2.5-8b-a1b-i4-lmh8.loom" `
+  --draft "G:\Models Hip Inference\LFM2.5-8B-A1B-DSpark\lfm2.5-8b-a1b-dspark-i8.loom" `
+  --kv-dtype bf16 --max-seq 65536 --chunk-size 1024 `
+  --prompt "The capital of France is" --no-thinking --max-new 32 --temperature 0
+
+# Serve over HTTP (with native LFM2 tool-call parsing)
+.\build\windows-release\loom_serve.exe `
+  --model "G:\Models Hip Inference\LFM2.5-8B-A1B\lfm2.5-8b-a1b-i4-lmh8.loom" `
+  --draft "G:\Models Hip Inference\LFM2.5-8B-A1B-DSpark\lfm2.5-8b-a1b-dspark-i8.loom" `
+  --kv-dtype bf16 --max-seq 65536 --chunk-size 1024 --port 8000
+```
+
+---
+
 ## Quick start: LFM3-Omni-2B / LFM3-VL-2B (multimodal + DFlash2)
 
 Serve the full multimodal BF16 trio (`text + vision + audio input/output`) via `/v1/responses`:
@@ -340,6 +363,18 @@ One multimodal Hugging Face checkpoint can be split into a text backbone plus UU
 ## Measured performance
 
 RX 9070 XT (`gfx1201`), greedy (`--temperature 0`), sequential runs with no competing GPU processes.
+
+### LFM2.5-8B-A1B + DSpark (`lfm2.5-8b-a1b-i4-lmh8.loom`, BF16 KV, `0.0.6-alpha`)
+
+| Workload | Prefill | Decode | Round Latency (`draft / markov / verify / ctx`) |
+|---|---:|---:|---:|
+| `capital` (`in=14`, AR `M=1`) | `298.7 tok/s` | `302.81 tok/s` (`3.30 ms/tok`) | — |
+| `capital` (`in=14`, DSpark, `2.30 acc`) | `256.0 tok/s` | **`349.79 tok/s`** (`2.86 ms/tok`) | `1.38 / 0.40 / 6.47 / 0.47 = 8.72 ms` |
+| `python` (`in=23`, DSpark, `1.92 acc`) | `275.2 tok/s` | `327.45 tok/s` (`3.05 ms/tok`) | `1.38 / 0.43 / 6.58 / 0.45 = 8.84 ms` *(was `10.45 ms`)* |
+| `1k` (`in=1453`, DSpark, `2.53 acc`) | `7,607.1 tok/s` | **`412.09 tok/s`** (`2.43 ms/tok`) | `1.38 / 0.40 / 6.34 / 0.43 = 8.55 ms` *(was `14.53 ms` at `1.2k`)* |
+| `6k` (`in=6848`, DSpark, `2.85 acc`) | **`9,908.5 tok/s`** | **`427.35 tok/s`** (`2.34 ms/tok`) | `1.44 / 0.43 / 6.49 / 0.64 = 9.00 ms` |
+
+Cold `M=9` MoE microbenchmark (`I=1792, K=2048`, 128 MB L3 flush): `GU` `528.9 → 185.5 µs` (`489.8 GB/s`, `2.85×`, `97.4%` of `hipMemcpy` peak), `DN` `290.3 → 82.8 µs` (`548.5 GB/s`, `3.51×`).
 
 ### Inkling-2-Mini (`inkling-2-mini-nvfp4-rwht.loom`, INT8 KV, `--offload-embeddings`)
 
@@ -405,7 +440,7 @@ Quantizing `lm_head.weight` and layers to INT8 cut DSpark round latency from `~2
 
 Zaya single-forward is bandwidth-bound on pushing 16 mask canvas rows + 8 verify rows through all 40 layers (~14–15 ms/round verify vs ~4.4 ms AR), so high-entropy prose with low acceptance can be slower than AR while code/list/structured outputs see strong speedups. On `sdpa_kv_sf`, the BF16 WMMA Split-K kernel keeps long-context verify flat (~12.5 us/layer at `anchor=3072`, ~14.7 us at `4096`, ~73.4 us at `32700` / 456 GB/s).
 
-### LFM3-VL-2B (`lfm3-vl-2b-i8.loom`, measured on `3d3a89e`)
+### LFM3-VL-2B (`lfm3-vl-2b-i8.loom`, `3d3a89e`; `0.0.6-alpha` code rows re-verified)
 
 | Workload | Prefill | Decode | KV / Notes |
 |---|---:|---:|---:|
@@ -432,6 +467,11 @@ Closed-loop TTS → STT round-trip matches verbatim on tested prompts (e.g., `"T
 ---
 
 ## Known limitations
+
+### LFM2.5-8B-A1B alpha
+- **KV cache:** BF16 KV only.
+- **DSpark throughput vs acceptance:** single-prompt `tok/s` varies with greedy acceptance near FP accumulation ties while per-round latency stays nearly flat across `14–6,848` tokens (`8.55–9.00 ms/round`).
+- **Tool calling:** native LFM2 Pythonic `<|tool_call_start|>[...]<|tool_call_end|>` rendering, parsing, and streaming suppression are wired in `loom_serve`.
 
 ### Inkling-2-Mini alpha
 - **Decoding mode:** AR + built-in DFlare MTP (`inkling2_loop_mtp`, default `M=3` for `cap=1`); prose with low acceptance can match or slightly trail AR while structured/code outputs see `+7%` speedups.
@@ -484,7 +524,7 @@ Parity scripts live in `tests/parity/`.
 
 ## Documentation
 
-- [RELEASE_NOTES.md](RELEASE_NOTES.md) - current release notes (`0.0.5-alpha`)
+- [RELEASE_NOTES.md](RELEASE_NOTES.md) - current release notes (`0.0.6-alpha`)
 - [docs/DESIGN.md](docs/DESIGN.md) - original architecture/design document (historical v0 draft; some sections predate current model/runtime work)
 - [docs/LOOM_CONTAINER_SPEC.md](docs/LOOM_CONTAINER_SPEC.md) — `.loom` binary container specification
 - [docs/SLOW_KERNELS_CHECKLIST.md](docs/SLOW_KERNELS_CHECKLIST.md) — performance notes and remaining kernel gaps
