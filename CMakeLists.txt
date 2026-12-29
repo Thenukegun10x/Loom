@@ -144,6 +144,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_sdpa_bf16_gqa128
     flydsl_loom_decode_splitk_bf16
     flydsl_loom_decode_splitk_g4_bf16
+    flydsl_loom_decode_splitk_g3_bf16
     flydsl_loom_decode_combine_bf16
     flydsl_loom_prefill_kv_stats_bf16
     flydsl_loom_prefill_kv_pack_bf16
@@ -160,6 +161,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_kv_append_i8_bf16
     flydsl_loom_decode_i8_splitk_bf16
     flydsl_loom_decode_i8_splitk_g4_bf16
+    flydsl_loom_decode_i8_splitk_g3_bf16
     flydsl_loom_prefill_kv_stats_i8_bf16
     flydsl_loom_prefill_kv_pack_i8_bf16
     flydsl_act_rwht_quant_a8_g_bf16
@@ -370,6 +372,11 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_dory2_gdp_wy_s0_bf16
     flydsl_dory2_gdp_wy_s1_bf16
     flydsl_dory2_gdp_wy_s2_bf16
+    flydsl_dory2_conv1d_silu_k4_dec_bf16
+    flydsl_dory2_conv1d_silu_k4_pf_bf16
+    flydsl_dory2_conv1d_k4_commit_bf16
+    flydsl_dory2_gated_rmsnorm_bf16
+    flydsl_relu2_bf16
   )
 
   if(WIN32)
@@ -444,6 +451,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/sdpa_d64.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dflash2.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dory2_gdp.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dory2_ops.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -697,6 +705,16 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_dory2_gdp PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_dory2_gdp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_dory2_gdp COMMAND test_dory2_gdp)
+
+    add_executable(test_dory2_ops tests/unit/test_dory2_ops.cpp)
+    target_link_libraries(test_dory2_ops PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_dory2_ops PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_dory2_ops COMMAND test_dory2_ops)
+
+    add_executable(test_dory2_sdpa_g3 tests/unit/test_dory2_sdpa_g3.cpp)
+    target_link_libraries(test_dory2_sdpa_g3 PRIVATE loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_dory2_sdpa_g3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_dory2_sdpa_g3 COMMAND test_dory2_sdpa_g3)
 
     add_executable(bench_attn tools/bench_attn.cpp)
     target_link_libraries(bench_attn PRIVATE loom_flydsl_kernels loom_core hip::host)

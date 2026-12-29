@@ -4645,6 +4645,132 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    // Additive v2 ops for Dory2 mixer/MLP primitives:
+    //   core.dory2_conv1d_silu@v2: K=4 causal depthwise conv1d + SiLU, zero bias, in-place state[3, C].
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_conv1d_silu"; s.since_version = 2;
+        s.min_inputs = 4; s.max_inputs = 4;
+        s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"weight", dtype_bit(DType::BF16), false, false},
+            {"state", dtype_bit(DType::BF16), false, true},
+            {"pos", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::HipGraphSafe; // Not Pure: mutates BF16 state[3, C] in-place.
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& st = c.inputs[2];
+            const TensorDesc& pos = c.inputs[3];
+            if (x.dtype != DType::BF16 || w.dtype != DType::BF16 || st.dtype != DType::BF16 || pos.dtype != DType::INT32) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu@v2: expected BF16 x/weight/state and INT32 pos");
+            }
+            if (x.rank != 2 || w.rank != 3 || st.rank != 2 || pos.rank != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu@v2: rank mismatch");
+            }
+            const int64_t M = x.dims[0], C = x.dims[1];
+            if (M < 0 || C <= 0 || w.dims[0] != C || w.dims[1] != 1 || w.dims[2] != 4 ||
+                st.dims[0] != 3 || st.dims[1] != C || pos.dims[0] != M) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu@v2: requires x[M,C], weight[C,1,4], state[3,C], pos[M]");
+            }
+            if (!c.explicit_outputs.empty()) {
+                const TensorDesc exp = TensorDesc::make_dense(DType::BF16, {M, C});
+                if (!exp.same_shape_and_dtype(c.explicit_outputs[0])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu@v2: output must be BF16 [M, C]");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    //   core.dory2_gated_rmsnorm@v2: grouped RMSNorm + SiLU gate (FP32 accumulation).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_gated_rmsnorm"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3;
+        s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"z", dtype_bit(DType::BF16), false, false},
+            {"weight", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"eps", AttrKind::F64, false, true, 1e-5},
+            {"group_size", AttrKind::I64, false, true, int64_t{384}},
+            {"gate_before_norm", AttrKind::Bool, false, true, true},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& z = c.inputs[1];
+            const TensorDesc& w = c.inputs[2];
+            if (x.dtype != DType::BF16 || z.dtype != DType::BF16 || w.dtype != DType::BF16) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gated_rmsnorm@v2: expected BF16 inputs");
+            }
+            if (x.rank != 2 || z.rank != 2 || w.rank != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gated_rmsnorm@v2: expected x[M,D], z[M,D], weight[D]");
+            }
+            const int64_t M = x.dims[0], D = x.dims[1];
+            const int64_t G = c.attrs.get_i64("group_size", 384);
+            if (M < 0 || D <= 0 || z.dims[0] != M || z.dims[1] != D || w.dims[0] != D) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gated_rmsnorm@v2: shape mismatch");
+            }
+            if (G <= 0 || (G % 8) != 0 || (D % G) != 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gated_rmsnorm@v2: group_size must be > 0, multiple of 8, and divide D");
+            }
+            if (!c.explicit_outputs.empty()) {
+                const TensorDesc exp = TensorDesc::make_dense(DType::BF16, {M, D});
+                if (!exp.same_shape_and_dtype(c.explicit_outputs[0])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.dory2_gated_rmsnorm@v2: output must be BF16 [M, D]");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    //   core.relu2@v2: elementwise relu(x)^2 (BF16).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "relu2"; s.since_version = 2;
+        s.min_inputs = 1; s.max_inputs = 1;
+        s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"x", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            if (x.dtype != DType::BF16) {
+                return Status::error(StatusCode::VerifyFailed, "core.relu2@v2: expected BF16 input");
+            }
+            if (!c.explicit_outputs.empty() && !x.same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.relu2@v2: output must match input shape and dtype");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            const TensorDesc& x = c.inputs[0];
+            std::vector<int64_t> shp(x.rank);
+            for (uint32_t i = 0; i < x.rank; ++i) shp[i] = x.dims[i];
+            out.push_back(TensorDesc::make_dense_vec(x.dtype, shp));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
 
     return registry.register_op(std::move(mred));
 }

@@ -1874,6 +1874,13 @@ from dory2_gdp import (
     make_dory2_gdp_wy_s1_launcher,
     make_dory2_gdp_wy_s2_launcher,
 )
+from dory2_ops import (
+    make_dory2_conv1d_silu_k4_dec_launcher,
+    make_dory2_conv1d_silu_k4_pf_launcher,
+    make_dory2_conv1d_k4_commit_launcher,
+    make_dory2_gated_rmsnorm_launcher,
+    make_relu2_launcher,
+)
 from dflash2 import (
     make_dflash2_dconv_launcher,
     make_dflash2_topk_launcher,
@@ -1990,6 +1997,11 @@ FACTORIES = {
     "dory2_gdp_wy_s0": make_dory2_gdp_wy_s0_launcher,
     "dory2_gdp_wy_s1": make_dory2_gdp_wy_s1_launcher,
     "dory2_gdp_wy_s2": make_dory2_gdp_wy_s2_launcher,
+    "dory2_conv1d_silu_k4_dec": make_dory2_conv1d_silu_k4_dec_launcher,
+    "dory2_conv1d_silu_k4_pf": make_dory2_conv1d_silu_k4_pf_launcher,
+    "dory2_conv1d_k4_commit": make_dory2_conv1d_k4_commit_launcher,
+    "dory2_gated_rmsnorm": make_dory2_gated_rmsnorm_launcher,
+    "relu2": make_relu2_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
     "dflash2_topk": make_dflash2_topk_launcher,
     "dflash2_top2": make_dflash2_top2_launcher,

@@ -1,0 +1,505 @@
+#include "loom/graph.hpp"
+#include "loom/opset.hpp"
+#include "loom/registry.hpp"
+#include "register_kernels_gfx1201.hpp"
+#include "test_framework.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace loom;
+
+namespace {
+
+float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+uint16_t f32_to_bf16_rn(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float silu_f32(float x) {
+    return x / (1.0f + std::exp(-x));
+}
+
+int select_gfx1201() {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return -1;
+    for (int i = 0; i < count; ++i) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) == hipSuccess) {
+            if (std::string(prop.gcnArchName).rfind("gfx1201", 0) == 0) return i;
+        }
+    }
+    return 0;
+}
+
+double rel_l2(const std::vector<float>& got, const std::vector<float>& ref) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        num += d * d;
+        den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    return std::sqrt(num / std::max(den, 1e-18));
+}
+
+float max_abs(const std::vector<float>& got, const std::vector<float>& ref) {
+    float mx = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        mx = std::max(mx, std::fabs(got[i] - ref[i]));
+    }
+    return mx;
+}
+
+void conv1d_ref(
+    int M, int C,
+    const std::vector<uint16_t>& x_b,
+    const std::vector<uint16_t>& w_b,
+    const std::vector<int32_t>& pos,
+    std::vector<uint16_t>& state_b,
+    std::vector<float>& y_ref) {
+    y_ref.assign(static_cast<size_t>(M) * C, 0.0f);
+    for (int c = 0; c < C; ++c) {
+        float s0 = bf16_to_f32(state_b[c]);
+        float s1 = bf16_to_f32(state_b[C + c]);
+        float s2 = bf16_to_f32(state_b[2 * C + c]);
+        float w0 = bf16_to_f32(w_b[c * 4 + 0]);
+        float w1 = bf16_to_f32(w_b[c * 4 + 1]);
+        float w2 = bf16_to_f32(w_b[c * 4 + 2]);
+        float w3 = bf16_to_f32(w_b[c * 4 + 3]);
+        for (int m = 0; m < M; ++m) {
+            if (pos[m] >= 0) {
+                float xv = bf16_to_f32(x_b[static_cast<size_t>(m) * C + c]);
+                float cv = s0 * w0 + s1 * w1 + s2 * w2 + xv * w3;
+                y_ref[static_cast<size_t>(m) * C + c] = silu_f32(cv);
+                s0 = s1;
+                s1 = s2;
+                s2 = xv;
+            } else {
+                y_ref[static_cast<size_t>(m) * C + c] = 0.0f;
+            }
+        }
+        state_b[c] = f32_to_bf16_rn(s0);
+        state_b[C + c] = f32_to_bf16_rn(s1);
+        state_b[2 * C + c] = f32_to_bf16_rn(s2);
+    }
+}
+
+void gated_rmsnorm_ref(
+    int M, int D, int G, float eps, bool gate_before_norm,
+    const std::vector<uint16_t>& x_b,
+    const std::vector<uint16_t>& z_b,
+    const std::vector<uint16_t>& w_b,
+    std::vector<float>& y_ref) {
+    y_ref.assign(static_cast<size_t>(M) * D, 0.0f);
+    const int n_grp = D / G;
+    for (int m = 0; m < M; ++m) {
+        for (int g = 0; g < n_grp; ++g) {
+            double ss = 0.0;
+            for (int i = 0; i < G; ++i) {
+                int d = g * G + i;
+                float xv = bf16_to_f32(x_b[static_cast<size_t>(m) * D + d]);
+                float zv = bf16_to_f32(z_b[static_cast<size_t>(m) * D + d]);
+                float v = gate_before_norm ? (xv * silu_f32(zv)) : xv;
+                ss += static_cast<double>(v) * static_cast<double>(v);
+            }
+            float inv = 1.0f / std::sqrt(static_cast<float>(ss / G) + eps);
+            for (int i = 0; i < G; ++i) {
+                int d = g * G + i;
+                float xv = bf16_to_f32(x_b[static_cast<size_t>(m) * D + d]);
+                float zv = bf16_to_f32(z_b[static_cast<size_t>(m) * D + d]);
+                float wv = bf16_to_f32(w_b[d]);
+                y_ref[static_cast<size_t>(m) * D + d] = xv * silu_f32(zv) * inv * wv;
+            }
+        }
+    }
+}
+
+template <typename T>
+T* hip_alloc_copy(const std::vector<T>& v) {
+    T* p = nullptr;
+    const size_t bytes = std::max<size_t>(1, v.size()) * sizeof(T);
+    CHECK(hipMalloc(&p, bytes) == hipSuccess);
+    if (!v.empty()) {
+        CHECK(hipMemcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice) == hipSuccess);
+    }
+    return p;
+}
+
+std::vector<float> hip_download_bf16(const void* d, size_t n) {
+    std::vector<uint16_t> b(n);
+    CHECK(hipMemcpy(b.data(), d, n * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess);
+    std::vector<float> f(n);
+    for (size_t i = 0; i < n; ++i) f[i] = bf16_to_f32(b[i]);
+    return f;
+}
+
+void bench_exec(Executable& exec, Bindings& bind, hipStream_t stream, double& ev_us, double& wall_us) {
+    for (int i = 0; i < 10; ++i) CHECK(exec.run(bind, stream).is_ok());
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    hipEvent_t e0{}, e1{};
+    CHECK(hipEventCreate(&e0) == hipSuccess);
+    CHECK(hipEventCreate(&e1) == hipSuccess);
+    constexpr int kReps = 50;
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK(hipEventRecord(e0, stream) == hipSuccess);
+    for (int i = 0; i < kReps; ++i) CHECK(exec.run(bind, stream).is_ok());
+    CHECK(hipEventRecord(e1, stream) == hipSuccess);
+    CHECK(hipEventSynchronize(e1) == hipSuccess);
+    auto t1 = std::chrono::steady_clock::now();
+    float ms = 0.0f;
+    CHECK(hipEventElapsedTime(&ms, e0, e1) == hipSuccess);
+    ev_us = (ms * 1000.0) / kReps;
+    wall_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kReps;
+    (void)hipEventDestroy(e0);
+    (void)hipEventDestroy(e1);
+}
+
+void test_conv1d_case(
+    const OpsetRegistry& opset,
+    const KernelRegistry& kernels,
+    hipStream_t stream,
+    const char* label,
+    int M, int C,
+    const std::vector<int32_t>& pos,
+    bool bench,
+    uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<uint16_t> x(static_cast<size_t>(M) * C), w(static_cast<size_t>(C) * 4), st0(static_cast<size_t>(3) * C);
+    for (auto& v : x) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : w) v = f32_to_bf16_rn(dist(rng) * 0.5f);
+    for (auto& v : st0) v = f32_to_bf16_rn(dist(rng));
+
+    std::vector<uint16_t> st_ref = st0;
+    std::vector<float> y_ref;
+    conv1d_ref(M, C, x, w, pos, st_ref, y_ref);
+    std::vector<float> st_ref_f(st_ref.size());
+    for (size_t i = 0; i < st_ref.size(); ++i) st_ref_f[i] = bf16_to_f32(st_ref[i]);
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tx = 0, tw = 0, ts = 0, tp = 0;
+    CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, C}), tx).is_ok());
+    CHECK(gb.add_input("w", TensorDesc::make_dense(DType::BF16, {C, 1, 4}), tw).is_ok());
+    CHECK(gb.add_input("st", TensorDesc::make_dense(DType::BF16, {3, C}), ts).is_ok());
+    CHECK(gb.add_input("pos", TensorDesc::make_dense(DType::INT32, {M}), tp).is_ok());
+    std::vector<uint32_t> outs;
+    CHECK(gb.add_node("core", "dory2_conv1d_silu", {tx, tw, ts, tp}, 1, AttrMap{}, {}, outs).is_ok());
+    CHECK(gb.mark_output(outs[0], "y").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    Executable exec;
+    Status st = Executable::compile(g, opset, kernels, opts, exec);
+    if (!st) std::fprintf(stderr, "[conv1d %s] compile failed: %s\n", label, st.message.c_str());
+    CHECK(st.is_ok());
+
+    uint16_t* dx = hip_alloc_copy(x);
+    uint16_t* dw = hip_alloc_copy(w);
+    uint16_t* ds = hip_alloc_copy(st0);
+    int32_t* dp = hip_alloc_copy(pos);
+    uint16_t* dy = nullptr;
+    CHECK(hipMalloc(&dy, static_cast<size_t>(M) * C * sizeof(uint16_t)) == hipSuccess);
+
+    Bindings bind(exec);
+    CHECK(bind.set_input(0, dx).is_ok());
+    CHECK(bind.set_input(1, dw).is_ok());
+    CHECK(bind.set_input(2, ds).is_ok());
+    CHECK(bind.set_input(3, dp).is_ok());
+    CHECK(bind.set_output(0, dy).is_ok());
+
+    CHECK(exec.run(bind, stream).is_ok());
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    auto y_got = hip_download_bf16(dy, static_cast<size_t>(M) * C);
+    auto st_got = hip_download_bf16(ds, static_cast<size_t>(3) * C);
+    double y_rel = rel_l2(y_got, y_ref);
+    double s_rel = rel_l2(st_got, st_ref_f);
+    CHECK(y_rel < 1.5e-2);
+    CHECK(s_rel < 1e-5);
+
+    double ev_us = 0.0, wall_us = 0.0;
+    if (bench) bench_exec(exec, bind, stream, ev_us, wall_us);
+
+    const double bytes = (2.0 * M * C + 4.0 * C + 6.0 * C) * 2.0 + 4.0 * M;
+    const double gbps = (ev_us > 0.0) ? (bytes / (ev_us * 1e3)) : 0.0;
+    std::printf("[conv1d %s M=%d C=%d] y_rel=%.3e st_rel=%.3e ev=%.2fus wall=%.2fus (%.1f GB/s)\n",
+                label, M, C, y_rel, s_rel, ev_us, wall_us, gbps);
+
+    (void)hipFree(dx); (void)hipFree(dw); (void)hipFree(ds); (void)hipFree(dp); (void)hipFree(dy);
+}
+
+void test_conv1d_state_carry(
+    const OpsetRegistry& opset,
+    const KernelRegistry& kernels,
+    hipStream_t stream) {
+    constexpr int C = 11264;
+    std::mt19937 rng(777u);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<uint16_t> w(static_cast<size_t>(C) * 4), st_init(static_cast<size_t>(3) * C);
+    for (auto& v : w) v = f32_to_bf16_rn(dist(rng) * 0.5f);
+    for (auto& v : st_init) v = f32_to_bf16_rn(dist(rng));
+    std::vector<uint16_t> x64(static_cast<size_t>(64) * C), x1a(C), x1b(C);
+    for (auto& v : x64) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : x1a) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : x1b) v = f32_to_bf16_rn(dist(rng));
+
+    std::vector<int32_t> p64(64), p1(1, 64), p1b(1, 65);
+    for (int i = 0; i < 64; ++i) p64[i] = i;
+
+    std::vector<uint16_t> st_ref = st_init;
+    std::vector<float> y64_ref, y1a_ref, y1b_ref;
+    conv1d_ref(64, C, x64, w, p64, st_ref, y64_ref);
+    conv1d_ref(1, C, x1a, w, p1, st_ref, y1a_ref);
+    conv1d_ref(1, C, x1b, w, p1b, st_ref, y1b_ref);
+
+    uint16_t* dw = hip_alloc_copy(w);
+    uint16_t* ds = hip_alloc_copy(st_init);
+    auto run_step = [&](int M, const std::vector<uint16_t>& x, const std::vector<int32_t>& pos, const std::vector<float>& y_ref) {
+        GraphBuilder gb(opset, "core", 2);
+        uint32_t tx = 0, tw = 0, ts = 0, tp = 0;
+        CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, C}), tx).is_ok());
+        CHECK(gb.add_input("w", TensorDesc::make_dense(DType::BF16, {C, 1, 4}), tw).is_ok());
+        CHECK(gb.add_input("st", TensorDesc::make_dense(DType::BF16, {3, C}), ts).is_ok());
+        CHECK(gb.add_input("pos", TensorDesc::make_dense(DType::INT32, {M}), tp).is_ok());
+        std::vector<uint32_t> outs;
+        CHECK(gb.add_node("core", "dory2_conv1d_silu", {tx, tw, ts, tp}, 1, AttrMap{}, {}, outs).is_ok());
+        CHECK(gb.mark_output(outs[0], "y").is_ok());
+        Graph g;
+        CHECK(gb.finalize(g).is_ok());
+        CompileOptions opts;
+        opts.device = DeviceType::Hip;
+        opts.target_arch = "gfx1201";
+        Executable exec;
+        CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+        uint16_t* dx = hip_alloc_copy(x);
+        int32_t* dp = hip_alloc_copy(pos);
+        uint16_t* dy = nullptr;
+        CHECK(hipMalloc(&dy, static_cast<size_t>(M) * C * sizeof(uint16_t)) == hipSuccess);
+        Bindings bind(exec);
+        CHECK(bind.set_input(0, dx).is_ok());
+        CHECK(bind.set_input(1, dw).is_ok());
+        CHECK(bind.set_input(2, ds).is_ok());
+        CHECK(bind.set_input(3, dp).is_ok());
+        CHECK(bind.set_output(0, dy).is_ok());
+        CHECK(exec.run(bind, stream).is_ok());
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        auto y_got = hip_download_bf16(dy, static_cast<size_t>(M) * C);
+        double yr = rel_l2(y_got, y_ref);
+        CHECK(yr < 1.5e-2);
+        (void)hipFree(dx); (void)hipFree(dp); (void)hipFree(dy);
+        return yr;
+    };
+    double r64 = run_step(64, x64, p64, y64_ref);
+    double r1a = run_step(1, x1a, p1, y1a_ref);
+    double r1b = run_step(1, x1b, p1b, y1b_ref);
+    std::printf("[conv1d carry 64+1+1] rel=(%.3e, %.3e, %.3e)\n", r64, r1a, r1b);
+    (void)hipFree(dw); (void)hipFree(ds);
+}
+
+void test_gated_rmsnorm_case(
+    const OpsetRegistry& opset,
+    const KernelRegistry& kernels,
+    hipStream_t stream,
+    int M, int D, int G, bool gate_before_norm,
+    bool bench, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 0.7f);
+    std::vector<uint16_t> x(static_cast<size_t>(M) * D), z(static_cast<size_t>(M) * D), w(D);
+    for (auto& v : x) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : z) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : w) v = f32_to_bf16_rn(0.5f + dist(rng) * 0.25f);
+
+    const float eps = 1e-5f;
+    std::vector<float> y_ref;
+    gated_rmsnorm_ref(M, D, G, eps, gate_before_norm, x, z, w, y_ref);
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tx = 0, tz = 0, tw = 0;
+    CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, D}), tx).is_ok());
+    CHECK(gb.add_input("z", TensorDesc::make_dense(DType::BF16, {M, D}), tz).is_ok());
+    CHECK(gb.add_input("w", TensorDesc::make_dense(DType::BF16, {D}), tw).is_ok());
+    AttrMap attrs;
+    attrs.set("eps", static_cast<double>(eps));
+    attrs.set("group_size", static_cast<int64_t>(G));
+    attrs.set("gate_before_norm", gate_before_norm);
+    std::vector<uint32_t> outs;
+    CHECK(gb.add_node("core", "dory2_gated_rmsnorm", {tx, tz, tw}, 1, attrs, {}, outs).is_ok());
+    CHECK(gb.mark_output(outs[0], "y").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    Executable exec;
+    Status st = Executable::compile(g, opset, kernels, opts, exec);
+    if (!st) std::fprintf(stderr, "[gated_rmsnorm M=%d G=%d] compile failed: %s\n", M, G, st.message.c_str());
+    CHECK(st.is_ok());
+
+    uint16_t* dx = hip_alloc_copy(x);
+    uint16_t* dz = hip_alloc_copy(z);
+    uint16_t* dw = hip_alloc_copy(w);
+    uint16_t* dy = nullptr;
+    CHECK(hipMalloc(&dy, static_cast<size_t>(M) * D * sizeof(uint16_t)) == hipSuccess);
+
+    Bindings bind(exec);
+    CHECK(bind.set_input(0, dx).is_ok());
+    CHECK(bind.set_input(1, dz).is_ok());
+    CHECK(bind.set_input(2, dw).is_ok());
+    CHECK(bind.set_output(0, dy).is_ok());
+
+    CHECK(exec.run(bind, stream).is_ok());
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    auto y_got = hip_download_bf16(dy, static_cast<size_t>(M) * D);
+    double y_rel = rel_l2(y_got, y_ref);
+    CHECK(y_rel < 1e-2);
+
+    double ev_us = 0.0, wall_us = 0.0;
+    if (bench) bench_exec(exec, bind, stream, ev_us, wall_us);
+
+    const double bytes = (3.0 * M * D + D) * 2.0;
+    const double gbps = (ev_us > 0.0) ? (bytes / (ev_us * 1e3)) : 0.0;
+    std::printf("[gated_rmsnorm M=%d D=%d G=%d gf=%d] rel=%.3e mx=%.3e ev=%.2fus wall=%.2fus (%.1f GB/s)\n",
+                M, D, G, gate_before_norm ? 1 : 0, y_rel, max_abs(y_got, y_ref), ev_us, wall_us, gbps);
+
+    (void)hipFree(dx); (void)hipFree(dz); (void)hipFree(dw); (void)hipFree(dy);
+}
+
+void test_relu2_case(
+    const OpsetRegistry& opset,
+    const KernelRegistry& kernels,
+    hipStream_t stream,
+    int64_t N, bool bench, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<uint16_t> x(static_cast<size_t>(N));
+    std::vector<float> y_ref(static_cast<size_t>(N));
+    for (int64_t i = 0; i < N; ++i) {
+        x[i] = f32_to_bf16_rn(dist(rng));
+        float r = std::max(0.0f, bf16_to_f32(x[i]));
+        y_ref[i] = r * r;
+    }
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tx = 0;
+    CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {N}), tx).is_ok());
+    std::vector<uint32_t> outs;
+    CHECK(gb.add_node("core", "relu2", {tx}, 1, AttrMap{}, {}, outs).is_ok());
+    CHECK(gb.mark_output(outs[0], "y").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    Executable exec;
+    Status st = Executable::compile(g, opset, kernels, opts, exec);
+    if (!st) std::fprintf(stderr, "[relu2 N=%lld] compile failed: %s\n", static_cast<long long>(N), st.message.c_str());
+    CHECK(st.is_ok());
+
+    uint16_t* dx = hip_alloc_copy(x);
+    uint16_t* dy = nullptr;
+    CHECK(hipMalloc(&dy, static_cast<size_t>(N) * sizeof(uint16_t)) == hipSuccess);
+
+    Bindings bind(exec);
+    CHECK(bind.set_input(0, dx).is_ok());
+    CHECK(bind.set_output(0, dy).is_ok());
+
+    CHECK(exec.run(bind, stream).is_ok());
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    auto y_got = hip_download_bf16(dy, static_cast<size_t>(N));
+    double y_rel = rel_l2(y_got, y_ref);
+    CHECK(y_rel < 5e-3);
+
+    double ev_us = 0.0, wall_us = 0.0;
+    if (bench) bench_exec(exec, bind, stream, ev_us, wall_us);
+
+    const double bytes = 2.0 * N * 2.0;
+    const double gbps = (ev_us > 0.0) ? (bytes / (ev_us * 1e3)) : 0.0;
+    std::printf("[relu2 N=%lld] rel=%.3e mx=%.3e ev=%.2fus wall=%.2fus (%.1f GB/s)\n",
+                static_cast<long long>(N), y_rel, max_abs(y_got, y_ref), ev_us, wall_us, gbps);
+
+    (void)hipFree(dx); (void)hipFree(dy);
+}
+
+} // namespace
+
+int main() {
+    const int dev = select_gfx1201();
+    CHECK(dev >= 0);
+    CHECK(hipSetDevice(dev) == hipSuccess);
+    hipDeviceProp_t prop{};
+    CHECK(hipGetDeviceProperties(&prop, dev) == hipSuccess);
+    std::printf("[test_dory2_ops] using dev %d: %s (%s)\n", dev, prop.name, prop.gcnArchName);
+
+    OpsetRegistry opset;
+    CHECK(register_core_opset_v1(opset).is_ok());
+    CHECK(register_core_opset_v2(opset).is_ok());
+    KernelRegistry kernels;
+    CHECK(register_flydsl_kernels_gfx1201(opset, kernels).is_ok());
+    kernels.init_modules();
+
+    hipStream_t stream = nullptr;
+    CHECK(hipStreamCreate(&stream) == hipSuccess);
+
+    constexpr int C = 11264;
+    auto seq_pos = [](int M) {
+        std::vector<int32_t> p(M);
+        for (int i = 0; i < M; ++i) p[i] = i;
+        return p;
+    };
+
+    test_conv1d_case(opset, kernels, stream, "dec", 1, C, seq_pos(1), true, 101u);
+    test_conv1d_case(opset, kernels, stream, "dec", 7, C, seq_pos(7), true, 107u);
+    test_conv1d_case(opset, kernels, stream, "dec", 15, C, seq_pos(15), true, 115u);
+    test_conv1d_case(opset, kernels, stream, "pf", 16, C, seq_pos(16), true, 116u);
+    test_conv1d_case(opset, kernels, stream, "pf", 47, C, seq_pos(47), true, 147u);
+    test_conv1d_case(opset, kernels, stream, "pf", 1024, C, seq_pos(1024), true, 1024u);
+
+    // Padded pos < 0 checks (leading, middle, and trailing pads)
+    {
+        auto p = seq_pos(47);
+        p[0] = -1; p[1] = -1; p[30] = -1; p[31] = -1; p[45] = -1; p[46] = -1;
+        test_conv1d_case(opset, kernels, stream, "pf_pad", 47, C, p, false, 247u);
+    }
+    test_conv1d_state_carry(opset, kernels, stream);
+
+    constexpr int D = 3072;
+    for (int G : {384, 32, 3072}) {
+        test_gated_rmsnorm_case(opset, kernels, stream, 1, D, G, true, (G != 3072), 300u + G);
+        test_gated_rmsnorm_case(opset, kernels, stream, 16, D, G, false, false, 400u + G);
+        test_gated_rmsnorm_case(opset, kernels, stream, 256, D, G, true, false, 500u + G);
+        test_gated_rmsnorm_case(opset, kernels, stream, 1024, D, G, true, (G != 3072), 600u + G);
+    }
+
+    test_relu2_case(opset, kernels, stream, 12288, true, 701u);
+    test_relu2_case(opset, kernels, stream, 12293, false, 702u); // tail check with N >= 64
+    test_relu2_case(opset, kernels, stream, 12288LL * 1024, true, 703u);
+
+    (void)hipStreamDestroy(stream);
+    std::printf("ALL CHECKS PASSED\n");
+    return 0;
+}
