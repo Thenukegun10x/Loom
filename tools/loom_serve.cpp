@@ -1031,6 +1031,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     }
     const ChatTemplateKind chat_kind = detect_chat_template_kind(state.engine->chat_template());
     if (enable_thinking == -1 && chat_kind != ChatTemplateKind::Zaya &&
+        chat_kind != ChatTemplateKind::Lfm2 &&
         state.engine->chat_template().find("<think>") != std::string::npos) {
         enable_thinking = 1;
     }
@@ -1238,6 +1239,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             if (lt == std::string_view::npos) return std::string_view::npos;
             if (s.compare(lt, 11, "<tool_call>") == 0) return lt;
             if (s.compare(lt, 18, "<zyphra_tool_call>") == 0) return lt;
+            if (s.compare(lt, 19, "<|tool_call_start|>") == 0) return lt;
             if (s.compare(lt, 9, "<function") == 0 && lt + 9 < s.size()) {
                 const char c = s[lt + 9];
                 if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '>' || c == '=') return lt;
@@ -1248,7 +1250,9 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     };
 
     auto tool_tag_hold_len = [](std::string_view s) -> size_t {
-        constexpr std::string_view kTags[3] = {"<function", "<tool_call>", "<zyphra_tool_call>"};
+        constexpr std::string_view kTags[4] = {
+            "<function", "<tool_call>", "<zyphra_tool_call>", "<|tool_call_start|>"
+        };
         size_t hold = 0;
         for (std::string_view tag : kTags) {
             const size_t max_k = std::min(s.size(), tag.size());
@@ -1386,12 +1390,17 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         emit_chunks(chunks);
     }
 
-    // Extract optional XML tool calls cleanly from assistant text using tool schemas.
+    // Extract optional tool calls cleanly from assistant text using tool schemas.
     std::string final_answer = full_raw_text;
     std::vector<ToolCallItem> tool_calls;
     if (!tools_json.empty()) {
         std::string cleaned;
-        parse_xml_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
+        if (full_raw_text.find("<|tool_call_start|>") != std::string::npos) {
+            parse_lfm2_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
+        }
+        if (tool_calls.empty()) {
+            parse_xml_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
+        }
         final_answer = std::move(cleaned);
         if (!tool_calls.empty() && trim(final_answer).empty()) {
             final_answer.clear();

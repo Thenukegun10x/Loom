@@ -29,6 +29,7 @@ enum class ChatTemplateKind : uint8_t {
     Plain = 2,    // role: content\n
     Zaya = 3,     // ChatML + always-present system turn, hybrid thinking, zyphra tool tags
     Inkling2 = 4, // <|message_system|><|content_text|>Thinking effort level: ...<|end_message|>
+    Lfm2 = 5,     // ChatML + List of tools + <|tool_call_start|>[fn(k='v')]<|tool_call_end|>
 };
 
 struct ChatRenderOptions {
@@ -62,5 +63,19 @@ size_t parse_xml_tool_calls(std::string_view text,
 size_t parse_xml_tool_calls(std::string_view text,
                             std::string& cleaned_text,
                             std::vector<ToolCallItem>& out_calls);
+
+// Parses LFM2 / LFM2.5 Pythonic tool calls:
+//   <|tool_call_start|>[func(arg1='val', arg2=42, arg3={"k": "v"})]<|tool_call_end|>
+// Handles single/double/triple-quoted strings with escapes, numbers, booleans
+// (true/false/True/False), null/None, nested lists/tuples/dicts, multiple calls
+// per block, multiple blocks, and optional JSON-schema typing via `tools_json`.
+size_t parse_lfm2_tool_calls(std::string_view text,
+                             const std::vector<std::string>& tools_json,
+                             std::string& cleaned_text,
+                             std::vector<ToolCallItem>& out_calls);
+
+size_t parse_lfm2_tool_calls(std::string_view text,
+                             std::string& cleaned_text,
+                             std::vector<ToolCallItem>& out_calls);
 
 } // namespace loom

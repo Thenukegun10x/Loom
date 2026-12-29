@@ -269,6 +269,71 @@ void test_harness_xml_edge_cases() {
     }
 }
 
+void test_lfm2_template_and_tool_parse() {
+    const std::string hint =
+        "{{- bos_token -}}<|tool_call_start|>[fn(k='v')]<|tool_call_end|><think>";
+    check(detect_chat_template_kind(hint) == ChatTemplateKind::Lfm2, "detects LFM2 chat template");
+
+    ChatRenderOptions opts;
+    opts.kind = ChatTemplateKind::Auto;
+    opts.template_hint = hint;
+    opts.tools_json = {
+        R"({"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"},"dry_run":{"type":"boolean"}}}}})"
+    };
+    ToolCallItem tc;
+    tc.name = "shell";
+    tc.arguments_json = R"({"command":"echo hello","timeout":30})";
+    const std::vector<ChatMessage> msgs = {
+        {"user", "just use the shell and use echo hello", "", {}},
+        {"assistant", "", "Thinking.", {tc}},
+        {"tool", "hello", "", {}},
+    };
+    const std::string rendered = render_chat_prompt(msgs, opts);
+    const std::string expected =
+        "<|im_start|>system\nList of tools: [" + opts.tools_json[0] + "]<|im_end|>\n"
+        "<|im_start|>user\njust use the shell and use echo hello<|im_end|>\n"
+        "<|im_start|>assistant\n<think>Thinking.</think><|tool_call_start|>[shell(command='echo hello', timeout=30)]<|tool_call_end|><|im_end|>\n"
+        "<|im_start|>tool\nhello<|im_end|>\n"
+        "<|im_start|>assistant\n";
+    check(rendered == expected, "LFM2 multi-turn template matches jinja format");
+
+    // Simple screenshot case.
+    std::string cleaned;
+    std::vector<ToolCallItem> calls;
+    check(parse_lfm2_tool_calls("<|tool_call_start|>[shell(command='echo hello')]<|tool_call_end|>",
+                                opts.tools_json, cleaned, calls) == 1,
+          "parses screenshot LFM2 shell tool call");
+    check(cleaned.empty(), "strips LFM2 tool call tag cleanly");
+    if (calls.size() == 1) {
+        check(calls[0].name == "shell", "LFM2 tool call name");
+        check(calls[0].arguments_json == R"({"command":"echo hello"})", "LFM2 tool call JSON args");
+    }
+
+    // Multiple calls, escapes, Python literals, nested dict/list, surrounding text.
+    const std::string complex =
+        "Running now.\n"
+        "<|tool_call_start|>["
+        "shell(command='echo \"hi\" && printf \\'ok\\'', timeout=15, dry_run=False), "
+        "search(query=\"a\\nb\", tags=['x', 'y'], meta={'k': True, 'v': None, 'n': 3.5})"
+        "]<|tool_call_end|>\nDone.";
+    check(parse_lfm2_tool_calls(complex, opts.tools_json, cleaned, calls) == 2,
+          "parses 2 complex LFM2 tool calls");
+    check(cleaned == "Running now.\n\nDone.", "preserves pre/post text around LFM2 tool block");
+    if (calls.size() == 2) {
+        check(calls[0].name == "shell" &&
+                  calls[0].arguments_json == R"({"command":"echo \"hi\" && printf 'ok'","timeout":15,"dry_run":false})",
+              "LFM2 handles escaped quotes, &&, int, and Python False");
+        check(calls[1].name == "search" &&
+                  calls[1].arguments_json == R"({"query":"a\nb","tags":["x","y"],"meta":{"k":true,"v":null,"n":3.5}})",
+              "LFM2 handles double quotes, lists, dicts, True, None, float");
+    }
+
+    // Unclosed tag is left intact.
+    const std::string unclosed = "<|tool_call_start|>[shell(command='echo hi')";
+    check(parse_lfm2_tool_calls(unclosed, opts.tools_json, cleaned, calls) == 0 && cleaned == unclosed,
+          "leaves unclosed LFM2 tool call untouched");
+}
+
 } // namespace
 
 int main() {
@@ -277,6 +342,7 @@ int main() {
     test_tool_responses_grouped();
     test_harness_xml_edge_cases();
     test_zaya_template();
+    test_lfm2_template_and_tool_parse();
     if (g_failures == 0) {
         std::printf("[test_chat_template] ALL CHECKS PASSED\n");
         return 0;

@@ -634,6 +634,352 @@ std::string extract_eq_tag_name(std::string_view after_tag_eq) {
     return xml_unescape_basic(name);
 }
 
+bool is_py_ident_start(char c) {
+    return std::isalpha(static_cast<unsigned char>(c)) || c == '_';
+}
+
+bool is_py_ident_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '-';
+}
+
+void append_utf8_codepoint(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+bool parse_hex4(std::string_view s, size_t pos, uint32_t& out) {
+    if (pos + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        const char c = s[pos + i];
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(10 + c - 'a');
+        else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(10 + c - 'A');
+        else return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_py_string(std::string_view s, size_t& pos, std::string& out) {
+    out.clear();
+    if (pos >= s.size() || (s[pos] != '\'' && s[pos] != '"')) return false;
+    const char q = s[pos];
+    const bool triple = (pos + 2 < s.size() && s[pos + 1] == q && s[pos + 2] == q);
+    pos += triple ? 3 : 1;
+    while (pos < s.size()) {
+        if (triple) {
+            if (pos + 2 < s.size() && s[pos] == q && s[pos + 1] == q && s[pos + 2] == q) {
+                pos += 3;
+                return true;
+            }
+        } else if (s[pos] == q) {
+            ++pos;
+            return true;
+        }
+        if (s[pos] == '\\' && pos + 1 < s.size()) {
+            const char e = s[pos + 1];
+            if (e == 'n') { out.push_back('\n'); pos += 2; continue; }
+            if (e == 'r') { out.push_back('\r'); pos += 2; continue; }
+            if (e == 't') { out.push_back('\t'); pos += 2; continue; }
+            if (e == 'b') { out.push_back('\b'); pos += 2; continue; }
+            if (e == 'f') { out.push_back('\f'); pos += 2; continue; }
+            if (e == '\\' || e == '\'' || e == '"' || e == '/') { out.push_back(e); pos += 2; continue; }
+            if (e == 'u') {
+                uint32_t cp = 0;
+                if (parse_hex4(s, pos + 2, cp)) {
+                    pos += 6;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                        uint32_t low = 0;
+                        if (parse_hex4(s, pos + 2, low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                            pos += 6;
+                        }
+                    }
+                    append_utf8_codepoint(out, cp);
+                    continue;
+                }
+            }
+            out.push_back('\\');
+            out.push_back(e);
+            pos += 2;
+            continue;
+        }
+        out.push_back(s[pos++]);
+    }
+    return false;
+}
+
+void skip_ws(std::string_view s, size_t& pos) {
+    while (pos < s.size() && is_ascii_ws(s[pos])) ++pos;
+}
+
+bool parse_py_value_to_json(std::string_view s, size_t& pos, std::string& json_out, std::string& raw_out,
+                            uint32_t depth = 0) {
+    if (depth > 32u) return false;
+    skip_ws(s, pos);
+    if (pos >= s.size()) return false;
+    const char c = s[pos];
+    if (c == '\'' || c == '"') {
+        if (!parse_py_string(s, pos, raw_out)) return false;
+        json_out = json_quote(raw_out);
+        return true;
+    }
+    if (c == '[' || c == '(') {
+        const char close_ch = (c == '[') ? ']' : ')';
+        ++pos;
+        std::string arr = "[";
+        bool first = true;
+        while (pos < s.size()) {
+            skip_ws(s, pos);
+            if (pos >= s.size()) return false;
+            if (s[pos] == close_ch) {
+                ++pos;
+                arr.push_back(']');
+                raw_out = arr;
+                json_out = std::move(arr);
+                return true;
+            }
+            if (!first) {
+                if (s[pos] != ',') return false;
+                ++pos;
+                skip_ws(s, pos);
+                if (pos < s.size() && s[pos] == close_ch) {
+                    ++pos;
+                    arr.push_back(']');
+                    raw_out = arr;
+                    json_out = std::move(arr);
+                    return true;
+                }
+            }
+            std::string ej, er;
+            if (!parse_py_value_to_json(s, pos, ej, er, depth + 1u)) return false;
+            if (!first) arr.push_back(',');
+            arr.append(ej);
+            first = false;
+        }
+        return false;
+    }
+    if (c == '{') {
+        ++pos;
+        std::string obj = "{";
+        bool first = true;
+        while (pos < s.size()) {
+            skip_ws(s, pos);
+            if (pos >= s.size()) return false;
+            if (s[pos] == '}') {
+                ++pos;
+                obj.push_back('}');
+                raw_out = obj;
+                json_out = std::move(obj);
+                return true;
+            }
+            if (!first) {
+                if (s[pos] != ',') return false;
+                ++pos;
+                skip_ws(s, pos);
+                if (pos < s.size() && s[pos] == '}') {
+                    ++pos;
+                    obj.push_back('}');
+                    raw_out = obj;
+                    json_out = std::move(obj);
+                    return true;
+                }
+            }
+            std::string key;
+            if (s[pos] == '\'' || s[pos] == '"') {
+                if (!parse_py_string(s, pos, key)) return false;
+            } else {
+                const size_t ks = pos;
+                while (pos < s.size() && is_py_ident_char(s[pos])) ++pos;
+                if (pos == ks) return false;
+                key.assign(s.substr(ks, pos - ks));
+            }
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos] != ':') return false;
+            ++pos;
+            std::string vj, vr;
+            if (!parse_py_value_to_json(s, pos, vj, vr, depth + 1u)) return false;
+            if (!first) obj.push_back(',');
+            obj.append(json_quote(key));
+            obj.push_back(':');
+            obj.append(vj);
+            first = false;
+        }
+        return false;
+    }
+    const size_t start = pos;
+    while (pos < s.size() && !is_ascii_ws(s[pos]) && s[pos] != ',' && s[pos] != ')' &&
+           s[pos] != ']' && s[pos] != '}') {
+        ++pos;
+    }
+    if (pos == start) return false;
+    const std::string_view tok = s.substr(start, pos - start);
+    raw_out.assign(tok);
+    if (tok == "True" || tok == "true") { json_out = "true"; return true; }
+    if (tok == "False" || tok == "false") { json_out = "false"; return true; }
+    if (tok == "None" || tok == "null") { json_out = "null"; return true; }
+    if (is_valid_json_number(tok)) { json_out.assign(tok); return true; }
+    json_out = json_quote(tok);
+    return true;
+}
+
+bool parse_lfm2_call_list(std::string_view body, const ToolSchemaMap& schemas,
+                          std::vector<ToolCallItem>& out_calls) {
+    size_t pos = 0;
+    skip_ws(body, pos);
+    bool bracketed = false;
+    if (pos < body.size() && body[pos] == '[') {
+        bracketed = true;
+        ++pos;
+    }
+    std::vector<ToolCallItem> parsed;
+    while (pos < body.size()) {
+        skip_ws(body, pos);
+        if (pos >= body.size()) break;
+        if (bracketed && body[pos] == ']') {
+            ++pos;
+            break;
+        }
+        if (body[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        const size_t ns = pos;
+        if (!is_py_ident_start(body[pos])) return false;
+        ++pos;
+        while (pos < body.size() && is_py_ident_char(body[pos])) ++pos;
+        std::string fname(body.substr(ns, pos - ns));
+        skip_ws(body, pos);
+        if (pos >= body.size() || body[pos] != '(') return false;
+        ++pos;
+
+        ToolCallItem item;
+        item.call_id = make_call_id();
+        item.name = std::move(fname);
+        const ParamSchemaMap* pschema = nullptr;
+        if (auto sit = schemas.find(item.name); sit != schemas.end()) pschema = &sit->second;
+
+        std::string args = "{";
+        bool first_arg = true;
+        bool closed = false;
+        while (pos < body.size()) {
+            skip_ws(body, pos);
+            if (pos >= body.size()) return false;
+            if (body[pos] == ')') {
+                ++pos;
+                closed = true;
+                break;
+            }
+            if (!first_arg) {
+                if (body[pos] != ',') return false;
+                ++pos;
+                skip_ws(body, pos);
+                if (pos < body.size() && body[pos] == ')') {
+                    ++pos;
+                    closed = true;
+                    break;
+                }
+            }
+            const size_t as = pos;
+            if (pos >= body.size() || !is_py_ident_start(body[pos])) return false;
+            ++pos;
+            while (pos < body.size() && is_py_ident_char(body[pos])) ++pos;
+            std::string aname(body.substr(as, pos - as));
+            skip_ws(body, pos);
+            if (pos >= body.size() || body[pos] != '=') return false;
+            ++pos;
+            std::string vjson, vraw;
+            if (!parse_py_value_to_json(body, pos, vjson, vraw)) return false;
+            if (pschema) {
+                if (auto pit = pschema->find(aname); pit != pschema->end()) {
+                    const uint32_t tm = pit->second;
+                    if (!vjson.empty() && vjson.front() == '"' && (tm & kTyString) == 0u && tm != 0u) {
+                        vjson = format_param_json_value(vraw, tm);
+                    }
+                }
+            }
+            if (!first_arg) args.push_back(',');
+            args.append(json_quote(aname));
+            args.push_back(':');
+            args.append(vjson);
+            item.params.emplace_back(std::move(aname), std::move(vraw));
+            first_arg = false;
+        }
+        if (!closed) return false;
+        args.push_back('}');
+        item.arguments_json = std::move(args);
+        parsed.push_back(std::move(item));
+    }
+    if (parsed.empty()) return false;
+    for (auto& it : parsed) out_calls.push_back(std::move(it));
+    return true;
+}
+
+std::string format_lfm2_arg_value(const JsonValue& v) {
+    if (v.is_string()) return "'" + std::get<std::string>(v.v) + "'";
+    if (v.is_object() || v.is_array()) return json_compact_value(v);
+    if (v.is_bool()) return std::get<bool>(v.v) ? "true" : "false";
+    if (v.is_null()) return "null";
+    return json_compact_value(v);
+}
+
+std::string format_lfm2_tool_calls(const std::vector<ToolCallItem>& calls) {
+    std::string out = "<|tool_call_start|>[";
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i > 0) out.append(", ");
+        const auto& tc = calls[i];
+        out.append(tc.name);
+        out.push_back('(');
+        bool wrote = false;
+        if (!tc.arguments_json.empty()) {
+            JsonValue parsed;
+            JsonParser ap(tc.arguments_json, 32u);
+            if (ap.parse(parsed) && parsed.is_object()) {
+                const auto& obj = std::get<JsonObject>(parsed.v);
+                std::vector<std::string> keys;
+                keys.reserve(obj.size());
+                for (const auto& [k, _] : obj) keys.push_back(k);
+                std::sort(keys.begin(), keys.end());
+                for (size_t ki = 0; ki < keys.size(); ++ki) {
+                    if (ki > 0) out.append(", ");
+                    out.append(keys[ki]);
+                    out.push_back('=');
+                    out.append(format_lfm2_arg_value(obj.at(keys[ki])));
+                }
+                wrote = true;
+            }
+        }
+        if (!wrote) {
+            for (size_t pi = 0; pi < tc.params.size(); ++pi) {
+                if (pi > 0) out.append(", ");
+                out.append(tc.params[pi].first);
+                out.append("='");
+                out.append(tc.params[pi].second);
+                out.push_back('\'');
+            }
+        }
+        out.push_back(')');
+    }
+    out.append("]<|tool_call_end|>");
+    return out;
+}
+
 } // namespace
 
 ChatTemplateKind detect_chat_template_kind(std::string_view template_hint) {
@@ -644,6 +990,9 @@ ChatTemplateKind detect_chat_template_kind(std::string_view template_hint) {
     if (template_hint.find("<zyphra_tool_call>") != std::string_view::npos ||
         template_hint.find("enable_thinking == 'hybrid'") != std::string_view::npos) {
         return ChatTemplateKind::Zaya;
+    }
+    if (template_hint.find("<|tool_call_start|>") != std::string_view::npos) {
+        return ChatTemplateKind::Lfm2;
     }
     if (template_hint.find("<|im_start|>") != std::string_view::npos) {
         return ChatTemplateKind::ChatML;
@@ -821,6 +1170,58 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
                 out.append("<think>\n");
             } else {
                 out.append("<think>");
+            }
+        }
+        return out;
+    }
+
+    if (kind == ChatTemplateKind::Lfm2) {
+        std::string out;
+        if (!opts.bos_token.empty()) out.append(opts.bos_token);
+
+        const bool first_is_sys = !messages.empty() && (normalize_role(messages[0].role) == "system");
+        std::string sys_prompt = first_is_sys ? messages[0].content : std::string();
+        if (!opts.tools_json.empty()) {
+            if (!sys_prompt.empty()) sys_prompt.push_back('\n');
+            sys_prompt.append("List of tools: [");
+            for (size_t i = 0; i < opts.tools_json.size(); ++i) {
+                if (i > 0) sys_prompt.append(", ");
+                sys_prompt.append(opts.tools_json[i]);
+            }
+            sys_prompt.push_back(']');
+        }
+        if (!sys_prompt.empty()) {
+            out.append("<|im_start|>system\n");
+            out.append(sys_prompt);
+            out.append("<|im_end|>\n");
+        }
+
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const std::string role = normalize_role(messages[i].role);
+            if (i == 0 && role == "system") continue;
+            out.append("<|im_start|>");
+            out.append(role);
+            out.push_back('\n');
+            if (role == "assistant") {
+                if (!messages[i].reasoning_content.empty()) {
+                    out.append("<think>");
+                    out.append(messages[i].reasoning_content);
+                    out.append("</think>");
+                }
+                out.append(messages[i].content);
+                if (!messages[i].tool_calls.empty()) {
+                    out.append(format_lfm2_tool_calls(messages[i].tool_calls));
+                }
+            } else {
+                out.append(messages[i].content);
+            }
+            out.append("<|im_end|>\n");
+        }
+
+        if (opts.add_generation_prompt) {
+            out.append("<|im_start|>assistant\n");
+            if (opts.enable_thinking == 1) {
+                out.append("<think>\n");
             }
         }
         return out;
@@ -1067,6 +1468,50 @@ size_t parse_xml_tool_calls(std::string_view text,
                             std::vector<ToolCallItem>& out_calls) {
     static const std::vector<std::string> kNoTools;
     return parse_xml_tool_calls(text, kNoTools, cleaned_text, out_calls);
+}
+
+size_t parse_lfm2_tool_calls(std::string_view text,
+                             const std::vector<std::string>& tools_json,
+                             std::string& cleaned_text,
+                             std::vector<ToolCallItem>& out_calls) {
+    cleaned_text.clear();
+    out_calls.clear();
+    constexpr std::string_view kOpen = "<|tool_call_start|>";
+    constexpr std::string_view kClose = "<|tool_call_end|>";
+    const ToolSchemaMap schemas = build_tool_schemas(tools_json);
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t os = text.find(kOpen, pos);
+        if (os == std::string_view::npos) {
+            cleaned_text.append(text.substr(pos));
+            break;
+        }
+        const size_t body_start = os + kOpen.size();
+        const size_t ce = text.find(kClose, body_start);
+        if (ce == std::string_view::npos) {
+            cleaned_text.append(text.substr(pos));
+            break;
+        }
+        const std::string_view body = text.substr(body_start, ce - body_start);
+        const size_t prev_count = out_calls.size();
+        if (parse_lfm2_call_list(body, schemas, out_calls) && out_calls.size() > prev_count) {
+            cleaned_text.append(text.substr(pos, os - pos));
+            pos = ce + kClose.size();
+        } else {
+            const size_t next_pos = ce + kClose.size();
+            cleaned_text.append(text.substr(pos, next_pos - pos));
+            pos = next_pos;
+        }
+    }
+    return out_calls.size();
+}
+
+size_t parse_lfm2_tool_calls(std::string_view text,
+                             std::string& cleaned_text,
+                             std::vector<ToolCallItem>& out_calls) {
+    static const std::vector<std::string> kNoTools;
+    return parse_lfm2_tool_calls(text, kNoTools, cleaned_text, out_calls);
 }
 
 } // namespace loom
