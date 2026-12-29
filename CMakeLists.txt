@@ -343,6 +343,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_dflash2_gather_rows_bf16
     flydsl_kv_tree_compact_bf16
     flydsl_lfm3_shortconv_commit_bf16
+    flydsl_lfm3_shortconv_commit_k3_bf16
     flydsl_layernorm_bf16
     flydsl_bias_gelu_bf16
     flydsl_bias_add_bf16
@@ -352,6 +353,11 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_dflare_rnn_gates_bf16
     flydsl_dflare_emb_i8_bf16
     flydsl_lfm3_audio_sdpa_bf16
+    flydsl_lfm3_shortconv_k3_bf16
+    flydsl_sdpa_kv_d64_bf16
+    flydsl_loom_decode_d64_splitk_bf16
+    flydsl_loom_decode_d64_combine_bf16
+    flydsl_sdpa_kv_wmma_d64_bf16
   )
 
   if(WIN32)
@@ -423,6 +429,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_kv_i8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/inkling_decode_opt.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/lfm3.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/sdpa_d64.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dflash2.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"

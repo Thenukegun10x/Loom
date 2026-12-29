@@ -1605,6 +1605,7 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     cfg.first_k_dense_replace = static_cast<uint32_t>(meta_u64("model.first_k_dense_replace", 0));
     cfg.routed_scaling_factor = meta_f64("model.routed_scaling_factor", 1.0);
     cfg.norm_topk_prob = meta_bool("model.norm_topk_prob", true);
+    cfg.use_expert_bias = meta_bool("model.use_expert_bias", false);
     cfg.router_score_fn = meta_string("model.router_score_fn", "");
     cfg.cca_time0 = static_cast<uint32_t>(meta_u64("model.cca_time0", 2));
     cfg.cca_time1 = static_cast<uint32_t>(meta_u64("model.cca_time1", 2));
@@ -1660,9 +1661,9 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
         cfg.num_hidden_layers == 0 || cfg.num_attention_heads == 0 || cfg.vocab_size == 0) {
         return Status::error(StatusCode::VerifyFailed, "loom META missing required model dimensions");
     }
-    if (cfg.is_lfm3() && cfg.layer_kinds.size() != cfg.num_hidden_layers) {
+    if (cfg.is_lfm_hybrid() && cfg.layer_kinds.size() != cfg.num_hidden_layers) {
         return Status::error(StatusCode::VerifyFailed,
-                             "loom META lfm3 requires model.layer_types matching model.num_layers");
+                             "loom META lfm hybrid requires model.layer_types matching model.num_layers");
     }
     if (cfg.head_dim == 0) {
         if ((cfg.hidden_size % cfg.num_attention_heads) != 0) {

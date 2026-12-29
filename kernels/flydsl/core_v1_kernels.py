@@ -1860,7 +1860,13 @@ from inkling import (
     make_inkling_shortconv_launcher,
     make_inkling_softcap_launcher,
 )
-from lfm3 import make_lfm3_shortconv_launcher, make_lfm3_shortconv_tree_launcher
+from lfm3 import make_lfm3_shortconv_k3_launcher, make_lfm3_shortconv_launcher, make_lfm3_shortconv_tree_launcher
+from sdpa_d64 import (
+    make_loom_decode_d64_combine_launcher,
+    make_loom_decode_d64_splitk_launcher,
+    make_sdpa_kv_d64_launcher,
+    make_sdpa_kv_wmma_d64_launcher,
+)
 from dflash2 import (
     make_dflash2_dconv_launcher,
     make_dflash2_topk_launcher,
@@ -1870,6 +1876,7 @@ from dflash2 import (
     make_dflash2_gather_rows_launcher,
     make_kv_tree_compact_launcher,
     make_lfm3_shortconv_commit_launcher,
+    make_lfm3_shortconv_commit_k3_launcher,
 )
 from dflare import (
     make_dflare_fuse_norm_launcher,
@@ -1963,8 +1970,14 @@ FACTORIES = {
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
     "sdpa_kv_sf_wmma": make_sdpa_kv_sf_wmma_launcher,
     "lfm3_shortconv": make_lfm3_shortconv_launcher,
+    "lfm3_shortconv_k3": make_lfm3_shortconv_k3_launcher,
+    "sdpa_kv_d64": make_sdpa_kv_d64_launcher,
+    "loom_decode_d64_splitk": make_loom_decode_d64_splitk_launcher,
+    "loom_decode_d64_combine": make_loom_decode_d64_combine_launcher,
+    "sdpa_kv_wmma_d64": make_sdpa_kv_wmma_d64_launcher,
     "lfm3_shortconv_tree": make_lfm3_shortconv_tree_launcher,
     "lfm3_shortconv_commit": make_lfm3_shortconv_commit_launcher,
+    "lfm3_shortconv_commit_k3": make_lfm3_shortconv_commit_k3_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
     "dflash2_topk": make_dflash2_topk_launcher,
     "dflash2_top2": make_dflash2_top2_launcher,

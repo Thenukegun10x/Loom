@@ -138,6 +138,62 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
                     _store_vec(atom, vec_w, elem_ty, ky1, kc_d, dst_v + vecs_per_half)
                     _store_vec(atom, vec_w, elem_ty, vx0, vc_d, dst_v)
                     _store_vec(atom, vec_w, elem_ty, vx1, vc_d, dst_v + vecs_per_half)
+        elif interleaved == 0 and half_d == 32:
+            # Fast D=64 non-interleaved wave32 path (100% 128-bit BufferCopy128b, zero LDS, zero barriers).
+            vecs_per_half = 32 // vec_w          # 4 (bf16/fp16) or 8 (fp32)
+            heads_per_wave = 32 // vecs_per_half # 8 (bf16/fp16) or 4 (fp32)
+            h_idx = fx.block_idx.y * heads_per_wave + (tid // vecs_per_half)
+            vd = tid % vecs_per_half
+
+            if m < M and h_idx < total_h:
+                atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
+                cos_t = fx.rocdl.make_buffer_tensor(fx.make_view(COS, fx.make_layout(KV_CAP * 32, 1)))
+                sin_t = fx.rocdl.make_buffer_tensor(fx.make_view(SIN, fx.make_layout(KV_CAP * 32, 1)))
+                cos_d = fx.logical_divide(cos_t, fx.make_layout(vec_w, 1))
+                sin_d = fx.logical_divide(sin_t, fx.make_layout(vec_w, 1))
+                cs_vidx = rot_pos * vecs_per_half + vd
+
+                if h_idx < HQ:
+                    q_t = fx.rocdl.make_buffer_tensor(fx.make_view(Q, fx.make_layout(M * HQ * 64, 1)))
+                    qo_t = fx.rocdl.make_buffer_tensor(fx.make_view(QO, fx.make_layout(M * HQ * 64, 1)))
+                    q_d = fx.logical_divide(q_t, fx.make_layout(vec_w, 1))
+                    qo_d = fx.logical_divide(qo_t, fx.make_layout(vec_w, 1))
+                    base_v = (m * HQ + h_idx) * (2 * vecs_per_half) + vd
+                    x0 = _load_vec(atom, vec_w, elem_ty, q_d, base_v)
+                    x1 = _load_vec(atom, vec_w, elem_ty, q_d, base_v + vecs_per_half)
+                    if valid_rot:
+                        c = _load_vec(atom, vec_w, elem_ty, cos_d, cs_vidx)
+                        s = _load_vec(atom, vec_w, elem_ty, sin_d, cs_vidx)
+                        y0, y1 = _rope_vec_math(dtype_str, elem_ty, x0, x1, c, s)
+                        _store_vec(atom, vec_w, elem_ty, y0, qo_d, base_v)
+                        _store_vec(atom, vec_w, elem_ty, y1, qo_d, base_v + vecs_per_half)
+                    else:
+                        _store_vec(atom, vec_w, elem_ty, x0, qo_d, base_v)
+                        _store_vec(atom, vec_w, elem_ty, x1, qo_d, base_v + vecs_per_half)
+                elif valid_pos:
+                    hk = h_idx - HQ
+                    k_t = fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(M * HKV * 64, 1)))
+                    v_t = fx.rocdl.make_buffer_tensor(fx.make_view(V, fx.make_layout(M * HKV * 64, 1)))
+                    kc_t = fx.rocdl.make_buffer_tensor(fx.make_view(KC, fx.make_layout(KV_CAP * HKV * 64, 1)))
+                    vc_t = fx.rocdl.make_buffer_tensor(fx.make_view(VC, fx.make_layout(KV_CAP * HKV * 64, 1)))
+                    k_d = fx.logical_divide(k_t, fx.make_layout(vec_w, 1))
+                    v_d = fx.logical_divide(v_t, fx.make_layout(vec_w, 1))
+                    kc_d = fx.logical_divide(kc_t, fx.make_layout(vec_w, 1))
+                    vc_d = fx.logical_divide(vc_t, fx.make_layout(vec_w, 1))
+                    src_v = (m * HKV + hk) * (2 * vecs_per_half) + vd
+                    dst_v = (pos * HKV + hk) * (2 * vecs_per_half) + vd
+
+                    kx0 = _load_vec(atom, vec_w, elem_ty, k_d, src_v)
+                    kx1 = _load_vec(atom, vec_w, elem_ty, k_d, src_v + vecs_per_half)
+                    vx0 = _load_vec(atom, vec_w, elem_ty, v_d, src_v)
+                    vx1 = _load_vec(atom, vec_w, elem_ty, v_d, src_v + vecs_per_half)
+                    c = _load_vec(atom, vec_w, elem_ty, cos_d, cs_vidx)
+                    s = _load_vec(atom, vec_w, elem_ty, sin_d, cs_vidx)
+                    ky0, ky1 = _rope_vec_math(dtype_str, elem_ty, kx0, kx1, c, s)
+                    _store_vec(atom, vec_w, elem_ty, ky0, kc_d, dst_v)
+                    _store_vec(atom, vec_w, elem_ty, ky1, kc_d, dst_v + vecs_per_half)
+                    _store_vec(atom, vec_w, elem_ty, vx0, vc_d, dst_v)
+                    _store_vec(atom, vec_w, elem_ty, vx1, vc_d, dst_v + vecs_per_half)
         else:
             # Generic scalar fallback (one head per CTA).
             h_idx = fx.block_idx.y
@@ -208,10 +264,16 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         stream: fx.Stream = fx.Stream(None),
     ):
         total_h = HQ + HKV
-        vecs_per_half = 64 // vec_w
-        heads_per_wave = 32 // vecs_per_half
-        fast_grid_y = (total_h + (heads_per_wave - 1)) // heads_per_wave
-        grid_y = ((interleaved == 0) & (D == 128)).select(fast_grid_y, total_h)
+        vecs_per_half_128 = 64 // vec_w
+        heads_per_wave_128 = 32 // vecs_per_half_128
+        fast_grid_y_128 = (total_h + (heads_per_wave_128 - 1)) // heads_per_wave_128
+        vecs_per_half_64 = 32 // vec_w
+        heads_per_wave_64 = 32 // vecs_per_half_64
+        fast_grid_y_64 = (total_h + (heads_per_wave_64 - 1)) // heads_per_wave_64
+        grid_y = ((interleaved == 0) & (D == 128)).select(
+            fast_grid_y_128,
+            ((interleaved == 0) & (D == 64)).select(fast_grid_y_64, total_h),
+        )
         _rope_kv_append_kernel(
             Q, K, V, COS, SIN, POS, TREE_DEPTH, KC, VC, QO, M, HQ, HKV, D, KV_CAP, interleaved, tree_mode
         ).launch(

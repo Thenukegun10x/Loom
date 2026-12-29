@@ -34,6 +34,7 @@ struct ModelConfig {
     uint32_t first_k_dense_replace = 0;
     double routed_scaling_factor = 1.0;
     bool norm_topk_prob = true;
+    bool use_expert_bias = false;
     std::string router_score_fn; // "" = auto ("sigmoid" if router bias exists, else "softmax")
     // Zaya / CCA attention extensions
     uint32_t cca_time0 = 2;
@@ -74,6 +75,8 @@ struct ModelConfig {
     bool is_zaya() const { return model_type == "zaya"; }
     bool is_inkling2_loop() const { return model_type == "inkling2_loop"; }
     bool is_lfm3() const { return model_type == "lfm3"; }
+    bool is_lfm2_moe() const { return model_type == "lfm2_moe"; }
+    bool is_lfm_hybrid() const { return is_lfm3() || is_lfm2_moe(); }
     uint8_t lfm3_layer_kind(uint32_t l) const {
         return l < layer_kinds.size() ? layer_kinds[l] : static_cast<uint8_t>(0);
     }

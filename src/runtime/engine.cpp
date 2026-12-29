@@ -966,7 +966,8 @@ Status build_decoder_graph(const OpsetRegistry& opset,
 Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
                                  const WeightStore& weights, const LoomContainer* loom_c,
                                  void* hidden_ptr,
-                                 Graph& out_graph, std::vector<InputBind>& out_binds) {
+                                 Graph& out_graph, std::vector<InputBind>& out_binds,
+                                 int32_t act_group_override = -1) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -977,7 +978,7 @@ Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& c
     };
     auto bind_w = [&](const std::string& name, uint32_t& tid) -> Status {
         const WeightTensor* wt = weights.find(name);
-        if (!wt) return Status::error(StatusCode::NotFound, "missing LFM3 lm-head weight: " + name);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing LFM lm-head weight: " + name);
         return bind_in(name, wt->desc, wt->device_ptr, tid);
     };
     const int64_t H = static_cast<int64_t>(cfg.hidden_size);
@@ -996,7 +997,31 @@ Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& c
     AttrMap la;
     la.set("trans_b", true);
     const WeightTensor* lm_wt = weights.find(lm_name);
-    if (lm_wt && lm_wt->desc.dtype == DType::INT8) {
+    if (lm_wt && lm_wt->desc.dtype == DType::INT4_SYM_G) {
+        if (!loom_c) return Status::error(StatusCode::VerifyFailed, "LFM INT4 lm_head requires .loom QMET");
+        const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(lm_name);
+        if (!qe || qe->scale_tensor.empty()) {
+            return Status::error(StatusCode::VerifyFailed, "missing QMET for LFM INT4 lm_head: " + lm_name);
+        }
+        uint32_t ws_tid = 0;
+        if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+        const int64_t wg = static_cast<int64_t>(qe->group_size);
+        const int64_t k_dim = lm_wt->desc.dims[lm_wt->desc.rank - 1];
+        const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+        int64_t ag = act_group_override;
+        if (ag < 0) {
+            if (rb == 128 && wg == k_dim) ag = 0;
+            else if (rb == 128) ag = 128;
+            else ag = 32;
+        }
+        AttrMap qa;
+        qa.set("trans_b", true);
+        qa.set("group_size", wg);
+        qa.set("act_group_size", ag);
+        qa.set("rot_block", rb);
+        qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+        if (Status st = gb.add_node("core", "linear_i4_w4a8", {tmp[0], w_lm, ws_tid}, 1, qa, {}, lo); !st) return st;
+    } else if (lm_wt && lm_wt->desc.dtype == DType::INT8) {
         if (!loom_c) return Status::error(StatusCode::VerifyFailed, "LFM3 INT8 lm_head requires .loom QMET");
         const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(lm_name);
         if (!qe || qe->scale_tensor.empty()) {
@@ -1521,6 +1546,634 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
         if (Status st = gb.mark_output(amax[0], "greedy_tok"); !st) return st;
     }
     if (Status st = mark_lfm3_taps(); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
+                                    const WeightStore& weights, const LoomContainer* loom_c,
+                                    int32_t act_group_override, KvCache& kv, uint32_t M,
+                                    bool emit_lm_head, void* d_tok_ids,
+                                    void* d_cos_full, void* d_sin_full,
+                                    void* d_cos_slide, void* d_sin_slide,
+                                    const std::vector<void*>& conv_states,
+                                    Graph& out_graph, std::vector<InputBind>& out_binds,
+                                    void* d_greedy_tok = nullptr, void* d_emb_in = nullptr,
+                                    const std::vector<int32_t>* tap_layers = nullptr,
+                                    bool emit_conv_gated = false) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    auto bind_w = [&](const std::string& name, uint32_t& tid) -> Status {
+        const WeightTensor* wt = weights.find(name);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing LFM2 MoE weight: " + name);
+        return bind_in(name, wt->desc, wt->device_ptr, tid);
+    };
+    const uint32_t conv_k = cfg.conv_cache_size ? cfg.conv_cache_size : 3u;
+    if (M == 0 || cfg.num_hidden_layers == 0 ||
+        (cfg.head_dim != 64 && cfg.head_dim != 128) ||
+        cfg.num_attention_heads == 0 || cfg.num_key_value_heads == 0 ||
+        (cfg.num_attention_heads % cfg.num_key_value_heads) != 0 ||
+        (conv_k != 3u && conv_k != 7u)) {
+        return Status::error(StatusCode::Unsupported,
+                             "unsupported LFM2 MoE dimensions (expects head_dim in {64,128}, conv_L_cache in {3,7})");
+    }
+    if (kv.kv_desc().dtype != DType::BF16) {
+        return Status::error(StatusCode::Unsupported, "LFM2 MoE currently requires BF16 KV cache");
+    }
+
+    const int64_t Mi = static_cast<int64_t>(M);
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    const int64_t HQ = static_cast<int64_t>(cfg.num_attention_heads);
+    const int64_t HKV = static_cast<int64_t>(cfg.num_key_value_heads);
+    const int64_t D = static_cast<int64_t>(cfg.head_dim);
+    const int64_t QDIM = HQ * D;
+    const uint32_t max_seq = kv.config().max_seq_len;
+
+    uint32_t pos_tid = 0, seq_tid = 0;
+    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), kv.pos_ids_ptr(), pos_tid); !st) return st;
+    if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_tid); !st) return st;
+    uint32_t cos_full = 0, sin_full = 0, cos_slide = 0, sin_slide = 0;
+    if (Status st = bind_in("cos_full", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_cos_full, cos_full); !st) return st;
+    if (Status st = bind_in("sin_full", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_sin_full, sin_full); !st) return st;
+    if (Status st = bind_in("cos_slide", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_cos_slide, cos_slide); !st) return st;
+    if (Status st = bind_in("sin_slide", TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(max_seq), D / 2}), d_sin_slide, sin_slide); !st) return st;
+
+    uint32_t w_emb = 0;
+    uint32_t h = 0;
+    if (d_emb_in) {
+        if (Status st = bind_in("emb_in", TensorDesc::make_dense(DType::BF16, {Mi, H}), d_emb_in, h); !st) return st;
+    } else {
+        uint32_t tok_tid = 0;
+        if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_tid); !st) return st;
+        if (Status st = bind_w("model.embed_tokens.weight", w_emb); !st) return st;
+        std::vector<uint32_t> eo;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, eo); !st) return st;
+        h = eo[0];
+    }
+
+    AttrMap norm_attrs;
+    norm_attrs.set("eps", cfg.rms_norm_eps);
+    AttrMap lin_attrs;
+    lin_attrs.set("trans_b", true);
+    AttrMap rope_attrs;
+    rope_attrs.set("head_dim", D);
+    rope_attrs.set("interleaved", false);
+
+    auto rmsnorm = [&](uint32_t x, const std::string& wn, uint32_t& out) -> Status {
+        uint32_t w = 0;
+        if (Status st = bind_w(wn, w); !st) return st;
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "rmsnorm", {x, w}, 1, norm_attrs, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+    auto linear = [&](uint32_t x, const std::string& wn, uint32_t& out) -> Status {
+        const WeightTensor* wt = weights.find(wn);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing LFM2 MoE weight: " + wn);
+        uint32_t w = 0;
+        if (Status st = bind_w(wn, w); !st) return st;
+        std::vector<uint32_t> o;
+        if (wt->desc.dtype == DType::INT4_SYM_G) {
+            if (!loom_c) return Status::error(StatusCode::VerifyFailed, "LFM2 MoE INT4 weight requires .loom QMET: " + wn);
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+            if (!qe || qe->scale_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET for LFM2 MoE INT4 weight: " + wn);
+            }
+            uint32_t ws_tid = 0;
+            if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+            const int64_t wg = static_cast<int64_t>(qe->group_size);
+            const int64_t k_dim = wt->desc.dims[wt->desc.rank - 1];
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            int64_t ag = act_group_override;
+            if (ag < 0) {
+                if (rb == 128 && wg == k_dim) ag = 0;
+                else if (rb == 128) ag = 128;
+                else ag = 32;
+            }
+            AttrMap qa;
+            qa.set("trans_b", true);
+            qa.set("group_size", wg);
+            qa.set("act_group_size", ag);
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i4_w4a8", {x, w, ws_tid}, 1, qa, {}, o); !st) return st;
+        } else if (wt->desc.dtype == DType::INT8) {
+            if (!loom_c) return Status::error(StatusCode::VerifyFailed, "LFM2 MoE INT8 weight requires .loom QMET: " + wn);
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+            if (!qe || qe->scale_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET for LFM2 MoE INT8 weight: " + wn);
+            }
+            const WeightTensor* ws = weights.find(qe->scale_tensor);
+            if (!ws) return Status::error(StatusCode::NotFound, "missing LFM2 MoE INT8 scales: " + wn);
+            uint32_t ws_tid = 0;
+            if (Status st = bind_in(qe->scale_tensor, ws->desc, ws->device_ptr, ws_tid); !st) return st;
+            AttrMap qa;
+            qa.set("trans_b", true);
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i8_w8a8", {x, w, ws_tid}, 1, qa, {}, o); !st) return st;
+        } else {
+            if (Status st = gb.add_node("core", "linear", {x, w}, 1, lin_attrs, {}, o); !st) return st;
+        }
+        out = o[0];
+        return Status::ok();
+    };
+    auto reshape = [&](uint32_t x, const std::vector<int64_t>& sh, uint32_t& out) -> Status {
+        AttrMap a;
+        a.set("shape", sh);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "reshape", {x}, 1, a, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+    auto add = [&](uint32_t a_tid, uint32_t b_tid, uint32_t& out) -> Status {
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "add", {a_tid, b_tid}, 1, AttrMap{}, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+    auto mul = [&](uint32_t a_tid, uint32_t b_tid, uint32_t& out) -> Status {
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "mul", {a_tid, b_tid}, 1, AttrMap{}, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+
+    struct LfmI8Meta {
+        const LoomQuantEntry* qe = nullptr;
+        int64_t rb = 0;
+        int64_t seed = 1337;
+    };
+    struct LfmI4Meta {
+        const WeightTensor* wt = nullptr;
+        const LoomQuantEntry* qe = nullptr;
+        int64_t wg = 0;
+        int64_t ag = 0;
+        int64_t rb = 0;
+        int64_t seed = 1337;
+    };
+    auto get_i8_meta = [&](const std::string& wn, LfmI8Meta& m) -> bool {
+        const WeightTensor* wt = weights.find(wn);
+        if (!wt || wt->desc.dtype != DType::INT8 || wt->desc.rank != 2 || !loom_c) return false;
+        m.qe = loom_c->find_quant_for_tensor(wn);
+        if (!m.qe || m.qe->scale_tensor.empty()) return false;
+        const WeightTensor* ws = weights.find(m.qe->scale_tensor);
+        if (!ws || ws->desc.dtype != DType::FP16 || ws->desc.rank != 1 ||
+            ws->desc.dims[0] != wt->desc.dims[0]) return false;
+        m.rb = (m.qe->rot_kind == "rwht") ? static_cast<int64_t>(m.qe->rot_block) : 0;
+        if (m.rb != 0 && m.rb != 128) return false;
+        m.seed = static_cast<int64_t>(m.qe->rot_seed);
+        return true;
+    };
+    auto get_i4_meta = [&](const std::string& wname, LfmI4Meta& m, bool force_grouped_act) -> bool {
+        m.wt = weights.find(wname);
+        if (!m.wt || m.wt->desc.dtype != DType::INT4_SYM_G || !loom_c) return false;
+        m.qe = loom_c->find_quant_for_tensor(wname);
+        if (!m.qe || m.qe->scale_tensor.empty()) return false;
+        m.wg = static_cast<int64_t>(m.qe->group_size);
+        const int64_t k_dim = m.wt->desc.dims[m.wt->desc.rank - 1];
+        m.rb = (m.qe->rot_kind == "rwht") ? static_cast<int64_t>(m.qe->rot_block) : 0;
+        m.ag = act_group_override;
+        if (m.ag < 0) {
+            if (m.rb == 128 && m.wg == k_dim) m.ag = force_grouped_act ? 128 : 0;
+            else if (m.rb == 128) m.ag = 128;
+            else m.ag = 32;
+        } else if (force_grouped_act && m.ag == 0) {
+            m.ag = 128;
+        }
+        m.seed = static_cast<int64_t>(m.qe->rot_seed);
+        return true;
+    };
+    auto same_i8 = [](const LfmI8Meta& a, const LfmI8Meta& b) -> bool {
+        return a.rb == b.rb && a.seed == b.seed;
+    };
+    auto same_i4 = [](const LfmI4Meta& a, const LfmI4Meta& b) -> bool {
+        return a.wg == b.wg && a.ag == b.ag && a.rb == b.rb && a.seed == b.seed &&
+               a.wt->desc.dims[a.wt->desc.rank - 1] == b.wt->desc.dims[b.wt->desc.rank - 1];
+    };
+    auto bind_scale = [&](const std::string& sn, uint32_t& tid) -> Status {
+        const WeightTensor* ws = weights.find(sn);
+        if (!ws) return Status::error(StatusCode::NotFound, "missing LFM2 MoE scales: " + sn);
+        return bind_in(sn, ws->desc, ws->device_ptr, tid);
+    };
+    auto rmsnorm_quant = [&](uint32_t x, bool has_delta, uint32_t delta,
+                             const std::string& wn, const LfmI8Meta& m,
+                             uint32_t& h_out, uint32_t& xq, uint32_t& xs) -> Status {
+        uint32_t w = 0;
+        if (Status st = bind_w(wn, w); !st) return st;
+        AttrMap qa;
+        qa.set("eps", cfg.rms_norm_eps);
+        qa.set("group_size", H);
+        qa.set("act_group_size", static_cast<int64_t>(0));
+        qa.set("rot_block", m.rb);
+        qa.set("rot_seed", m.seed);
+        qa.set("bf16_round", true);
+        std::vector<uint32_t> o;
+        if (has_delta) {
+            if (Status st = gb.add_node("core", "add_rmsnorm_rwht_quant_a8", {x, delta, w}, 4, qa, {}, o); !st) return st;
+            h_out = o[0]; xq = o[1]; xs = o[2];
+        } else {
+            if (Status st = gb.add_node("core", "rmsnorm_rwht_quant_a8", {x, w}, 3, qa, {}, o); !st) return st;
+            h_out = x; xq = o[0]; xs = o[1];
+        }
+        return Status::ok();
+    };
+
+    const TensorDesc kv_desc = kv.kv_desc();
+    std::vector<int32_t> tap_list;
+    std::vector<int32_t> tap_slot_by_layer;
+    std::vector<uint32_t> tap_tids;
+    if (tap_layers && !tap_layers->empty()) {
+        tap_list = *tap_layers;
+        tap_tids.assign(tap_list.size(), kInvalidId);
+        tap_slot_by_layer.assign(cfg.num_hidden_layers, -1);
+        for (size_t i = 0; i < tap_list.size(); ++i) {
+            const int32_t tl = tap_list[i];
+            if (tl < 0 || static_cast<uint32_t>(tl) >= cfg.num_hidden_layers) {
+                return Status::error(StatusCode::InvalidArg, "LFM2 MoE target tap layer id out of range");
+            }
+            tap_slot_by_layer[static_cast<size_t>(tl)] = static_cast<int32_t>(i);
+        }
+    }
+    std::vector<std::pair<int32_t, uint32_t>> conv_gated_tids;
+    const bool allow_fused_norm_q = (M <= 16u) && ((H % 128) == 0);
+    uint32_t pending_add_delta = kInvalidId;
+    bool has_pending_add = false;
+    auto flush_pending_add = [&](uint32_t completed_layer) -> Status {
+        if (!has_pending_add) return Status::ok();
+        if (Status st = add(h, pending_add_delta, h); !st) return st;
+        if (!tap_list.empty() && tap_slot_by_layer[completed_layer] >= 0) {
+            tap_tids[static_cast<size_t>(tap_slot_by_layer[completed_layer])] = h;
+        }
+        has_pending_add = false;
+        return Status::ok();
+    };
+
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        const uint8_t kind = cfg.lfm3_layer_kind(l);
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        uint32_t op_norm = 0, op_xq = 0, op_xs = 0;
+        bool fused_op_q = false;
+        LfmI8Meta m_in, mq, mk, mv;
+        if (allow_fused_norm_q) {
+            if (kind == 0) {
+                fused_op_q = get_i8_meta(p + "conv.in_proj.weight", m_in);
+            } else {
+                fused_op_q = get_i8_meta(p + "self_attn.q_proj.weight", mq) &&
+                             get_i8_meta(p + "self_attn.k_proj.weight", mk) &&
+                             get_i8_meta(p + "self_attn.v_proj.weight", mv) &&
+                             same_i8(mq, mk) && same_i8(mq, mv);
+            }
+        }
+        if (fused_op_q) {
+            const bool had_pending = has_pending_add;
+            uint32_t h_next = h;
+            if (Status st = rmsnorm_quant(h, had_pending, pending_add_delta,
+                                          p + "operator_norm.weight",
+                                          kind == 0 ? m_in : mq,
+                                          h_next, op_xq, op_xs); !st) return st;
+            h = h_next;
+            if (had_pending) {
+                if (!tap_list.empty() && tap_slot_by_layer[l - 1] >= 0) {
+                    tap_tids[static_cast<size_t>(tap_slot_by_layer[l - 1])] = h;
+                }
+                has_pending_add = false;
+            }
+        } else {
+            if (Status st = flush_pending_add(l - 1); !st) return st;
+            if (Status st = rmsnorm(h, p + "operator_norm.weight", op_norm); !st) return st;
+        }
+
+        uint32_t op_out = 0;
+        if (kind == 0) {
+            uint32_t in_proj = 0;
+            if (fused_op_q) {
+                uint32_t w_in = 0, ws_in = 0;
+                if (Status st = bind_w(p + "conv.in_proj.weight", w_in); !st) return st;
+                if (Status st = bind_scale(m_in.qe->scale_tensor, ws_in); !st) return st;
+                std::vector<uint32_t> o;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_preq", {op_xq, op_xs, w_in, ws_in}, 1, AttrMap{}, {}, o); !st) return st;
+                in_proj = o[0];
+            } else {
+                if (Status st = linear(op_norm, p + "conv.in_proj.weight", in_proj); !st) return st;
+            }
+            AttrMap sa;
+            sa.set("axis", static_cast<int64_t>(1));
+            sa.set("sizes", std::vector<int64_t>{H, H, H});
+            std::vector<uint32_t> sp;
+            if (Status st = gb.add_node("core", "split_axis", {in_proj}, 3, sa, {}, sp); !st) return st;
+            uint32_t bx = 0;
+            if (Status st = mul(sp[0], sp[2], bx); !st) return st;
+            if (emit_conv_gated) conv_gated_tids.emplace_back(static_cast<int32_t>(l), bx);
+            if (l >= conv_states.size() || !conv_states[l]) {
+                return Status::error(StatusCode::Internal, "LFM2 MoE missing conv state buffer for layer " + std::to_string(l));
+            }
+            uint32_t w_conv = 0, st_tid = 0;
+            if (Status st = bind_w(p + "conv.conv.weight", w_conv); !st) return st;
+            const std::string sname = "conv_state_l" + std::to_string(l);
+            if (Status st = bind_in(sname, TensorDesc::make_dense(DType::BF16, {static_cast<int64_t>(conv_k - 1u), H}),
+                                    conv_states[l], st_tid); !st) return st;
+            std::vector<uint32_t> co;
+            if (Status st = gb.add_node("core", "lfm3_shortconv", {bx, w_conv, st_tid, pos_tid}, 1, AttrMap{}, {}, co); !st) return st;
+            uint32_t y = 0;
+            if (Status st = mul(sp[1], co[0], y); !st) return st;
+            if (Status st = linear(y, p + "conv.out_proj.weight", op_out); !st) return st;
+        } else {
+            uint32_t q_lin = 0, k_lin = 0, v_lin = 0;
+            bool fused_qkv = false;
+            if (fused_op_q) {
+                uint32_t wq = 0, wsq = 0, wk = 0, wsk = 0, wv = 0, wsv = 0;
+                if (Status st = bind_w(p + "self_attn.q_proj.weight", wq); !st) return st;
+                if (Status st = bind_scale(mq.qe->scale_tensor, wsq); !st) return st;
+                if (Status st = bind_w(p + "self_attn.k_proj.weight", wk); !st) return st;
+                if (Status st = bind_scale(mk.qe->scale_tensor, wsk); !st) return st;
+                if (Status st = bind_w(p + "self_attn.v_proj.weight", wv); !st) return st;
+                if (Status st = bind_scale(mv.qe->scale_tensor, wsv); !st) return st;
+                std::vector<uint32_t> qo;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv_preq",
+                                            {op_xq, op_xs, wq, wsq, wk, wsk, wv, wsv}, 3, AttrMap{}, {}, qo); !st) return st;
+                q_lin = qo[0]; k_lin = qo[1]; v_lin = qo[2];
+                fused_qkv = true;
+            } else if (M <= 16u) {
+                const std::string qn = p + "self_attn.q_proj.weight";
+                const std::string kn = p + "self_attn.k_proj.weight";
+                const std::string vn = p + "self_attn.v_proj.weight";
+                LfmI8Meta mq2, mk2, mv2;
+                if (get_i8_meta(qn, mq2) && get_i8_meta(kn, mk2) && get_i8_meta(vn, mv2) &&
+                    same_i8(mq2, mk2) && same_i8(mq2, mv2)) {
+                    uint32_t wq = 0, wsq = 0, wk = 0, wsk = 0, wv = 0, wsv = 0;
+                    if (Status st = bind_w(qn, wq); !st) return st;
+                    if (Status st = bind_scale(mq2.qe->scale_tensor, wsq); !st) return st;
+                    if (Status st = bind_w(kn, wk); !st) return st;
+                    if (Status st = bind_scale(mk2.qe->scale_tensor, wsk); !st) return st;
+                    if (Status st = bind_w(vn, wv); !st) return st;
+                    if (Status st = bind_scale(mv2.qe->scale_tensor, wsv); !st) return st;
+                    AttrMap qa;
+                    qa.set("rot_block", mq2.rb);
+                    qa.set("rot_seed", mq2.seed);
+                    std::vector<uint32_t> qo;
+                    if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv",
+                                                {op_norm, wq, wsq, wk, wsk, wv, wsv}, 3, qa, {}, qo); !st) return st;
+                    q_lin = qo[0]; k_lin = qo[1]; v_lin = qo[2];
+                    fused_qkv = true;
+                }
+            }
+            if (!fused_qkv) {
+                if (Status st = linear(op_norm, p + "self_attn.q_proj.weight", q_lin); !st) return st;
+                if (Status st = linear(op_norm, p + "self_attn.k_proj.weight", k_lin); !st) return st;
+                if (Status st = linear(op_norm, p + "self_attn.v_proj.weight", v_lin); !st) return st;
+            }
+            uint32_t q3 = 0, k3 = 0, v3 = 0;
+            if (Status st = reshape(q_lin, {Mi, HQ, D}, q3); !st) return st;
+            if (Status st = reshape(k_lin, {Mi, HKV, D}, k3); !st) return st;
+            if (Status st = reshape(v_lin, {Mi, HKV, D}, v3); !st) return st;
+            const std::string qn_name = weights.find(p + "self_attn.q_layernorm.weight")
+                                            ? (p + "self_attn.q_layernorm.weight")
+                                            : (p + "self_attn.q_norm.weight");
+            const std::string kn_name = weights.find(p + "self_attn.k_layernorm.weight")
+                                            ? (p + "self_attn.k_layernorm.weight")
+                                            : (p + "self_attn.k_norm.weight");
+            uint32_t q_n = 0, k_n = 0;
+            if (Status st = rmsnorm(q3, qn_name, q_n); !st) return st;
+            if (Status st = rmsnorm(k3, kn_name, k_n); !st) return st;
+            uint32_t kc = 0, vc = 0;
+            if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, kv.layer_k(l), kc); !st) return st;
+            if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, kv.layer_v(l), vc); !st) return st;
+            const bool is_slide = (kind == 2);
+            std::vector<uint32_t> q_rot;
+            if (Status st = gb.add_node("core", "rope_kv_append",
+                                        {q_n, k_n, v3, is_slide ? cos_slide : cos_full,
+                                         is_slide ? sin_slide : sin_full, pos_tid, kc, vc},
+                                        1, rope_attrs, {}, q_rot); !st) return st;
+            AttrMap sdpa_attrs;
+            sdpa_attrs.set("scale", 0.0);
+            sdpa_attrs.set("causal", true);
+            sdpa_attrs.set("sliding_window", is_slide ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
+            std::vector<uint32_t> so;
+            if (Status st = gb.add_node("core", "sdpa_kv", {q_rot[0], kc, vc, seq_tid}, 1, sdpa_attrs, {}, so); !st) return st;
+            uint32_t flat = 0;
+            if (Status st = reshape(so[0], {Mi, QDIM}, flat); !st) return st;
+            const std::string out_proj_n = weights.find(p + "self_attn.out_proj.weight")
+                                               ? (p + "self_attn.out_proj.weight")
+                                               : (p + "self_attn.o_proj.weight");
+            if (Status st = linear(flat, out_proj_n, op_out); !st) return st;
+        }
+        if (cfg.use_sandwich_norm) {
+            uint32_t normed = 0;
+            if (Status st = rmsnorm(op_out, p + "post_operator_norm.weight", normed); !st) return st;
+            op_out = normed;
+        }
+
+        const std::string gate_n = p + "feed_forward.gate.weight";
+        const std::string bias_n = p + "feed_forward.expert_bias";
+        uint32_t ffn_out = 0;
+        if (weights.find(gate_n) != nullptr) {
+            if (Status st = add(h, op_out, h); !st) return st;
+            uint32_t ffn_in = 0;
+            if (Status st = rmsnorm(h, p + "ffn_norm.weight", ffn_in); !st) return st;
+
+            uint32_t r_logits = 0;
+            if (Status st = linear(ffn_in, gate_n, r_logits); !st) return st;
+            std::vector<uint32_t> route_ins = {r_logits};
+            const bool has_bias = (weights.find(bias_n) != nullptr);
+            if (has_bias) {
+                uint32_t w_rb = 0;
+                if (Status st = bind_w(bias_n, w_rb); !st) return st;
+                route_ins.push_back(w_rb);
+            }
+            const std::string eg_n = p + "feed_forward.experts.w1.weight";
+            const std::string eu_n = p + "feed_forward.experts.w3.weight";
+            const std::string ed_n = p + "feed_forward.experts.w2.weight";
+            LfmI4Meta meg, meu, med;
+            if (!get_i4_meta(eg_n, meg, true) || !get_i4_meta(eu_n, meu, true) ||
+                !get_i4_meta(ed_n, med, true) || !same_i4(meg, meu) ||
+                !meg.wt || meg.wt->desc.rank != 3) {
+                return Status::error(StatusCode::Unsupported,
+                                     "LFM2 MoE layer requires matching stacked INT4 experts w1/w3/w2: " + p);
+            }
+            const int64_t num_e = meg.wt->desc.dims[0];
+            const int64_t top_k = cfg.num_experts_per_tok > 0 ? static_cast<int64_t>(cfg.num_experts_per_tok) : 1;
+            const std::string score_fn = cfg.router_score_fn.empty()
+                                             ? ((has_bias || cfg.use_expert_bias) ? "sigmoid" : "softmax")
+                                             : cfg.router_score_fn;
+            AttrMap ra;
+            ra.set("top_k", top_k);
+            ra.set("score_fn", score_fn);
+            ra.set("norm_topk_prob", cfg.norm_topk_prob);
+            ra.set("route_scale", cfg.routed_scaling_factor);
+            ra.set("norm_eps", 1e-6);
+            std::vector<uint32_t> route_out;
+            if (Status st = gb.add_node("core", "moe_topk_route", route_ins, 2, ra, {}, route_out); !st) return st;
+            const uint32_t topk_ids = route_out[0];
+            const uint32_t topk_w = route_out[1];
+
+            uint32_t w_eg = 0, w_eu = 0, w_ed = 0, ws_eg = 0, ws_eu = 0, ws_ed = 0;
+            if (Status st = bind_w(eg_n, w_eg); !st) return st;
+            if (Status st = bind_w(eu_n, w_eu); !st) return st;
+            if (Status st = bind_w(ed_n, w_ed); !st) return st;
+            if (Status st = bind_w(meg.qe->scale_tensor, ws_eg); !st) return st;
+            if (Status st = bind_w(meu.qe->scale_tensor, ws_eu); !st) return st;
+            if (Status st = bind_w(med.qe->scale_tensor, ws_ed); !st) return st;
+
+            AttrMap aq_attrs;
+            aq_attrs.set("group_size", meg.wg);
+            aq_attrs.set("act_group_size", meg.ag);
+            aq_attrs.set("rot_block", meg.rb);
+            aq_attrs.set("rot_seed", meg.seed);
+            std::vector<uint32_t> xq3;
+            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {ffn_in}, 3, aq_attrs, {}, xq3); !st) return st;
+
+            std::vector<uint32_t> gu_ins = {xq3[0], xq3[1], xq3[2], topk_ids, w_eg, ws_eg, w_eu, ws_eu};
+            std::vector<uint32_t> eo_pair;
+            if (M > 1u) {
+                AttrMap aa;
+                aa.set("num_experts", num_e);
+                if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
+                gu_ins.push_back(eo_pair[0]);
+                gu_ins.push_back(eo_pair[1]);
+            }
+            AttrMap guqa;
+            guqa.set("group_size", meg.wg);
+            guqa.set("act_group_size", meg.ag);
+            guqa.set("out_group_size", med.wg);
+            guqa.set("out_act_group_size", med.ag);
+            guqa.set("out_rot_block", med.rb);
+            guqa.set("out_rot_seed", med.seed);
+            std::vector<uint32_t> ox3;
+            if (Status st = gb.add_node("core", "moe_i4_w4a8_gu_silu_q8", gu_ins, 3, guqa, {}, ox3); !st) return st;
+
+            std::vector<uint32_t> tmp;
+            if (M == 1u && med.wg == 32 && med.ag == 128) {
+                std::vector<uint32_t> dr_ins = {ox3[0], ox3[1], ox3[2], topk_ids, topk_w, w_ed, ws_ed};
+                AttrMap dra;
+                dra.set("group_size", med.wg);
+                dra.set("act_group_size", med.ag);
+                dra.set("trans_b", true);
+                if (Status st = gb.add_node("core", "moe_i4_w4a8_down_reduce", dr_ins, 1, dra, {}, tmp); !st) return st;
+                ffn_out = tmp[0];
+            } else {
+                std::vector<uint32_t> dn_ins = {ox3[0], ox3[1], ox3[2], topk_ids, w_ed, ws_ed};
+                if (M > 1u) {
+                    dn_ins.push_back(eo_pair[0]);
+                    dn_ins.push_back(eo_pair[1]);
+                }
+                AttrMap dna;
+                dna.set("group_size", med.wg);
+                dna.set("act_group_size", med.ag);
+                dna.set("trans_b", true);
+                if (Status st = gb.add_node("core", "moe_i4_w4a8_down", dn_ins, 1, dna, {}, tmp); !st) return st;
+                if (Status st = gb.add_node("core", "moe_weighted_reduce", {tmp[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
+                ffn_out = tmp[0];
+            }
+        } else {
+            const std::string gwn = p + "feed_forward.w1.weight";
+            const std::string uwn = p + "feed_forward.w3.weight";
+            LfmI8Meta mg, mu;
+            const bool can_fuse_gu = (M <= 16u) && get_i8_meta(gwn, mg) && get_i8_meta(uwn, mu) && same_i8(mg, mu);
+            uint32_t ffn_in = 0, ffn_xq = 0, ffn_xs = 0, ffn_mid = 0;
+            if (allow_fused_norm_q && can_fuse_gu) {
+                uint32_t h_next = h;
+                if (Status st = rmsnorm_quant(h, true, op_out, p + "ffn_norm.weight", mg,
+                                              h_next, ffn_xq, ffn_xs); !st) return st;
+                h = h_next;
+                uint32_t wg = 0, wsg = 0, wu = 0, wsu = 0;
+                if (Status st = bind_w(gwn, wg); !st) return st;
+                if (Status st = bind_scale(mg.qe->scale_tensor, wsg); !st) return st;
+                if (Status st = bind_w(uwn, wu); !st) return st;
+                if (Status st = bind_scale(mu.qe->scale_tensor, wsu); !st) return st;
+                std::vector<uint32_t> gmo;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_gu_silu_preq",
+                                            {ffn_xq, ffn_xs, wg, wsg, wu, wsu}, 1, AttrMap{}, {}, gmo); !st) return st;
+                ffn_mid = gmo[0];
+            } else {
+                if (Status st = add(h, op_out, h); !st) return st;
+                if (Status st = rmsnorm(h, p + "ffn_norm.weight", ffn_in); !st) return st;
+                if (can_fuse_gu) {
+                    uint32_t wg = 0, wsg = 0, wu = 0, wsu = 0;
+                    if (Status st = bind_w(gwn, wg); !st) return st;
+                    if (Status st = bind_scale(mg.qe->scale_tensor, wsg); !st) return st;
+                    if (Status st = bind_w(uwn, wu); !st) return st;
+                    if (Status st = bind_scale(mu.qe->scale_tensor, wsu); !st) return st;
+                    AttrMap ga;
+                    ga.set("rot_block", mg.rb);
+                    ga.set("rot_seed", mg.seed);
+                    std::vector<uint32_t> gmo;
+                    if (Status st = gb.add_node("core", "linear_i8_w8a8_gu_silu",
+                                                {ffn_in, wg, wsg, wu, wsu}, 1, ga, {}, gmo); !st) return st;
+                    ffn_mid = gmo[0];
+                } else {
+                    uint32_t gate = 0, up = 0;
+                    if (Status st = linear(ffn_in, gwn, gate); !st) return st;
+                    if (Status st = linear(ffn_in, uwn, up); !st) return st;
+                    std::vector<uint32_t> sm;
+                    if (Status st = gb.add_node("core", "silu_mul", {gate, up}, 1, AttrMap{}, {}, sm); !st) return st;
+                    ffn_mid = sm[0];
+                }
+            }
+            if (Status st = linear(ffn_mid, p + "feed_forward.w2.weight", ffn_out); !st) return st;
+        }
+        if (cfg.use_sandwich_norm) {
+            uint32_t normed = 0;
+            if (Status st = rmsnorm(ffn_out, p + "post_ffn_norm.weight", normed); !st) return st;
+            ffn_out = normed;
+        }
+        if (l + 1 < cfg.num_hidden_layers && allow_fused_norm_q) {
+            pending_add_delta = ffn_out;
+            has_pending_add = true;
+        } else {
+            if (Status st = add(h, ffn_out, h); !st) return st;
+            if (!tap_list.empty() && tap_slot_by_layer[l] >= 0) {
+                tap_tids[static_cast<size_t>(tap_slot_by_layer[l])] = h;
+            }
+        }
+    }
+
+    auto mark_lfm2_taps = [&]() -> Status {
+        for (size_t i = 0; i < tap_list.size(); ++i) {
+            if (tap_tids[i] == kInvalidId) {
+                return Status::error(StatusCode::Internal, "LFM2 MoE target tap layer was not captured");
+            }
+            if (Status st = gb.mark_output(tap_tids[i], "tap_l" + std::to_string(tap_list[i])); !st) return st;
+        }
+        for (const auto& cg : conv_gated_tids) {
+            if (Status st = gb.mark_output(cg.second, "conv_gated_l" + std::to_string(cg.first)); !st) return st;
+        }
+        return Status::ok();
+    };
+
+    if (!emit_lm_head) {
+        if (Status st = gb.mark_output(h, "hidden"); !st) return st;
+        if (Status st = mark_lfm2_taps(); !st) return st;
+        return gb.finalize(out_graph);
+    }
+    uint32_t final_h = 0;
+    if (Status st = rmsnorm(h, "model.embedding_norm.weight", final_h); !st) return st;
+    uint32_t logits_tid = 0;
+    const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
+    if (lm_name == "model.embed_tokens.weight") {
+        if (d_emb_in) {
+            return Status::error(StatusCode::Unsupported,
+                                 "cannot offload tied model.embed_tokens.weight without separate lm_head.weight");
+        }
+        std::vector<uint32_t> lo;
+        if (Status st = gb.add_node("core", "linear", {final_h, w_emb}, 1, lin_attrs, {}, lo); !st) return st;
+        logits_tid = lo[0];
+    } else {
+        if (Status st = linear(final_h, lm_name, logits_tid); !st) return st;
+    }
+    if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
+    if (d_greedy_tok != nullptr) {
+        std::vector<uint32_t> amax;
+        if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, amax); !st) return st;
+        if (Status st = gb.mark_output(amax[0], "greedy_tok"); !st) return st;
+    }
+    if (Status st = mark_lfm2_taps(); !st) return st;
     return gb.finalize(out_graph);
 }
 
@@ -3155,6 +3808,7 @@ struct DSparkConfig {
     int64_t lm_head_pad_m = 16;
     double rms_norm_eps = 1e-6;
     double rope_theta = 10000.0;
+    bool rope_interleaved = false;
     std::string markov_head_type = "vanilla";
     bool enable_confidence_head = false;
     bool confidence_head_with_markov = true;
@@ -3188,6 +3842,7 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
     d.context_window = static_cast<int64_t>(c.meta_u64("draft.context_window", 0));
     d.rms_norm_eps = c.meta_f64("draft.rms_norm_eps", 1e-6);
     d.rope_theta = c.meta_f64("draft.rope_theta", 10000.0);
+    d.rope_interleaved = c.meta_bool("draft.rope_interleaved", false);
     d.markov_head_type = c.meta_string("draft.markov_head_type", "vanilla");
     d.enable_confidence_head = c.meta_bool("draft.enable_confidence_head", false);
     d.confidence_head_with_markov = c.meta_bool("draft.confidence_head_with_markov", true);
@@ -3507,7 +4162,7 @@ Status build_draft_context_graph(const OpsetRegistry& opset, const ModelConfig& 
 
     AttrMap rope_attrs;
     rope_attrs.set("head_dim", dcfg.head_dim);
-    rope_attrs.set("interleaved", false);
+    rope_attrs.set("interleaved", dcfg.rope_interleaved);
     const std::vector<int64_t> kv_shape = {M, dcfg.num_kv_heads, dcfg.head_dim};
     for (int64_t l = 0; l < dcfg.num_layers; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".self_attn.";
@@ -3719,7 +4374,7 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
 
     AttrMap rope_attrs, sdpa_attrs;
     rope_attrs.set("head_dim", dcfg.head_dim);
-    rope_attrs.set("interleaved", false);
+    rope_attrs.set("interleaved", dcfg.rope_interleaved);
     sdpa_attrs.set("scale", 0.0);
     sdpa_attrs.set("causal", false);
 
@@ -3754,8 +4409,9 @@ Status build_draft_block_graph(const OpsetRegistry& opset, const ModelConfig& ta
                                         0, AttrMap{}, {}, kv_out); !st) return st;
         }
         std::vector<uint32_t> attn_out;
-        if (Status st = gb.add_node("core", "sdpa", {q_rot, kc_tids[static_cast<size_t>(l)],
-                                                     vc_tids[static_cast<size_t>(l)], seq_tid},
+        const char* sdpa_op = (dcfg.head_dim == 64) ? "sdpa_kv" : "sdpa";
+        if (Status st = gb.add_node("core", sdpa_op, {q_rot, kc_tids[static_cast<size_t>(l)],
+                                                      vc_tids[static_cast<size_t>(l)], seq_tid},
                                     1, sdpa_attrs, {}, attn_out); !st) return st;
         uint32_t attn_flat = 0, o_proj = 0, x_o = 0;
         if (Status st = io.reshape(attn_out[0], std::vector<int64_t>{B, dcfg.num_heads * dcfg.head_dim}, attn_flat); !st) return st;
@@ -3794,7 +4450,8 @@ Status build_lmhead_pad_graph(const OpsetRegistry& opset, const ModelConfig& tar
                                hidden_ptr, h_tid); !st) return st;
     uint32_t x_tid = h_tid;
     if (apply_norm) {
-        if (Status st = io.rmsnorm(norm_w, h_tid, "model.norm.weight", target_cfg.rms_norm_eps, x_tid); !st) return st;
+        const std::string norm_name = target_cfg.is_lfm_hybrid() ? "model.embedding_norm.weight" : "model.norm.weight";
+        if (Status st = io.rmsnorm(norm_w, h_tid, norm_name, target_cfg.rms_norm_eps, x_tid); !st) return st;
     }
     const std::string lm_name = choose_lm_head_weight_name(target_cfg, head_w);
     uint32_t logits = 0;
@@ -4196,14 +4853,16 @@ Status build_dflash2_commit_graph(const OpsetRegistry& opset, const ModelConfig&
                                   const std::vector<void*>& conv_gated,
                                   void* count_ptr, void* path_ptr,
                                   Graph& out_graph, std::vector<InputBind>& out_binds,
-                                  std::vector<uint32_t>* out_state_tids = nullptr) {
+                                  std::vector<uint32_t>* out_state_tids = nullptr,
+                                  int64_t conv_k = 7, int64_t max_rows = 16) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
     const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    const int64_t k_state = conv_k - 1;
     uint32_t count_tid = 0, path_tid = 0;
     if (Status st = io.bind_in("count", TensorDesc::make_dense(DType::INT32, {1}), count_ptr, count_tid); !st) return st;
-    if (Status st = io.bind_in("path", TensorDesc::make_dense(DType::INT32, {16}), path_ptr, path_tid); !st) return st;
+    if (Status st = io.bind_in("path", TensorDesc::make_dense(DType::INT32, {max_rows}), path_ptr, path_tid); !st) return st;
     if (out_state_tids) out_state_tids->clear();
     uint32_t idx = 0;
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -4212,9 +4871,9 @@ Status build_dflash2_commit_graph(const OpsetRegistry& opset, const ModelConfig&
             return Status::error(StatusCode::Internal, "DFlash2 missing conv commit buffer");
         }
         uint32_t b_tid = 0, g_tid = 0;
-        if (Status st = io.bind_in("bak" + std::to_string(l), TensorDesc::make_dense(DType::BF16, {6, H}),
+        if (Status st = io.bind_in("bak" + std::to_string(l), TensorDesc::make_dense(DType::BF16, {k_state, H}),
                                    conv_backup[l], b_tid); !st) return st;
-        if (Status st = io.bind_in("gated" + std::to_string(l), TensorDesc::make_dense(DType::BF16, {16, H}),
+        if (Status st = io.bind_in("gated" + std::to_string(l), TensorDesc::make_dense(DType::BF16, {max_rows, H}),
                                    conv_gated[l], g_tid); !st) return st;
         std::vector<uint32_t> o;
         if (Status st = gb.add_node("core", "lfm3_shortconv_commit", {b_tid, g_tid, count_tid, path_tid}, 1, AttrMap{}, {}, o); !st) return st;
@@ -4605,6 +5264,7 @@ struct LoomEngine::Impl {
     bool use_inkling = false;
     bool use_inkling_kv_i8 = false;
     bool use_lfm3 = false;
+    bool use_lfm2_moe = false;
     std::vector<void*> lfm3_conv;
     void* lfm3_conv_slab = nullptr;
     size_t lfm3_conv_bytes = 0;
@@ -4749,6 +5409,7 @@ struct LoomEngine::Impl {
     void* d_compact_status = nullptr;
     int32_t* h_dflash_cand = nullptr;
     float* h_dflash_scores = nullptr;
+    int32_t* h_spec_count_pin = nullptr;
     Executable dflash2_ctx_verify_exec, dflash2_block_exec, dflash2_head_exec;
     Executable dflash2_verify_exec, dflash2_verify_lm_exec, dflash2_commit_exec, dflash2_compact_exec;
     std::unique_ptr<Bindings> dflash2_ctx_verify_b, dflash2_block_b, dflash2_head_b;
@@ -5202,6 +5863,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     s.use_zaya = s.cfg.is_zaya();
     s.use_inkling = s.cfg.is_inkling2_loop();
     s.use_lfm3 = s.cfg.is_lfm3();
+    s.use_lfm2_moe = s.cfg.is_lfm2_moe();
     const auto t_load1 = std::chrono::steady_clock::now();
     s.load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
@@ -5413,6 +6075,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.use_lfm3 && s.cfg.head_dim != 128) {
         return Status::error(StatusCode::Unsupported, "LFM3 currently requires head_dim=128");
     }
+    if (s.use_lfm2_moe && (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8")) {
+        return Status::error(StatusCode::Unsupported, "LFM2 MoE currently requires --kv-dtype bf16");
+    }
+    if (s.use_lfm2_moe && s.cfg.head_dim != 64 && s.cfg.head_dim != 128) {
+        return Status::error(StatusCode::Unsupported, "LFM2 MoE currently requires head_dim in {64, 128}");
+    }
     if (s.use_inkling) {
         if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
             s.use_inkling_kv_i8 = true;
@@ -5500,11 +6168,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         hipMemcpy(s.d_sin, h_sin.data(), cs_bytes, hipMemcpyHostToDevice) != hipSuccess) {
         return Status::error(StatusCode::OutOfMemory, "failed allocating core target buffers");
     }
-    if (s.use_lfm3) {
+    if (s.use_lfm3 || s.use_lfm2_moe) {
         std::vector<uint16_t> cf, sf, cs, ss;
-        build_rope_tables_lfm3(s.kv_seq_cap, s.cfg.head_dim, s.cfg.rope_theta,
-                               s.cfg.partial_rotary_factor, cf, sf);
-        build_rope_tables_lfm3(s.kv_seq_cap, s.cfg.head_dim, s.cfg.rope_theta_sliding, 1.0, cs, ss);
+        const double pf = s.use_lfm3 ? s.cfg.partial_rotary_factor : 1.0;
+        const double stheta = (s.use_lfm3 || s.cfg.rope_theta_sliding > 0.0)
+                                  ? s.cfg.rope_theta_sliding : s.cfg.rope_theta;
+        build_rope_tables_lfm3(s.kv_seq_cap, s.cfg.head_dim, s.cfg.rope_theta, pf, cf, sf);
+        build_rope_tables_lfm3(s.kv_seq_cap, s.cfg.head_dim, stheta, 1.0, cs, ss);
         const size_t fb = cf.size() * sizeof(uint16_t);
         if (hipMalloc(&s.d_lfm3_cos_full, fb) != hipSuccess ||
             hipMalloc(&s.d_lfm3_sin_full, fb) != hipSuccess ||
@@ -5582,10 +6252,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             }
         }
     }
-    if (s.use_lfm3) {
-        const uint32_t K = s.cfg.conv_cache_size ? s.cfg.conv_cache_size : 7u;
-        if (K != 7u) {
-            return Status::error(StatusCode::Unsupported, "LFM3 currently requires conv_L_cache=7");
+    if (s.use_lfm3 || s.use_lfm2_moe) {
+        const uint32_t default_k = s.use_lfm2_moe ? 3u : 7u;
+        const uint32_t K = s.cfg.conv_cache_size ? s.cfg.conv_cache_size : default_k;
+        if (K != 3u && K != 7u) {
+            return Status::error(StatusCode::Unsupported, "LFM hybrid currently requires conv_L_cache in {3, 7}");
         }
         const size_t st_bytes = static_cast<size_t>(K - 1u) * static_cast<size_t>(s.cfg.hidden_size) *
                                 sizeof(uint16_t);
@@ -5697,7 +6368,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         s.verify_M = s.dcfg.markov_rank > 0 ? (s.draft_B + 1) : s.draft_B;
         // Pinned staging for DSpark per-round H2D (block params, prev id, verify tokens,
         // draft-context slots) and D2H (proposed tokens).
-        const size_t spec_ints = 7u * static_cast<size_t>(s.draft_B) + 4u + 3u * static_cast<size_t>(s.verify_M);
+        const size_t spec_ints = 7u * static_cast<size_t>(s.draft_B) + 4u + 3u * static_cast<size_t>(s.verify_M) + 1u;
         if (s.h_embed_pin) {
             const size_t vfb = static_cast<size_t>(s.verify_M) * s.h_row_bytes;
             if (hipMalloc(&s.d_emb_verify, vfb) != hipSuccess ||
@@ -5715,6 +6386,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         if (hipHostMalloc(&s.h_spec_pinned, spec_ints * sizeof(int32_t), 0) != hipSuccess) {
             s.h_spec_pinned = nullptr;
         }
+        s.h_spec_count_pin = s.h_spec_pinned ? (s.h_spec_pinned + spec_ints - 1u) : nullptr;
         auto draft_alloc = [&](size_t bytes) -> void* {
             void* p = nullptr;
             if (hipMalloc(&p, std::max<size_t>(bytes, 256u)) != hipSuccess) return nullptr;
@@ -5810,11 +6482,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         if (s.dcfg.enable_confidence_head && s.dcfg.markov_rank > 0) {
             s.d_conf_raw = draft_alloc(16u);
         }
-        if (s.use_dflash2) {
+        if (s.use_dflash2 || s.use_lfm2_moe) {
             const size_t H = static_cast<size_t>(s.cfg.hidden_size);
+            const uint32_t conv_k = s.cfg.conv_cache_size ? s.cfg.conv_cache_size : (s.use_lfm2_moe ? 3u : 7u);
             s.lfm3_conv_backup.assign(s.cfg.num_hidden_layers, nullptr);
             s.dflash2_conv_gated.assign(s.cfg.num_hidden_layers, nullptr);
-            const size_t st_b = 6u * H * sizeof(uint16_t);
+            const size_t st_b = static_cast<size_t>(conv_k - 1u) * H * sizeof(uint16_t);
             const size_t st_stride = (st_b + 255u) & ~size_t{255u};
             const size_t gated_b = static_cast<size_t>(s.verify_M) * H * sizeof(uint16_t);
             size_t n_conv = 0;
@@ -5825,7 +6498,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (n_conv > 0) {
                 s.lfm3_conv_backup_slab = draft_alloc(s.lfm3_conv_backup_bytes);
                 if (!s.lfm3_conv_backup_slab) {
-                    return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 conv state backup slab");
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating LFM conv state backup slab");
                 }
             }
             size_t ci = 0;
@@ -5835,23 +6508,36 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 ++ci;
                 s.dflash2_conv_gated[l] = draft_alloc(gated_b);
                 if (!s.dflash2_conv_gated[l]) {
-                    return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 conv gated buffer");
+                    return Status::error(StatusCode::OutOfMemory, "failed allocating LFM conv gated buffer");
                 }
             }
+            s.d_spec_count = draft_alloc(sizeof(int32_t));
+            const size_t path_rows = static_cast<size_t>(s.use_dflash2 ? s.draft_B : s.verify_M);
+            s.d_tree_path = draft_alloc(path_rows * sizeof(int32_t));
+            if (!s.d_spec_count || !s.d_tree_path) {
+                return Status::error(StatusCode::OutOfMemory, "failed allocating LFM speculative conv commit buffers");
+            }
+            if (!s.use_dflash2) {
+                std::vector<int32_t> id_path(path_rows);
+                for (size_t i = 0; i < path_rows; ++i) id_path[i] = static_cast<int32_t>(i);
+                if (hipMemcpy(s.d_tree_path, id_path.data(), path_rows * sizeof(int32_t), hipMemcpyHostToDevice) != hipSuccess) {
+                    return Status::error(StatusCode::BackendError, "failed initializing linear conv commit path");
+                }
+            }
+        }
+        if (s.use_dflash2) {
             const size_t rows = static_cast<size_t>(s.dcfg.block_size - 1);
             s.d_dflash_cand = draft_alloc(rows * 16u * sizeof(int32_t));
             s.d_dflash_scores = draft_alloc(rows * 16u * 16u * sizeof(float));
-            s.d_spec_count = draft_alloc(sizeof(int32_t));
             const size_t tree_rows = static_cast<size_t>(s.draft_B);
             s.d_tree_tokens = draft_alloc(tree_rows * sizeof(int32_t));
             s.d_tree_parent = draft_alloc(tree_rows * sizeof(int32_t));
             s.d_tree_depth = draft_alloc(tree_rows * sizeof(int32_t));
             s.d_tree_anc = draft_alloc(tree_rows * sizeof(int32_t));
-            s.d_tree_path = draft_alloc(tree_rows * sizeof(int32_t));
             s.d_compact_status = draft_alloc(sizeof(int32_t));
-            if (!s.d_dflash_cand || !s.d_dflash_scores || !s.d_spec_count ||
+            if (!s.d_dflash_cand || !s.d_dflash_scores ||
                 !s.d_tree_tokens || !s.d_tree_parent || !s.d_tree_depth || !s.d_tree_anc ||
-                !s.d_tree_path || !s.d_compact_status) {
+                !s.d_compact_status) {
                 return Status::error(StatusCode::OutOfMemory, "failed allocating DFlash2 selector/tree buffers");
             }
             if (hipHostMalloc(&s.h_dflash_cand, rows * 16u * sizeof(int32_t), 0) != hipSuccess ||
@@ -6118,6 +6804,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                            s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
                                            s.lfm3_conv, g, binds, greedy_out, s.d_emb_1,
                                            s.use_dflash2 ? nullptr : tap_layers_ptr, false, s.use_dflash2);
+        } else if (s.use_lfm2_moe) {
+            bst = build_lfm2_moe_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                               s.eng_cfg.act_group, s.kv, 1u, true,
+                                               s.d_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                               s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                               s.lfm3_conv, g, binds, greedy_out, s.d_emb_1,
+                                               tap_layers_ptr, false);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
@@ -6526,6 +7219,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                 s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
                                                 s.lfm3_conv, pg, pbinds, nullptr, s.d_emb_chunk,
                                                 tap_layers_ptr, false);
+            } else if (s.use_lfm2_moe) {
+                pbst = build_lfm2_moe_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                    s.eng_cfg.act_group, s.kv, s.chunk_size, false,
+                                                    s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                                    s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                                    s.lfm3_conv, pg, pbinds, nullptr, s.d_emb_chunk,
+                                                    tap_layers_ptr, false);
             } else {
                 pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                            s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
@@ -6540,22 +7240,24 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (s.use_inkling) {
                 if (Status st = build_inkling_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                             s.d_h_last, lg, lbinds); !st) return st;
-            } else if (s.use_lfm3) {
+            } else if (s.use_lfm3 || s.use_lfm2_moe) {
                 if (Status st = build_lfm3_lm_head_graph(s.opset, s.cfg, *s.weights,
-                                                         s.loom_weights.get(), s.d_h_last, lg, lbinds); !st) return st;
+                                                         s.loom_weights.get(), s.d_h_last, lg, lbinds,
+                                                         s.eng_cfg.act_group); !st) return st;
             } else {
                 if (Status st = build_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                                     s.d_h_last, lg, lbinds); !st) return st;
             }
             if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
-            // Zaya/Inkling: keep smaller padded-tail prefill graphs so a large default
+            // Zaya/Inkling/LFM hybrid: keep smaller padded-tail prefill graphs so a large default
             // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
-            if ((s.use_zaya || s.use_inkling || s.use_lfm3) &&
+            const bool lfm_hybrid = s.use_lfm3 || s.use_lfm2_moe;
+            if ((s.use_zaya || s.use_inkling || lfm_hybrid) &&
                 (!s.use_draft || (s.use_lfm3 && s.dcfg.dflash2))) {
                 const uint32_t zaya_ms[] = {64u, 256u, 512u};
                 const uint32_t lfm3_ms[] = {16u, 32u, 64u, 256u, 512u};
-                const uint32_t* tier_ms = s.use_lfm3 ? lfm3_ms : zaya_ms;
-                const size_t n_tier_ms = s.use_lfm3 ? (sizeof(lfm3_ms) / sizeof(lfm3_ms[0]))
+                const uint32_t* tier_ms = lfm_hybrid ? lfm3_ms : zaya_ms;
+                const size_t n_tier_ms = lfm_hybrid ? (sizeof(lfm3_ms) / sizeof(lfm3_ms[0]))
                                                     : (sizeof(zaya_ms) / sizeof(zaya_ms[0]));
                 for (size_t ti = 0; ti < n_tier_ms; ++ti) {
                     const uint32_t tm = tier_ms[ti];
@@ -6577,6 +7279,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                         s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
                                                         s.lfm3_conv, tg, tbinds, nullptr, s.d_emb_chunk,
                                                         tap_layers_ptr, false);
+                    } else if (s.use_lfm2_moe) {
+                        tbst = build_lfm2_moe_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                            s.eng_cfg.act_group, s.kv, tm, false,
+                                                            s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                                            s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                                            s.lfm3_conv, tg, tbinds, nullptr, s.d_emb_chunk);
                     } else {
                         tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                         s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
@@ -6638,6 +7346,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                             nullptr, nullptr, s.d_emb_verify, nullptr,
                                                             s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
                                                             tap_layers_ptr); !st) return st;
+            } else if (s.use_lfm2_moe) {
+                if (Status st = build_lfm2_moe_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                             s.eng_cfg.act_group, s.kv, static_cast<uint32_t>(mv), false,
+                                                             s.d_verify_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                                             s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                                             s.lfm3_conv, vg, vbinds, nullptr, s.d_emb_verify,
+                                                             tap_layers_ptr, true); !st) return st;
             } else {
                 if (Status st = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                                     s.kv, s.kv_seq_cap, static_cast<uint32_t>(mv), false,
@@ -6646,11 +7361,30 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             }
             std::vector<void*> vouts = {s.d_verify_hidden};
             for (size_t t = 0; t < n_taps; ++t) vouts.push_back(s.tap_verify[t]);
+            if (s.use_lfm2_moe) {
+                for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+                    if (s.cfg.lfm3_layer_kind(l) == 0u) vouts.push_back(s.dflash2_conv_gated[l]);
+                }
+            }
             const TierHookMode vf_mode = !has_tier ? TierHookMode::None
                                                    : (vf_paged ? TierHookMode::None
                                                                : (use_direct ? TierHookMode::DecodeRemap : TierHookMode::SparseVerify));
             if (Status st = compile_capture(vg, vbinds, vouts, s.vf_execs[static_cast<size_t>(mv - 1)],
                                             s.vf_bs[static_cast<size_t>(mv - 1)], !has_tier || vf_paged, vf_mode, false); !st) return st;
+        }
+        if (s.use_lfm2_moe) {
+            Graph cmg;
+            std::vector<InputBind> cmbinds;
+            const int64_t conv_k = static_cast<int64_t>(s.cfg.conv_cache_size ? s.cfg.conv_cache_size : 3u);
+            if (Status st = build_dflash2_commit_graph(s.opset, s.cfg, s.lfm3_conv_backup,
+                                                       s.dflash2_conv_gated, s.d_spec_count, s.d_tree_path,
+                                                       cmg, cmbinds, nullptr, conv_k, s.verify_M); !st) return st;
+            std::vector<void*> couts;
+            for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+                if (s.cfg.lfm3_layer_kind(l) == 0u) couts.push_back(s.lfm3_conv[l]);
+            }
+            if (Status st = compile_capture(cmg, cmbinds, couts,
+                                            s.dflash2_commit_exec, s.dflash2_commit_b); !st) return st;
         }
         {
             Graph vlg;
@@ -7304,10 +8038,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     if (s.expert_tier && s.expert_tier->active()) {
         s.expert_tier->reset_stats();
     }
-    if (s.use_lfm3 && s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
-        if (!hip_ok(hipMemsetAsync(s.lfm3_conv_slab, 0, s.lfm3_conv_bytes, s.stream), "lfm3 conv reset")) {
+    if ((s.use_lfm3 || s.use_lfm2_moe) && s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
+        if (!hip_ok(hipMemsetAsync(s.lfm3_conv_slab, 0, s.lfm3_conv_bytes, s.stream), "lfm conv reset")) {
             s.clear_prefix_cache_unlocked();
-            return Status::error(StatusCode::BackendError, "failed resetting LFM3 conv state");
+            return Status::error(StatusCode::BackendError, "failed resetting LFM conv state");
         }
     }
     s.last_prompt_ids = req.prompt_ids;
@@ -7561,7 +8295,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     }
 
     // 1. Optional disk prefix cache load.
-    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe) {
         int64_t loaded_draft_ctx = 0;
         if (prefix_cache_load(req.prefix_cache_path, s.kv, s.cfg,
                               run_companion ? &s.draft_kv : nullptr,
@@ -7586,7 +8320,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         : 0;
 
     // 2. In-VRAM longest-common-prefix reuse (when disk cache didn't hit).
-    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3) {
+    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe) {
         size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
         // Always execute at least the last prompt token so h_logits is freshly computed.
         if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
@@ -8380,7 +9114,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
         size_t tail_tier = s.pf_tails.size();
         if ((s.use_zaya || (s.use_inkling && tail_tokens >= 16u) ||
-             (s.use_lfm3 && tail_tokens > 0u)) && (!s.use_draft || s.use_dflash2) && tail_tokens > 0) {
+             ((s.use_lfm3 || s.use_lfm2_moe) && tail_tokens > 0u)) && (!s.use_draft || s.use_dflash2) && tail_tokens > 0) {
             for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
                 if (static_cast<size_t>(s.pf_tails[ti].m) >= tail_tokens) {
                     tail_tier = ti;
@@ -8603,7 +9337,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     const auto t_pf1 = std::chrono::steady_clock::now();
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe) {
         out.prefix_cache_disk_saved = prefix_cache_save(
             req.prefix_cache_path, s.kv, s.cfg,
             run_companion ? &s.draft_kv : nullptr,
@@ -9407,6 +10141,13 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         return st;
                     }
                 }
+                if (s.use_lfm2_moe && s.lfm3_conv_backup_slab && s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
+                    if (!hip_ok(hipMemcpyAsync(s.lfm3_conv_backup_slab, s.lfm3_conv_slab, s.lfm3_conv_bytes,
+                                               hipMemcpyDeviceToDevice, s.stream), "D2D lfm2 conv backup")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "LFM2 MoE conv state backup failed");
+                    }
+                }
                 if (Status st = s.vf_execs[static_cast<size_t>(proposed_count)].run_async(
                         *s.vf_bs[static_cast<size_t>(proposed_count)], s.stream); !st) {
                     s.clear_prefix_cache_unlocked();
@@ -9501,6 +10242,25 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     }
                 }
                 const int64_t accepted_rows = m + 1;
+                if (s.use_lfm2_moe && s.d_spec_count && s.dflash2_commit_b) {
+                    int32_t acc_i32 = static_cast<int32_t>(accepted_rows);
+                    if (s.h_spec_count_pin) {
+                        *s.h_spec_count_pin = acc_i32;
+                        if (!hip_ok(hipMemcpyAsync(s.d_spec_count, s.h_spec_count_pin, sizeof(int32_t),
+                                                   hipMemcpyHostToDevice, s.stream), "H2D lfm2 conv accept count")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D LFM2 conv accept count failed");
+                        }
+                    } else if (!hip_ok(hipMemcpy(s.d_spec_count, &acc_i32, sizeof(int32_t),
+                                                 hipMemcpyHostToDevice), "H2D lfm2 conv accept count sync")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D LFM2 conv accept count failed");
+                    }
+                    if (Status st = s.dflash2_commit_exec.run(*s.dflash2_commit_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                }
                 const int64_t old_cur = s.draft_ctx_len;
                 int64_t ctx_drop = 0, ctx_new_len = 0;
                 s.compute_ctx_update(p, accepted_rows, ctx_drop, ctx_new_len, planned_pos, planned_slots);

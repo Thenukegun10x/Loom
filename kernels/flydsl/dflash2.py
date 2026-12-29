@@ -56,12 +56,14 @@ def _wave_argmax_tie_low(val, idx):
     return bv, bi
 
 
-def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int = 256):
-    """Commit the accepted prefix of verify-row gated inputs into LFM3 conv state.
+def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int = 256, kernel_size: int = 7):
+    """Commit the accepted prefix of verify-row gated inputs into LFM shortconv state.
 
-    STATE_OUT[j, c] = last 6 of concat(STATE_BACKUP[0..6), GATED[0..n)) for n = COUNT[0].
+    STATE_OUT[j, c] = last (kernel_size-1) of concat(STATE_BACKUP[0..k_state), GATED[0..n)) for n = COUNT[0].
     """
     assert dtype_str == "bf16"
+    assert kernel_size in (3, 7)
+    k_state = kernel_size - 1
     elem_ty = fx.BFloat16
 
     @flyc.kernel(**({"known_block_size": [block_size, 1, 1]} if block_size > 256 else {}))
@@ -77,11 +79,11 @@ def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int
         c = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
         if c < H:
             n = COUNT[0]
-            for j in range_constexpr(6):
+            for j in range_constexpr(k_state):
                 idx = n + fx.Int32(j)
-                from_bak = idx < fx.Int32(6)
-                b_idx = fx.min(idx, fx.Int32(5))
-                raw_g = fx.max(idx - fx.Int32(6), fx.Int32(0))
+                from_bak = idx < fx.Int32(k_state)
+                b_idx = fx.min(idx, fx.Int32(k_state - 1))
+                raw_g = fx.max(idx - fx.Int32(k_state), fx.Int32(0))
                 path_g = PATH[raw_g]
                 g_idx = (HAS_PATH != 0).select(path_g, raw_g)
                 vb = STATE_BACKUP[b_idx * H + c]
@@ -112,6 +114,11 @@ def make_lfm3_shortconv_commit_launcher(dtype_str: str = "bf16", block_size: int
         return (pb, pb, pi, pi, pb, fx.Int32(2048), fx.Int32(0), fx.Stream(None))
 
     return launch, sample_args
+
+
+def make_lfm3_shortconv_commit_k3_launcher(dtype_str: str = "bf16", block_size: int = 256):
+    """K=3 specialization of shortconv state commit for LFM2/LFM2.5."""
+    return make_lfm3_shortconv_commit_launcher(dtype_str=dtype_str, block_size=block_size, kernel_size=3)
 
 
 def make_dflash2_topk_launcher(dtype_str: str = "bf16", k: int = 16, warps: int = 16):

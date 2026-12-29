@@ -345,8 +345,29 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     if (const JsonValue* v = root.get("norm_topk_prob"); v && v->is_bool()) {
         cfg.norm_topk_prob = std::get<bool>(v->v);
     }
+    if (const JsonValue* v = root.get("use_expert_bias"); v && v->is_bool()) {
+        cfg.use_expert_bias = std::get<bool>(v->v);
+    }
     if (const JsonValue* v = root.get("scoring_func"); v && v->is_string()) {
         cfg.router_score_fn = std::get<std::string>(v->v);
+    }
+    if (const JsonValue* v = root.get("conv_L_cache"); v && v->is_number()) {
+        cfg.conv_cache_size = static_cast<uint32_t>(std::get<double>(v->v));
+    }
+    if (const JsonValue* v = root.get("conv_bias"); v && v->is_bool()) {
+        cfg.conv_bias = std::get<bool>(v->v);
+    }
+    if (const JsonValue* v = root.get("use_sandwich_norm"); v && v->is_bool()) {
+        cfg.use_sandwich_norm = std::get<bool>(v->v);
+    }
+    if (const JsonValue* lt = root.get("layer_types"); lt && lt->is_array()) {
+        for (const JsonValue& lv : std::get<JsonArray>(lt->v)) {
+            if (!lv.is_string()) continue;
+            const auto& s = std::get<std::string>(lv.v);
+            if (s == "full_attention") cfg.layer_kinds.push_back(1u);
+            else if (s == "sliding_attention") cfg.layer_kinds.push_back(2u);
+            else cfg.layer_kinds.push_back(0u);
+        }
     }
     if (const JsonValue* v = root.get("cca_time0"); v && v->is_number()) {
         cfg.cca_time0 = static_cast<uint32_t>(std::get<double>(v->v));
@@ -392,9 +413,17 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     }
     if (const JsonValue* v = root.get("rms_norm_eps"); v && v->is_number()) {
         cfg.rms_norm_eps = std::get<double>(v->v);
+    } else if (const JsonValue* v = root.get("norm_eps"); v && v->is_number()) {
+        cfg.rms_norm_eps = std::get<double>(v->v);
     }
     if (const JsonValue* v = root.get("rope_theta"); v && v->is_number()) {
         cfg.rope_theta = std::get<double>(v->v);
+    } else if (const JsonValue* rp = root.get("rope_parameters"); rp && rp->is_object()) {
+        const auto& ro = std::get<JsonObject>(rp->v);
+        auto it = ro.find("rope_theta");
+        if (it != ro.end() && it->second.is_number()) {
+            cfg.rope_theta = std::get<double>(it->second.v);
+        }
     }
     if (const JsonValue* v = root.get("tie_word_embeddings"); v && v->is_bool()) {
         cfg.tie_word_embeddings = std::get<bool>(v->v);

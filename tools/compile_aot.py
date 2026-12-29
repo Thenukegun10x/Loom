@@ -5402,11 +5402,16 @@ def _emit_vision_reg(entry_ids: set, arch: str) -> str:
 
 
 def _emit_lfm3_cpp(entry_ids: set, arch: str) -> str:
-    if "flydsl_lfm3_shortconv_bf16" not in entry_ids:
-        return ""
-    sym = f"loom_aot_flydsl_lfm3_shortconv_bf16_{arch}"
-    return f"""
-static Status launch_flydsl_lfm3_shortconv_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    parts = []
+    for kid, label in (
+        ("flydsl_lfm3_shortconv_bf16", "lfm3_shortconv"),
+        ("flydsl_lfm3_shortconv_k3_bf16", "lfm3_shortconv_k3"),
+    ):
+        if kid not in entry_ids:
+            continue
+        sym = f"loom_aot_{kid}_{arch}"
+        parts.append(f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& x = ctx.inputs[0];
     const int32_t M = static_cast<int32_t>(x.dims[0]);
     const int32_t C = static_cast<int32_t>(x.dims[1]);
@@ -5414,21 +5419,27 @@ static Status launch_flydsl_lfm3_shortconv_bf16(void* const* bufs, const LaunchC
     const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
     const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi], M, C, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
-        return Status::error(StatusCode::BackendError, "lfm3_shortconv failed (rc=" + std::to_string(rc) + ")");
+        return Status::error(StatusCode::BackendError, "{label} failed (rc=" + std::to_string(rc) + ")");
     }}
     return Status::ok();
 }}
-"""
+""")
+    return "".join(parts)
 
 
 def _emit_lfm3_reg(entry_ids: set, arch: str) -> str:
-    if "flydsl_lfm3_shortconv_bf16" not in entry_ids:
-        return ""
-    return f"""    if (const OpSchema* s = opset.resolve("core", "lfm3_shortconv", 2)) {{
+    parts = []
+    for kid, ksz, srows in (
+        ("flydsl_lfm3_shortconv_bf16", 7, 6),
+        ("flydsl_lfm3_shortconv_k3_bf16", 3, 2),
+    ):
+        if kid not in entry_ids:
+            continue
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "lfm3_shortconv", 2)) {{
         KernelEntry ke;
         ke.op_id = s->id;
         ke.op_qualified_name = s->qualified_name();
-        ke.variant_id = "flydsl_lfm3_shortconv_bf16";
+        ke.variant_id = "{kid}";
         ke.arch = "{arch}";
         ke.backend = Backend::FlyDsl;
         ke.device = DeviceType::Hip;
@@ -5445,14 +5456,240 @@ def _emit_lfm3_reg(entry_ids: set, arch: str) -> str:
             if (x.dtype != DType::BF16 || w.dtype != DType::BF16 || st.dtype != DType::BF16) return false;
             if ((*q.outputs)[0].dtype != DType::BF16) return false;
             if (x.rank != 2 || w.rank != 3 || st.rank != 2 || pos.rank != 1 || pos.dtype != DType::INT32) return false;
-            return x.dims[0] == pos.dims[0] && x.dims[1] > 0 && st.dims[0] == 6 && st.dims[1] == x.dims[1] && w.dims[0] == x.dims[1];
+            return x.dims[0] == pos.dims[0] && x.dims[1] > 0 && st.dims[0] == {srows} && st.dims[1] == x.dims[1] && w.dims[0] == x.dims[1] && w.dims[2] == {ksz};
         }};
-        ke.launch = launch_flydsl_lfm3_shortconv_bf16;
-        ke.init_module = init_flydsl_lfm3_shortconv_bf16;
-        ke.unload_module = unload_flydsl_lfm3_shortconv_bf16;
+        ke.launch = launch_{kid};
+        ke.init_module = init_{kid};
+        ke.unload_module = unload_{kid};
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
-"""
+""")
+    return "".join(parts)
+
+
+def _emit_sdpa_d64_cpp(entry_ids: set, arch: str) -> str:
+    parts = []
+    if "flydsl_sdpa_kv_d64_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_sdpa_kv_d64_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_sdpa_kv_d64_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
+    const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi],
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "sdpa_kv_d64 failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_sdpa_kv_wmma_d64_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_sdpa_kv_wmma_d64_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_sdpa_kv_wmma_d64_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
+    const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi],
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "sdpa_kv_wmma_d64 failed");
+    return Status::ok();
+}}
+""")
+    if "flydsl_loom_decode_d64_splitk_bf16" in entry_ids and "flydsl_loom_decode_d64_combine_bf16" in entry_ids:
+        sk_sym = f"loom_aot_flydsl_loom_decode_d64_splitk_bf16_{arch}"
+        cb_sym = f"loom_aot_flydsl_loom_decode_d64_combine_bf16_{arch}"
+        parts.append(f"""
+static int32_t loom_decode_d64_pick_splits(int32_t kv_cap) {{
+    if (kv_cap <= 256) return 1;
+    if (kv_cap <= 4096) return 16;
+    if (kv_cap <= 16384) return 32;
+    return 64;
+}}
+static void init_loom_decode_d64_pair_bf16() {{
+    init_flydsl_loom_decode_d64_splitk_bf16();
+    init_flydsl_loom_decode_d64_combine_bf16();
+}}
+static void unload_loom_decode_d64_pair_bf16() {{
+    unload_flydsl_loom_decode_d64_combine_bf16();
+    unload_flydsl_loom_decode_d64_splitk_bf16();
+}}
+static Status launch_loom_decode_d64_pair_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t splits = loom_decode_d64_pick_splits(KV_CAP);
+    void* out_ptr = bufs[ctx.num_inputs];
+    float* p_acc = nullptr;
+    float* p_m = nullptr;
+    float* p_l = nullptr;
+    if (splits > 1) {{
+        const size_t acc_b = static_cast<size_t>(splits) * static_cast<size_t>(HQ) * 64u * sizeof(float);
+        const size_t ml_b = static_cast<size_t>(splits) * static_cast<size_t>(HQ) * sizeof(float);
+        if (!ctx.workspace || ctx.workspace_bytes < acc_b + 2u * ml_b) {{
+            return Status::error(StatusCode::OutOfMemory, "loom_decode_d64 workspace too small");
+        }}
+        uint8_t* ws = static_cast<uint8_t*>(ctx.workspace);
+        p_acc = reinterpret_cast<float*>(ws);
+        p_m = reinterpret_cast<float*>(ws + acc_b);
+        p_l = reinterpret_cast<float*>(ws + acc_b + ml_b);
+    }}
+    void* pa_arg = splits > 1 ? static_cast<void*>(p_acc) : out_ptr;
+    void* pm_arg = splits > 1 ? static_cast<void*>(p_m) : out_ptr;
+    void* pl_arg = splits > 1 ? static_cast<void*>(p_l) : out_ptr;
+    int32_t rc = {sk_sym}_call(
+        bufs[0], bufs[1], bufs[2], out_ptr, pa_arg, pm_arg, pl_arg, bufs[3],
+        KV_CAP, HQ, HKV, scale, splits, 1, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "loom_decode_d64 splitk failed (rc=" + std::to_string(rc) + ")");
+    }}
+    if (splits > 1) {{
+        rc = {cb_sym}_call(p_acc, p_m, p_l, out_ptr, HQ, splits, ctx.stream);
+        if (rc != FLYDSL_AOT_SUCCESS) {{
+            return Status::error(StatusCode::BackendError, "loom_decode_d64 combine failed (rc=" + std::to_string(rc) + ")");
+        }}
+    }}
+    return Status::ok();
+}}
+""")
+    return "".join(parts)
+
+
+def _emit_sdpa_d64_reg(entry_ids: set, arch: str) -> str:
+    parts = []
+    if "flydsl_sdpa_kv_d64_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_d64_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 150;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            const TensorDesc& vd = (*q.inputs)[2];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::BF16 || vd.dtype != DType::BF16) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
+            return qd.dims[2] == 64 && kd.same_shape(vd) && kd.dims[2] == 64 && kd.dims[1] > 0 && (qd.dims[1] % kd.dims[1]) == 0;
+        }};
+        ke.launch = launch_flydsl_sdpa_kv_d64_bf16;
+        ke.init_module = init_flydsl_sdpa_kv_d64_bf16;
+        ke.unload_module = unload_flydsl_sdpa_kv_d64_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    if "flydsl_loom_decode_d64_splitk_bf16" in entry_ids and "flydsl_loom_decode_d64_combine_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_loom_decode_d64_kv_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 300;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            if (!q.attrs || !q.attrs->get_bool("causal", false)) return false;
+            if (!q.attrs->get_bool("tiled", true)) return false;
+            if (q.attrs->get_i64("sliding_window", 0) != 0) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            const TensorDesc& vd = (*q.inputs)[2];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::BF16 || vd.dtype != DType::BF16) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
+            if (qd.dims[0] != 1 || qd.dims[2] != 64 || !kd.same_shape(vd) || kd.dims[2] != 64) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 4) == 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->size() < 2) return 0;
+            const int64_t hq = (*q.inputs)[0].dims[1];
+            const int32_t kv_cap = static_cast<int32_t>((*q.inputs)[1].dims[0]);
+            const int32_t splits = loom_decode_d64_pick_splits(kv_cap);
+            if (splits <= 1) return 0;
+            return static_cast<size_t>(splits) * static_cast<size_t>(hq) * (64u + 2u) * sizeof(float);
+        }};
+        ke.launch = launch_loom_decode_d64_pair_bf16;
+        ke.init_module = init_loom_decode_d64_pair_bf16;
+        ke.unload_module = unload_loom_decode_d64_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    if "flydsl_sdpa_kv_wmma_d64_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_wmma_d64_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 400;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            const TensorDesc& vd = (*q.inputs)[2];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::BF16 || vd.dtype != DType::BF16) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
+            if (qd.dims[0] < 16 || qd.dims[2] != 64 || !kd.same_shape(vd) || kd.dims[2] != 64) return false;
+            if (q.attrs && !q.attrs->get_bool("tiled", true)) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0;
+        }};
+        ke.launch = launch_flydsl_sdpa_kv_wmma_d64_bf16;
+        ke.init_module = init_flydsl_sdpa_kv_wmma_d64_bf16;
+        ke.unload_module = unload_flydsl_sdpa_kv_wmma_d64_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    return "".join(parts)
 
 
 def _emit_dflash2_cpp(entry_ids: set, arch: str) -> str:
@@ -5713,6 +5950,21 @@ static Status launch_flydsl_lfm3_shortconv_commit_bf16(void* const* bufs, const 
     const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], path_ptr, bufs[ctx.num_inputs], H, has_path, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "lfm3_shortconv_commit failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_lfm3_shortconv_commit_k3_bf16" in entry_ids:
+        sym = f"loom_aot_flydsl_lfm3_shortconv_commit_k3_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_lfm3_shortconv_commit_k3_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t H = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    if (H <= 0) return Status::ok();
+    const int32_t has_path = (ctx.num_inputs >= 4) ? 1 : 0;
+    void* path_ptr = has_path ? bufs[3] : bufs[0];
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], path_ptr, bufs[ctx.num_inputs], H, has_path, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "lfm3_shortconv_commit_k3 failed (rc=" + std::to_string(rc) + ")");
     }}
     return Status::ok();
 }}
@@ -6048,6 +6300,30 @@ def _emit_dflash2_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_flydsl_lfm3_shortconv_commit_bf16;
         ke.init_module = init_flydsl_lfm3_shortconv_commit_bf16;
         ke.unload_module = unload_flydsl_lfm3_shortconv_commit_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_lfm3_shortconv_commit_k3_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "lfm3_shortconv_commit", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_lfm3_shortconv_commit_k3_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 100;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::INT32, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& b = (*q.inputs)[0];
+            const TensorDesc& g = (*q.inputs)[1];
+            return b.dtype == DType::BF16 && g.dtype == DType::BF16 && b.rank == 2 && b.dims[0] == 2;
+        }};
+        ke.launch = launch_flydsl_lfm3_shortconv_commit_k3_bf16;
+        ke.init_module = init_flydsl_lfm3_shortconv_commit_k3_bf16;
+        ke.unload_module = unload_flydsl_lfm3_shortconv_commit_k3_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
     return "\n".join(parts)
@@ -6568,6 +6844,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_moe_v2_cpp(entry_ids, arch)
         + _emit_zaya_cpp(entry_ids, arch)
         + _emit_lfm3_cpp(entry_ids, arch)
+        + _emit_sdpa_d64_cpp(entry_ids, arch)
         + _emit_vision_cpp(entry_ids, arch)
         + _emit_dflash2_cpp(entry_ids, arch)
         + "\n} // namespace\n\n"
@@ -6589,6 +6866,8 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
         + _emit_zaya_reg(entry_ids, arch)
         + "\n"
         + _emit_lfm3_reg(entry_ids, arch)
+        + "\n"
+        + _emit_sdpa_d64_reg(entry_ids, arch)
         + "\n"
         + _emit_vision_reg(entry_ids, arch)
         + "\n"
@@ -6694,6 +6973,8 @@ def main() -> int:
     inkling_dec_opt_file = inkling_dec_opt_file.resolve() if inkling_dec_opt_file.is_file() else None
     lfm3_file = kernels_dir / "lfm3.py"
     lfm3_file = lfm3_file.resolve() if lfm3_file.is_file() else None
+    sdpa_d64_file = kernels_dir / "sdpa_d64.py"
+    sdpa_d64_file = sdpa_d64_file.resolve() if sdpa_d64_file.is_file() else None
     dflash2_file = kernels_dir / "dflash2.py"
     dflash2_file = dflash2_file.resolve() if dflash2_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
@@ -6822,10 +7103,17 @@ def main() -> int:
             extra_deps.append(inkling_file)
             if nvfp4_file:
                 extra_deps.append(nvfp4_file)
-        if lfm3_file and e.get("factory") in ("lfm3_shortconv", "lfm3_shortconv_tree"):
+        if lfm3_file and e.get("factory") in ("lfm3_shortconv", "lfm3_shortconv_k3", "lfm3_shortconv_tree"):
             extra_deps.append(lfm3_file)
+        if sdpa_d64_file and e.get("factory") in (
+            "sdpa_kv_d64",
+            "loom_decode_d64_splitk",
+            "loom_decode_d64_combine",
+            "sdpa_kv_wmma_d64",
+        ):
+            extra_deps.append(sdpa_d64_file)
         if dflash2_file and (str(e.get("factory", "")).startswith("dflash2_") or
-                             e.get("factory") in ("lfm3_shortconv_commit", "kv_tree_compact")):
+                             e.get("factory") in ("lfm3_shortconv_commit", "lfm3_shortconv_commit_k3", "kv_tree_compact")):
             extra_deps.append(dflash2_file)
         entry_deps = dep_files + extra_deps
         digest = _sha256_files(entry_deps, sig)

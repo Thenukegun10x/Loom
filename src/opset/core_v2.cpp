@@ -3392,9 +3392,10 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         s.verify = [](const OpCallView& c) {
             const TensorDesc& q = c.inputs[0];
             const TensorDesc& k = c.inputs[1]; const TensorDesc& v = c.inputs[2];
-            if (q.rank != 3 || k.rank != 3 || v.rank != 3 || q.dims[2] != 128 || !k.same_shape(v) ||
-                k.dims[2] != 128 || (q.dims[1] % k.dims[1]) != 0 || q.dims[0] <= 0)
-                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv@v2: q[M,HQ,128], k/v[KV,HKV,128] required");
+            if (q.rank != 3 || k.rank != 3 || v.rank != 3 ||
+                (q.dims[2] != 64 && q.dims[2] != 128) || !k.same_shape(v) ||
+                k.dims[2] != q.dims[2] || (q.dims[1] % k.dims[1]) != 0 || q.dims[0] <= 0)
+                return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv@v2: q[M,HQ,64|128], k/v[KV,HKV,64|128] required");
             if (c.inputs[3].dtype != DType::INT32 || c.inputs[3].rank != 1 || c.inputs[3].dims[0] != 1)
                 return Status::error(StatusCode::VerifyFailed, "core.sdpa_kv@v2: seq_len INT32[1] required");
             if (!c.explicit_outputs.empty() && !q.same_shape_and_dtype(c.explicit_outputs[0]))
@@ -3953,9 +3954,10 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
                 pos.dims[0] != x.dims[0]) {
                 return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv@v2: rank mismatch");
             }
-            if (x.dims[1] <= 0 || w.dims[0] != x.dims[1] || w.dims[1] != 1 || w.dims[2] != 7 ||
-                st.dims[0] != 6 || st.dims[1] != x.dims[1]) {
-                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv@v2: shape mismatch");
+            const bool k_ok = (w.dims[2] == 7 && st.dims[0] == 6) || (w.dims[2] == 3 && st.dims[0] == 2);
+            if (x.dims[1] <= 0 || w.dims[0] != x.dims[1] || w.dims[1] != 1 || !k_ok ||
+                st.dims[1] != x.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv@v2: shape mismatch (expects K=3/state=2 or K=7/state=6)");
             }
             if (!c.explicit_outputs.empty() &&
                 !TensorDesc::make_dense(DType::BF16, {x.dims[0], x.dims[1]}).same_shape_and_dtype(c.explicit_outputs[0])) {
@@ -4322,7 +4324,8 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             const TensorDesc& b = c.inputs[0];
             const TensorDesc& g = c.inputs[1];
             const TensorDesc& cnt = c.inputs[2];
-            if (b.dtype != DType::BF16 || g.dtype != DType::BF16 || b.rank != 2 || b.dims[0] != 6 ||
+            if (b.dtype != DType::BF16 || g.dtype != DType::BF16 || b.rank != 2 ||
+                (b.dims[0] != 6 && b.dims[0] != 2) ||
                 g.rank != 2 || g.dims[1] != b.dims[1] || g.dims[0] <= 0 ||
                 cnt.dtype != DType::INT32 || cnt.rank != 1 || cnt.dims[0] != 1)
                 return Status::error(StatusCode::VerifyFailed, "core.lfm3_shortconv_commit@v2: shape mismatch");

@@ -185,6 +185,7 @@ struct DraftInfo {
     uint32_t num_target_layers = 0;
     double rms_norm_eps = 1e-6;
     double rope_theta = 10000.0;
+    bool rope_interleaved = false;
     std::string markov_head_type = "vanilla";
     bool enable_confidence_head = false;
     bool confidence_head_with_markov = true;
@@ -518,6 +519,7 @@ void append_draft_meta(std::vector<std::pair<std::string, LoomMetaValue>>& meta,
     meta.emplace_back("draft.head_dim", MV::make_u64(d.head_dim));
     meta.emplace_back("draft.rms_norm_eps", MV::make_f64(d.rms_norm_eps));
     meta.emplace_back("draft.rope_theta", MV::make_f64(d.rope_theta));
+    meta.emplace_back("draft.rope_interleaved", MV::make_bool(d.rope_interleaved));
     meta.emplace_back("draft.vocab_size", MV::make_u64(d.vocab_size));
     meta.emplace_back("draft.draft_vocab_size", MV::make_u64(d.draft_vocab_size));
     meta.emplace_back("draft.block_size", MV::make_u64(d.block_size));
@@ -641,6 +643,9 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
         if (it != ro.end() && it->second.is_number()) d.rope_theta = std::get<double>(it->second.v);
     } else if (const io_internal::JsonValue* v = find("rope_theta"); v && v->is_number()) {
         d.rope_theta = std::get<double>(v->v);
+    }
+    if (const io_internal::JsonValue* v = find("rope_is_neox_style"); v && v->is_bool()) {
+        d.rope_interleaved = !std::get<bool>(v->v);
     }
     if (const io_internal::JsonValue* v = find("markov_head_type"); v && v->is_string()) {
         d.markov_head_type = std::get<std::string>(v->v);
@@ -785,13 +790,19 @@ bool py_should_quantize(const std::string& name, const std::vector<int64_t>& sha
     if (name == "model.embed_tokens.weight") return false;
     if (name == "lm_head.weight") return quant_lm_head;
     if (name.rfind("model.layers.", 0) != 0 || !ends_with(name, ".weight")) return false;
-    // Zaya fused router MLP is kept BF16; its gate.down_proj must not be quantized.
-    if (name.find(".mlp.gate.") != std::string::npos) return false;
+    // Zaya fused router MLP and LFM2/2.5 MoE routers are kept BF16.
+    if (name.find(".mlp.gate.") != std::string::npos ||
+        name.find(".feed_forward.gate.") != std::string::npos) return false;
     static const char* const kPatterns[] = {
-        "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+        "q_proj", "k_proj", "v_proj", "o_proj", "out_proj", "in_proj",
+        "gate_proj", "up_proj", "down_proj",
     };
     for (const char* p : kPatterns) {
         if (name.find(p) != std::string::npos) return true;
+    }
+    if (name.find(".feed_forward.") != std::string::npos &&
+        (ends_with(name, ".w1.weight") || ends_with(name, ".w2.weight") || ends_with(name, ".w3.weight"))) {
+        return true;
     }
     return false;
 }
@@ -828,12 +839,15 @@ PyQuantTarget py_target_dtype(const std::string& name, const std::vector<int64_t
     if (!py_should_quantize(name, shape, quant_lm_head)) return PyQuantTarget::Dense;
     if (name.find(".self_attn.") != std::string::npos &&
         (name.find("q_proj") != std::string::npos || name.find("k_proj") != std::string::npos ||
-         name.find("v_proj") != std::string::npos || name.find("o_proj") != std::string::npos)) {
+         name.find("v_proj") != std::string::npos || name.find("o_proj") != std::string::npos ||
+         name.find("out_proj") != std::string::npos)) {
         if (qa.attn_dtype == "bf16") return PyQuantTarget::Dense;
         return qa.attn_dtype == "int8" ? PyQuantTarget::Int8 : PyQuantTarget::Int4;
     }
     if (name.find(".experts.") != std::string::npos) return PyQuantTarget::Int4;
-    if (name.find(".mlp.") != std::string::npos) {
+    if (name.find(".mlp.") != std::string::npos ||
+        name.find(".feed_forward.") != std::string::npos ||
+        name.find(".conv.") != std::string::npos) {
         if (qa.dense_dtype == "bf16") return PyQuantTarget::Dense;
         return qa.dense_dtype == "int8" ? PyQuantTarget::Int8 : PyQuantTarget::Int4;
     }
@@ -965,9 +979,10 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         const std::vector<int64_t> base_shape = tensor_shape(first.desc);
         const uint64_t e_cnt = static_cast<uint64_t>(members.size());
         const bool src_is_fp8 = first.desc.dtype == DType::FP8_E4M3;
+        const bool preserve_f32 = ends_with(unit_name, ".expert_bias");
         const bool convert_dense =
             src_is_fp8 ||
-            (qa.convert_dense_to_bf16 &&
+            (!preserve_f32 && qa.convert_dense_to_bf16 &&
              (first.desc.dtype == DType::FP16 || first.desc.dtype == DType::FP32));
         const DType out_dtype = convert_dense ? DType::BF16 : first.desc.dtype;
         uint64_t elems_per_member = 1;
@@ -3908,7 +3923,7 @@ int main(int argc, char** argv) {
         qa.dense_dtype = resolve_eff(dense_dtype_arg, auto_layer_dtype);
         if (lm_head_dtype_arg != "auto") {
             qa.lm_head_dtype = lm_head_dtype_arg;
-        } else if (model_type == "zaya") {
+        } else if (model_type == "zaya" || model_type == "lfm2_moe") {
             qa.lm_head_dtype = "int8";
         } else if (quant_mode == "int4") {
             qa.lm_head_dtype = qa.quant_lm_head ? "int4" : "bf16";
@@ -4078,6 +4093,24 @@ int main(int argc, char** argv) {
         if (const auto* v = raw_find("scoring_func")) {
             if (v->is_string()) {
                 meta.emplace_back("model.router_score_fn", LoomMetaValue::make_string(std::get<std::string>(v->v)));
+            }
+        }
+        if (const auto* v = raw_find("use_expert_bias"); v && v->is_bool()) {
+            meta.emplace_back("model.use_expert_bias", LoomMetaValue::make_bool(std::get<bool>(v->v)));
+        }
+        if (raw_str("model_type", "llama") == "lfm2_moe") {
+            if (raw_cfg) add_json_str_array_meta(*raw_cfg, "layer_types", "model.layer_types", meta);
+            if (const auto* v = raw_find("conv_L_cache"); v && v->is_number()) {
+                meta.emplace_back("model.conv_L_cache", LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+            }
+            if (const auto* v = raw_find("conv_bias"); v && v->is_bool()) {
+                meta.emplace_back("model.conv_bias", LoomMetaValue::make_bool(std::get<bool>(v->v)));
+            }
+            if (const auto* v = raw_find("use_sandwich_norm"); v && v->is_bool()) {
+                meta.emplace_back("model.use_sandwich_norm", LoomMetaValue::make_bool(std::get<bool>(v->v)));
+            }
+            if (const auto* v = raw_find("sliding_window"); v && v->is_number()) {
+                meta.emplace_back("model.sliding_window_size", LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
             }
         }
         if (raw_str("model_type", "llama") == "zaya") {
