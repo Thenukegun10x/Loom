@@ -334,6 +334,81 @@ void test_lfm2_template_and_tool_parse() {
           "leaves unclosed LFM2 tool call untouched");
 }
 
+void test_lfm3_template_and_tool_parse() {
+    const std::string vl_hint =
+        "{{- bos_token -}}\n"
+        "{%- set enable_thinking = enable_thinking | default(true) -%}\n"
+        "{%- macro render_tool_calls(tool_calls) -%}\n"
+        "{{- \"<tool_call>\\n<function=\" + func[\"name\"] + \">\\n\" -}}\n"
+        "{{- \"<parameter=\" + arg_name + \">\\n\" -}}";
+    const std::string omni_hint =
+        "{{- bos_token -}}\n"
+        "{%- set enable_thinking = enable_thinking | default(false) -%}\n"
+        "{%- macro render_tool_calls(tool_calls) -%}\n"
+        "{{- \"<tool_call>\\n<function=\" + func[\"name\"] + \">\\n\" -}}\n"
+        "{{- \"<parameter=\" + arg_name + \">\\n\" -}}";
+    check(detect_chat_template_kind(vl_hint) == ChatTemplateKind::Lfm3, "detects LFM3-VL chat template");
+    check(detect_chat_template_kind(omni_hint) == ChatTemplateKind::Lfm3, "detects LFM3-Omni chat template");
+
+    ChatRenderOptions opts;
+    opts.kind = ChatTemplateKind::Auto;
+    opts.template_hint = vl_hint;
+    opts.tools_json = {
+        R"({"type":"function","function":{"name":"shell","description":"Run shell","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})",
+        R"({"type":"function","name":"hidden","defer_loading":true})",
+    };
+    ToolCallItem tc;
+    tc.name = "shell";
+    tc.arguments_json = R"({"command":"echo hello"})";
+    const std::vector<ChatMessage> msgs = {
+        {"system", "You are helpful.", "", {}},
+        {"user", "test shell", "", {}},
+        {"assistant", "", "Need shell.", {tc}},
+        {"tool", "hello", "", {}},
+    };
+    const std::string rendered_vl = render_chat_prompt(msgs, opts);
+    const std::string expected_vl =
+        "<|im_start|>system\nYou are helpful.\n\n"
+        "<tools>\n"
+        "{\"description\": \"Run shell\", \"name\": \"shell\", \"parameters\": {\"properties\": {\"command\": {\"type\": \"string\"}}, \"type\": \"object\"}}\n"
+        "</tools><|im_end|>\n"
+        "<|im_start|>user\ntest shell<|im_end|>\n"
+        "<|im_start|>assistant\n<think>Need shell.</think><tool_call>\n<function=shell>\n<parameter=command>\necho hello\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+        "<|im_start|>tool\n<tool_response>\nhello\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>";
+    check(rendered_vl == expected_vl, "LFM3-VL multi-turn tools prompt matches jinja format");
+
+    // Verify thinking is stripped on assistant turns before the last user message.
+    const std::vector<ChatMessage> msgs_strip = {
+        {"user", "q1", "", {}},
+        {"assistant", "a1", "old thought", {}},
+        {"user", "q2", "", {}},
+    };
+    const std::string rendered_strip = render_chat_prompt(msgs_strip, opts);
+    check(rendered_strip.find("<|im_start|>assistant\n<think></think>a1<|im_end|>\n") != std::string::npos,
+          "LFM3 strips thinking before last user message");
+
+    ChatRenderOptions omni_opts;
+    omni_opts.kind = ChatTemplateKind::Auto;
+    omni_opts.template_hint = omni_hint;
+    const std::string rendered_omni = render_chat_prompt({{"user", "hi", "", {}}}, omni_opts);
+    check(rendered_omni == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+          "LFM3-Omni defaults to thinking off (<think></think>)");
+
+    // Verify native LFM3 output parses cleanly into function_call JSON with empty wrapper stripped.
+    const std::string lfm3_out =
+        "<tool_call>\n<function=shell>\n<parameter=command>\necho hello\n</parameter>\n</function>\n</tool_call>";
+    std::string cleaned;
+    std::vector<ToolCallItem> calls;
+    check(parse_xml_tool_calls(lfm3_out, opts.tools_json, cleaned, calls) == 1,
+          "parses native LFM3 XML tool call");
+    check(cleaned.empty(), "strips LFM3 <tool_call> wrapper cleanly");
+    if (calls.size() == 1) {
+        check(calls[0].name == "shell", "LFM3 tool call name");
+        check(calls[0].arguments_json == R"({"command":"echo hello"})", "LFM3 tool call JSON args");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -343,6 +418,7 @@ int main() {
     test_harness_xml_edge_cases();
     test_zaya_template();
     test_lfm2_template_and_tool_parse();
+    test_lfm3_template_and_tool_parse();
     if (g_failures == 0) {
         std::printf("[test_chat_template] ALL CHECKS PASSED\n");
         return 0;

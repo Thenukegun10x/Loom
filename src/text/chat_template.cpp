@@ -980,6 +980,134 @@ std::string format_lfm2_tool_calls(const std::vector<ToolCallItem>& calls) {
     return out;
 }
 
+std::string json_tojson_value(const JsonValue& val) {
+    if (val.is_null()) return "null";
+    if (val.is_bool()) return std::get<bool>(val.v) ? "true" : "false";
+    if (val.is_string()) return json_quote(std::get<std::string>(val.v));
+    if (val.is_number()) return json_compact_value(val);
+    if (val.is_array()) {
+        const auto& arr = std::get<JsonArray>(val.v);
+        std::string out = "[";
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) out.append(", ");
+            out.append(json_tojson_value(arr[i]));
+        }
+        out.push_back(']');
+        return out;
+    }
+    const auto& obj = std::get<JsonObject>(val.v);
+    std::vector<std::string> keys;
+    keys.reserve(obj.size());
+    for (const auto& [k, _] : obj) keys.push_back(k);
+    std::sort(keys.begin(), keys.end());
+    std::string out = "{";
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (i > 0) out.append(", ");
+        out.append(json_quote(keys[i]));
+        out.append(": ");
+        out.append(json_tojson_value(obj.at(keys[i])));
+    }
+    out.push_back('}');
+    return out;
+}
+
+bool json_is_truthy(const JsonValue* v) {
+    if (!v || v->is_null()) return false;
+    if (v->is_bool()) return std::get<bool>(v->v);
+    if (v->is_string()) return !std::get<std::string>(v->v).empty();
+    if (v->is_number()) return std::get<double>(v->v) != 0.0;
+    if (v->is_array()) return !std::get<JsonArray>(v->v).empty();
+    return !std::get<JsonObject>(v->v).empty();
+}
+
+std::string format_lfm3_tool_json(const std::string& tj, bool& skip_deferred) {
+    skip_deferred = false;
+    JsonValue root;
+    JsonParser parser(tj, 32u);
+    if (!parser.parse(root) || !root.is_object()) {
+        return tj;
+    }
+    const JsonValue* fn_v = &root;
+    if (const JsonValue* nested = root.get("function"); nested && nested->is_object()) {
+        fn_v = nested;
+    }
+    if (json_is_truthy(fn_v->get("defer_loading")) || json_is_truthy(root.get("defer_loading"))) {
+        skip_deferred = true;
+        return {};
+    }
+    const auto& obj = std::get<JsonObject>(fn_v->v);
+    std::vector<std::string> keys;
+    keys.reserve(obj.size());
+    for (const auto& [k, _] : obj) {
+        if (k != "defer_loading") keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
+    std::string out = "{";
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (i > 0) out.append(", ");
+        out.append(json_quote(keys[i]));
+        out.append(": ");
+        out.append(json_tojson_value(obj.at(keys[i])));
+    }
+    out.push_back('}');
+    return out;
+}
+
+std::string format_lfm3_tool_calls(const std::vector<ToolCallItem>& calls) {
+    std::string out;
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i > 0) out.append("\n\n");
+        const auto& tc = calls[i];
+        out.append("<tool_call>\n<function=");
+        out.append(tc.name);
+        out.append(">\n");
+        bool wrote = false;
+        if (!tc.arguments_json.empty()) {
+            JsonValue parsed;
+            JsonParser ap(tc.arguments_json, 32u);
+            if (ap.parse(parsed) && parsed.is_object()) {
+                const auto& obj = std::get<JsonObject>(parsed.v);
+                std::vector<std::string> keys;
+                keys.reserve(obj.size());
+                for (const auto& [k, _] : obj) keys.push_back(k);
+                std::sort(keys.begin(), keys.end());
+                for (const std::string& k : keys) {
+                    const JsonValue& v = obj.at(k);
+                    out.append("<parameter=");
+                    out.append(k);
+                    out.append(">\n");
+                    if (v.is_string()) {
+                        out.append(std::get<std::string>(v.v));
+                    } else if (v.is_bool()) {
+                        out.append(std::get<bool>(v.v) ? "true" : "false");
+                    } else if (v.is_null()) {
+                        out.append("null");
+                    } else {
+                        out.append(json_tojson_value(v));
+                    }
+                    out.append("\n</parameter>\n");
+                }
+                wrote = true;
+            }
+        }
+        if (!wrote) {
+            for (const auto& kv : tc.params) {
+                out.append("<parameter=");
+                out.append(kv.first);
+                out.append(">\n");
+                out.append(kv.second);
+                out.append("\n</parameter>\n");
+            }
+        }
+        out.append("</function>\n</tool_call>");
+    }
+    return out;
+}
+
+bool lfm3_default_enable_thinking(std::string_view hint) {
+    return hint.find("enable_thinking | default(false)") == std::string_view::npos;
+}
+
 } // namespace
 
 ChatTemplateKind detect_chat_template_kind(std::string_view template_hint) {
@@ -993,6 +1121,11 @@ ChatTemplateKind detect_chat_template_kind(std::string_view template_hint) {
     }
     if (template_hint.find("<|tool_call_start|>") != std::string_view::npos) {
         return ChatTemplateKind::Lfm2;
+    }
+    if (template_hint.find("<tool_call>\\n<function=") != std::string_view::npos &&
+        template_hint.find("<parameter=") != std::string_view::npos &&
+        template_hint.find("render_tool_calls") != std::string_view::npos) {
+        return ChatTemplateKind::Lfm3;
     }
     if (template_hint.find("<|im_start|>") != std::string_view::npos) {
         return ChatTemplateKind::ChatML;
@@ -1222,6 +1355,99 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
             out.append("<|im_start|>assistant\n");
             if (opts.enable_thinking == 1) {
                 out.append("<think>\n");
+            }
+        }
+        return out;
+    }
+
+    if (kind == ChatTemplateKind::Lfm3) {
+        std::string out;
+        if (!opts.bos_token.empty()) out.append(opts.bos_token);
+
+        const bool first_is_sys = !messages.empty() && (normalize_role(messages[0].role) == "system");
+        std::string sys_prompt = first_is_sys ? messages[0].content : std::string();
+        if (!opts.tools_json.empty()) {
+            std::string tool_lines;
+            for (const std::string& tj : opts.tools_json) {
+                bool skip = false;
+                const std::string formatted = format_lfm3_tool_json(tj, skip);
+                if (skip) continue;
+                if (!tool_lines.empty()) tool_lines.push_back('\n');
+                tool_lines.append(formatted);
+            }
+            if (!tool_lines.empty()) {
+                if (!sys_prompt.empty()) sys_prompt.append("\n\n");
+                sys_prompt.append("<tools>\n");
+                sys_prompt.append(tool_lines);
+                sys_prompt.append("\n</tools>");
+            }
+        }
+        if (!sys_prompt.empty()) {
+            out.append("<|im_start|>system\n");
+            out.append(sys_prompt);
+            out.append("<|im_end|>\n");
+        }
+
+        const size_t start_idx = first_is_sys ? 1 : 0;
+        int64_t last_user_idx = -1;
+        for (size_t i = start_idx; i < messages.size(); ++i) {
+            if (normalize_role(messages[i].role) == "user") {
+                last_user_idx = static_cast<int64_t>(i);
+            }
+        }
+        const bool think_enabled = (opts.enable_thinking == 1) ||
+                                   (opts.enable_thinking == -1 && lfm3_default_enable_thinking(opts.template_hint));
+
+        for (size_t i = start_idx; i < messages.size(); ++i) {
+            const std::string role = normalize_role(messages[i].role);
+            out.append("<|im_start|>");
+            out.append(role);
+            out.push_back('\n');
+            if (role == "assistant") {
+                const bool keep_thinking = static_cast<int64_t>(i) > last_user_idx;
+                std::string content = messages[i].content;
+                if (!keep_thinking) {
+                    const size_t close_pos = content.find("</think>");
+                    if (close_pos != std::string::npos) {
+                        content = std::string(trim_ws(std::string_view(content).substr(close_pos + 8)));
+                    }
+                    content = "<think></think>" + content;
+                } else if (!messages[i].reasoning_content.empty()) {
+                    content = "<think>" + messages[i].reasoning_content + "</think>" + content;
+                } else if (content.find("</think>") == std::string::npos) {
+                    content = "<think></think>" + content;
+                }
+                if (!think_enabled && content.compare(0, 15, "<think></think>") == 0) {
+                    out.append("<think></think>");
+                    out.append(content.substr(15));
+                } else {
+                    out.append(content);
+                }
+                if (!messages[i].tool_calls.empty()) {
+                    out.append(format_lfm3_tool_calls(messages[i].tool_calls));
+                }
+                out.append("<|im_end|>\n");
+            } else if (role == "tool") {
+                if (messages[i].content.find("<tool_response>") != std::string::npos) {
+                    out.append(messages[i].content);
+                } else {
+                    out.append("<tool_response>\n");
+                    out.append(messages[i].content);
+                    out.append("\n</tool_response>");
+                }
+                out.append("<|im_end|>\n");
+            } else {
+                out.append(messages[i].content);
+                out.append("<|im_end|>\n");
+            }
+        }
+
+        if (opts.add_generation_prompt) {
+            out.append("<|im_start|>assistant\n");
+            if (think_enabled) {
+                out.append("<think>");
+            } else {
+                out.append("<think></think>");
             }
         }
         return out;

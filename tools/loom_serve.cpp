@@ -1030,8 +1030,12 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         else if (!eff.empty()) enable_thinking = 1;
     }
     const ChatTemplateKind chat_kind = detect_chat_template_kind(state.engine->chat_template());
+    const bool lfm3_default_think =
+        (chat_kind == ChatTemplateKind::Lfm3) &&
+        (state.engine->chat_template().find("enable_thinking | default(false)") == std::string::npos);
     if (enable_thinking == -1 && chat_kind != ChatTemplateKind::Zaya &&
         chat_kind != ChatTemplateKind::Lfm2 &&
+        chat_kind != ChatTemplateKind::Lfm3 &&
         state.engine->chat_template().find("<think>") != std::string::npos) {
         enable_thinking = 1;
     }
@@ -1150,9 +1154,10 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     Utf8StreamDecoder udec(state.engine->tokenizer(), false);
     StopSequenceFilter stop_filter(stops);
     ThinkStreamSplitter think_split("<think>", "</think>");
-    // Match generation prompt state: if prompt ended inside "<think>\n", enter Reasoning mode.
+    // Match generation prompt state: if prompt ended inside "<think>" (or "<think>\n"), enter Reasoning mode.
     const bool starts_in_reasoning =
-        (enable_thinking == 1) || (chat_kind == ChatTemplateKind::Zaya && enable_thinking == -1);
+        (enable_thinking == 1) ||
+        (enable_thinking == -1 && (chat_kind == ChatTemplateKind::Zaya || lfm3_default_think));
     if (starts_in_reasoning) {
         std::vector<StreamChunk> dummy;
         think_split.push("<think>", dummy);

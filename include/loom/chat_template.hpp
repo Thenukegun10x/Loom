@@ -30,6 +30,7 @@ enum class ChatTemplateKind : uint8_t {
     Zaya = 3,     // ChatML + always-present system turn, hybrid thinking, zyphra tool tags
     Inkling2 = 4, // <|message_system|><|content_text|>Thinking effort level: ...<|end_message|>
     Lfm2 = 5,     // ChatML + List of tools + <|tool_call_start|>[fn(k='v')]<|tool_call_end|>
+    Lfm3 = 6,     // ChatML + <tools> JSON lines + <tool_call><function=fn><parameter=k>...</parameter></function></tool_call>
 };
 
 struct ChatRenderOptions {
