@@ -321,8 +321,7 @@ def make_loom_decode_i8_splitk_launcher(
 ):
     """Stage 1 Split-KV GQA decode reading persistent INT8 g32_fp16 KV cache directly."""
     assert dtype_str == "bf16"
-    assert heads_per_cta in (4, 8)
-    assert tile_k >= 16 and (tile_k % 16) == 0
+    assert heads_per_cta in (3, 4, 8)
     assert (lds_pad_i32 % 2) == 0
 
     elem_ty = fx.BFloat16
@@ -332,6 +331,7 @@ def make_loom_decode_i8_splitk_launcher(
     ld_chunks = ld_i32 // 2
     lds_i32_elems = tile_k * ld_i32
     rows_per_load = block_size // chunks_per_row
+    assert tile_k >= 16 and (tile_k % 8) == 0 and (tile_k % rows_per_load) == 0
     load_steps = tile_k // rows_per_load
 
     @fx.struct
@@ -515,10 +515,10 @@ def make_loom_decode_i8_splitk_launcher(
                         i2 = _sdot4_i32(qw1, kv2[1], _sdot4_i32(qw0, kv2[0], zero_i))
                         i3 = _sdot4_i32(qw1, kv3[1], _sdot4_i32(qw0, kv3[0], zero_i))
 
-                        d0 = _i32_to_f32(i0) * ks0
-                        d1 = _i32_to_f32(i1) * ks1
-                        d2 = _i32_to_f32(i2) * ks2
-                        d3 = _i32_to_f32(i3) * ks3
+                        d0 = _i32_to_f32(i0) * (ks0 * q_s_l2)
+                        d1 = _i32_to_f32(i1) * (ks1 * q_s_l2)
+                        d2 = _i32_to_f32(i2) * (ks2 * q_s_l2)
+                        d3 = _i32_to_f32(i3) * (ks3 * q_s_l2)
 
                         # Interleave width-16 butterfly reductions across all 4 scores.
                         for off in (8, 4, 2, 1):
@@ -527,10 +527,10 @@ def make_loom_decode_i8_splitk_launcher(
                             d2 = d2 + fx.gpu.shuffle_xor(d2, off, 32)
                             d3 = d3 + fx.gpu.shuffle_xor(d3, off, 32)
 
-                        s0 = d0 * q_s_l2
-                        s1 = d1 * q_s_l2
-                        s2 = d2 * q_s_l2
-                        s3 = d3 * q_s_l2
+                        s0 = d0
+                        s1 = d1
+                        s2 = d2
+                        s3 = d3
 
                         m01 = (s0 > s1).select(s0, s1)
                         m23 = (s2 > s3).select(s2, s3)

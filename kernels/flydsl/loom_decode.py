@@ -97,7 +97,7 @@ def make_loom_decode_splitk_launcher(
     When num_splits > 1, writes FP32 partials to (PARTIAL_ACC, PARTIAL_M, PARTIAL_L).
     """
     assert dtype_str == "bf16", "Loom Decode currently targets bf16 (i8/i4 plug into KV loader)"
-    assert heads_per_cta in (4, 8)
+    assert heads_per_cta in (3, 4, 8)
     assert tile_k >= heads_per_cta and (tile_k % heads_per_cta) == 0
     assert (lds_pad % 8) == 0
     assert lazy_k in (1, 4)
@@ -112,7 +112,8 @@ def make_loom_decode_splitk_launcher(
     buf_chunks = tile_k * ld_chunks
     use_dbl = bool(double_lds) and bool(prefetch)
     lds_elems = buf_elems * (2 if use_dbl else 1)
-    rows_per_load = block_size // chunks_per_row  # 16 for 256T, 8 for 128T
+    rows_per_load = block_size // chunks_per_row  # 16 for 256T, 8 for 128T, 6 for 96T
+    assert (tile_k % rows_per_load) == 0
     load_steps = tile_k // rows_per_load
     do_fdot2 = bool(use_fdot2)
     do_prefetch = bool(prefetch)
