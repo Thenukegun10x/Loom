@@ -7,10 +7,43 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 using namespace loom;
 
 namespace {
+
+bool cpu_has_avx512_vnni() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int info[4] = {};
+    __cpuidex(info, 0, 0);
+    if (info[0] < 7) return false;
+    __cpuidex(info, 1, 0);
+    if ((info[2] & (1 << 27)) == 0) return false; // OSXSAVE
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0xE6ULL) != 0xE6ULL) return false; // XMM/YMM/opmask/ZMM
+    __cpuidex(info, 7, 0);
+    const int need_ebx = (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31); // F, DQ, BW, VL
+    return (info[1] & need_ebx) == need_ebx && (info[2] & (1 << 11)) != 0; // VNNI
+#elif defined(__x86_64__) || defined(__i386__)
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid_max(0, nullptr) || __get_cpuid_max(0, nullptr) < 7) return false;
+    __cpuid_count(1, 0, a, b, c, d);
+    if ((c & (1u << 27)) == 0u) return false;
+    unsigned int xl = 0, xh = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(xl), "=d"(xh) : "c"(0));
+    if ((xl & 0xE6u) != 0xE6u) return false;
+    __cpuid_count(7, 0, a, b, c, d);
+    const unsigned int need_ebx = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+    return (b & need_ebx) == need_ebx && (c & (1u << 11)) != 0u;
+#else
+    return false;
+#endif
+}
 
 float bf16_to_f32(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -213,6 +246,10 @@ void run_case(CpuThreadPool& pool, int M, int N, int K,
 } // namespace
 
 int main() {
+    if (!cpu_has_avx512_vnni()) {
+        std::printf("[SKIP] test_cpu_w8a8 requires AVX-512 VNNI\n");
+        return 0;
+    }
     CpuThreadPool pool(4, false);
     for (int rot : {0, 128}) {
         run_case(pool, 8, 128, 256, rot, 1337u);

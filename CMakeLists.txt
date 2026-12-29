@@ -87,10 +87,17 @@ target_include_directories(loom_cpu
 target_link_libraries(loom_cpu PUBLIC loom_core)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    target_compile_options(loom_cpu PRIVATE
-      -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni)
+    set_source_files_properties(
+      src/cpu/linear_i4_w4a8_avx512.cpp
+      src/cpu/linear_i8_w8a8_avx512.cpp
+      PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni"
+    )
   elseif(MSVC)
-    target_compile_options(loom_cpu PRIVATE /arch:AVX512)
+    set_source_files_properties(
+      src/cpu/linear_i4_w4a8_avx512.cpp
+      src/cpu/linear_i8_w8a8_avx512.cpp
+      PROPERTIES COMPILE_OPTIONS "/arch:AVX512"
+    )
   else()
     message(WARNING "loom_cpu AVX-512 VNNI kernel requires Clang or MSVC; other compilers will fail to build it.")
   endif()
