@@ -557,7 +557,7 @@ function Find-KernelInRun($run, $id, $variant, $calls, $shape) {
 
 function Find-BaselineKernel($id, $variant, $calls, $shape) {
     if ($BaselineCommit) {
-        $br = $priorRuns | Where-Object { $_.commit -eq $BaselineCommit } | Select-Object -First 1
+        $br = $hist.runs | Where-Object { $_.commit -eq $BaselineCommit } | Select-Object -Last 1
         if (-not $br) { return $null }
         return Find-KernelInRun $br $id $variant $calls $shape
     }
@@ -570,7 +570,7 @@ function Find-BaselineKernel($id, $variant, $calls, $shape) {
 
 function Find-BaselineModel($id, $name) {
     if ($BaselineCommit) {
-        $br = $priorRuns | Where-Object { $_.commit -eq $BaselineCommit } | Select-Object -First 1
+        $br = $hist.runs | Where-Object { $_.commit -eq $BaselineCommit } | Select-Object -Last 1
         if (-not $br) { return $null }
         $cand = @($br.models) | Where-Object { $_.id -eq $id -and $_.name -eq $name } | Select-Object -First 1
         if ($cand) { return @{ commit = $br.commit; item = $cand } }
