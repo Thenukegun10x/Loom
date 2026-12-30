@@ -1937,6 +1937,9 @@ int main(int argc, char** argv) {
                 std::printf(" %.*s", static_cast<int>(p.name.size()), p.name.data());
             }
             std::printf("\n");
+            std::printf("Dory2 flags: --loops <1..8> recurrent loops (default model config, typically 4); "
+                        "--last-loop share 1 KV slot across loops (2.5x smaller KV at K=4); "
+                        "--draft-loops <1..loops-1> / --draft-cap <1..8> optional self-speculative MTP (typically slower than AR; leave off for normal use).\n");
             return 0;
         }
     }

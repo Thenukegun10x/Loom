@@ -1,67 +1,86 @@
-# Loom 0.0.6-alpha
+# Loom 0.0.7-alpha
 
 Loom is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Packed `.loom` models carry weights, quantization metadata, tokenizer, and chat template in one file, and production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-This release adds **LFM2.5-8B-A1B + DSpark** support (`lfm2_moe`, `D=64`/`K=3` kernels, INT8 `lm_head`, and zero-dtype-change `M=9..15` verify/draft speedups), **native tool-call / thinking / streaming support** in `loom_serve` across **LFM2/LFM2.5**, **LFM3-VL/Omni**, and **Inkling-2-Mini**, a **multi-threaded HIP device selection fix** (`rc=-2` in `loom_serve`), and **faster 128k INT8 KV decode attention** (`361 → 255 µs`).
+This release adds **Dory2.0-4B support** (`dory2`: NVIDIA Nemotron Labs looped hybrid Gated DeltaProduct + attention, `K = 1..8` loops, `--last-loop` shared recurrent KV, optional self-speculative `loop_draft` MTP which is typically slower than AR), **hybrid prefix caching** (in-memory checkpoints, host-RAM multi-slot LRU, and `LOOMKV02` disk cache), a **shared workspace buffer across serialized executables**, and a **Dory2 vendor sampling preset**, plus packer upgrades (`--quant-rules` overrides and FP8 `.weight_scale` support) and compact LFM KV allocation.
 
 ---
 
 ## Highlights
 
-### LFM2.5-8B-A1B + DSpark & `M=9..15` Verify/Draft Speedups (`a0ce80e`, `a35f366`)
-- **Architecture & kernels (`a0ce80e`):** added `lfm2_moe` model support, `D=64` attention and `K=3` shortconv kernels, INT8 `lm_head` default, and companion DSpark draft support (`rope_interleaved=true`).
-- **Zero-dtype-change `M=9..15` optimizations (`a35f366`):**
-  - Routed INT8 `gemm`, `qkv`, and `gu_silu` (`M=9..15`) plus `lm_head` (`M<=16`) to `wmma_m16`, eliminating `m_tile=8` double weight reads.
-  - Added `flydsl_sdpa_kv_wmma_d64_splitk_bf16` (`M=2..15`, `D=64`, priority `350`), reusing `flydsl_loom_decode_d64_combine_bf16` (`1 / 16 / 32` splits).
-  - Added dynamic `rem==1/2/4` streaming grouped `g32_a128` MoE kernels (`fastgrp`, `cache_mod=3`) for `M<=15` (`gu_q8_grp`: `132` VGPRs / `2 KB` LDS / `0` spills; `down_grp`: `87` VGPRs / `0` LDS / `0` spills), keeping `wmma` for `M>=16` prefill (`~9.9–10.1k tok/s` at `6.8k`).
-  - Cold `M=9` MoE microbenchmark (`I=1792, K=2048`): `GU` **`528.9 → 185.5 µs` (`489.8 GB/s`, `2.85×`, `97.4%` of `hipMemcpy`)**, `DN` **`290.3 → 82.8 µs` (`548.5 GB/s`, `3.51×`)**.
-  - End-to-end round latency is nearly flat from `14` → `6,848` tokens (`draft 1.38 → 1.44 ms`, `verify 6.47 → 6.49 ms`).
+### Dory2.0-4B Support (`009cc3d`–`d0a4e2b`)
 
-### Tool-Call, Thinking & Streaming Fixes Across 3 Families (`451181c`, `c9ccf33`, `ad5da67`)
-- **LFM2 / LFM2.5 (`451181c`):** added `ChatTemplateKind::Lfm2`, Pythonic `<|tool_call_start|>[...]<|tool_call_end|>` rendering/parsing (`parse_lfm2_tool_calls`), and streaming hold-back/suppression in `loom_serve`.
-- **LFM3-VL-2B / LFM3-Omni-2B (`c9ccf33`):** added `ChatTemplateKind::Lfm3` (fixing fallback to MiniCPM5 ChatML), native `<tools>` JSON lines (unwrapping nested `tool.function`, skipping `defer_loading`), `<tool_call><function=...><parameter=...>`, `<|im_start|>tool\n<tool_response>`, thinking-stripping before the last user turn, and template-default `<think>` (`LFM3-VL`) vs `<think></think>` (`LFM3-Omni`).
-- **Inkling-2-Mini (`ad5da67`):** added `<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>`, `<|message_model|>NAME<|content_invoke_tool_json|>`, resolved `<|message_tool|>NAME` headers, `parse_inkling2_tool_calls`, stop sequences (`<|content_model_end_sampling|>`, `<|message_user|>`), and an inline `Inkling2` stream router splitting thinking/text/tool segments without leaking control tags.
+- **Architecture (`4ea5d08`, `f647aee`):** NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 is a 4B looped hybrid model: `14` input layers → `24` shared recurrent layers looped `K` times (default `4`) → `14` output layers, no RoPE (`NoPE`), `relu2` MLP, Gated DeltaProduct linear attention (`DK=64`, `DV=32`, `m=3` Householder steps, `KH=8`, `VH=96`) alternating with GQA-3 full attention (`D=128`, `KVH=8`).
+- **Packer / config / tokenizer (`4ea5d08`, `009cc3d`):** Dory2 fields in `config.json` and `.loom` `META`, INT8 auto policy (BF16 loop-conditioning/adapters/norms/embeddings, `.mixer.` routing, GDP `z/a/b_proj` quantization), `generation_config.json` extra-EOS merge, and `SplitKind::Dory2Regex` tokenizer (exact HF tokenizer ID parity on 8 test strings). Packs to a verified **4.38 GiB INT8 `.loom`** (1,006 tensors).
+- **Looped decoder graph & fused ops (`2f7a939`, `7372439`, `13601c7`, `f332241`, `601ae8b`, `d0a4e2b`):**
+  - Added `core.dory2_gdp@v2` / `core.dory2_gdp_snap@v2`, `core.dory2_conv1d_silu[_vkq][_snap]@v2`, `core.dory2_gated_rmsnorm@v2`, `core.relu2@v2`, `core.dory2_adapter_down@v2`, and `core.dory2_adapter_up@v2`.
+  - Single-launch fused `adaln+adapter` kernel for `M=1` decode; shared RWHT INT8 activation quant and fused `qkv_preq` projections; fused `relu2_rwht_quant_a8`.
+  - Added GQA-3 `D=128` decode kernels and fixed `kv_i8` per-group `q_scale`.
+  - Fused adapter prefill (`core.dory2_adapter_down/up`, `M>=128`) reduced the adapter path `~10.3 ms → ~7.9 ms` at `M=1024` (`~1.0%` wall, `~1.8%` event-sum).
+- **GDP kernels & dispatch (`c1eed48`, `7fcb9ce`, `e4baf9d`, `c4b0cd7`, `0786ae1`):**
+  - Coalesced GDP decode and 3-stage `T_WS` WY prefill kernels replace `W_WS`/`U_WS` prefill; `M>=2` routes to `T_WS`; fused `conv1d_vkq`.
+  - Tuned INT8 WMMA thresholds, reordered epilogue loop, and `qkv_wmma` dispatch.
+- **Runtime flags (`29cbfeb`, `2c557a0`, `d008f5b`, `68a3b9c`, `29cbfeb`):**
+  - `--loops <1..8>` / `LOOM_DORY2_LOOPS` for per-request recurrent loop count.
+  - `--last-loop` / `LOOM_DORY2_KV_MODE=last_loop|per_loop` shares one KV slot across loops (`2.5×` smaller KV at `K=4`: `6` vs `15` slots, `96` vs `240 MB`).
+  - Optional self-speculative `loop_draft` (MTP; typically slower than AR) via `--draft-loops <1..loops-1>` / `--draft-cap <1..8>`: drafts at `1` loop, verifies at `loops` with GDP/conv snapshots and `M=2` RecAndOut catch-up after a fully accepted round; reuses `input_layers 0..13` across draft/verify/catch-up.
+- **Profiling (`src/runtime/engine.cpp`):** added per-node Dory2 profile sections `dory2 draft M=1`, `dory2 draft M=2`, and `dory2 verify M=<draft_cap+1>` (usable via `--profile` and `LOOM_PROFILE_SECTIONS`).
+- **Chat template (`2f7a939`):** `ChatTemplateKind::Dory2` — `# Tools` / `<tools><function=...><parameter=...>` rendering, `<|im_start|>` turns, thinking enabled by default, strips history thinking before the last user message, and accepts the `developer` role as system.
+- **Sampling preset (`7ebafd0`):** registered `dory2` (`NVIDIA Nemotron Labs`, `temp 1.0`, `top_p 0.95`).
 
-### Bug Fix: Multi-Threaded HIP Device Selection (`8378b55`)
-- Added `hipSetDevice(s.dev_idx)` at the start of `LoomEngine::generate()` (matching `generate_audio()`). Previously, `loom_serve` worker threads defaulted to device `0` on multi-GPU systems (e.g., iGPU + dGPU), causing eager AOT launches such as Inkling's layer-major `epi_exec` to fail with `flydsl_rmsnorm_bf16 launch failed (rc=-2)`.
+### Hybrid Prefix Caching & Developer Role (`ddaca39`, `7ccf1aa`)
 
-### INT8 KV Decode Attention & Benchmark Harness (`2487866`–`a985471`)
-- **`kv_i8` decode split-K (`06a2b9e`, `a985471`):** added `lazy_k=4`, `_fast_exp2`, double-buffered prefetch, and `cache_mod=1` (`dec_sdpa_i8_128k`: **`361 → 255 µs`**, **`-29.4%`**).
-- **Deterministic attention microbenchmark (`3486131`, `dd9ec30`, `1bbc1c2`, `49c353a`):** added `tools/bench_attn.cpp`, fixed prefill chunk profiling, and updated the GitHub Pages perf dashboard with warmed 3× median runs.
-- **CI portability (`2487866`):** replaced `_Float16` with portable FP16 conversion in `test_cpu_w8a8`.
+- **In-memory hybrid checkpoints (`ddaca39`):** `GenerateRequest::prefix_checkpoints` / `LoomEngine` save KV checkpoints at hybrid boundaries (system+tools and pre-generation history) and reuse the longest matching prefix even when chat history thinking is truncated (Dory2 / LFM3 / Zaya). `loom_serve` emits those boundaries automatically and reports `cached_tokens` / `prefix_cache_hit_rate` in `/v1/responses`.
+- **`LOOMKV02` disk cache (`ddaca39`):** extends disk prefix caching to hybrid models (Dory2 per-loop/last-loop KV, Dory2 draft KV, DFlash2, DFlare, companion draft context, Inkling INT8 KV) with integrity checks; still reads legacy `LOOMKV01` files.
+- **Host-RAM multi-slot LRU cache (`7ccf1aa`):** parked conversation KV slots in pinned host RAM (`LOOM_PREFIX_CACHE_RAM_MB`, default `2048`, `0` disables, max `8` slots) restore the closest multi-turn prefix across conversations; Dory2 entries are keyed by loop count, draft-loop count, and last-loop mode.
+- **Developer role (`7ccf1aa`):** `developer` is treated like `system` for `instructions` overrides and prefix checkpoint boundaries.
+- **Measured (`dory2.0-4b-int8.loom`, K=4 AR, 4,045-token prompt, `--prefix-cache`):** cold prefill `584.0 ms` (`6,926.5 tok/s`); exact cache hit `170.6 ms` (`23,706.9 tok/s`, **3.4×** faster end-to-end); extended prompt with `8` new tokens `199.3 ms` (`20,337.4 tok/s`) after reusing `4,045` cached tokens. Cache file: `~283 MiB` for `4,045` tokens (`240 MB` per-loop KV at `K=4`).
+
+### VRAM Fix: Shared Workspace Across Serialized Executables (`80640a2`)
+
+- Graph `Executable`s that run serially can share one workspace buffer (`graph.hpp`, `executor.cpp`, `engine.cpp`) instead of each reserving its own; reduces peak workspace/VRAM overhead on models with multiple serialized graphs (e.g. Dory2 draft/verify/catch-up, prefix restore paths).
+
+### Packer: `--quant-rules` Overrides & FP8 Scale Support (`009cc3d`)
+
+- **`--quant-rules <file.json>` / `--tensor-types`:** first-match-wins ECMAScript regex overrides with per-tensor `dtype`, `group_size`, `rot_block`, `rot_seed`, `qmin`, and `mse_clip`, with validation and match logging; supports stacked 3D MoE experts as INT4, INT8, or dense BF16 and honors `lm_head` rules when synthesizing tied embeddings.
+- **FP8 source packing:** added `compressed-tensors` `<prefix>.weight_scale` fallback and per-member FP8 block scales for stacked MoE tensors.
+
+### Compact LFM KV Allocation (`aa41506`)
+
+- Allocates KV cache slots only for attention layers on `lfm2_moe` and `lfm3` (`4×` smaller KV on LFM2.5-8B/24B, `2.18×` smaller on LFM3-VL/Omni), remapping attention layers sequentially to compact slots in the LFM2/LFM3 and DFlash2 `kv_tree_compact` graph builders, with prefix-cache save/load guarded against compact hybrid KV caches.
 
 ---
 
-## Measured Performance (RX 9070 XT `gfx1201`, `v0.0.6-alpha`)
+## Measured Performance (RX 9070 XT `gfx1201`, `v0.0.7-alpha`)
 
-### LFM2.5-8B-A1B + DSpark (INT8 attn/dense/conv/`lm_head`, INT4 `g32/r128` experts, BF16 KV, `--max-seq 65536`)
-| Workload | Draft | Markov | Verify | Ctx | Round Total | `tok/s` (acc) | Prefill `tok/s` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `capital` (`in=14`, AR `M=1`) | — | — | — | — | — | `302.81` | `298.7` |
-| `capital` (`in=14`, before, `--profile`) | `1.66 ms` | `0.39 ms` | `7.46 ms` | `0.44 ms` | `9.95 ms` | `282.31` (`1.82`) | `255.8` |
-| `capital` (`in=14`, `v0.0.6-alpha`) | **`1.38 ms`** | `0.40 ms` | **`6.47 ms`** | `0.47 ms` | **`8.72 ms`** | **`349.79`** (`2.30`) | `256.0` |
-| `python` (`in=23`, before) | `1.87 ms` | `0.40 ms` | `7.76 ms` | `0.42 ms` | `10.45 ms` | `334.27` (`2.51`) | `278.2` |
-| `python` (`in=23`, `v0.0.6-alpha`) | **`1.38 ms`** | `0.43 ms` | **`6.58 ms`** | `0.45 ms` | **`8.84 ms`** (`-15.4%`) | `327.45` (`1.92`) | `275.2` |
-| `1k` (`in=1209`, before, `--profile`) | `3.64 ms` | `0.39 ms` | `10.07 ms` | `0.43 ms` | `14.53 ms` | `203.99` (`2.00`) | `5,777.2` |
-| `1k` (`in=1453`, `v0.0.6-alpha`) | **`1.38 ms`** | `0.40 ms` | **`6.34 ms`** | `0.43 ms` | **`8.55 ms`** (`-41.2%`) | **`412.09`** (`2.53`) | **`7,607.1`** |
-| `6k` (`in=6848`, post-splitK+lmh8) | `1.42 ms` | `0.44 ms` | `7.94 ms` | `0.58 ms` | `10.38 ms` | `451.32` (`3.70`) | `10,031.5` |
-| `6k` (`in=6848`, `v0.0.6-alpha`) | **`1.44 ms`** | `0.43 ms` | **`6.49 ms`** | `0.64 ms` | **`9.00 ms`** (`-13.3%`) | `427.35` (`2.85`) | **`9,908.5`** |
+### Dory2.0-4B (`dory2.0-4b-int8.loom`, BF16 KV, greedy, `--max-seq 4096 --chunk-size 1024`, 321-token raw prompt, 64 new tokens with `--ignore-eos`)
 
-### LFM3-VL-2B & `kv_i8` Check (`v0.0.6-alpha`)
-| Workload | Prefill | Decode | Notes |
+| Workload | Prefill (`321` tok) | Decode | KV / Notes |
 |---|---:|---:|---:|
-| LFM3-VL-2B Short Code · BF16 AR (`56` tok) | `4,425.3 tok/s` | **`268.00 tok/s`** (`3.73 ms/tok`) | `192.00 MB` KV |
-| LFM3-VL-2B Short Code · INT8 AR (`106` tok) | `4,410.3 tok/s` | **`270.51 tok/s`** (`3.70 ms/tok`) | `102.00 MB` KV |
-| LFM3-VL-2B Short Code · BF16 DFlash2 (`56` tok) | `4,237.4 tok/s` | **`1,064.43 tok/s`** (`0.94 ms/tok`) | `6.25 tok/round`, `41.7%` acc |
-| `bench_attn` `dec_sdpa_i8_128k` (`06a2b9e`) | — | **`255 µs`** (was `361 µs`) | **`-29.4%`** |
+| AR `K=1` (`--loops 1`) | `35.8 ms` (`8,977.8 tok/s`) | **`142.13 tok/s`** (`7.04 ms/tok`) | `6` KV slots (`96 MB`), state `18.7 MB` |
+| AR `K=2` (`--loops 2`) | `52.0 ms` (`6,171.5 tok/s`) | `101.71 tok/s` (`9.83 ms/tok`) | `9` KV slots (`144 MB`), state `27.7 MB` |
+| AR `K=4` (`--loops 4`, default) | `82.9 ms` (`3,871.1 tok/s`) | `64.64 tok/s` (`15.47 ms/tok`) | `15` KV slots (`240 MB`), state `45.6 MB` |
+| AR `K=4` + `--last-loop` | `82.8 ms` (`3,875.7 tok/s`) | `64.60 tok/s` (`15.48 ms/tok`) | **`6` KV slots (`96 MB`, `2.5×` smaller)** |
+| `K=4` + `loop_draft` (`--draft-loops 1 --draft-cap 3`) | `115.8 ms` (`2,772.5 tok/s`) | **`99.32 tok/s`** (`10.07 ms/tok`, **1.54×** vs AR) | `100.0%` accept (`48/48`), `3.00 tok/round`, `16` rounds on this repeated-text prompt; **optional MTP — typically slower than AR** |
+
+- Short-prompt prefill has a fixed graph/setup floor: a 34-token chat prompt measures `~53 ms` (`~640 tok/s`), dominated by that floor rather than batch throughput; 321-token prefill is `3.9–9.0k tok/s` depending on loop count, and ~6.5k tokens reaches `~8.1k tok/s`.
+- Model load: `922.3 ms` for `1,006` tensors (`4.37 GB`), decode graph `1,236` nodes, HIP graph enabled (`replays=63/63`).
+- Prefix cache (`K=4`, 4,045-token prompt): `584.0 ms` cold → `170.6 ms` exact hit (`23,706.9 tok/s`, **3.4×** faster); `8`-token extension `199.3 ms` (`20,337.4 tok/s`) with `4,045` cached tokens.
+- Sampling both `--kv-dtype bf16` and `--kv-dtype int8` works; measurements above use BF16 KV.
+
+### Inherited baseline highlights (unchanged from `v0.0.6-alpha`, see `README.md`)
+
+- LFM2.5-8B-A1B + DSpark: `capital` `349.79 tok/s` (`8.72 ms/round`), `6k` `427.35 tok/s` (`9.00 ms/round`, `9,908.5 tok/s` prefill).
+- LFM3-VL-2B BF16 DFlash2: `1,064.43 tok/s` short code; INT8 KV `128k` decode `169.0 tok/s` (`3,264 MB` KV).
+- Inkling-2-Mini: `128k` INT8 KV prefill `2,988 tok/s`; decode `50.6 tok/s` (no spill).
 
 ---
 
 ## Known Limitations
 
-- **LFM2.5-8B-A1B:** BF16 KV only; single-prompt DSpark `tok/s` varies with greedy acceptance near FP accumulation ties while per-round latency stays flat (`8.55–9.00 ms/round`).
-- **Inkling-2-Mini DFlare MTP:** with `--expert-cache-gb 0.42` (`13` slots), `draft_cap` is capped `8 → 0`; omit `--draft` (AR mode) to avoid running a zero-proposal draft pass.
-- `LOOM_NVFP4_FP8_WMMA=1` remains experimental and off by default (`125.70 ms` vs `99.11 ms` BF16 WMMA, `relL2=0.0378` vs `0.0023`).
-- LES remains disabled on Inkling (`tcfg.les_k = 0`) and bypassed under `gpu_paging=1`.
-- LFM3-Omni remote `http(s)` image URLs, compressed non-WAV audio, interleaved text+speech, and quantized `.vloom`/`.aloom` execution are not wired yet.
-- Tested on Windows x64 + ROCm 7.2 + `gfx1201` (RX 9070 XT) only.
+- **Dory2 loop count:** `--loops` is fixed per engine/process (restart `loom_serve` or pass `--loops` to change compute budget); no per-request loop switching yet.
+- **Dory2 `loop_draft` (MTP):** optional but **typically slower than AR** — omit `--draft-loops`/`--draft-cap` for normal use. Requires `--loops >= 2`; verification is lossless relative to the batched verifier, but because verify runs `M = draft_cap + 1` rows, greedy sequences can diverge from AR `M=1` on near ties (on the prime-function prompt, AR and `loop_draft` diverged at generated token 21 with coherent output for both). Benchmarked with greedy `--temperature 0`.
+- **Dory2 prefix cache:** host-RAM LRU entries are keyed by loop count, draft-loop count, and `--last-loop`; changing those invalidates cached entries. `LOOMKV02` files are not readable by older builds (new builds still read `LOOMKV01`).
+- **Dory2 validation:** covered by kernel/op unit tests (`test_dory2_gdp`, `test_dory2_ops`, `test_dory2_sdpa_g3`) and coherent generation on the packed INT8 checkpoint; full Hugging Face logit/eval parity is not automated.
+- **Inherited limits:** LFM2.5-8B-A1B BF16 KV only; Inkling DFlare MTP caps `draft_cap 8 → 0` with `--expert-cache-gb 0.42` (use AR); `LOOM_NVFP4_FP8_WMMA=1` remains experimental (slower and higher error than BF16 WMMA on `gfx1201`); LES disabled on Inkling and bypassed under `gpu_paging=1`; LFM3-Omni remote image URLs, compressed non-WAV audio, interleaved text+speech, and quantized `.vloom`/`.aloom` execution are not wired yet.
+- **Tested on:** Windows x64 + ROCm 7.2 + `gfx1201` (RX 9070 XT) only.
