@@ -5594,7 +5594,7 @@ static Status launch_flydsl_dory2_gdp_decode_bf16(void* const* bufs, const Launc
         s1_sym = f"loom_aot_{s1_id}_{arch}"
         s2_sym = f"loom_aot_{s2_id}_{arch}"
         parts.append(f"""
-static constexpr int64_t kDory2GdpWyWin = 512;
+static constexpr int64_t kDory2GdpWyWin = 1024;
 static constexpr size_t dory2_gdp_align256(size_t n) {{ return (n + 255u) & ~size_t(255u); }}
 
 static size_t dory2_gdp_wy_ws_bytes(int64_t M, int64_t KH, int64_t VH) {{
@@ -5603,11 +5603,12 @@ static size_t dory2_gdp_wy_ws_bytes(int64_t M, int64_t KH, int64_t VH) {{
     const size_t nc = static_cast<size_t>((win + 15) / 16);
     const size_t vh = static_cast<size_t>(VH);
     const size_t kh = static_cast<size_t>(KH);
-    return dory2_gdp_align256(nc * vh * 48u * 64u * 2u) +
-           dory2_gdp_align256(nc * vh * 48u * 32u * 2u) +
+    return dory2_gdp_align256(nc * vh * 6u * 256u * 2u) +
            dory2_gdp_align256(nc * vh * 16u * 48u * 2u) +
+           dory2_gdp_align256(nc * vh * 48u * 2u) +
            dory2_gdp_align256(nc * vh * 16u * 4u) +
            dory2_gdp_align256(nc * kh * 16u * 64u * 2u) +
+           dory2_gdp_align256(nc * kh * 48u * 64u * 2u) +
            dory2_gdp_align256(nc * kh * 48u * 64u * 2u) +
            dory2_gdp_align256(nc * kh * 6u * 256u * 2u) +
            dory2_gdp_align256(nc * kh * 3u * 256u * 2u);
@@ -5645,37 +5646,39 @@ static Status launch_flydsl_dory2_gdp_prefill_bf16(void* const* bufs, const Laun
     const size_t nc = static_cast<size_t>((win + 15) / 16);
     const size_t vh = static_cast<size_t>(VH);
     const size_t kh = static_cast<size_t>(KH);
-    const size_t sw = dory2_gdp_align256(nc * vh * 48u * 64u * 2u);
-    const size_t su = dory2_gdp_align256(nc * vh * 48u * 32u * 2u);
+    const size_t st = dory2_gdp_align256(nc * vh * 6u * 256u * 2u);
     const size_t sa = dory2_gdp_align256(nc * vh * 16u * 48u * 2u);
+    const size_t sb = dory2_gdp_align256(nc * vh * 48u * 2u);
     const size_t sg = dory2_gdp_align256(nc * vh * 16u * 4u);
     const size_t sq = dory2_gdp_align256(nc * kh * 16u * 64u * 2u);
     const size_t sk = dory2_gdp_align256(nc * kh * 48u * 64u * 2u);
+    const size_t skr = dory2_gdp_align256(nc * kh * 48u * 64u * 2u);
     const size_t skk = dory2_gdp_align256(nc * kh * 6u * 256u * 2u);
     uint8_t* base = static_cast<uint8_t*>(ctx.workspace);
     size_t off = 0;
-    void* ws_w = base + off; off += sw;
-    void* ws_u = base + off; off += su;
+    void* ws_t = base + off; off += st;
     void* ws_a = base + off; off += sa;
+    void* ws_b = base + off; off += sb;
     void* ws_g = base + off; off += sg;
     void* ws_qn = base + off; off += sq;
     void* ws_kn = base + off; off += sk;
+    void* ws_kr = base + off; off += skr;
     void* ws_kk = base + off; off += skk;
     void* ws_qk = base + off;
     const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
     for (int32_t m_off = 0; m_off < M; m_off += static_cast<int32_t>(kDory2GdpWyWin)) {{
         const int32_t mw = (M - m_off) < static_cast<int32_t>(kDory2GdpWyWin) ? (M - m_off) : static_cast<int32_t>(kDory2GdpWyWin);
-        int32_t rc = {s0_sym}_call(bufs[0], bufs[1], ws_qn, ws_kn, ws_kk, ws_qk, m_off, mw, M, KH, ctx.stream);
+        int32_t rc = {s0_sym}_call(bufs[0], bufs[1], ws_qn, ws_kn, ws_kr, ws_kk, ws_qk, m_off, mw, M, KH, ctx.stream);
         if (rc != FLYDSL_AOT_SUCCESS) {{
             return Status::error(StatusCode::BackendError, "dory2_gdp_wy_s0 failed (rc=" + std::to_string(rc) + ")");
         }}
-        rc = {s1_sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
-                            ws_w, ws_u, ws_a, ws_g, ws_qn, ws_kn, ws_kk, ws_qk,
+        rc = {s1_sym}_call(bufs[3], bufs[4], bufs[5], bufs[6],
+                            ws_t, ws_a, ws_b, ws_g, ws_kk, ws_qk,
                             m_off, mw, M, KH, VH, ctx.stream);
         if (rc != FLYDSL_AOT_SUCCESS) {{
             return Status::error(StatusCode::BackendError, "dory2_gdp_wy_s1 failed (rc=" + std::to_string(rc) + ")");
         }}
-        rc = {s2_sym}_call(ws_w, ws_u, ws_a, ws_g, ws_qn, ws_kn, bufs[7], bufs[oi],
+        rc = {s2_sym}_call(ws_t, ws_a, ws_b, ws_g, bufs[2], ws_qn, ws_kn, ws_kr, bufs[7], bufs[oi],
                             m_off, mw, M, KH, VH, ctx.stream);
         if (rc != FLYDSL_AOT_SUCCESS) {{
             return Status::error(StatusCode::BackendError, "dory2_gdp_wy_s2 failed (rc=" + std::to_string(rc) + ")");

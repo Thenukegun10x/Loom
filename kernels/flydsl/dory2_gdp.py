@@ -21,18 +21,20 @@ Kernels (all 0 B register spills on gfx1201):
      Coalesced 128B-cacheline decode kernel (grid=(VH, 1), block=128, 62 VGPRs, 528 B LDS).
      All 32 lanes read contiguous dv=0..31 of STATE[vh, dk, dv]; K/Q are broadcast per wave.
      ~2.1-2.5 us warm / 2.8 us cold at M=1 (vs 14.86 us initial strided wave32 baseline).
-  2. 3-stage L3-windowed parallel Chunkwise WY + RDNA4 BF16 WMMA prefill (BC=16, BT=48, M>=16):
-     Outer window M_WIN=512 (32 chunks, ~34.8 MB workspace -> L3-resident on RX 9070 XT):
-     - `make_dory2_gdp_wy_s0_launcher`: grid=(n_chunks, KH), block=128 (85 VGPRs, 8 KB LDS).
-       Computes QN_WS, pre-transposed KN_WS, KK_WS (6 tiles), QK_WS (3 tiles) once per KH head.
-     - `make_dory2_gdp_wy_s1_launcher`: grid=(n_chunks, VH), block=128 (85 VGPRs, 19.5 KB LDS).
-       Warp-shuffle parallel G_tok scan, preloaded KK_WS/V, fused Barrier 2, exact FP32 diagonal
-       16x16 forward-substitution inversion, BF16 T & V^T 128b LDS loads, 128b fragment-order
-       stores of W_WS, U_WS, A_WS.
-     - `make_dory2_gdp_wy_s2_launcher`: grid=(VH, 1), block=128 (175 VGPRs, 9.1 KB LDS).
-       Single-CTA-per-head (dv_split=1) reading W_WS, A_WS, QN_WS, KN_WS, G_WS exactly once per
-       head, direct BufferCopy128b fragment loads (no w_s/kt_p/q_s/a_s LDS), prefetched KN_WS,
-       wave 3 runs Q@S in parallel with waves 0..2 running W@S, FP32 register-resident S[64, 32].
+  2. 3-stage L3-windowed parallel Chunkwise T_WS WY + RDNA4 BF16 WMMA prefill (BC=16, BT=48, M>=16):
+     Outer window M_WIN=1024 (64 chunks, ~39.0 MB workspace -> L3-resident on RX 9070 XT):
+     Uses the algebraic identity U_new = T @ (beta * (V - exp(g) * (KR @ S))), eliminating
+     W_WS and U_WS completely from Stage 1 writes and Stage 2 reads:
+     - `make_dory2_gdp_wy_s0_launcher`: grid=(n_chunks, KH), block=128 (86 VGPRs, 8 KB LDS).
+       Computes QN_WS, pre-transposed KN_WS, row-major KR_WS (fused with KK diagonal loads),
+       KK_WS (6 tiles), and QK_WS (3 tiles) once per KH head.
+     - `make_dory2_gdp_wy_s1_launcher`: grid=(n_chunks, VH), block=128 (84 VGPRs, 12.25 KB LDS).
+       Warp-shuffle parallel G_tok scan, preloaded KK_WS, reduced exp2 via 4-token cache,
+       exact FP32 diagonal 16x16 forward-substitution inversion, separate a_s (no extra barriers
+       for off-diagonal T inversion), writes T_WS, A_WS, B_WS, G_WS.
+     - `make_dory2_gdp_wy_s2_launcher`: grid=(VH*2, 1), block=128 (dv_split=2, 189 VGPRs, 6.1 KB LDS).
+       Exact 3.0 waves on 64 CUs, single S[64, 16] tile per CTA, prefetched KN_WS, 128-bit B_WS
+       loads, 4-token G_WS exp2 cache, coalesced 128-bit OUT stores via et_p transpose.
 
 Tensor layouts (contiguous row-major):
   Q       : [M, KH, 64]       BF16 (unnormalized)
@@ -312,11 +314,12 @@ def make_dory2_gdp_decode_launcher(dtype_str: str = "bf16", num_waves: int = 4):
 # 2. 3-stage L3-windowed parallel Chunkwise WY + BF16 WMMA prefill (M >= 16)
 # ---------------------------------------------------------------------------
 
-def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
-    """Stage 0: grid=(n_chunks, KH), block=128 (85 VGPRs, 8 KB LDS, 0 spills).
+def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1, st_cm: int = 0):
+    """Stage 0 (T_WS): grid=(n_chunks, KH), block=128 (86 VGPRs, 8 KB LDS, 0 spills).
 
     Computes L2-normed QN_WS (Stage 2 qa order), pre-transposed KN_WS (Stage 2 ka order),
-    raw KK_WS (6 lower-tri 16x16 tiles), and raw QK_WS (3 tiles) once per KH head.
+    row-major KR_WS (Stage 2 K@S ka order, fused with KK diagonal loads), raw KK_WS
+    (6 lower-tri 16x16 tiles), and raw QK_WS (3 tiles) once per KH head.
     """
     assert dtype_str == "bf16"
     assert kk_bf16 == 1
@@ -331,7 +334,8 @@ def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _k0(
         Q: fx.Pointer, K: fx.Pointer,
-        QN_WS: fx.Pointer, KN_WS: fx.Pointer, KK_WS: fx.Pointer, QK_WS: fx.Pointer,
+        QN_WS: fx.Pointer, KN_WS: fx.Pointer, KR_WS: fx.Pointer,
+        KK_WS: fx.Pointer, QK_WS: fx.Pointer,
         M_OFF: fx.Int32, M_WIN: fx.Int32, M_TOT: fx.Int32, KH: fx.Int32,
     ):
         c_idx = fx.block_idx.x
@@ -350,6 +354,7 @@ def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
             q_p = smem.q_s.ptr
             uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), elem_ty)
             g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            g_st = fx.make_copy_atom(fx.rocdl.BufferCopy128b(st_cm), 16)
             q_lds = fx.logical_divide(fx.make_view(q_p, fx.make_layout(_BC * _DK, 1)), fx.make_layout(8, 1))
             k_lds = fx.logical_divide(fx.make_view(k_p, fx.make_layout(_BT * _DK, 1)), fx.make_layout(8, 1))
 
@@ -357,6 +362,7 @@ def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
             k_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(K, fx.make_layout(M_TOT * _M_STEPS * KH * _DK, 1))), fx.make_layout(8, 1))
             qn_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(QN_WS, fx.make_layout(n_chunks * KH * _BC * _DK, 1))), fx.make_layout(8, 1))
             kn_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(KN_WS, fx.make_layout(n_chunks * KH * _BT * _DK, 1))), fx.make_layout(8, 1))
+            kr_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(KR_WS, fx.make_layout(n_chunks * KH * _BT * _DK, 1))), fx.make_layout(8, 1))
             kk_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(KK_WS, fx.make_layout(n_chunks * KH * 6 * 256, 1))), fx.make_layout(8, 1))
             qk_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(QK_WS, fx.make_layout(n_chunks * KH * 3 * 256, 1))), fx.make_layout(8, 1))
 
@@ -409,7 +415,7 @@ def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
             def _sqn():
                 for kk in range_constexpr(4):
                     _sv8_bf16(
-                        g_atom,
+                        g_st,
                         _lv8_bf16(uni128, q_lds, lw * fx.Int32(8) + fx.Int32(kk * 2) + lg),
                         qn_g,
                         ckh * fx.Int32(128) + fx.Int32(kk * 32) + lane,
@@ -422,15 +428,17 @@ def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
                     [k_p[(fx.Int32(bj * 16) + lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_DK) + dk_b] for e in range_constexpr(8)],
                     elem_ty,
                 )
-                _sv8_bf16(g_atom, kv_t, kn_g, ((ckh * fx.Int32(4) + warp) * fx.Int32(3) + fx.Int32(bj)) * fx.Int32(32) + lane)
+                _sv8_bf16(g_st, kv_t, kn_g, ((ckh * fx.Int32(4) + warp) * fx.Int32(3) + fx.Int32(bj)) * fx.Int32(32) + lane)
 
-            def _skk(bi: int, bj: int, sl: int):
+            def _skk(bi: int, bj: int, sl: int, store_kr: bool = False):
                 acc = z_f8
                 for kk in range_constexpr(4):
                     ka = _lv8_bf16(uni128, k_lds, (fx.Int32(bi * 16) + lw) * fx.Int32(8) + fx.Int32(kk * 2) + lg)
-                    kb = _lv8_bf16(uni128, k_lds, (fx.Int32(bj * 16) + lw) * fx.Int32(8) + fx.Int32(kk * 2) + lg)
+                    if store_kr:
+                        _sv8_bf16(g_st, ka, kr_g, ((ckh * fx.Int32(3) + fx.Int32(bi)) * fx.Int32(4) + fx.Int32(kk)) * fx.Int32(32) + lane)
+                    kb = ka if (bi == bj) else _lv8_bf16(uni128, k_lds, (fx.Int32(bj * 16) + lw) * fx.Int32(8) + fx.Int32(kk * 2) + lg)
                     acc = _wmma_bf16(ka, kb, acc)
-                _sv8_bf16(g_atom, acc.to(elem_ty), kk_g, (ckh * fx.Int32(6) + fx.Int32(sl)) * fx.Int32(32) + lane)
+                _sv8_bf16(g_st, acc.to(elem_ty), kk_g, (ckh * fx.Int32(6) + fx.Int32(sl)) * fx.Int32(32) + lane)
 
             def _sqk():
                 for bj in range_constexpr(3):
@@ -439,7 +447,7 @@ def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
                         qa = _lv8_bf16(uni128, q_lds, lw * fx.Int32(8) + fx.Int32(kk * 2) + lg)
                         kb = _lv8_bf16(uni128, k_lds, (fx.Int32(bj * 16) + lw) * fx.Int32(8) + fx.Int32(kk * 2) + lg)
                         acc = _wmma_bf16(qa, kb, acc)
-                    _sv8_bf16(g_atom, acc.to(elem_ty), qk_g, (ckh * fx.Int32(3) + fx.Int32(bj)) * fx.Int32(32) + lane)
+                    _sv8_bf16(g_st, acc.to(elem_ty), qk_g, (ckh * fx.Int32(3) + fx.Int32(bj)) * fx.Int32(32) + lane)
 
             def _w3():
                 _skk(1, 0, 3)
@@ -447,20 +455,21 @@ def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
                 _skk(2, 1, 5)
                 _sqk()
 
-            _scf_if_void(warp == fx.Int32(0), lambda: _skk(0, 0, 0))
-            _scf_if_void(warp == fx.Int32(1), lambda: _skk(1, 1, 1))
-            _scf_if_void(warp == fx.Int32(2), lambda: _skk(2, 2, 2))
+            _scf_if_void(warp == fx.Int32(0), lambda: _skk(0, 0, 0, True))
+            _scf_if_void(warp == fx.Int32(1), lambda: _skk(1, 1, 1, True))
+            _scf_if_void(warp == fx.Int32(2), lambda: _skk(2, 2, 2, True))
             _scf_if_void(warp == fx.Int32(3), _w3)
 
     @flyc.jit
     def launch(
         Q: fx.Pointer, K: fx.Pointer,
-        QN_WS: fx.Pointer, KN_WS: fx.Pointer, KK_WS: fx.Pointer, QK_WS: fx.Pointer,
+        QN_WS: fx.Pointer, KN_WS: fx.Pointer, KR_WS: fx.Pointer,
+        KK_WS: fx.Pointer, QK_WS: fx.Pointer,
         M_OFF: fx.Int32, M_WIN: fx.Int32, M_TOT: fx.Int32, KH: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         n_c = (M_WIN + fx.Int32(_BC - 1)) // fx.Int32(_BC)
-        _k0(Q, K, QN_WS, KN_WS, KK_WS, QK_WS, M_OFF, M_WIN, M_TOT, KH).launch(
+        _k0(Q, K, QN_WS, KN_WS, KR_WS, KK_WS, QK_WS, M_OFF, M_WIN, M_TOT, KH).launch(
             grid=(fx.max(n_c, fx.Int32(1)), fx.max(KH, fx.Int32(1)), 1),
             block=(block_size, 1, 1),
             stream=stream,
@@ -468,45 +477,43 @@ def make_dory2_gdp_wy_s0_launcher(dtype_str: str = "bf16", kk_bf16: int = 1):
 
     def sample_args():
         pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
-        return (pb, pb, pb, pb, pb, pb, fx.Int32(0), fx.Int32(512), fx.Int32(1024), fx.Int32(8), fx.Stream(None))
+        return (pb, pb, pb, pb, pb, pb, pb, fx.Int32(0), fx.Int32(1024), fx.Int32(2048), fx.Int32(8), fx.Stream(None))
 
     return launch, sample_args
 
 
-def make_dory2_gdp_wy_s1_launcher(dtype_str: str = "bf16", st_cm: int = 0, pre_qk: int = 1, fuse_b2: int = 1):
-    """Stage 1: grid=(n_chunks, VH), block=128 (85 VGPRs, 19.5 KB LDS, 0 spills).
+def make_dory2_gdp_wy_s1_launcher(
+    dtype_str: str = "bf16", st_cm: int = 0, pre_qk: int = 1, fuse_b2: int = 1, fast_exp: int = 1,
+):
+    """Stage 1 (T_WS): grid=(n_chunks, VH), block=128 (84 VGPRs, 12.25 KB LDS, 0 spills).
 
-    Builds per-(chunk, vh) Chunkwise WY factors W_WS, U_WS, A_WS, G_WS in Stage 2's exact
-    128-bit WMMA fragment order. Uses exact FP32 forward-substitution inversion on diagonal
-    16x16 blocks of T=(I+L)^-1 and BF16 WMMA on off-diagonal blocks.
+    Reads only KK_WS, QK_WS, A, B, A_LOG, DT_BIAS (never touches V or KN_WS) and emits
+    T_WS (6 lower-tri 16x16 BF16 blocks in WMMA A-fragment order), A_WS, B_WS, and G_WS.
+    Separate a_s buffer eliminates the post-A_WS barrier; per-warp off-diagonal inversion
+    eliminates 3 barriers after diagonal forward-substitution.
     """
     assert dtype_str == "bf16"
+    del pre_qk, fuse_b2
     block_size = 128
     elem_ty = fx.BFloat16
 
     @fx.struct
     class S1Shared:
-        t_s: fx.Array[fx.Float32, _BT * _BT, 16]    # 9216 B (L -> T FP32, reused as w_tmp!)
-        tb_s: fx.Array[elem_ty, _BT * _BT, 16]      # 4608 B (T BF16 row-major [48, 48])
-        vt_s: fx.Array[elem_ty, _DV * _BT, 16]      # 3072 B ((beta*V)^T [32, 48])
-        m_s: fx.Array[elem_ty, 3 * 256, 16]         # 1536 B (A_s / M10, M21, M20)
+        t_s: fx.Array[fx.Float32, _BT * _BT, 16]    # 9216 B (L -> T FP32)
+        m_s: fx.Array[elem_ty, 3 * 256, 16]         # 1536 B (off-diag transpose scratch)
+        a_s: fx.Array[elem_ty, 3 * 256, 16]         # 1536 B (A_WS transpose scratch)
         g_tok: fx.Array[fx.Float32, _BC, 16]        #   64 B
-        eg_pos: fx.Array[fx.Float32, _BC, 16]       #   64 B
         beta_s: fx.Array[fx.Float32, _BT, 16]       #  192 B
-        b_eg: fx.Array[fx.Float32, _BT, 16]         #  192 B
-        edec: fx.Array[fx.Float32, _BC * _BC, 16]   # 1024 B
-        # Total = 19,968 B
+        # Total = 12,544 B (5 CTAs/CU in 64 KB LDS)
 
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _k1(
-        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer,
         A: fx.Pointer, B: fx.Pointer, A_LOG: fx.Pointer, DT_BIAS: fx.Pointer,
-        W_WS: fx.Pointer, U_WS: fx.Pointer, A_WS: fx.Pointer, G_WS: fx.Pointer,
-        QN_WS: fx.Pointer, KN_WS: fx.Pointer, KK_WS: fx.Pointer, QK_WS: fx.Pointer,
+        T_WS: fx.Pointer, A_WS: fx.Pointer, B_WS: fx.Pointer, G_WS: fx.Pointer,
+        KK_WS: fx.Pointer, QK_WS: fx.Pointer,
         M_OFF: fx.Int32, M_WIN: fx.Int32, M_TOT: fx.Int32,
         KH: fx.Int32, VH: fx.Int32,
     ):
-        del Q, K, QN_WS
         c_idx = fx.block_idx.x
         vh = fx.block_idx.y
         tid = fx.thread_idx.x
@@ -520,27 +527,19 @@ def make_dory2_gdp_wy_s1_launcher(dtype_str: str = "bf16", st_cm: int = 0, pre_q
         if c_idx < n_chunks and vh < VH and t0 < M_TOT:
             smem = fx.SharedAllocator().allocate(S1Shared).peek()
             t_p = smem.t_s.ptr
-            tb_p = smem.tb_s.ptr
-            vt_p = smem.vt_s.ptr
             m_p = smem.m_s.ptr
+            a_p = smem.a_s.ptr
             g_p = smem.g_tok.ptr
-            eg_p = smem.eg_pos.ptr
             b_p = smem.beta_s.ptr
-            beg_p = smem.b_eg.ptr
-            ed_p = smem.edec.ptr
 
             uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), elem_ty)
             g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
             g_st_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(st_cm), 16)
-            tb_lds = fx.logical_divide(fx.make_view(tb_p, fx.make_layout(_BT * _BT, 1)), fx.make_layout(8, 1))
-            vt_lds = fx.logical_divide(fx.make_view(vt_p, fx.make_layout(_DV * _BT, 1)), fx.make_layout(8, 1))
             m_lds = fx.logical_divide(fx.make_view(m_p, fx.make_layout(3 * 256, 1)), fx.make_layout(8, 1))
+            a_lds = fx.logical_divide(fx.make_view(a_p, fx.make_layout(3 * 256, 1)), fx.make_layout(8, 1))
 
-            v_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(V, fx.make_layout(M_TOT * _M_STEPS * VH * _DV, 1))), fx.make_layout(8, 1))
-            w_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(W_WS, fx.make_layout(n_chunks * VH * _BT * _DK, 1))), fx.make_layout(8, 1))
-            u_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(U_WS, fx.make_layout(n_chunks * VH * _BT * _DV, 1))), fx.make_layout(8, 1))
+            t_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(T_WS, fx.make_layout(n_chunks * VH * 6 * 256, 1))), fx.make_layout(8, 1))
             a_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(A_WS, fx.make_layout(n_chunks * VH * _BC * _BT, 1))), fx.make_layout(8, 1))
-            kn_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(KN_WS, fx.make_layout(n_chunks * KH * _BT * _DK, 1))), fx.make_layout(8, 1))
             kk_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(KK_WS, fx.make_layout(n_chunks * KH * 6 * 256, 1))), fx.make_layout(8, 1))
             qk_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(QK_WS, fx.make_layout(n_chunks * KH * 3 * 256, 1))), fx.make_layout(8, 1))
 
@@ -552,7 +551,6 @@ def make_dory2_gdp_wy_s1_launcher(dtype_str: str = "bf16", st_cm: int = 0, pre_q
             ckh = c_idx * KH + kh
             zero_f = fx.Float32(0.0)
             z_f8 = fx.Vector.from_elements([zero_f] * 8, fx.Float32)
-            z_b8 = fx.Vector.from_elements([fx.BFloat16(0.0)] * 8, fx.BFloat16)
             neg_exp_a = fx.Float32(-1.0) * _fast_exp(A_LOG[vh].to(fx.Float32))
             dt_b = DT_BIAS[vh].to(fx.Float32)
 
@@ -564,99 +562,69 @@ def make_dory2_gdp_wy_s1_launcher(dtype_str: str = "bf16", st_cm: int = 0, pre_q
                 gs = _inclusive_scan16_f32(tv.select(neg_exp_a * _fast_softplus(av + dt_b), zero_f))
                 def _st():
                     g_p[lane] = gs
-                    eg_p[lane] = _fast_exp(gs)
                     G_WS[g_ws_off + lane] = gs
                 _scf_if_void(lane < fx.Int32(_BC), _st)
             _scf_if_void(warp == fx.Int32(0), _cg_par)
 
-            # Warps 1..2: beta[0..47].
+            # Warps 1..2: beta[0..47] + store B_WS.
             def _cb():
                 pi = tid - fx.Int32(32)
                 ti = pi // fx.Int32(_M_STEPS)
                 si = pi - ti * fx.Int32(_M_STEPS)
                 pv = pi < valid_p
                 br = pv.select(B[((t0 + ti) * fx.Int32(_M_STEPS) + si) * VH + vh].to(fx.Float32), zero_f)
-                b_p[pi] = pv.select(_fast_sigmoid(br), zero_f)
+                bv = pv.select(_fast_sigmoid(br), zero_f)
+                b_p[pi] = bv
+                B_WS[cvh * fx.Int32(_BT) + pi] = bv.to(elem_ty)
             _scf_if_void((tid >= fx.Int32(32)) & (tid < fx.Int32(32 + _BT)), _cb)
 
-            # Preload V and KK_WS before Barrier 1 for full memory-level parallelism.
-            vr = tid // fx.Int32(4)
-            vc8 = tid % fx.Int32(4)
-            ti0 = vr // fx.Int32(_M_STEPS)
-            si0 = vr - ti0 * fx.Int32(_M_STEPS)
-            vv0 = z_b8
-            if vr < valid_p:
-                vv0 = _lv8_bf16(g_atom, v_g, (((t0 + ti0) * fx.Int32(_M_STEPS) + si0) * VH + vh) * fx.Int32(4) + vc8)
-            pr1 = fx.Int32(32) + vr
-            vv1 = z_b8
-            if pr1 < valid_p:
-                ti1 = pr1 // fx.Int32(_M_STEPS)
-                si1 = pr1 - ti1 * fx.Int32(_M_STEPS)
-                vv1 = _lv8_bf16(g_atom, v_g, (((t0 + ti1) * fx.Int32(_M_STEPS) + si1) * VH + vh) * fx.Int32(4) + vc8)
+            # Preload KK_WS before Barrier 1.
             kk_pre0 = _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.min(warp, fx.Int32(3))) * fx.Int32(32) + lane)
-            kk_pre1 = _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.Int32(4)) * fx.Int32(32) + lane) if pre_qk else z_b8
-            kk_pre2 = _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.Int32(5)) * fx.Int32(32) + lane) if pre_qk else z_b8
-
+            kk_pre1 = _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.Int32(4)) * fx.Int32(32) + lane)
+            kk_pre2 = _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.Int32(5)) * fx.Int32(32) + lane)
             _wg_barrier()
 
-            # Overlap edec + b_eg + vt_s writes (+ L when fuse_b2=1) before Barrier 2.
-            for ep in range_constexpr(2):
-                ti_p = fx.Int32(ep * 8) + (tid // fx.Int32(16))
-                tj_p = tid % fx.Int32(16)
-                gd = (ti_p >= tj_p).select(g_p[ti_p] - g_p[tj_p], zero_f)
-                ed_p[ti_p * fx.Int32(_BC) + tj_p] = (ti_p >= tj_p).select(_fast_exp(gd), zero_f)
-            _scf_if_void(tid < fx.Int32(_BT), lambda: beg_p.__setitem__(tid, b_p[tid] * eg_p[tid // fx.Int32(_M_STEPS)]))
-
-            bv0 = b_p[vr]
-            v0f = vv0.to(fx.Float32)
-            for e in range_constexpr(8):
-                vt_p[(vc8 * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_BT) + vr] = (v0f[e] * bv0).to(elem_ty)
-            def _vp1s():
-                bv1 = b_p[pr1]
-                v1f = vv1.to(fx.Float32)
+            def _kk_reg(bi: int, bj: int, acc_v, strict: bool):
+                acc = acc_v.to(fx.Float32)
+                cj = fx.Int32(bj * 16) + lw
+                gj = g_p[cj // fx.Int32(_M_STEPS)]
+                p_base = fx.Int32(bi * 16) + lg * fx.Int32(8)
+                def _fast_ed():
+                    # 8 consecutive substeps span at most 4 unique tokens.
+                    t_lo = p_base // fx.Int32(_M_STEPS)
+                    s_lo = p_base - t_lo * fx.Int32(_M_STEPS)
+                    ed_t = [
+                        _fast_exp(fx.min(g_p[fx.min(t_lo + fx.Int32(k), fx.Int32(15))] - gj, zero_f))
+                        for k in range_constexpr(4)
+                    ]
+                    out_e = []
+                    for e in range_constexpr(8):
+                        dt_e = (s_lo + fx.Int32(e)) // fx.Int32(_M_STEPS)
+                        v0 = (dt_e == fx.Int32(0)).select(ed_t[0], ed_t[1])
+                        v1 = (dt_e == fx.Int32(2)).select(ed_t[2], ed_t[3])
+                        out_e.append((dt_e < fx.Int32(2)).select(v0, v1))
+                    return out_e
+                eds = _fast_ed() if fast_exp else [
+                    _fast_exp(((p_base + fx.Int32(e)) >= cj).select(g_p[(p_base + fx.Int32(e)) // fx.Int32(_M_STEPS)] - gj, zero_f))
+                    for e in range_constexpr(8)
+                ]
                 for e in range_constexpr(8):
-                    vt_p[(vc8 * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_BT) + pr1] = (v1f[e] * bv1).to(elem_ty)
-            _scf_if_void(tid < fx.Int32(64), _vp1s)
+                    rp = p_base + fx.Int32(e)
+                    raw = acc[e] * b_p[rp] * eds[e]
+                    t_p[rp * fx.Int32(_BT) + cj] = ((rp > cj).select(raw, zero_f) if strict else raw)
 
-            if fuse_b2:
-                def _kk_reg(bi: int, bj: int, acc_v, strict: bool):
-                    acc = acc_v.to(fx.Float32)
-                    cj = fx.Int32(bj * 16) + lw
-                    gj = g_p[cj // fx.Int32(_M_STEPS)]
-                    for e in range_constexpr(8):
-                        rp = fx.Int32(bi * 16) + lg * fx.Int32(8) + fx.Int32(e)
-                        gp = g_p[rp // fx.Int32(_M_STEPS)]
-                        raw = acc[e] * b_p[rp] * _fast_exp((rp >= cj).select(gp - gj, zero_f))
-                        t_p[rp * fx.Int32(_BT) + cj] = ((rp > cj).select(raw, zero_f) if strict else raw)
-                def _kk3_reg():
-                    _kk_reg(1, 0, kk_pre0, False)
-                    _kk_reg(2, 0, kk_pre1 if pre_qk else _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.Int32(4)) * fx.Int32(32) + lane), False)
-                    _kk_reg(2, 1, kk_pre2 if pre_qk else _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.Int32(5)) * fx.Int32(32) + lane), False)
-                _scf_if_void(warp == fx.Int32(0), lambda: _kk_reg(0, 0, kk_pre0, True))
-                _scf_if_void(warp == fx.Int32(1), lambda: _kk_reg(1, 1, kk_pre0, True))
-                _scf_if_void(warp == fx.Int32(2), lambda: _kk_reg(2, 2, kk_pre0, True))
-                _scf_if_void(warp == fx.Int32(3), _kk3_reg)
-            else:
-                _wg_barrier()
-                def _kk_s0(bi: int, bj: int, acc_v, strict: bool):
-                    acc = acc_v.to(fx.Float32)
-                    cj = fx.Int32(bj * 16) + lw
-                    tj = cj // fx.Int32(_M_STEPS)
-                    for e in range_constexpr(8):
-                        rp = fx.Int32(bi * 16) + lg * fx.Int32(8) + fx.Int32(e)
-                        raw = acc[e] * b_p[rp] * ed_p[(rp // fx.Int32(_M_STEPS)) * fx.Int32(_BC) + tj]
-                        t_p[rp * fx.Int32(_BT) + cj] = ((rp > cj).select(raw, zero_f) if strict else raw)
-                def _kk3():
-                    _kk_s0(1, 0, kk_pre0, False)
-                    _kk_s0(2, 0, kk_pre1 if pre_qk else _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.Int32(4)) * fx.Int32(32) + lane), False)
-                    _kk_s0(2, 1, kk_pre2 if pre_qk else _lv8_bf16(g_atom, kk_g, (ckh * fx.Int32(6) + fx.Int32(5)) * fx.Int32(32) + lane), False)
-                _scf_if_void(warp == fx.Int32(0), lambda: _kk_s0(0, 0, kk_pre0, True))
-                _scf_if_void(warp == fx.Int32(1), lambda: _kk_s0(1, 1, kk_pre0, True))
-                _scf_if_void(warp == fx.Int32(2), lambda: _kk_s0(2, 2, kk_pre0, True))
-                _scf_if_void(warp == fx.Int32(3), _kk3)
+            def _kk3():
+                _kk_reg(1, 0, kk_pre0, False)
+                _kk_reg(2, 0, kk_pre1, False)
+                _kk_reg(2, 1, kk_pre2, False)
+
+            _scf_if_void(warp == fx.Int32(0), lambda: _kk_reg(0, 0, kk_pre0, True))
+            _scf_if_void(warp == fx.Int32(1), lambda: _kk_reg(1, 1, kk_pre0, True))
+            _scf_if_void(warp == fx.Int32(2), lambda: _kk_reg(2, 2, kk_pre0, True))
+            _scf_if_void(warp == fx.Int32(3), _kk3)
             _wg_barrier()
 
-            # Exact FP32 diagonal 16x16 forward-substitution inversion + A_WS from QK_WS.
+            # Exact FP32 diagonal 16x16 forward-substitution inversion + A_WS via separate a_s.
             def _inv_diag(bi: int):
                 def _b():
                     j = lw
@@ -672,160 +640,81 @@ def make_dory2_gdp_wy_s1_launcher(dtype_str: str = "bf16", st_cm: int = 0, pre_q
                         t_p[(bo + fx.Int32(r)) * fx.Int32(_BT) + bo + j] = t_col[r]
                 _scf_if_void(lg == fx.Int32(0), _b)
 
-            def _attn_s0():
+            def _attn():
+                gr = [g_p[lg * fx.Int32(8) + fx.Int32(e)] for e in range_constexpr(8)]
                 for bj in range_constexpr(3):
                     acc = _lv8_bf16(g_atom, qk_g, (ckh * fx.Int32(3) + fx.Int32(bj)) * fx.Int32(32) + lane).to(fx.Float32)
                     cj = fx.Int32(bj * 16) + lw
-                    tj = cj // fx.Int32(_M_STEPS)
+                    gj = g_p[cj // fx.Int32(_M_STEPS)]
                     m_bo = fx.Int32(bj * 256)
                     for e in range_constexpr(8):
                         rt = lg * fx.Int32(8) + fx.Int32(e)
                         mxj = rt * fx.Int32(_M_STEPS) + fx.Int32(_M_STEPS - 1)
-                        m_p[m_bo + rt * fx.Int32(16) + lw] = (cj <= mxj).select(acc[e] * ed_p[rt * fx.Int32(_BC) + tj], zero_f).to(elem_ty)
+                        a_p[m_bo + rt * fx.Int32(16) + lw] = (cj <= mxj).select(acc[e] * _fast_exp((cj <= mxj).select(gr[e] - gj, zero_f)), zero_f).to(elem_ty)
+                for bj in range_constexpr(3):
+                    _sv8_bf16(
+                        g_st_atom,
+                        _lv8_bf16(uni128, a_lds, fx.Int32(bj * 32) + lw * fx.Int32(2) + lg),
+                        a_g,
+                        (cvh * fx.Int32(3) + fx.Int32(bj)) * fx.Int32(32) + lane,
+                    )
 
             _scf_if_void(warp == fx.Int32(0), lambda: _inv_diag(0))
             _scf_if_void(warp == fx.Int32(1), lambda: _inv_diag(1))
             _scf_if_void(warp == fx.Int32(2), lambda: _inv_diag(2))
-            _scf_if_void(warp == fx.Int32(3), _attn_s0)
+            _scf_if_void(warp == fx.Int32(3), _attn)
             _wg_barrier()
 
-            _scf_if_void(
-                warp < fx.Int32(3),
-                lambda: _sv8_bf16(
-                    g_st_atom,
-                    _lv8_bf16(uni128, m_lds, warp * fx.Int32(32) + lw * fx.Int32(2) + lg),
-                    a_g,
-                    (cvh * fx.Int32(3) + warp) * fx.Int32(32) + lane,
-                ),
-            )
-            _wg_barrier()
-
-            # Off-diagonal blocks of T = (I + L)^-1 (strict ordering prevents T_21/A_21 race).
+            # Zero barriers after _inv_diag: each warp computes and stores its own T blocks
+            # directly in Stage 2's A-fragment order while treating t_p as read-only.
             def _tr(bi: int, bj: int):
                 ro = (fx.Int32(bi * 16) + lw) * fx.Int32(_BT) + fx.Int32(bj * 16) + lg * fx.Int32(8)
                 return fx.Vector.from_elements([t_p[ro + fx.Int32(e)] for e in range_constexpr(8)], fx.Float32).to(elem_ty)
             def _tc(bi: int, bj: int):
                 co = fx.Int32(bj * 16) + lw
                 return fx.Vector.from_elements([t_p[(fx.Int32(bi * 16) + lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_BT) + co] for e in range_constexpr(8)], fx.Float32).to(elem_ty)
-            def _sm(acc, sl: int):
-                bo = fx.Int32(sl * 256)
-                for e in range_constexpr(8):
-                    m_p[bo + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] = acc[e].to(elem_ty)
-            def _lm(sl: int):
-                bo = fx.Int32(sl * 256)
-                return fx.Vector.from_elements([m_p[bo + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] for e in range_constexpr(8)], elem_ty)
 
-            _scf_if_void(warp == fx.Int32(0), lambda: _sm(_wmma_bf16(_tr(1, 0), _tc(0, 0), z_f8), 0))
-            _scf_if_void(warp == fx.Int32(1), lambda: _sm(_wmma_bf16(_tr(2, 1), _tc(1, 1), z_f8), 1))
-            _scf_if_void(warp == fx.Int32(2), lambda: _sm(_wmma_bf16(_tr(2, 0), _tc(0, 0), z_f8), 2))
-            _wg_barrier()
-            def _t10():
-                r = _wmma_bf16(_tr(1, 1), _lm(0), z_f8)
+            def _w0_offdiag():
+                t00_c = _tc(0, 0)
+                t11_r = _tr(1, 1)
+                t22_r = _tr(2, 2)
+                l21_r = _tr(2, 1)
+                m10 = _wmma_bf16(_tr(1, 0), t00_c, z_f8).to(elem_ty)
+                t10_f = _wmma_bf16(t11_r, m10, z_f8)
+                t10_neg = fx.Vector.from_elements([zero_f - t10_f[e] for e in range_constexpr(8)], fx.Float32).to(elem_ty)
                 for e in range_constexpr(8):
-                    t_p[(fx.Int32(16) + lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_BT) + lw] = zero_f - r[e]
-            _scf_if_void(warp == fx.Int32(0), _t10)
-            _wg_barrier()
-            def _s20():
-                mf = fx.Vector.from_elements(
-                    [m_p[fx.Int32(512) + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw].to(fx.Float32) for e in range_constexpr(8)],
-                    fx.Float32,
-                )
-                _sm(_wmma_bf16(_tr(2, 1), _tc(1, 0), mf), 0)
-            _scf_if_void(warp == fx.Int32(0), _s20)
-            _wg_barrier()
-            def _t21():
-                r = _wmma_bf16(_tr(2, 2), _lm(1), z_f8)
+                    m_p[(lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] = t10_neg[e]
+                m20 = _wmma_bf16(l21_r, t10_neg, _wmma_bf16(_tr(2, 0), t00_c, z_f8)).to(elem_ty)
+                t20_f = _wmma_bf16(t22_r, m20, z_f8)
+                _sv8_bf16(g_st_atom, _lv8_bf16(uni128, m_lds, lw * fx.Int32(2) + lg), t_g, (cvh * fx.Int32(6) + fx.Int32(3)) * fx.Int32(32) + lane)
                 for e in range_constexpr(8):
-                    t_p[(fx.Int32(32) + lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_BT) + fx.Int32(16) + lw] = zero_f - r[e]
-            def _t20():
-                r = _wmma_bf16(_tr(2, 2), _lm(0), z_f8)
+                    m_p[fx.Int32(512) + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] = (zero_f - t20_f[e]).to(elem_ty)
+                _sv8_bf16(g_st_atom, _lv8_bf16(uni128, m_lds, fx.Int32(64) + lw * fx.Int32(2) + lg), t_g, (cvh * fx.Int32(6) + fx.Int32(4)) * fx.Int32(32) + lane)
+
+            def _w1_t21():
+                t21_f = _wmma_bf16(_tr(2, 2), _wmma_bf16(_tr(2, 1), _tc(1, 1), z_f8).to(elem_ty), z_f8)
                 for e in range_constexpr(8):
-                    t_p[(fx.Int32(32) + lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_BT) + lw] = zero_f - r[e]
-            _scf_if_void(warp == fx.Int32(1), _t21)
-            _scf_if_void(warp == fx.Int32(0), _t20)
-            _wg_barrier()
+                    m_p[fx.Int32(256) + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] = (zero_f - t21_f[e]).to(elem_ty)
+                _sv8_bf16(g_st_atom, _lv8_bf16(uni128, m_lds, fx.Int32(32) + lw * fx.Int32(2) + lg), t_g, (cvh * fx.Int32(6) + fx.Int32(5)) * fx.Int32(32) + lane)
 
-            # One-shot FP32 -> BF16 conversion of T into tb_s for 128-bit LDS reads in U and W.
-            for ps in range_constexpr(2):
-                idx8 = fx.Int32(ps * 128) + tid
-                tv = fx.Vector.from_elements([t_p[idx8 * fx.Int32(8) + fx.Int32(e)] for e in range_constexpr(8)], fx.Float32).to(elem_ty)
-                _sv8_bf16(uni128, tv, tb_lds, idx8)
-            def _tb_tail():
-                idx8 = fx.Int32(256) + tid
-                tv = fx.Vector.from_elements([t_p[idx8 * fx.Int32(8) + fx.Int32(e)] for e in range_constexpr(8)], fx.Float32).to(elem_ty)
-                _sv8_bf16(uni128, tv, tb_lds, idx8)
-            _scf_if_void(tid < fx.Int32(32), _tb_tail)
-            _wg_barrier()
+            def _w2_diag():
+                for bi in range_constexpr(3):
+                    _sv8_bf16(g_st_atom, _tr(bi, bi), t_g, (cvh * fx.Int32(6) + fx.Int32(bi)) * fx.Int32(32) + lane)
 
-            # Write U_WS directly in Stage 2's 128b fragment order (100% ds_load_b128).
-            def _write_u():
-                bi_u = warp
-                for nv in range_constexpr(2):
-                    acc = z_f8
-                    for bj in range_constexpr(3):
-                        if fx.Int32(bj) <= bi_u:
-                            ta = _lv8_bf16(uni128, tb_lds, (bi_u * fx.Int32(16) + lw) * fx.Int32(6) + fx.Int32(bj * 2) + lg)
-                            vb = _lv8_bf16(uni128, vt_lds, (fx.Int32(nv * 16) + lw) * fx.Int32(6) + fx.Int32(bj * 2) + lg)
-                            acc = _wmma_bf16(ta, vb, acc)
-                    _sv8_bf16(g_st_atom, acc.to(elem_ty), u_g, ((cvh * fx.Int32(3) + bi_u) * fx.Int32(2) + fx.Int32(nv)) * fx.Int32(32) + lane)
-            _scf_if_void(warp < fx.Int32(3), _write_u)
-
-            # Write W_WS via t_s (reused as FP32 transpose buffer) in Stage 2's exact wa order.
-            col_dk = warp * fx.Int32(16) + lw
-            beg_v = [
-                fx.Vector.from_elements([beg_p[fx.Int32(bj * 16) + lg * fx.Int32(8) + fx.Int32(e)] for e in range_constexpr(8)], fx.Float32)
-                for bj in range_constexpr(3)
-            ]
-            kb_s = [
-                fx.Vector.from_elements(
-                    [_lv8_bf16(g_atom, kn_g, ((ckh * fx.Int32(4) + warp) * fx.Int32(3) + fx.Int32(bj)) * fx.Int32(32) + lane).to(fx.Float32)[e] * beg_v[bj][e]
-                     for e in range_constexpr(8)],
-                    fx.Float32,
-                ).to(elem_ty)
-                for bj in range_constexpr(3)
-            ]
-            for bi in range_constexpr(2):
-                acc = z_f8
-                for bj in range_constexpr(bi + 1):
-                    ta = _lv8_bf16(uni128, tb_lds, (fx.Int32(bi * 16) + lw) * fx.Int32(6) + fx.Int32(bj * 2) + lg)
-                    acc = _wmma_bf16(ta, kb_s[bj], acc)
-                bo = fx.Int32(bi * 1024)
-                for e in range_constexpr(8):
-                    t_p[bo + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_DK) + col_dk] = acc[e]
-            _wg_barrier()
-            for bi in range_constexpr(2):
-                bo = fx.Int32(bi * 1024)
-                wv = fx.Vector.from_elements(
-                    [t_p[bo + lw * fx.Int32(_DK) + warp * fx.Int32(16) + lg * fx.Int32(8) + fx.Int32(e)] for e in range_constexpr(8)],
-                    fx.Float32,
-                ).to(elem_ty)
-                _sv8_bf16(g_st_atom, wv, w_g, ((cvh * fx.Int32(3) + fx.Int32(bi)) * fx.Int32(4) + warp) * fx.Int32(32) + lane)
-            _wg_barrier()
-
-            acc2 = z_f8
-            for bj in range_constexpr(3):
-                ta = _lv8_bf16(uni128, tb_lds, (fx.Int32(32) + lw) * fx.Int32(6) + fx.Int32(bj * 2) + lg)
-                acc2 = _wmma_bf16(ta, kb_s[bj], acc2)
-            for e in range_constexpr(8):
-                t_p[(lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(_DK) + col_dk] = acc2[e]
-            _wg_barrier()
-            wv2 = fx.Vector.from_elements(
-                [t_p[lw * fx.Int32(_DK) + warp * fx.Int32(16) + lg * fx.Int32(8) + fx.Int32(e)] for e in range_constexpr(8)],
-                fx.Float32,
-            ).to(elem_ty)
-            _sv8_bf16(g_st_atom, wv2, w_g, ((cvh * fx.Int32(3) + fx.Int32(2)) * fx.Int32(4) + warp) * fx.Int32(32) + lane)
+            _scf_if_void(warp == fx.Int32(0), _w0_offdiag)
+            _scf_if_void(warp == fx.Int32(1), _w1_t21)
+            _scf_if_void(warp == fx.Int32(2), _w2_diag)
 
     @flyc.jit
     def launch(
-        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, A: fx.Pointer, B: fx.Pointer,
-        A_LOG: fx.Pointer, DT_BIAS: fx.Pointer,
-        W_WS: fx.Pointer, U_WS: fx.Pointer, A_WS: fx.Pointer, G_WS: fx.Pointer,
-        QN_WS: fx.Pointer, KN_WS: fx.Pointer, KK_WS: fx.Pointer, QK_WS: fx.Pointer,
+        A: fx.Pointer, B: fx.Pointer, A_LOG: fx.Pointer, DT_BIAS: fx.Pointer,
+        T_WS: fx.Pointer, A_WS: fx.Pointer, B_WS: fx.Pointer, G_WS: fx.Pointer,
+        KK_WS: fx.Pointer, QK_WS: fx.Pointer,
         M_OFF: fx.Int32, M_WIN: fx.Int32, M_TOT: fx.Int32, KH: fx.Int32, VH: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         n_c = (M_WIN + fx.Int32(_BC - 1)) // fx.Int32(_BC)
-        _k1(Q, K, V, A, B, A_LOG, DT_BIAS, W_WS, U_WS, A_WS, G_WS, QN_WS, KN_WS, KK_WS, QK_WS,
+        _k1(A, B, A_LOG, DT_BIAS, T_WS, A_WS, B_WS, G_WS, KK_WS, QK_WS,
             M_OFF, M_WIN, M_TOT, KH, VH).launch(
             grid=(fx.max(n_c, fx.Int32(1)), fx.max(VH, fx.Int32(1)), 1),
             block=(block_size, 1, 1),
@@ -836,43 +725,47 @@ def make_dory2_gdp_wy_s1_launcher(dtype_str: str = "bf16", st_cm: int = 0, pre_q
         pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
         pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
         return (
-            pb, pb, pb, pb, pb, pb, pb, pb, pb, pb, pf, pb, pb, pb, pb,
-            fx.Int32(0), fx.Int32(512), fx.Int32(1024), fx.Int32(8), fx.Int32(96), fx.Stream(None),
+            pb, pb, pb, pb, pb, pb, pb, pf, pb, pb,
+            fx.Int32(0), fx.Int32(1024), fx.Int32(2048), fx.Int32(8), fx.Int32(96), fx.Stream(None),
         )
 
     return launch, sample_args
 
 
-def make_dory2_gdp_wy_s2_launcher(dtype_str: str = "bf16", ld_cm: int = 0):
-    """Stage 2: grid=(VH, 1), block=128 (175 VGPRs, 9.1 KB LDS, 0 spills).
+def make_dory2_gdp_wy_s2_launcher(dtype_str: str = "bf16", ld_cm: int = 0, dv_split: int = 2):
+    """Stage 2 (T_WS): grid=(VH*dv_split, 1), block=128 (dv_split=2: 189 VGPRs, 6.1 KB LDS, 0 spills).
 
-    Single-CTA-per-head (dv_split=1) pure WMMA chunk scan across the window.
-    Reads W_WS, A_WS, QN_WS, KN_WS, G_WS exactly once per head directly into registers
-    via BufferCopy128b; prefetches KN_WS before Barrier 1; keeps S[64, 32] in FP32 VGPRs.
+    Computes U_new = T_WS @ (beta * (V - exp(g) * (KR_WS @ S))),
+    OUT = exp(g) * (QN_WS @ S) + A_WS @ U_new, S = exp(g15) * S + (ek * KN_WS)^T @ U_new.
+    dv_split=2 launches 192 CTAs (3.0 exact waves on 64 CUs) with one S[64, 16] tile per CTA.
     """
     assert dtype_str == "bf16"
+    assert dv_split in (1, 2)
     block_size = 128
     elem_ty = fx.BFloat16
+    n_vt = 2 if dv_split == 1 else 1
 
     @fx.struct
     class S2Shared:
-        ut0: fx.Array[elem_ty, 16 * _BT, 16]      # 1536 B
-        ut1: fx.Array[elem_ty, 16 * _BT, 16]      # 1536 B
-        st0: fx.Array[elem_ty, 16 * _DK, 16]      # 2048 B
-        st1: fx.Array[elem_ty, 16 * _DK, 16]      # 2048 B
-        qt0: fx.Array[fx.Float32, 16 * 16, 16]    # 1024 B
-        qt1: fx.Array[fx.Float32, 16 * 16, 16]    # 1024 B
-        eg_p: fx.Array[fx.Float32, _BC, 16]       #   64 B
-        ek_p: fx.Array[fx.Float32, _BC, 16]       #   64 B
-        # Total = 9,344 B
+        st: fx.Array[elem_ty, n_vt * 16 * _DK, 16]   # 2048 B (dv_split=2)
+        et: fx.Array[elem_ty, n_vt * 16 * _BT, 16]   # 1536 B (E^T [16, 48])
+        ut: fx.Array[elem_ty, n_vt * 16 * _BT, 16]   # 1536 B (U_new^T [16, 48])
+        qt: fx.Array[fx.Float32, n_vt * 256, 16]     # 1024 B
+        eg_p: fx.Array[fx.Float32, _BC, 16]          #   64 B
+        ek_p: fx.Array[fx.Float32, _BC, 16]          #   64 B
+        # Total = 6,272 B (dv_split=2)
 
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _k2(
-        W_WS: fx.Pointer, U_WS: fx.Pointer, A_WS: fx.Pointer, G_WS: fx.Pointer,
-        QN_WS: fx.Pointer, KN_WS: fx.Pointer, STATE: fx.Pointer, OUT: fx.Pointer,
+        T_WS: fx.Pointer, A_WS: fx.Pointer, B_WS: fx.Pointer, G_WS: fx.Pointer,
+        V: fx.Pointer, QN_WS: fx.Pointer, KN_WS: fx.Pointer, KR_WS: fx.Pointer,
+        STATE: fx.Pointer, OUT: fx.Pointer,
         M_OFF: fx.Int32, M_WIN: fx.Int32, M_TOT: fx.Int32, KH: fx.Int32, VH: fx.Int32,
     ):
-        vh = fx.block_idx.x
+        bid = fx.block_idx.x
+        vh = bid if dv_split == 1 else (bid // fx.Int32(2))
+        dvh = fx.Int32(0) if dv_split == 1 else (bid % fx.Int32(2))
+        dv0 = dvh * fx.Int32(16)
         tid = fx.thread_idx.x
         warp = tid // fx.Int32(32)
         lane = tid % fx.Int32(32)
@@ -882,44 +775,44 @@ def make_dory2_gdp_wy_s2_launcher(dtype_str: str = "bf16", ld_cm: int = 0):
 
         if vh < VH:
             smem = fx.SharedAllocator().allocate(S2Shared).peek()
-            ut0_p = smem.ut0.ptr
-            ut1_p = smem.ut1.ptr
-            st0_p = smem.st0.ptr
-            st1_p = smem.st1.ptr
-            qt0_p = smem.qt0.ptr
-            qt1_p = smem.qt1.ptr
+            st_p = smem.st.ptr
+            et_p = smem.et.ptr
+            ut_p = smem.ut.ptr
+            qt_p = smem.qt.ptr
             eg_p = smem.eg_p.ptr
             ek_p = smem.ek_p.ptr
 
             uni128 = fx.make_copy_atom(fx.UniversalCopy128b(), elem_ty)
             g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(ld_cm), 16)
-            ut0_l = fx.logical_divide(fx.make_view(ut0_p, fx.make_layout(16 * _BT, 1)), fx.make_layout(8, 1))
-            ut1_l = fx.logical_divide(fx.make_view(ut1_p, fx.make_layout(16 * _BT, 1)), fx.make_layout(8, 1))
-            st0_l = fx.logical_divide(fx.make_view(st0_p, fx.make_layout(16 * _DK, 1)), fx.make_layout(8, 1))
-            st1_l = fx.logical_divide(fx.make_view(st1_p, fx.make_layout(16 * _DK, 1)), fx.make_layout(8, 1))
+            st_ls = [fx.logical_divide(fx.make_view(st_p + fx.Int32(v * 16 * _DK), fx.make_layout(16 * _DK, 1)), fx.make_layout(8, 1)) for v in range_constexpr(n_vt)]
+            et_ls = [fx.logical_divide(fx.make_view(et_p + fx.Int32(v * 16 * _BT), fx.make_layout(16 * _BT, 1)), fx.make_layout(8, 1)) for v in range_constexpr(n_vt)]
+            ut_ls = [fx.logical_divide(fx.make_view(ut_p + fx.Int32(v * 16 * _BT), fx.make_layout(16 * _BT, 1)), fx.make_layout(8, 1)) for v in range_constexpr(n_vt)]
 
-            w_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(W_WS, fx.make_layout(n_chunks * VH * _BT * _DK, 1))), fx.make_layout(8, 1))
-            u_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(U_WS, fx.make_layout(n_chunks * VH * _BT * _DV, 1))), fx.make_layout(8, 1))
+            t_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(T_WS, fx.make_layout(n_chunks * VH * 6 * 256, 1))), fx.make_layout(8, 1))
             a_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(A_WS, fx.make_layout(n_chunks * VH * _BC * _BT, 1))), fx.make_layout(8, 1))
+            b_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(B_WS, fx.make_layout(n_chunks * VH * _BT, 1))), fx.make_layout(8, 1))
+            o_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(OUT, fx.make_layout(M_TOT * VH * _DV, 1))), fx.make_layout(8, 1))
             qn_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(QN_WS, fx.make_layout(n_chunks * KH * _BC * _DK, 1))), fx.make_layout(8, 1))
             kn_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(KN_WS, fx.make_layout(n_chunks * KH * _BT * _DK, 1))), fx.make_layout(8, 1))
+            kr_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(KR_WS, fx.make_layout(n_chunks * KH * _BT * _DK, 1))), fx.make_layout(8, 1))
 
             groups = VH // KH
             kh = vh // groups
             st_base = vh * fx.Int32(_DK * _DV)
             dk_w_base = warp * fx.Int32(16) + lg * fx.Int32(8)
-            s0_i = fx.Vector.from_elements([STATE[st_base + (dk_w_base + fx.Int32(e)) * fx.Int32(_DV) + lw] for e in range_constexpr(8)], fx.Float32)
-            s1_i = fx.Vector.from_elements([STATE[st_base + (dk_w_base + fx.Int32(e)) * fx.Int32(_DV) + fx.Int32(16) + lw] for e in range_constexpr(8)], fx.Float32)
-            _sv8_bf16(uni128, s0_i.to(elem_ty), st0_l, lw * fx.Int32(8) + warp * fx.Int32(2) + lg)
-            _sv8_bf16(uni128, s1_i.to(elem_ty), st1_l, lw * fx.Int32(8) + warp * fx.Int32(2) + lg)
+            s_inits = [
+                fx.Vector.from_elements([STATE[st_base + (dk_w_base + fx.Int32(e)) * fx.Int32(_DV) + dv0 + fx.Int32(v * 16) + lw] for e in range_constexpr(8)], fx.Float32)
+                for v in range_constexpr(n_vt)
+            ]
+            for v in range_constexpr(n_vt):
+                _sv8_bf16(uni128, s_inits[v].to(elem_ty), st_ls[v], lw * fx.Int32(8) + warp * fx.Int32(2) + lg)
             _wg_barrier()
 
             zero_f = fx.Float32(0.0)
             z_f8 = fx.Vector.from_elements([zero_f] * 8, fx.Float32)
 
             def _chunk(ci, s_raw):
-                s0 = fx.Vector(s_raw[0])
-                s1 = fx.Vector(s_raw[1])
+                ss = [fx.Vector(s_raw[v]) for v in range_constexpr(n_vt)]
                 t0 = M_OFF + ci * fx.Int32(_BC)
                 valid_t = fx.min(M_TOT - t0, fx.Int32(_BC))
                 cvh = ci * VH + vh
@@ -937,93 +830,120 @@ def make_dory2_gdp_wy_s2_launcher(dtype_str: str = "bf16", ld_cm: int = 0):
                     for bj in range_constexpr(3)
                 ]
 
-                def _unew_fn():
+                def _ks_fn():
                     bi = warp
-                    uv0 = _lv8_bf16(g_atom, u_g, ((cvh * fx.Int32(3) + bi) * fx.Int32(2)) * fx.Int32(32) + lane).to(fx.Float32)
-                    uv1 = _lv8_bf16(g_atom, u_g, ((cvh * fx.Int32(3) + bi) * fx.Int32(2) + fx.Int32(1)) * fx.Int32(32) + lane).to(fx.Float32)
-                    ws0 = z_f8
-                    ws1 = z_f8
+                    bv_vec = _lv8_bf16(g_atom, b_g, cvh * fx.Int32(6) + bi * fx.Int32(2) + lg).to(fx.Float32)
+                    rs = [z_f8 for _ in range_constexpr(n_vt)]
                     for kk in range_constexpr(4):
-                        wa = _lv8_bf16(g_atom, w_g, ((cvh * fx.Int32(3) + bi) * fx.Int32(4) + fx.Int32(kk)) * fx.Int32(32) + lane)
-                        sb0 = _lv8_bf16(uni128, st0_l, lw * fx.Int32(8) + fx.Int32(kk * 2) + lg)
-                        sb1 = _lv8_bf16(uni128, st1_l, lw * fx.Int32(8) + fx.Int32(kk * 2) + lg)
-                        ws0 = _wmma_bf16(wa, sb0, ws0)
-                        ws1 = _wmma_bf16(wa, sb1, ws1)
-                    _sv8_bf16(uni128, fx.Vector.from_elements([uv0[e] - ws0[e] for e in range_constexpr(8)], fx.Float32).to(elem_ty), ut0_l, lw * fx.Int32(6) + bi * fx.Int32(2) + lg)
-                    _sv8_bf16(uni128, fx.Vector.from_elements([uv1[e] - ws1[e] for e in range_constexpr(8)], fx.Float32).to(elem_ty), ut1_l, lw * fx.Int32(6) + bi * fx.Int32(2) + lg)
+                        ka = _lv8_bf16(g_atom, kr_g, ((ckh * fx.Int32(3) + bi) * fx.Int32(4) + fx.Int32(kk)) * fx.Int32(32) + lane)
+                        for v in range_constexpr(n_vt):
+                            sb = _lv8_bf16(uni128, st_ls[v], lw * fx.Int32(8) + fx.Int32(kk * 2) + lg)
+                            rs[v] = _wmma_bf16(ka, sb, rs[v])
+                    ge_base = cvh * fx.Int32(_BC)
+                    p_base = bi * fx.Int32(16) + lg * fx.Int32(8)
+                    t_lo = p_base // fx.Int32(_M_STEPS)
+                    s_lo = p_base - t_lo * fx.Int32(_M_STEPS)
+                    eg_t = [_fast_exp(G_WS[ge_base + fx.min(t_lo + fx.Int32(k), fx.Int32(15))]) for k in range_constexpr(4)]
+                    for e in range_constexpr(8):
+                        pi = p_base + fx.Int32(e)
+                        dt_e = (s_lo + fx.Int32(e)) // fx.Int32(_M_STEPS)
+                        ev0 = (dt_e == fx.Int32(0)).select(eg_t[0], eg_t[1])
+                        ev1 = (dt_e == fx.Int32(2)).select(eg_t[2], eg_t[3])
+                        egv = (dt_e < fx.Int32(2)).select(ev0, ev1)
+                        ti = pi // fx.Int32(_M_STEPS)
+                        si = pi - ti * fx.Int32(_M_STEPS)
+                        pok = ti < valid_t
+                        for v in range_constexpr(n_vt):
+                            vo = (((t0 + fx.min(ti, valid_t - fx.Int32(1))) * fx.Int32(_M_STEPS) + si) * VH + vh) * fx.Int32(_DV) + dv0 + fx.Int32(v * 16) + lw
+                            vv = pok.select(V[vo].to(fx.Float32), zero_f)
+                            et_p[fx.Int32(v * 16 * _BT) + lw * fx.Int32(_BT) + pi] = (bv_vec[e] * (vv - egv * rs[v][e])).to(elem_ty)
 
                 def _qs_fn():
-                    o0 = z_f8
-                    o1 = z_f8
+                    os_ = [z_f8 for _ in range_constexpr(n_vt)]
                     for kk in range_constexpr(4):
                         qa = _lv8_bf16(g_atom, qn_g, ckh * fx.Int32(128) + fx.Int32(kk * 32) + lane)
-                        sb0 = _lv8_bf16(uni128, st0_l, lw * fx.Int32(8) + fx.Int32(kk * 2) + lg)
-                        sb1 = _lv8_bf16(uni128, st1_l, lw * fx.Int32(8) + fx.Int32(kk * 2) + lg)
-                        o0 = _wmma_bf16(qa, sb0, o0)
-                        o1 = _wmma_bf16(qa, sb1, o1)
-                    for e in range_constexpr(8):
-                        qt0_p[(lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] = o0[e]
-                        qt1_p[(lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] = o1[e]
+                        for v in range_constexpr(n_vt):
+                            sb = _lv8_bf16(uni128, st_ls[v], lw * fx.Int32(8) + fx.Int32(kk * 2) + lg)
+                            os_[v] = _wmma_bf16(qa, sb, os_[v])
+                    for v in range_constexpr(n_vt):
+                        for e in range_constexpr(8):
+                            qt_p[fx.Int32(v * 256) + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] = os_[v][e]
 
-                _scf_if_void(warp < fx.Int32(3), _unew_fn)
+                _scf_if_void(warp < fx.Int32(3), _ks_fn)
                 _scf_if_void(warp == fx.Int32(3), _qs_fn)
+                _wg_barrier()
+
+                def _tu_fn(bi: int, pairs):
+                    us_ = [z_f8 for _ in range_constexpr(n_vt)]
+                    for (sl, bj) in pairs:
+                        ta = _lv8_bf16(g_atom, t_g, (cvh * fx.Int32(6) + fx.Int32(sl)) * fx.Int32(32) + lane)
+                        for v in range_constexpr(n_vt):
+                            eb = _lv8_bf16(uni128, et_ls[v], lw * fx.Int32(6) + fx.Int32(bj * 2) + lg)
+                            us_[v] = _wmma_bf16(ta, eb, us_[v])
+                    for v in range_constexpr(n_vt):
+                        _sv8_bf16(uni128, us_[v].to(elem_ty), ut_ls[v], lw * fx.Int32(6) + fx.Int32(bi * 2) + lg)
+
+                _scf_if_void(warp == fx.Int32(0), lambda: _tu_fn(0, ((0, 0),)))
+                _scf_if_void(warp == fx.Int32(1), lambda: _tu_fn(1, ((3, 0), (1, 1))))
+                _scf_if_void(warp == fx.Int32(2), lambda: _tu_fn(2, ((4, 0), (5, 1), (2, 2))))
                 _wg_barrier()
 
                 def _out_fn():
                     eg_r = fx.Vector.from_elements([eg_p[lg * fx.Int32(8) + fx.Int32(e)] for e in range_constexpr(8)], fx.Float32)
-                    o0 = fx.Vector.from_elements([qt0_p[(lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] * eg_r[e] for e in range_constexpr(8)], fx.Float32)
-                    o1 = fx.Vector.from_elements([qt1_p[(lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] * eg_r[e] for e in range_constexpr(8)], fx.Float32)
+                    os_ = [
+                        fx.Vector.from_elements([qt_p[fx.Int32(v * 256) + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] * eg_r[e] for e in range_constexpr(8)], fx.Float32)
+                        for v in range_constexpr(n_vt)
+                    ]
                     for bj in range_constexpr(3):
                         aa = _lv8_bf16(g_atom, a_g, (cvh * fx.Int32(3) + fx.Int32(bj)) * fx.Int32(32) + lane)
-                        ub0 = _lv8_bf16(uni128, ut0_l, lw * fx.Int32(6) + fx.Int32(bj * 2) + lg)
-                        ub1 = _lv8_bf16(uni128, ut1_l, lw * fx.Int32(6) + fx.Int32(bj * 2) + lg)
-                        o0 = _wmma_bf16(aa, ub0, o0)
-                        o1 = _wmma_bf16(aa, ub1, o1)
-                    for e in range_constexpr(8):
-                        rt = lg * fx.Int32(8) + fx.Int32(e)
-                        ov0 = o0[e].to(elem_ty)
-                        ov1 = o1[e].to(elem_ty)
-                        def _wo(rv=rt, v0=ov0, v1=ov1):
-                            bo = ((t0 + rv) * VH + vh) * fx.Int32(_DV) + lw
-                            OUT[bo] = v0
-                            OUT[bo + fx.Int32(16)] = v1
-                        _scf_if_void(rt < valid_t, _wo)
+                        for v in range_constexpr(n_vt):
+                            ub = _lv8_bf16(uni128, ut_ls[v], lw * fx.Int32(6) + fx.Int32(bj * 2) + lg)
+                            os_[v] = _wmma_bf16(aa, ub, os_[v])
+                    # Transpose [16, 16] via et_p (free after _tu_fn) and store 128-bit coalesced.
+                    for v in range_constexpr(n_vt):
+                        for e in range_constexpr(8):
+                            et_p[fx.Int32(v * 16 * _BT) + (lg * fx.Int32(8) + fx.Int32(e)) * fx.Int32(16) + lw] = os_[v][e].to(elem_ty)
+                    ro = lane // fx.Int32(2)
+                    cg = lane % fx.Int32(2)
+                    def _wov():
+                        for v in range_constexpr(n_vt):
+                            ov = _lv8_bf16(uni128, et_ls[v], ro * fx.Int32(2) + cg)
+                            _sv8_bf16(g_atom, ov, o_g, ((t0 + ro) * VH + vh) * fx.Int32(4) + dvh * fx.Int32(2) + fx.Int32(v * 2) + cg)
+                    _scf_if_void(ro < valid_t, _wov)
                 _scf_if_void(warp == fx.Int32(0), _out_fn)
 
                 dec_end = eg_p[fx.Int32(15)]
-                ns0 = fx.Vector.from_elements([s0[e] * dec_end for e in range_constexpr(8)], fx.Float32)
-                ns1 = fx.Vector.from_elements([s1[e] * dec_end for e in range_constexpr(8)], fx.Float32)
+                nss = [fx.Vector.from_elements([ss[v][e] * dec_end for e in range_constexpr(8)], fx.Float32) for v in range_constexpr(n_vt)]
                 for bj in range_constexpr(3):
                     kv_t = kn_pre[bj].to(fx.Float32)
                     ka = fx.Vector.from_elements(
                         [kv_t[e] * ek_p[(fx.Int32(bj * 16) + lg * fx.Int32(8) + fx.Int32(e)) // fx.Int32(_M_STEPS)] for e in range_constexpr(8)],
                         fx.Float32,
                     ).to(elem_ty)
-                    ub0 = _lv8_bf16(uni128, ut0_l, lw * fx.Int32(6) + fx.Int32(bj * 2) + lg)
-                    ub1 = _lv8_bf16(uni128, ut1_l, lw * fx.Int32(6) + fx.Int32(bj * 2) + lg)
-                    ns0 = _wmma_bf16(ka, ub0, ns0)
-                    ns1 = _wmma_bf16(ka, ub1, ns1)
-                _sv8_bf16(uni128, ns0.to(elem_ty), st0_l, lw * fx.Int32(8) + warp * fx.Int32(2) + lg)
-                _sv8_bf16(uni128, ns1.to(elem_ty), st1_l, lw * fx.Int32(8) + warp * fx.Int32(2) + lg)
+                    for v in range_constexpr(n_vt):
+                        ub = _lv8_bf16(uni128, ut_ls[v], lw * fx.Int32(6) + fx.Int32(bj * 2) + lg)
+                        nss[v] = _wmma_bf16(ka, ub, nss[v])
+                for v in range_constexpr(n_vt):
+                    _sv8_bf16(uni128, nss[v].to(elem_ty), st_ls[v], lw * fx.Int32(8) + warp * fx.Int32(2) + lg)
                 _wg_barrier()
-                return [ns0, ns1]
+                return nss
 
-            s_fin = _scf_for_iter(fx.Int32(0), n_chunks, fx.Int32(1), [s0_i, s1_i], _chunk)
-            f0 = fx.Vector(s_fin[0])
-            f1 = fx.Vector(s_fin[1])
-            for e in range_constexpr(8):
-                STATE[st_base + (dk_w_base + fx.Int32(e)) * fx.Int32(_DV) + lw] = f0[e]
-                STATE[st_base + (dk_w_base + fx.Int32(e)) * fx.Int32(_DV) + fx.Int32(16) + lw] = f1[e]
+            s_fin = _scf_for_iter(fx.Int32(0), n_chunks, fx.Int32(1), s_inits, _chunk)
+            for v in range_constexpr(n_vt):
+                fv = fx.Vector(s_fin[v])
+                for e in range_constexpr(8):
+                    STATE[st_base + (dk_w_base + fx.Int32(e)) * fx.Int32(_DV) + dv0 + fx.Int32(v * 16) + lw] = fv[e]
 
     @flyc.jit
     def launch(
-        W_WS: fx.Pointer, U_WS: fx.Pointer, A_WS: fx.Pointer, G_WS: fx.Pointer,
-        QN_WS: fx.Pointer, KN_WS: fx.Pointer, STATE: fx.Pointer, OUT: fx.Pointer,
+        T_WS: fx.Pointer, A_WS: fx.Pointer, B_WS: fx.Pointer, G_WS: fx.Pointer,
+        V: fx.Pointer, QN_WS: fx.Pointer, KN_WS: fx.Pointer, KR_WS: fx.Pointer,
+        STATE: fx.Pointer, OUT: fx.Pointer,
         M_OFF: fx.Int32, M_WIN: fx.Int32, M_TOT: fx.Int32, KH: fx.Int32, VH: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        _k2(W_WS, U_WS, A_WS, G_WS, QN_WS, KN_WS, STATE, OUT, M_OFF, M_WIN, M_TOT, KH, VH).launch(
-            grid=(fx.max(VH, fx.Int32(1)), 1, 1),
+        _k2(T_WS, A_WS, B_WS, G_WS, V, QN_WS, KN_WS, KR_WS, STATE, OUT, M_OFF, M_WIN, M_TOT, KH, VH).launch(
+            grid=(fx.max(VH * fx.Int32(dv_split), fx.Int32(1)), 1, 1),
             block=(block_size, 1, 1),
             stream=stream,
         )
@@ -1032,8 +952,8 @@ def make_dory2_gdp_wy_s2_launcher(dtype_str: str = "bf16", ld_cm: int = 0):
         pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
         pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
         return (
-            pb, pb, pb, pf, pb, pb, pf, pb,
-            fx.Int32(0), fx.Int32(512), fx.Int32(1024), fx.Int32(8), fx.Int32(96), fx.Stream(None),
+            pb, pb, pb, pf, pb, pb, pb, pb, pf, pb,
+            fx.Int32(0), fx.Int32(1024), fx.Int32(2048), fx.Int32(8), fx.Int32(96), fx.Stream(None),
         )
 
     return launch, sample_args
