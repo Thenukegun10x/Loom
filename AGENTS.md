@@ -26,7 +26,7 @@ Read `README.md` for user-facing usage and alpha limitations, `RELEASE_NOTES.md`
 - Multi-GPU box note: **device `0` is an integrated `gfx1036` iGPU; device `1` is the RX 9070 XT (`gfx1201`).** Any standalone microbenchmark or new runtime entry point must explicitly pick/set the `gfx1201` device (never assume device `0`!).
 - Primary build directory: `build/windows-release` (Ninja + `clang-cl`, configured by `CMakePresets.json`).
 - Repo Python venv: `.venv/Scripts/python.exe` (Python 3.12) with FlyDSL, CPU PyTorch, NumPy. **Use `.venv` for anything importing `flydsl` or running build/pack scripts.**
-- FlyDSL wheel is a local dev wheel (`flydsl 0.5.4.dev359`) from `C:/flyb/wheels`, not PyPI. Do not blindly upgrade FlyDSL/LLVM without rebuilding/testing the AOT pipeline.
+- FlyDSL wheel is a local Windows wheel (`flydsl 0.6.1`, `C:/flyb/wheels/flydsl-0.6.1-cp312-cp312-win_amd64.whl`, built locally from `ROCm/FlyDSL` tag `v0.6.1` against patched LLVM/MLIR under `flydsl-build/`), not PyPI (PyPI has Linux wheels only). Do not blindly upgrade FlyDSL/LLVM without rebuilding/testing the AOT pipeline (full AOT rebuild, CTest, perf dashboard).
 - System Python has CPU Torch + Transformers (useful for HF reference/tokenizer comparisons; `.venv` does not have Transformers).
 - Model checkpoints and packed `.loom`/`.vloom`/`.aloom` files live outside the repo under `G:\Models Hip Inference\`. Never commit models, `.loom`/`.vloom`/`.aloom`, `*.safetensors`, `build/`, `dist/`, `.venv/`, or generated AOT artifacts.
 

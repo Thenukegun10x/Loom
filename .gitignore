@@ -27,3 +27,7 @@ MiniCPM5-Raw/
 *.exe
 *.pdb
 *.ilk
+
+# Local FlyDSL build tree
+flydsl-build/
+flydsl/
