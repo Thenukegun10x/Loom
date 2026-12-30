@@ -233,18 +233,34 @@ Status Executable::bind_external_storage(void* arena_ptr, size_t arena_bytes,
     return Status::ok();
 }
 
+Status Executable::bind_external_workspace(void* workspace_ptr, size_t workspace_bytes) {
+    if (workspace_bytes < plan_.max_workspace_bytes || (plan_.max_workspace_bytes > 0 && !workspace_ptr)) {
+        return Status::error(StatusCode::InvalidArg, "external workspace storage too small or null");
+    }
+    release_hip_graph();
+    if (owns_workspace_) {
+        if (device_ == DeviceType::Hip) detail::free_hip(workspace_ptr_);
+        else detail::free_cpu_aligned(workspace_ptr_);
+    }
+    workspace_ptr_ = workspace_ptr;
+    owns_workspace_ = false;
+    return Status::ok();
+}
+
 void Executable::release_hip_graph() {
     detail::destroy_hip_graph(hip_graph_, hip_graph_exec_, hip_done_event_);
     captured_ptrs_.clear();
 }
 
-Status Executable::allocate_storage() {
+Status Executable::allocate_storage(bool alloc_workspace) {
     release_storage();
     if (device_ == DeviceType::Hip) {
         if (Status st = detail::alloc_hip(plan_.total_arena_bytes, &arena_ptr_); !st) return st;
-        if (Status st = detail::alloc_hip(plan_.max_workspace_bytes, &workspace_ptr_); !st) {
-            release_storage();
-            return st;
+        if (alloc_workspace) {
+            if (Status st = detail::alloc_hip(plan_.max_workspace_bytes, &workspace_ptr_); !st) {
+                release_storage();
+                return st;
+            }
         }
     } else {
         if (plan_.total_arena_bytes > 0) {
@@ -253,7 +269,7 @@ Status Executable::allocate_storage() {
                 return Status::error(StatusCode::OutOfMemory, "CPU arena allocation failed");
             }
         }
-        if (plan_.max_workspace_bytes > 0) {
+        if (alloc_workspace && plan_.max_workspace_bytes > 0) {
             workspace_ptr_ = detail::alloc_cpu_aligned(plan_.max_workspace_bytes, kDefaultAlignment);
             if (!workspace_ptr_) {
                 release_storage();
@@ -395,7 +411,7 @@ Status Executable::compile(const Graph& graph,
 
     exec.flat_buffers_.assign(max_bufs, nullptr);
     if (!opts.defer_storage) {
-        if (Status st = exec.allocate_storage(); !st) return st;
+        if (Status st = exec.allocate_storage(!opts.defer_workspace); !st) return st;
     }
 
     out_exec = std::move(exec);

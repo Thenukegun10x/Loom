@@ -110,6 +110,7 @@ struct CompileOptions {
     std::string target_arch = "gfx1201";
     bool enable_hip_graph = true;
     bool defer_storage = false;
+    bool defer_workspace = false;
     size_t arena_alignment = kDefaultAlignment;
     int event_timeout_ms = 30000;
 };
@@ -178,6 +179,9 @@ public:
     Status capture(const Bindings& bindings, void* stream);
     // Binds caller-owned arena/workspace storage (caller ensures non-overlapping execution and lifetime).
     Status bind_external_storage(void* arena_ptr, size_t arena_bytes, void* workspace_ptr, size_t workspace_bytes);
+    // Binds caller-owned workspace only (keeps arena self-owned; caller ensures non-overlapping execution and lifetime).
+    Status bind_external_workspace(void* workspace_ptr, size_t workspace_bytes);
+    bool has_bound_workspace() const { return workspace_ptr_ != nullptr; }
 
     // Hot path: zero hipMalloc, zero schema lookup, zero hash lookup.
     // Uses cached HIP Graph replay when eligible and pointers match.
@@ -239,7 +243,7 @@ private:
     std::function<void()> after_run_cleanup_;
 
 private:
-    Status allocate_storage();
+    Status allocate_storage(bool alloc_workspace = true);
     void release_storage();
     void release_hip_graph();
     Status run_linear(const Bindings& bindings, void* stream);

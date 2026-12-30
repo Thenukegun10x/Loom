@@ -6407,6 +6407,18 @@ struct LoomEngine::Impl {
     std::vector<uint16_t> h_dflare_prev_emb;
     std::vector<uint16_t> h_dflare_mask_embed;
     std::vector<uint16_t> h_dflare_embed_norm;
+    struct SharedWorkspace {
+        void* ptr = nullptr;
+        size_t bytes = 0;
+        ~SharedWorkspace() {
+            if (ptr) {
+                (void)hipFree(ptr);
+                ptr = nullptr;
+            }
+            bytes = 0;
+        }
+    } shared_ws;
+
     Executable dflare_lm_exec;
     std::unique_ptr<Bindings> dflare_lm_b;
     void* d_draft_tokens = nullptr;
@@ -8259,6 +8271,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         CompileOptions local_opts = opts;
         local_opts.enable_hip_graph = opts.enable_hip_graph && allow_graph;
         local_opts.defer_storage = defer_storage;
+        local_opts.defer_workspace = !defer_storage;
         if (Status st = Executable::compile(gr, s.opset, s.kernels, local_opts, ex); !st) return st;
         if (tier_mode != TierHookMode::None) {
             if (Status st = attach_tier_hooks(ex, tier_mode, expect_les); !st) return st;
@@ -8270,7 +8283,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         for (size_t oi = 0; oi < outs.size(); ++oi) {
             if (Status st = bptr->set_output(static_cast<uint32_t>(oi), outs[oi]); !st) return st;
         }
-        if (local_opts.enable_hip_graph) {
+        if (local_opts.defer_workspace && ex.workspace_bytes() > 0) {
+            s.shared_ws.bytes = std::max(s.shared_ws.bytes, ex.workspace_bytes());
+        } else if (local_opts.enable_hip_graph) {
             if (Status st = ex.capture(*bptr, s.stream); !st) return st;
         }
         return Status::ok();
@@ -9422,6 +9437,66 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                      static_cast<double>(snap_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(s.dory2_draft_rt.gdp_bytes + s.dory2_draft_rt.conv_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(s.dory2_draft_kv.memory_bytes()) / (1024.0 * 1024.0));
+    }
+
+    // Bind one shared workspace buffer across all serialized executables (eliminates N x max_seq scratch duplication).
+    if (s.shared_ws.bytes > 0) {
+        if (hipMalloc(&s.shared_ws.ptr, s.shared_ws.bytes) != hipSuccess) {
+            return Status::error(StatusCode::OutOfMemory, "failed allocating shared engine workspace");
+        }
+        auto bind_ws = [&](Executable& ex, Bindings* bptr) -> Status {
+            if (ex.workspace_bytes() == 0 || ex.has_bound_workspace()) return Status::ok();
+            if (Status st = ex.bind_external_workspace(s.shared_ws.ptr, s.shared_ws.bytes); !st) return st;
+            if (opts.enable_hip_graph && bptr && ex.hip_graph_eligible()) {
+                if (Status st = ex.capture(*bptr, s.stream); !st) return st;
+            }
+            return Status::ok();
+        };
+        if (Status st = bind_ws(s.exec, s.b.get()); !st) return st;
+        if (Status st = bind_ws(s.pf_exec, s.pf_b.get()); !st) return st;
+        if (Status st = bind_ws(s.lm_exec, s.lm_b.get()); !st) return st;
+        if (Status st = bind_ws(s.lm_norm_exec, s.lm_norm_bind.get()); !st) return st;
+        for (auto& tp : s.pf_tails) {
+            if (Status st = bind_ws(tp.exec, tp.bind.get()); !st) return st;
+        }
+        for (auto& tp : s.d2_dft_pf_tiers) {
+            if (Status st = bind_ws(tp.exec, tp.bind.get()); !st) return st;
+        }
+        if (Status st = bind_ws(s.d2_dft_dec_exec, s.d2_dft_dec_b.get()); !st) return st;
+        if (Status st = bind_ws(s.d2_in_m1_exec, s.d2_in_m1_b.get()); !st) return st;
+        if (Status st = bind_ws(s.d2_dft_ro_m2_exec, s.d2_dft_ro_m2_b.get()); !st) return st;
+        if (Status st = bind_ws(s.d2_tgt_ro_m1_exec, s.d2_tgt_ro_m1_b.get()); !st) return st;
+        if (Status st = bind_ws(s.d2_vf_exec, s.d2_vf_b.get()); !st) return st;
+        if (Status st = bind_ws(s.dflare_lm_exec, s.dflare_lm_b.get()); !st) return st;
+        if (Status st = bind_ws(s.sf_exec, s.sf_b.get()); !st) return st;
+        if (Status st = bind_ws(s.sf_verify_lm_exec, s.sf_verify_lm_b.get()); !st) return st;
+        if (Status st = bind_ws(s.sf_draft_head_exec, s.sf_draft_head_b.get()); !st) return st;
+        if (Status st = bind_ws(s.sf_markov_exec, s.sf_markov_b.get()); !st) return st;
+        if (Status st = bind_ws(s.vf_lm_exec, s.vf_lm_b.get()); !st) return st;
+        if (Status st = bind_ws(s.ctx1_exec, s.ctx1_b.get()); !st) return st;
+        if (Status st = bind_ws(s.ctx_verify_exec, s.ctx_verify_b.get()); !st) return st;
+        if (Status st = bind_ws(s.ctx_chunk_exec, s.ctx_chunk_b.get()); !st) return st;
+        if (Status st = bind_ws(s.block_exec, s.block_b.get()); !st) return st;
+        if (Status st = bind_ws(s.draft_lm_exec, s.draft_lm_b.get()); !st) return st;
+        if (Status st = bind_ws(s.dflash2_ctx_verify_exec, s.dflash2_ctx_verify_b.get()); !st) return st;
+        if (Status st = bind_ws(s.dflash2_block_exec, s.dflash2_block_b.get()); !st) return st;
+        if (Status st = bind_ws(s.dflash2_head_exec, s.dflash2_head_b.get()); !st) return st;
+        if (Status st = bind_ws(s.dflash2_verify_exec, s.dflash2_verify_b.get()); !st) return st;
+        if (Status st = bind_ws(s.dflash2_verify_lm_exec, s.dflash2_verify_lm_b.get()); !st) return st;
+        if (Status st = bind_ws(s.dflash2_commit_exec, s.dflash2_commit_b.get()); !st) return st;
+        if (Status st = bind_ws(s.dflash2_compact_exec, s.dflash2_compact_b.get()); !st) return st;
+        for (auto& ctx : s.dflash2_pf_ctx) {
+            if (Status st = bind_ws(ctx.exec, ctx.bind.get()); !st) return st;
+        }
+        for (size_t i = 0; i < s.vf_execs.size(); ++i) {
+            if (Status st = bind_ws(s.vf_execs[i], i < s.vf_bs.size() ? s.vf_bs[i].get() : nullptr); !st) return st;
+        }
+        for (size_t i = 0; i < s.markov_execs.size(); ++i) {
+            if (Status st = bind_ws(s.markov_execs[i], i < s.markov_bs.size() ? s.markov_bs[i].get() : nullptr); !st) return st;
+        }
+        for (size_t i = 0; i < s.markov_chain_execs.size(); ++i) {
+            if (Status st = bind_ws(s.markov_chain_execs[i], i < s.markov_chain_bs.size() ? s.markov_chain_bs[i].get() : nullptr); !st) return st;
+        }
     }
 
     out = std::move(eng);
