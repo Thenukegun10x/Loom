@@ -4980,6 +4980,44 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    //   core.relu2_rwht_quant_a8@v2: fused 1-pass relu(x)^2 -> RWHT-128 -> INT8x4 + FP32 scale (K=12288).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "relu2_rwht_quant_a8"; s.since_version = 2;
+        s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 2; s.max_outputs = 2;
+        s.inputs = {{"x", dtype_bit(DType::BF16), false, false}};
+        s.outputs = {
+            {"x_q", dtype_bit(DType::INT32), false, false},
+            {"x_scale", dtype_bit(DType::FP32), false, false},
+        };
+        s.attrs = {
+            {"rot_block", AttrKind::I64, false, true, int64_t{0}},
+            {"rot_seed", AttrKind::I64, false, true, int64_t{1337}},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            if (x.rank != 2 || x.dtype != DType::BF16 || x.layout != LayoutKind::DenseContiguous ||
+                x.dims[0] <= 0 || x.dims[1] != 12288) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.relu2_rwht_quant_a8@v2: x [M, 12288] BF16 required");
+            }
+            const int64_t rb = c.attrs.get_i64("rot_block", 0);
+            if (rb != 0 && rb != 128) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.relu2_rwht_quant_a8@v2: rot_block must be 0 or 128");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            const int64_t M = c.inputs[0].dims[0];
+            out.push_back(TensorDesc::make_dense(DType::INT32, {M, 12288 / 4}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {M, 1}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
 
     return registry.register_op(std::move(mred));
 }

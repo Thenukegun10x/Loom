@@ -3548,11 +3548,11 @@ static int32_t linear_i8_w8a8_run_gemm(
         return {coal_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
     }} else if (M >= 9) {{
         const int64_t grid_l = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(N) + 255) / 256);
-        if (M >= 768 && grid_l >= 128) {{
+        if (M >= 512 && grid_l >= 96) {{
             return {wmma_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
-        }} else if (((M <= 32 && N < 16384) || M <= 16) && N >= 32 && (K % 128) == 0 && {int(has_wmma_m16)}) {{
+        }} else if (((M <= 32 && N <= 4096) || M <= 16) && N >= 32 && (K % 128) == 0 && {int(has_wmma_m16)}) {{
             return {wmma_m16_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
-        }} else if (M <= 32 && N < 16384 && {int(has_m16)}) {{
+        }} else if (M <= 16 && N < 16384 && {int(has_m16)}) {{
             return {m16_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
         }} else {{
             return {wmma_s_sym}_call(x_q, x_s, w, ws, y, M, N, K, stream);
@@ -5885,6 +5885,23 @@ static Status launch_{aa_id}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """)
+    r2q_id = "flydsl_relu2_rwht_quant_a8_bf16"
+    if r2q_id in entry_ids:
+        r2q_sym = f"loom_aot_{r2q_id}_{arch}"
+        parts.append(f"""
+static Status launch_{r2q_id}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t rot_block = ctx.attrs ? static_cast<int32_t>(ctx.attrs->get_i64("rot_block", 0)) : 0;
+    const int32_t rot_seed = ctx.attrs ? static_cast<int32_t>(ctx.attrs->get_i64("rot_seed", 1337)) : 1337;
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {r2q_sym}_call(bufs[0], bufs[oi], bufs[oi + 1], M, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "relu2_rwht_quant_a8 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
     return "".join(parts)
 
 
@@ -6083,6 +6100,24 @@ def _emit_dory2_ops_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_{aa_id};
         ke.init_module = init_flydsl_dory2_adaln_adapter_bundle;
         ke.unload_module = unload_flydsl_dory2_adaln_adapter_bundle;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    r2q_id = "flydsl_relu2_rwht_quant_a8_bf16"
+    if r2q_id in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "relu2_rwht_quant_a8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id; ke.op_qualified_name = s->qualified_name(); ke.variant_id = "{r2q_id}";
+        ke.arch = "{arch}"; ke.backend = Backend::FlyDsl; ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true; ke.priority = 200;
+        ke.input_dtypes = {{DType::BF16}};
+        ke.output_dtypes = {{DType::INT32, DType::FP32}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 1 || !q.outputs || q.outputs->size() != 2) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            return x.dtype == DType::BF16 && x.rank == 2 && x.dims[0] > 0 && x.dims[1] == 12288;
+        }};
+        ke.launch = launch_{r2q_id}; ke.init_module = init_{r2q_id}; ke.unload_module = unload_{r2q_id};
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
 """)
@@ -8012,6 +8047,7 @@ def main() -> int:
             "dory2_mul_vec",
             "dory2_state_exit",
             "dory2_adaln_adapter",
+            "relu2_rwht_quant_a8",
         ):
             extra_deps.append(dory2_ops_file)
         if sdpa_d64_file and e.get("factory") in (

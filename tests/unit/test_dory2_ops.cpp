@@ -561,6 +561,152 @@ void test_adaln_adapter_case(
     (void)hipFree(dwd); (void)hipFree(dad); (void)hipFree(dwu); (void)hipFree(dy);
 }
 
+float fmix32_sign_flip_f32(float v, uint32_t k, uint32_t seed) {
+    uint32_t x = seed ^ (k * 0x9E3779B1u);
+    x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+    x = x ^ (x >> 16);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    bits ^= ((x & 1u) << 31);
+    float out = 0.0f;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
+void relu2_rwht_quant_a8_ref(
+    int M, int rot_block, int32_t rot_seed,
+    const std::vector<uint16_t>& x_b,
+    std::vector<int8_t>& xq_ref,
+    std::vector<float>& xs_ref) {
+    constexpr int K = 12288;
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    xq_ref.assign(static_cast<size_t>(M) * K, 0);
+    xs_ref.assign(static_cast<size_t>(M), 0.0f);
+    std::vector<float> row(K);
+    for (int m = 0; m < M; ++m) {
+        const size_t base = static_cast<size_t>(m) * K;
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float r = std::max(0.0f, bf16_to_f32(x_b[base + k]));
+            float v = bf16_to_f32(f32_to_bf16_rn(r * r));
+            if (rot_block == 128) {
+                v = fmix32_sign_flip_f32(v, static_cast<uint32_t>(k), static_cast<uint32_t>(rot_seed));
+            }
+            row[k] = v;
+        }
+        if (rot_block == 128) {
+            for (int c = 0; c < K; c += 128) {
+                for (int stride = 1; stride < 128; stride <<= 1) {
+                    for (int i = 0; i < 128; i += stride * 2) {
+                        for (int j = 0; j < stride; ++j) {
+                            float a = row[c + i + j];
+                            float b = row[c + i + j + stride];
+                            row[c + i + j] = a + b;
+                            row[c + i + j + stride] = a - b;
+                        }
+                    }
+                }
+                for (int i = 0; i < 128; ++i) row[c + i] *= kInvSqrt128;
+            }
+        }
+        for (int k = 0; k < K; ++k) amax = std::max(amax, std::fabs(row[k]));
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        xs_ref[m] = scale;
+        for (int k = 0; k < K; ++k) {
+            float qf = std::nearbyint(row[k] * inv_scale);
+            int qi = static_cast<int>(std::max(-127.0f, std::min(127.0f, qf)));
+            xq_ref[base + k] = static_cast<int8_t>(qi);
+        }
+    }
+}
+
+void test_relu2_rwht_quant_a8_case(
+    const OpsetRegistry& opset,
+    const KernelRegistry& kernels,
+    hipStream_t stream,
+    int M, int rot_block, int32_t rot_seed,
+    bool bench, uint32_t seed) {
+    constexpr int K = 12288;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<uint16_t> x(static_cast<size_t>(M) * K);
+    for (auto& v : x) v = f32_to_bf16_rn(dist(rng));
+
+    std::vector<int8_t> xq_ref;
+    std::vector<float> xs_ref;
+    relu2_rwht_quant_a8_ref(M, rot_block, rot_seed, x, xq_ref, xs_ref);
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tx = 0;
+    CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, K}), tx).is_ok());
+    AttrMap attrs;
+    attrs.set("rot_block", static_cast<int64_t>(rot_block));
+    attrs.set("rot_seed", static_cast<int64_t>(rot_seed));
+    std::vector<uint32_t> outs;
+    CHECK(gb.add_node("core", "relu2_rwht_quant_a8", {tx}, 2, attrs, {}, outs).is_ok());
+    CHECK(gb.mark_output(outs[0], "xq").is_ok());
+    CHECK(gb.mark_output(outs[1], "xs").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    Executable exec;
+    Status st = Executable::compile(g, opset, kernels, opts, exec);
+    if (!st) std::fprintf(stderr, "[relu2_rwht_quant_a8 M=%d rb=%d] compile failed: %s\n", M, rot_block, st.message.c_str());
+    CHECK(st.is_ok());
+
+    uint16_t* dx = hip_alloc_copy(x);
+    int32_t* dxq = nullptr;
+    float* dxs = nullptr;
+    CHECK(hipMalloc(&dxq, static_cast<size_t>(M) * (K / 4) * sizeof(int32_t)) == hipSuccess);
+    CHECK(hipMalloc(&dxs, static_cast<size_t>(M) * sizeof(float)) == hipSuccess);
+
+    Bindings bind(exec);
+    CHECK(bind.set_input(0, dx).is_ok());
+    CHECK(bind.set_output(0, dxq).is_ok());
+    CHECK(bind.set_output(1, dxs).is_ok());
+
+    CHECK(exec.run(bind, stream).is_ok());
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    std::vector<int8_t> xq_got(static_cast<size_t>(M) * K);
+    std::vector<float> xs_got(static_cast<size_t>(M));
+    CHECK(hipMemcpy(xq_got.data(), dxq, xq_got.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(xs_got.data(), dxs, xs_got.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+
+    double xs_rel = rel_l2(xs_got, xs_ref);
+    int max_qdiff = 0;
+    size_t mismatch_cnt = 0;
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < xq_ref.size(); ++i) {
+        const int d = std::abs(static_cast<int>(xq_got[i]) - static_cast<int>(xq_ref[i]));
+        if (d > 0) ++mismatch_cnt;
+        if (d > max_qdiff) max_qdiff = d;
+        const double gr = static_cast<double>(xq_got[i]) * xs_got[i / K];
+        const double rr = static_cast<double>(xq_ref[i]) * xs_ref[i / K];
+        num += (gr - rr) * (gr - rr);
+        den += rr * rr;
+    }
+    const double deq_rel = std::sqrt(num / std::max(den, 1e-18));
+    CHECK(xs_rel < 1e-5);
+    CHECK(max_qdiff <= 1);
+    CHECK(deq_rel < 1e-3);
+
+    double ev_us = 0.0, wall_us = 0.0;
+    if (bench) bench_exec(exec, bind, stream, ev_us, wall_us);
+
+    const double bytes = static_cast<double>(M) * (K * 2.0 + K * 1.0 + 4.0);
+    const double gbps = (ev_us > 0.0) ? (bytes / (ev_us * 1e3)) : 0.0;
+    std::printf("[relu2_rwht_quant_a8 M=%d rb=%d] xs_rel=%.3e max_qdiff=%d mis=%zu deq_rel=%.3e ev=%.2fus wall=%.2fus (%.1f GB/s)\n",
+                M, rot_block, xs_rel, max_qdiff, mismatch_cnt, deq_rel, ev_us, wall_us, gbps);
+
+    (void)hipFree(dx); (void)hipFree(dxq); (void)hipFree(dxs);
+}
+
 } // namespace
 
 int main() {
@@ -616,6 +762,12 @@ int main() {
     test_relu2_case(opset, kernels, stream, 12288LL * 1024, true, 703u);
 
     test_adaln_adapter_case(opset, kernels, stream);
+
+    test_relu2_rwht_quant_a8_case(opset, kernels, stream, 1, 0, 1337, true, 901u);
+    test_relu2_rwht_quant_a8_case(opset, kernels, stream, 1, 128, 1337, true, 902u);
+    test_relu2_rwht_quant_a8_case(opset, kernels, stream, 16, 128, 1337, true, 903u);
+    test_relu2_rwht_quant_a8_case(opset, kernels, stream, 1024, 128, 1337, true, 904u);
+    test_relu2_rwht_quant_a8_case(opset, kernels, stream, 2048, 128, 1337, true, 905u);
 
     (void)hipStreamDestroy(stream);
     std::printf("ALL CHECKS PASSED\n");

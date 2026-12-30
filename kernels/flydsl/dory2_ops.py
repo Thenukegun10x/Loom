@@ -1113,3 +1113,110 @@ def make_dory2_adaln_adapter_launcher(dtype_str: str = "bf16", cache_mod: int = 
         )
 
     return launch, sample_args
+
+
+def make_relu2_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
+    """Fused 1-pass register-resident relu(x)^2 -> optional RWHT-128 -> INT8x4 + FP32 scale.
+    Specialized for K=12288 (Dory2 MLP intermediate_size), 16 warps (512 threads), 6 chunks/warp:
+      - Eliminates separate relu2 HBM read+write AND the 2nd global pass of act_rwht_quant_a8_pt
+        (since K=12288 > _LDS_PT_MAX_K=6144 previously forced 2 global reads + 2 FWHTs!).
+      - Drops total HBM traffic for relu2+quant at M=2048 from 226.4 MB/layer -> 75.5 MB/layer (3.0x less).
+    """
+    assert dtype_str == "bf16"
+    from linear_i4_w4a8 import _fmix32_sign_flip, _fwht128_wave32, _quant_i8_elem, _pack_4_i8
+
+    warps_per_cta = 16
+    block_size = warps_per_cta * 32
+    K = 12288
+    chunks_per_warp = (K // 128) // warps_per_cta  # 96 / 16 = 6 exact
+    row_w4 = K // 4  # 3072
+    BlockMax = fx.coop.BlockReduce[fx.Float32, block_size]
+
+    @fx.struct
+    class Relu2QShared:
+        red_f: BlockMax.SharedStorage
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(
+        X: fx.Pointer, XQ: fx.Pointer, XS: fx.Pointer,
+        M: fx.Int32, rot_block: fx.Int32, rot_seed: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        smem = fx.SharedAllocator().allocate(Relu2QShared).peek()
+        if m < M:
+            x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * K, 1)))
+            x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+            # Streaming cache_mod=3 on X avoids polluting L2 with up_proj's 50 MB buffer.
+            atom64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(3), 16)
+            zero_f = fx.Float32(0.0)
+            do_rot = rot_block == fx.Int32(128)
+            regs = []
+            amax_l = zero_f
+            for ci in range_constexpr(chunks_per_warp):
+                c_idx = warp + fx.Int32(ci * warps_per_cta)
+                k_base = c_idx * fx.Int32(128) + lane * fx.Int32(4)
+                r = fx.make_rmem_tensor(4, fx.BFloat16)
+                fx.copy(atom64, fx.slice(x_d, (None, m * fx.Int32(row_w4) + c_idx * fx.Int32(32) + lane)), r)
+                xv = fx.memref_load_vec(r)
+                vals = []
+                for e in range_constexpr(4):
+                    vf = fx.max(xv[e].to(fx.Float32), zero_f)
+                    vals.append((vf * vf).to(fx.BFloat16).to(fx.Float32))
+                v0, v1, v2, v3 = vals[0], vals[1], vals[2], vals[3]
+                if_rot = scf.IfOp(
+                    do_rot.ir_value(),
+                    [ir.F32Type.get()] * 4,
+                    has_else=True,
+                )
+                with ir.InsertionPoint(if_rot.then_block):
+                    rv0 = _fmix32_sign_flip(v0, k_base, rot_seed)
+                    rv1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
+                    rv2 = _fmix32_sign_flip(v2, k_base + fx.Int32(2), rot_seed)
+                    rv3 = _fmix32_sign_flip(v3, k_base + fx.Int32(3), rot_seed)
+                    rv0, rv1, rv2, rv3 = _fwht128_wave32(rv0, rv1, rv2, rv3, lane)
+                    scf.yield_([rv0.ir_value(), rv1.ir_value(), rv2.ir_value(), rv3.ir_value()])
+                with ir.InsertionPoint(if_rot.else_block):
+                    scf.yield_([v0.ir_value(), v1.ir_value(), v2.ir_value(), v3.ir_value()])
+                r0 = fx.Float32(if_rot.results[0])
+                r1 = fx.Float32(if_rot.results[1])
+                r2 = fx.Float32(if_rot.results[2])
+                r3 = fx.Float32(if_rot.results[3])
+                regs.append((r0, r1, r2, r3))
+                la = fx.max(fx.max(fmath.absf(r0), fmath.absf(r1)), fx.max(fmath.absf(r2), fmath.absf(r3)))
+                amax_l = fx.max(amax_l, la)
+
+            amax = BlockMax(amax_l, fx.ReductionOp.MAX, storage=smem.red_f)
+            scale = amax * fx.Float32(1.0 / 127.0)
+            inv_scale = (amax > zero_f).select(fx.Float32(127.0) / amax, zero_f)
+            if tid == fx.Int32(0):
+                XS[m] = scale
+
+            for ci in range_constexpr(chunks_per_warp):
+                c_idx = warp + fx.Int32(ci * warps_per_cta)
+                r0, r1, r2, r3 = regs[ci]
+                q0 = _quant_i8_elem(r0, inv_scale)
+                q1 = _quant_i8_elem(r1, inv_scale)
+                q2 = _quant_i8_elem(r2, inv_scale)
+                q3 = _quant_i8_elem(r3, inv_scale)
+                XQ[m * fx.Int32(row_w4) + c_idx * fx.Int32(32) + lane] = _pack_4_i8(q0, q1, q2, q3)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, XQ: fx.Pointer, XS: fx.Pointer,
+        M: fx.Int32, rot_block: fx.Int32, rot_seed: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _kernel(X, XQ, XS, M, rot_block, rot_seed).launch(
+            grid=(fx.max(M, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        return (pb, pi, pf, fx.Int32(1), fx.Int32(128), fx.Int32(1337), fx.Stream(None))
+
+    return launch, sample_args

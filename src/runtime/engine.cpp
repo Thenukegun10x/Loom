@@ -2158,11 +2158,28 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
             if (Status st = linear(o2, mp + "o_proj.weight", mo); !st) return st;
         } else {
             const std::string mp = pfx + "mixer.";
+            const std::string dn = mp + "down_proj.weight";
             uint32_t up = 0;
-            std::vector<uint32_t> r2;
             if (Status st = linear(hn, mp + "up_proj.weight", up); !st) return st;
-            if (Status st = gb.add_node("core", "relu2", {up}, 1, AttrMap{}, {}, r2); !st) return st;
-            if (Status st = linear(r2[0], mp + "down_proj.weight", mo); !st) return st;
+            Dory2I8Meta md;
+            if (get_i8_meta(dn, md) && md.wt->desc.dims[1] == 12288 &&
+                (md.rot_block == 0 || md.rot_block == 128)) {
+                AttrMap qa;
+                qa.set("rot_block", md.rot_block);
+                qa.set("rot_seed", md.rot_seed);
+                std::vector<uint32_t> rq;
+                if (Status st = gb.add_node("core", "relu2_rwht_quant_a8", {up}, 2, qa, {}, rq); !st) return st;
+                uint32_t wd = 0, sd = 0;
+                if (Status st = bind_in(dn, md.wt->desc, md.wt->device_ptr, wd); !st) return st;
+                if (Status st = bind_in(md.qe->scale_tensor, md.ws->desc, md.ws->device_ptr, sd); !st) return st;
+                std::vector<uint32_t> o;
+                if (Status st = gb.add_node("core", "linear_i8_w8a8_preq", {rq[0], rq[1], wd, sd}, 1, AttrMap{}, {}, o); !st) return st;
+                mo = o[0];
+            } else {
+                std::vector<uint32_t> r2;
+                if (Status st = gb.add_node("core", "relu2", {up}, 1, AttrMap{}, {}, r2); !st) return st;
+                if (Status st = linear(r2[0], dn, mo); !st) return st;
+            }
         }
 
         if (!cond) return add(x, mo, x);
