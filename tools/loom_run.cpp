@@ -48,6 +48,7 @@ void print_usage() {
         "  --no-draft              Disable speculative drafting (force AR)\n"
         "  --kv-dtype <bf16|int8>  KV cache dtype (default: bf16)\n"
         "  --loops <n>             Dory2: recurrent loop count (1..8, default: model config)\n"
+        "  --draft-loops <n>       Dory2: self-speculative draft loop count (1..loops-1; default 1 with --draft-cap)\n"
         "  --last-loop             Dory2: share 1 KV slot across loops (last-loop KV, 2.5x smaller at K=4)\n"
         "  --expert-cache-gb <f>   Offload routed MoE experts to pinned RAM with VRAM LRU cache budget (GB); omit for resident\n"
         "  --les-k <auto|0|n>      Look-ahead expert prefetch top-K (default: auto; 0=off, max 32)\n"
@@ -122,6 +123,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             ecfg.loops = lv;
+        }
+        else if (a == "--draft-loops" && i + 1 < argc) {
+            const int lv = std::atoi(argv[++i]);
+            if (lv < 1 || lv > 7) {
+                std::fprintf(stderr, "invalid --draft-loops %d (expected 1..7)\n", lv);
+                return 2;
+            }
+            ecfg.draft_loops = lv;
         }
         else if (a == "--last-loop") ecfg.last_loop = true;
         else if (a == "--expert-cache-gb" && i + 1 < argc) ecfg.expert_cache_gb = std::strtod(argv[++i], nullptr);
@@ -249,7 +258,13 @@ int main(int argc, char** argv) {
     std::string drafter_type = "Draft";
     if (engine->has_draft()) {
         const DraftInfo& di = engine->draft_info();
-        if (di.single_forward) {
+        if (di.arch == "dory2-loop-draft") {
+            drafter_type = "Dory2 loop_draft";
+            std::fprintf(stderr, "[loom_run] Dory2 self-speculative loop_draft: draft_loops=%lld drafts/step=%lld verify_rows=%lld (%.2f MB)\n",
+                         static_cast<long long>(di.num_layers), static_cast<long long>(di.draft_steps),
+                         static_cast<long long>(di.draft_steps + 1),
+                         static_cast<double>(di.vram_bytes) / (1024.0 * 1024.0));
+        } else if (di.single_forward) {
             drafter_type = "Zaya single-forward";
             std::fprintf(stderr, "[loom_run] Zaya single-forward diffusion: canvas_rows=%lld verify_rows=%lld drafts/step=%lld markov_rank=%lld\n",
                          static_cast<long long>(di.block_size), static_cast<long long>(di.draft_steps + 1),
@@ -273,7 +288,7 @@ int main(int argc, char** argv) {
                  static_cast<double>(engine->decode_workspace_bytes()) / (1024.0 * 1024.0),
                  static_cast<double>(engine->kv_vram_bytes()) / (1024.0 * 1024.0),
                  engine->decode_hip_graph_eligible() ? 1 : 0);
-    if (engine->has_draft() && !engine->draft_info().single_forward) {
+    if (engine->has_draft() && !engine->draft_info().single_forward && engine->draft_info().arch != "dory2-loop-draft") {
         const DraftInfo& di = engine->draft_info();
         std::fprintf(stderr, "[loom_run] draft verify graphs (M=1..%lld): nodes(M=%lld)=%zu arena=%.2f MB ws=%.2f MB\n",
                      static_cast<long long>(di.block_size + 1), static_cast<long long>(di.block_size + 1),

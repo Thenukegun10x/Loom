@@ -49,6 +49,7 @@ struct EngineConfig {
     int32_t cpu_miss_threads = 0;       // 0 = auto (physical cores, capped at 8)
     bool offload_embeddings = false;    // Pin untied BF16 embedding table in RAM (saves VRAM even when resident)
     int32_t loops = 0;                  // Dory2: recurrent loop count (0 = model default, else 1..8)
+    int32_t draft_loops = 0;            // Dory2: self-speculative draft loop count (0 = off unless --draft-cap set, else 1..loops-1)
     bool last_loop = false;             // Dory2: share one KV slot across recurrent loops (keeps last loop's KV)
     std::string target_arch = "gfx1201";
     int device_index = -1;              // -1 = auto-select matching target_arch

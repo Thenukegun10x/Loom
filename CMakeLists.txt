@@ -369,6 +369,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_sdpa_kv_wmma_d64_bf16
     flydsl_sdpa_kv_wmma_d64_splitk_bf16
     flydsl_dory2_gdp_decode_bf16
+    flydsl_dory2_gdp_decode_snap_bf16
     flydsl_dory2_gdp_wy_s0_bf16
     flydsl_dory2_gdp_wy_s1_bf16
     flydsl_dory2_gdp_wy_s2_bf16
@@ -376,6 +377,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_dory2_conv1d_silu_k4_pf_bf16
     flydsl_dory2_conv1d_k4_commit_bf16
     flydsl_dory2_conv1d_silu_k4_vkq_dec_bf16
+    flydsl_dory2_conv1d_silu_k4_vkq_snap_bf16
     flydsl_dory2_conv1d_silu_k4_vkq_pf_bf16
     flydsl_dory2_conv1d_k4_vkq_commit_bf16
     flydsl_dory2_gated_rmsnorm_bf16

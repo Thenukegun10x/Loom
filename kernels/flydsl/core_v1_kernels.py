@@ -1870,6 +1870,7 @@ from sdpa_d64 import (
 )
 from dory2_gdp import (
     make_dory2_gdp_decode_launcher,
+    make_dory2_gdp_decode_snap_launcher,
     make_dory2_gdp_wy_s0_launcher,
     make_dory2_gdp_wy_s1_launcher,
     make_dory2_gdp_wy_s2_launcher,
@@ -1879,6 +1880,7 @@ from dory2_ops import (
     make_dory2_conv1d_silu_k4_pf_launcher,
     make_dory2_conv1d_k4_commit_launcher,
     make_dory2_conv1d_silu_k4_vkq_dec_launcher,
+    make_dory2_conv1d_silu_k4_vkq_snap_launcher,
     make_dory2_conv1d_silu_k4_vkq_pf_launcher,
     make_dory2_conv1d_k4_vkq_commit_launcher,
     make_dory2_gated_rmsnorm_launcher,
@@ -2003,6 +2005,7 @@ FACTORIES = {
     "lfm3_shortconv_commit": make_lfm3_shortconv_commit_launcher,
     "lfm3_shortconv_commit_k3": make_lfm3_shortconv_commit_k3_launcher,
     "dory2_gdp_decode": make_dory2_gdp_decode_launcher,
+    "dory2_gdp_decode_snap": make_dory2_gdp_decode_snap_launcher,
     "dory2_gdp_wy_s0": make_dory2_gdp_wy_s0_launcher,
     "dory2_gdp_wy_s1": make_dory2_gdp_wy_s1_launcher,
     "dory2_gdp_wy_s2": make_dory2_gdp_wy_s2_launcher,
@@ -2010,6 +2013,7 @@ FACTORIES = {
     "dory2_conv1d_silu_k4_pf": make_dory2_conv1d_silu_k4_pf_launcher,
     "dory2_conv1d_k4_commit": make_dory2_conv1d_k4_commit_launcher,
     "dory2_conv1d_silu_k4_vkq_dec": make_dory2_conv1d_silu_k4_vkq_dec_launcher,
+    "dory2_conv1d_silu_k4_vkq_snap": make_dory2_conv1d_silu_k4_vkq_snap_launcher,
     "dory2_conv1d_silu_k4_vkq_pf": make_dory2_conv1d_silu_k4_vkq_pf_launcher,
     "dory2_conv1d_k4_vkq_commit": make_dory2_conv1d_k4_vkq_commit_launcher,
     "dory2_gated_rmsnorm": make_dory2_gated_rmsnorm_launcher,

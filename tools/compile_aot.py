@@ -5586,6 +5586,31 @@ static Status launch_flydsl_dory2_gdp_decode_bf16(void* const* bufs, const Launc
     return Status::ok();
 }}
 """)
+    if "flydsl_dory2_gdp_decode_snap_bf16" in entry_ids:
+        snap_sym = f"loom_aot_flydsl_dory2_gdp_decode_snap_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_dory2_gdp_decode_snap_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& q = ctx.inputs[0];
+    const TensorDesc& v = ctx.inputs[2];
+    const TensorDesc& sn = ctx.inputs[8];
+    const int32_t M = static_cast<int32_t>(q.dims[0]);
+    const int32_t KH = static_cast<int32_t>(q.dims[1]);
+    const int32_t VH = static_cast<int32_t>(v.dims[2]);
+    if (M <= 0 || KH <= 0 || VH <= 0) return Status::ok();
+    const int32_t slot = static_cast<int32_t>(ctx.attrs->get_i64("slot", 0));
+    const int32_t n_slots = static_cast<int32_t>(ctx.attrs->get_i64("n_slots", 1));
+    const int32_t snap_toks = static_cast<int32_t>(sn.dims[0]);
+    const int32_t stride_elems = static_cast<int32_t>(((VH * 64 * 32) + 63) & ~63);
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {snap_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+        bufs[oi], M, KH, VH, n_slots, slot, snap_toks, stride_elems, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_gdp_decode_snap failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
     s0_id = "flydsl_dory2_gdp_wy_s0_bf16"
     s1_id = "flydsl_dory2_gdp_wy_s1_bf16"
     s2_id = "flydsl_dory2_gdp_wy_s2_bf16"
@@ -5743,6 +5768,34 @@ static Status launch_flydsl_dory2_conv1d_silu_k4_pf_bundle(void* const* bufs, co
 }}
 """)
     vkq_dec_id = "flydsl_dory2_conv1d_silu_k4_vkq_dec_bf16"
+    vkq_snap_id = "flydsl_dory2_conv1d_silu_k4_vkq_snap_bf16"
+    if vkq_snap_id in entry_ids:
+        vkq_snap_sym = f"loom_aot_{vkq_snap_id}_{arch}"
+        parts.append(f"""
+static Status launch_{vkq_snap_id}(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t M = static_cast<int32_t>(ctx.inputs[0].dims[0]);
+    const int32_t CV = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    const int32_t CK = static_cast<int32_t>(ctx.inputs[1].dims[1]);
+    const int32_t CQ = static_cast<int32_t>(ctx.inputs[2].dims[1]);
+    if (M <= 0 || CV <= 0 || CK <= 0 || CQ <= 0) return Status::ok();
+    auto a256 = [](size_t n) -> size_t {{ return (n + 255u) & ~size_t(255u); }};
+    const int32_t cv_e = static_cast<int32_t>(a256(3u * static_cast<size_t>(CV) * 2u) / 2u);
+    const int32_t ck_e = static_cast<int32_t>(a256(3u * static_cast<size_t>(CK) * 2u) / 2u);
+    const int32_t cq_e = static_cast<int32_t>(a256(3u * static_cast<size_t>(CQ) * 2u) / 2u);
+    const int32_t slot = static_cast<int32_t>(ctx.attrs->get_i64("slot", 0));
+    const int32_t n_slots = static_cast<int32_t>(ctx.attrs->get_i64("n_slots", 1));
+    const int32_t snap_toks = static_cast<int32_t>(ctx.inputs[8].dims[0]);
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {vkq_snap_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+        bufs[oi], bufs[oi + 1], bufs[oi + 2],
+        M, CV, CK, CQ, n_slots, slot, snap_toks, cv_e, cv_e + ck_e, cv_e + ck_e + cq_e, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_conv1d_silu_k4_vkq_snap failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
     vkq_pf_id = "flydsl_dory2_conv1d_silu_k4_vkq_pf_bf16"
     vkq_cmt_id = "flydsl_dory2_conv1d_k4_vkq_commit_bf16"
     if vkq_dec_id in entry_ids:
@@ -6063,6 +6116,46 @@ def _emit_dory2_ops_reg(entry_ids: set, arch: str) -> str:
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
 """)
+    vkq_snap_id = "flydsl_dory2_conv1d_silu_k4_vkq_snap_bf16"
+    if vkq_snap_id in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_conv1d_silu_vkq_snap", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "{vkq_snap_id}";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32, DType::BF16}};
+        ke.output_dtypes = {{DType::BF16, DType::BF16, DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 9 || !q.outputs || q.outputs->size() != 3) return false;
+            const TensorDesc& v_d = (*q.inputs)[0];
+            const TensorDesc& k_d = (*q.inputs)[1];
+            const TensorDesc& q_d = (*q.inputs)[2];
+            const TensorDesc& w_d = (*q.inputs)[3];
+            const TensorDesc& sv_d = (*q.inputs)[4];
+            const TensorDesc& sk_d = (*q.inputs)[5];
+            const TensorDesc& sq_d = (*q.inputs)[6];
+            const TensorDesc& p_d = (*q.inputs)[7];
+            const TensorDesc& sn_d = (*q.inputs)[8];
+            if (v_d.dtype != DType::BF16 || k_d.dtype != DType::BF16 || q_d.dtype != DType::BF16 ||
+                w_d.dtype != DType::BF16 || sv_d.dtype != DType::BF16 || sk_d.dtype != DType::BF16 ||
+                sq_d.dtype != DType::BF16 || p_d.dtype != DType::INT32 || sn_d.dtype != DType::BF16) return false;
+            if (v_d.rank != 2 || k_d.rank != 2 || q_d.rank != 2 || w_d.rank != 3 ||
+                sv_d.rank != 2 || sk_d.rank != 2 || sq_d.rank != 2 || p_d.rank != 1 || sn_d.rank != 2) return false;
+            const int64_t cv = v_d.dims[1], ck = k_d.dims[1], cq = q_d.dims[1];
+            return v_d.dims[0] >= 1 && cv > 0 && ck > 0 && cq > 0 &&
+                   (cv % 8 == 0) && (ck % 8 == 0) && (cq % 8 == 0) && sn_d.dims[0] >= 1;
+        }};
+        ke.launch = launch_{vkq_snap_id};
+        ke.init_module = init_{vkq_snap_id};
+        ke.unload_module = unload_{vkq_snap_id};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
     gn_id = "flydsl_dory2_gated_rmsnorm_bf16"
     if gn_id in entry_ids:
         parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_gated_rmsnorm", 2)) {{
@@ -6283,6 +6376,38 @@ def _emit_dory2_gdp_reg(entry_ids: set, arch: str) -> str:
 {ws_line}        ke.launch = launch_{kid};
         ke.init_module = {init_fn};
         ke.unload_module = {unload_fn};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    if "flydsl_dory2_gdp_decode_snap_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_gdp_snap", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_dory2_gdp_decode_snap_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::FP32, DType::FP32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 9 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& q_d = (*q.inputs)[0];
+            const TensorDesc& k_d = (*q.inputs)[1];
+            const TensorDesc& v_d = (*q.inputs)[2];
+            const TensorDesc& st_d = (*q.inputs)[7];
+            const TensorDesc& sn_d = (*q.inputs)[8];
+            if (q_d.dtype != DType::BF16 || st_d.dtype != DType::FP32 || sn_d.dtype != DType::FP32 || (*q.outputs)[0].dtype != DType::BF16) return false;
+            if (q_d.rank != 3 || k_d.rank != 4 || v_d.rank != 4 || st_d.rank != 3 || sn_d.rank != 2) return false;
+            if (q_d.dims[2] != 64 || v_d.dims[3] != 32 || k_d.dims[1] != 3) return false;
+            const int64_t kh = q_d.dims[1], vh = v_d.dims[2];
+            return kh > 0 && vh > 0 && (vh % kh) == 0 && q_d.dims[0] >= 1 && sn_d.dims[0] >= 1;
+        }};
+        ke.launch = launch_flydsl_dory2_gdp_decode_snap_bf16;
+        ke.init_module = init_flydsl_dory2_gdp_decode_snap_bf16;
+        ke.unload_module = unload_flydsl_dory2_gdp_decode_snap_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
 """)
@@ -8144,6 +8269,7 @@ def main() -> int:
             extra_deps.append(lfm3_file)
         if dory2_gdp_file and e.get("factory") in (
             "dory2_gdp_decode",
+            "dory2_gdp_decode_snap",
             "dory2_gdp_wy_s0",
             "dory2_gdp_wy_s1",
             "dory2_gdp_wy_s2",
@@ -8154,6 +8280,7 @@ def main() -> int:
             "dory2_conv1d_silu_k4_pf",
             "dory2_conv1d_k4_commit",
             "dory2_conv1d_silu_k4_vkq_dec",
+            "dory2_conv1d_silu_k4_vkq_snap",
             "dory2_conv1d_silu_k4_vkq_pf",
             "dory2_conv1d_k4_vkq_commit",
             "dory2_gated_rmsnorm",

@@ -517,6 +517,87 @@ int main() {
     // State continuity: prefill(64) -> decode(1) -> decode(1)
     run_state_carry_test(opset, kernels, stream);
 
+    // Snapshot parity: dory2_gdp_snap(M=4, snap_toks=3, slot=2, n_slots=4) == sequential M=1 states
+    {
+        constexpr int M = 4, n_slots = 4, slot = 2, snap_toks = 3;
+        constexpr int64_t stride = (static_cast<int64_t>(kVH) * kDK * kDV + 63) & ~int64_t{63};
+        const auto cv = make_case(M, 7777u, false);
+        std::vector<std::vector<float>> ref_snaps(snap_toks);
+        std::vector<float> s_seq = cv.s0;
+        std::vector<float> o_seq_all(static_cast<size_t>(M) * kVH * kDV);
+        for (int t = 0; t < M; ++t) {
+            std::vector<uint16_t> qt(cv.q.begin() + static_cast<ptrdiff_t>(t) * kKH * kDK,
+                                     cv.q.begin() + static_cast<ptrdiff_t>(t + 1) * kKH * kDK);
+            std::vector<uint16_t> kt(cv.k.begin() + static_cast<ptrdiff_t>(t) * kM * kKH * kDK,
+                                     cv.k.begin() + static_cast<ptrdiff_t>(t + 1) * kM * kKH * kDK);
+            std::vector<uint16_t> vt(cv.v.begin() + static_cast<ptrdiff_t>(t) * kM * kVH * kDV,
+                                     cv.v.begin() + static_cast<ptrdiff_t>(t + 1) * kM * kVH * kDV);
+            std::vector<uint16_t> at(cv.a.begin() + static_cast<ptrdiff_t>(t) * kVH,
+                                     cv.a.begin() + static_cast<ptrdiff_t>(t + 1) * kVH);
+            std::vector<uint16_t> bt(cv.b.begin() + static_cast<ptrdiff_t>(t) * kM * kVH,
+                                     cv.b.begin() + static_cast<ptrdiff_t>(t + 1) * kM * kVH);
+            std::vector<float> ot;
+            gdp_ref_fp32(1, kKH, kVH, qt, kt, vt, at, bt, cv.alog, cv.dtb, s_seq, ot);
+            if (t < snap_toks) ref_snaps[t] = s_seq;
+            std::copy(ot.begin(), ot.end(), o_seq_all.begin() + static_cast<ptrdiff_t>(t) * kVH * kDV);
+        }
+        GraphBuilder gb(opset, "core", 2);
+        uint32_t tq=0, tk=0, tv=0, ta=0, tb=0, tal=0, tdt=0, tst=0, tsn=0;
+        CHECK(gb.add_input("q", TensorDesc::make_dense(DType::BF16, {M, kKH, kDK}), tq).is_ok());
+        CHECK(gb.add_input("k", TensorDesc::make_dense(DType::BF16, {M, kM, kKH, kDK}), tk).is_ok());
+        CHECK(gb.add_input("v", TensorDesc::make_dense(DType::BF16, {M, kM, kVH, kDV}), tv).is_ok());
+        CHECK(gb.add_input("a", TensorDesc::make_dense(DType::BF16, {M, kVH}), ta).is_ok());
+        CHECK(gb.add_input("b", TensorDesc::make_dense(DType::BF16, {M, kM, kVH}), tb).is_ok());
+        CHECK(gb.add_input("al", TensorDesc::make_dense(DType::BF16, {kVH}), tal).is_ok());
+        CHECK(gb.add_input("dt", TensorDesc::make_dense(DType::BF16, {kVH}), tdt).is_ok());
+        CHECK(gb.add_input("st", TensorDesc::make_dense(DType::FP32, {kVH, kDK, kDV}), tst).is_ok());
+        CHECK(gb.add_input("sn", TensorDesc::make_dense(DType::FP32, {snap_toks, n_slots * stride}), tsn).is_ok());
+        AttrMap attrs;
+        attrs.set("slot", static_cast<int64_t>(slot));
+        attrs.set("n_slots", static_cast<int64_t>(n_slots));
+        std::vector<uint32_t> outs;
+        CHECK(gb.add_node("core", "dory2_gdp_snap", {tq, tk, tv, ta, tb, tal, tdt, tst, tsn}, 1, attrs, {}, outs).is_ok());
+        CHECK(gb.mark_output(outs[0], "out").is_ok());
+        Graph g; CHECK(gb.finalize(g).is_ok());
+        CompileOptions opts; opts.device = DeviceType::Hip; opts.target_arch = "gfx1201";
+        Executable exec; CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+        void* dq=upload(cv.q); void* dk=upload(cv.k); void* dv=upload(cv.v);
+        void* da=upload(cv.a); void* db=upload(cv.b); void* dal=upload(cv.alog);
+        void* ddtb=upload(cv.dtb); void* dst=upload(cv.s0);
+        void* dsn=nullptr; void* dout=nullptr;
+        const size_t sn_elems = static_cast<size_t>(snap_toks) * n_slots * stride;
+        CHECK(hipMalloc(&dsn, sn_elems * sizeof(float)) == hipSuccess);
+        CHECK(hipMemset(dsn, 0, sn_elems * sizeof(float)) == hipSuccess);
+        CHECK(hipMalloc(&dout, o_seq_all.size() * sizeof(uint16_t)) == hipSuccess);
+        Bindings bind(exec);
+        CHECK(bind.set_input(0,dq).is_ok() && bind.set_input(1,dk).is_ok() && bind.set_input(2,dv).is_ok() &&
+              bind.set_input(3,da).is_ok() && bind.set_input(4,db).is_ok() && bind.set_input(5,dal).is_ok() &&
+              bind.set_input(6,ddtb).is_ok() && bind.set_input(7,dst).is_ok() && bind.set_input(8,dsn).is_ok() &&
+              bind.set_output(0,dout).is_ok());
+        CHECK(exec.run(bind, stream).is_ok());
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        std::vector<float> hsn(sn_elems);
+        CHECK(hipMemcpy(hsn.data(), dsn, sn_elems * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+        for (int t = 0; t < snap_toks; ++t) {
+            for (int sl = 0; sl < n_slots; ++sl) {
+                const float* p = hsn.data() + (static_cast<size_t>(t) * n_slots + sl) * stride;
+                if (sl == slot) {
+                    std::vector<float> got(p, p + cv.s0.size());
+                    const ErrStats es = compute_err(got, ref_snaps[t]);
+                    std::printf("[GDP SNAP t=%d slot=%d] st_rel=%.3e st_max=%.3e\n", t, sl, es.rel_l2, es.max_abs);
+                    CHECK(es.rel_l2 < 2e-3f);
+                } else {
+                    float nz = 0.0f;
+                    for (int64_t i = 0; i < stride; ++i) nz += std::fabs(p[i]);
+                    CHECK(nz == 0.0f);
+                }
+            }
+        }
+        (void)hipFree(dq); (void)hipFree(dk); (void)hipFree(dv); (void)hipFree(da);
+        (void)hipFree(db); (void)hipFree(dal); (void)hipFree(ddtb); (void)hipFree(dst);
+        (void)hipFree(dsn); (void)hipFree(dout);
+    }
+
     (void)hipStreamDestroy(stream);
     kernels.unload_modules();
     TEST_MAIN_END();

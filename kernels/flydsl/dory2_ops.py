@@ -1572,3 +1572,121 @@ def make_dory2_conv1d_k4_vkq_commit_launcher(dtype_str: str = "bf16"):
                 fx.Int32(2048), fx.Int32(9216), fx.Int32(1536), fx.Int32(512), fx.Stream(None))
 
     return launch, sample_args
+
+
+def make_dory2_conv1d_silu_k4_vkq_snap_launcher(dtype_str: str = "bf16"):
+    """Fused [v, k, q] K=4 conv1d + SiLU decode kernel with per-token BF16 state snapshots.
+
+    Writes post-token rolling state [3, C] for every token m < SNAP_TOKS into:
+      CONV_SNAP[(m * N_SLOTS + SLOT) * SLOT_ELEMS + seg_off + row * C + ch]
+    so speculative rejection rollback is a single contiguous D2D memcpy across all layers.
+    """
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = 32
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(
+        V: fx.Pointer, K: fx.Pointer, Q: fx.Pointer, W: fx.Pointer,
+        SV: fx.Pointer, SK: fx.Pointer, SQ: fx.Pointer, POS: fx.Pointer,
+        CONV_SNAP: fx.Pointer,
+        YV: fx.Pointer, YK: fx.Pointer, YQ: fx.Pointer,
+        M: fx.Int32, CV: fx.Int32, CK: fx.Int32, CQ: fx.Int32,
+        N_SLOTS: fx.Int32, SLOT: fx.Int32, SNAP_TOKS: fx.Int32,
+        CK_OFF: fx.Int32, CQ_OFF: fx.Int32, SLOT_ELEMS: fx.Int32,
+    ):
+        g = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        cv_g = CV // fx.Int32(8)
+        ck_g = CK // fx.Int32(8)
+        cq_g = CQ // fx.Int32(8)
+        tot_g = cv_g + ck_g + cq_g
+        if g < tot_g:
+            g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            w_g = fx.logical_divide(
+                fx.rocdl.make_buffer_tensor(fx.make_view(W, fx.make_layout((CV + CK + CQ) * fx.Int32(4), 1))),
+                fx.make_layout(8, 1),
+            )
+            snap_g = fx.logical_divide(
+                fx.rocdl.make_buffer_tensor(fx.make_view(CONV_SNAP, fx.make_layout(SNAP_TOKS * N_SLOTS * SLOT_ELEMS, 1))),
+                fx.make_layout(8, 1),
+            )
+            slot_e8 = SLOT_ELEMS // fx.Int32(8)
+            w0, w1, w2, w3 = _load_w_k4_v8(g_atom, w_g, g)
+            zero_f = fx.Float32(0.0)
+
+            def _do_seg(X, ST, Y, g_loc, C_LOC, seg_off8):
+                g_dim = C_LOC // fx.Int32(8)
+                x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * C_LOC, 1))), fx.make_layout(8, 1))
+                st_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(ST, fx.make_layout(fx.Int32(3) * C_LOC, 1))), fx.make_layout(8, 1))
+                y_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * C_LOC, 1))), fx.make_layout(8, 1))
+                s0 = _lv8_bf16(g_atom, st_g, g_loc)
+                s1 = _lv8_bf16(g_atom, st_g, g_dim + g_loc)
+                s2 = _lv8_bf16(g_atom, st_g, fx.Int32(2) * g_dim + g_loc)
+
+                def _step(m, st):
+                    st0, st1, st2 = fx.Vector(st[0]), fx.Vector(st[1]), fx.Vector(st[2])
+                    valid = POS[m] >= fx.Int32(0)
+                    xv = _lv8_bf16(g_atom, x_g, m * g_dim + g_loc)
+                    f0, f1, f2, fx_ = st0.to(fx.Float32), st1.to(fx.Float32), st2.to(fx.Float32), xv.to(fx.Float32)
+                    yv = fx.Vector.from_elements(
+                        [valid.select(_silu(f0[e] * w0[e] + f1[e] * w1[e] + f2[e] * w2[e] + fx_[e] * w3[e]), zero_f) for e in range_constexpr(8)],
+                        fx.Float32,
+                    ).to(elem_ty)
+                    _sv8_bf16(g_atom, yv, y_g, m * g_dim + g_loc)
+                    n0 = fx.Vector.from_elements([valid.select(st1[e], st0[e]) for e in range_constexpr(8)], elem_ty)
+                    n1 = fx.Vector.from_elements([valid.select(st2[e], st1[e]) for e in range_constexpr(8)], elem_ty)
+                    n2 = fx.Vector.from_elements([valid.select(xv[e], st2[e]) for e in range_constexpr(8)], elem_ty)
+
+                    def _wr_snap():
+                        sb = (m * N_SLOTS + SLOT) * slot_e8 + seg_off8
+                        _sv8_bf16(g_atom, n0, snap_g, sb + g_loc)
+                        _sv8_bf16(g_atom, n1, snap_g, sb + g_dim + g_loc)
+                        _sv8_bf16(g_atom, n2, snap_g, sb + fx.Int32(2) * g_dim + g_loc)
+
+                    _scf_if_void_op(m < SNAP_TOKS, _wr_snap)
+                    return [n0, n1, n2]
+
+                so = _scf_for_iter(fx.Int32(0), M, fx.Int32(1), [s0, s1, s2], _step)
+                _sv8_bf16(g_atom, fx.Vector(so[0]), st_g, g_loc)
+                _sv8_bf16(g_atom, fx.Vector(so[1]), st_g, g_dim + g_loc)
+                _sv8_bf16(g_atom, fx.Vector(so[2]), st_g, fx.Int32(2) * g_dim + g_loc)
+
+            _dispatch_vkq_seg(
+                g, cv_g, ck_g, cq_g,
+                lambda gl: _do_seg(V, SV, YV, gl, CV, fx.Int32(0)),
+                lambda gl: _do_seg(K, SK, YK, gl, CK, CK_OFF // fx.Int32(8)),
+                lambda gl: _do_seg(Q, SQ, YQ, gl, CQ, CQ_OFF // fx.Int32(8)),
+            )
+
+    @flyc.jit
+    def launch(
+        V: fx.Pointer, K: fx.Pointer, Q: fx.Pointer, W: fx.Pointer,
+        SV: fx.Pointer, SK: fx.Pointer, SQ: fx.Pointer, POS: fx.Pointer,
+        CONV_SNAP: fx.Pointer,
+        YV: fx.Pointer, YK: fx.Pointer, YQ: fx.Pointer,
+        M: fx.Int32, CV: fx.Int32, CK: fx.Int32, CQ: fx.Int32,
+        N_SLOTS: fx.Int32, SLOT: fx.Int32, SNAP_TOKS: fx.Int32,
+        CK_OFF: fx.Int32, CQ_OFF: fx.Int32, SLOT_ELEMS: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        tot_g = (CV + CK + CQ) // fx.Int32(8)
+        gx = (tot_g + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _kernel(
+            V, K, Q, W, SV, SK, SQ, POS, CONV_SNAP, YV, YK, YQ,
+            M, CV, CK, CQ, N_SLOTS, SLOT, SNAP_TOKS, CK_OFF, CQ_OFF, SLOT_ELEMS,
+        ).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (
+            pb, pb, pb, pb, pb, pb, pb, pi, pb, pb, pb, pb,
+            fx.Int32(4), fx.Int32(9216), fx.Int32(1536), fx.Int32(512),
+            fx.Int32(56), fx.Int32(0), fx.Int32(3),
+            fx.Int32(27648), fx.Int32(32256), fx.Int32(33792),
+            fx.Stream(None),
+        )
+
+    return launch, sample_args

@@ -4690,6 +4690,166 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    // Additive v2 op: core.dory2_gdp_snap@v2 mirrors dory2_gdp@v2 and writes per-token
+    // post-step FP32 states for t < snap.dims[0] into snap[t, slot * stride ..].
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_gdp_snap"; s.since_version = 2;
+        s.min_inputs = 9; s.max_inputs = 9;
+        s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"q", dtype_bit(DType::BF16), false, false},
+            {"k", dtype_bit(DType::BF16), false, false},
+            {"v", dtype_bit(DType::BF16), false, false},
+            {"a", dtype_bit(DType::BF16), false, false},
+            {"b", dtype_bit(DType::BF16), false, false},
+            {"a_log", dtype_bit(DType::BF16), false, false},
+            {"dt_bias", dtype_bit(DType::BF16), false, false},
+            {"state", dtype_bit(DType::FP32), false, true},
+            {"snap", dtype_bit(DType::FP32), false, true},
+        };
+        s.outputs = {{"out", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"slot", AttrKind::I64, true, false, int64_t{0}},
+            {"n_slots", AttrKind::I64, true, false, int64_t{1}},
+        };
+        s.flags = OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& q = c.inputs[0];
+            const TensorDesc& k = c.inputs[1];
+            const TensorDesc& v = c.inputs[2];
+            const TensorDesc& a = c.inputs[3];
+            const TensorDesc& b = c.inputs[4];
+            const TensorDesc& al = c.inputs[5];
+            const TensorDesc& dt = c.inputs[6];
+            const TensorDesc& st = c.inputs[7];
+            const TensorDesc& sn = c.inputs[8];
+            if (q.dtype != DType::BF16 || k.dtype != DType::BF16 || v.dtype != DType::BF16 ||
+                a.dtype != DType::BF16 || b.dtype != DType::BF16 || al.dtype != DType::BF16 ||
+                dt.dtype != DType::BF16 || st.dtype != DType::FP32 || sn.dtype != DType::FP32) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp_snap@v2: dtype mismatch");
+            }
+            if (q.rank != 3 || k.rank != 4 || v.rank != 4 || a.rank != 2 || b.rank != 3 ||
+                al.rank != 1 || dt.rank != 1 || st.rank != 3 || sn.rank != 2) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp_snap@v2: rank mismatch");
+            }
+            const int64_t M = q.dims[0], KH = q.dims[1], DK = q.dims[2];
+            const int64_t m = k.dims[1], VH = v.dims[2], DV = v.dims[3];
+            const int64_t slot = c.attrs.get_i64("slot", -1);
+            const int64_t n_slots = c.attrs.get_i64("n_slots", 0);
+            if (M < 1 || KH <= 0 || VH <= 0 || (VH % KH) != 0 || DK != 64 || DV != 32 || m != 3) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp_snap@v2: requires M>=1, DK=64, DV=32, m=3, VH % KH == 0");
+            }
+            if (k.dims[0] != M || k.dims[2] != KH || k.dims[3] != DK ||
+                v.dims[0] != M || v.dims[1] != m ||
+                a.dims[0] != M || a.dims[1] != VH ||
+                b.dims[0] != M || b.dims[1] != m || b.dims[2] != VH ||
+                al.dims[0] != VH || dt.dims[0] != VH ||
+                st.dims[0] != VH || st.dims[1] != DK || st.dims[2] != DV) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp_snap@v2: dimension mismatch");
+            }
+            const int64_t stride_elems = ((VH * DK * DV) + 63) & ~int64_t{63};
+            if (n_slots <= 0 || slot < 0 || slot >= n_slots || sn.dims[0] < 1 ||
+                sn.dims[1] != n_slots * stride_elems) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp_snap@v2: invalid snap shape or slot");
+            }
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {M, VH, DV}).same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_gdp_snap@v2: output must be BF16 [M, VH, 32]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[2].dims[2], c.inputs[2].dims[3]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    // Additive v2 op: core.dory2_conv1d_silu_vkq_snap@v2 mirrors dory2_conv1d_silu_vkq@v2
+    // and writes per-token post-step BF16 rolling states for m < conv_snap.dims[0].
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_conv1d_silu_vkq_snap"; s.since_version = 2;
+        s.min_inputs = 9; s.max_inputs = 9;
+        s.min_outputs = 3; s.max_outputs = 3;
+        s.inputs = {
+            {"v", dtype_bit(DType::BF16), false, false},
+            {"k", dtype_bit(DType::BF16), false, false},
+            {"q", dtype_bit(DType::BF16), false, false},
+            {"weight", dtype_bit(DType::BF16), false, false},
+            {"state_v", dtype_bit(DType::BF16), false, true},
+            {"state_k", dtype_bit(DType::BF16), false, true},
+            {"state_q", dtype_bit(DType::BF16), false, true},
+            {"pos", dtype_bit(DType::INT32), false, false},
+            {"conv_snap", dtype_bit(DType::BF16), false, true},
+        };
+        s.outputs = {
+            {"yv", dtype_bit(DType::BF16), false, false},
+            {"yk", dtype_bit(DType::BF16), false, false},
+            {"yq", dtype_bit(DType::BF16), false, false},
+        };
+        s.attrs = {
+            {"slot", AttrKind::I64, true, false, int64_t{0}},
+            {"n_slots", AttrKind::I64, true, false, int64_t{1}},
+        };
+        s.flags = OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& v = c.inputs[0];
+            const TensorDesc& k = c.inputs[1];
+            const TensorDesc& q = c.inputs[2];
+            const TensorDesc& w = c.inputs[3];
+            const TensorDesc& sv = c.inputs[4];
+            const TensorDesc& sk = c.inputs[5];
+            const TensorDesc& sq = c.inputs[6];
+            const TensorDesc& pos = c.inputs[7];
+            const TensorDesc& sn = c.inputs[8];
+            if (v.dtype != DType::BF16 || k.dtype != DType::BF16 || q.dtype != DType::BF16 ||
+                w.dtype != DType::BF16 || sv.dtype != DType::BF16 || sk.dtype != DType::BF16 ||
+                sq.dtype != DType::BF16 || pos.dtype != DType::INT32 || sn.dtype != DType::BF16) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq_snap@v2: dtype mismatch");
+            }
+            if (v.rank != 2 || k.rank != 2 || q.rank != 2 || w.rank != 3 ||
+                sv.rank != 2 || sk.rank != 2 || sq.rank != 2 || pos.rank != 1 || sn.rank != 2) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq_snap@v2: rank mismatch");
+            }
+            const int64_t M = v.dims[0], CV = v.dims[1], CK = k.dims[1], CQ = q.dims[1];
+            if (M < 1 || CV <= 0 || CK <= 0 || CQ <= 0 || (CV % 8) != 0 || (CK % 8) != 0 || (CQ % 8) != 0 ||
+                k.dims[0] != M || q.dims[0] != M || pos.dims[0] != M ||
+                w.dims[0] != CV + CK + CQ || w.dims[1] != 1 || w.dims[2] != 4 ||
+                sv.dims[0] != 3 || sv.dims[1] != CV ||
+                sk.dims[0] != 3 || sk.dims[1] != CK ||
+                sq.dims[0] != 3 || sq.dims[1] != CQ) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq_snap@v2: shape mismatch");
+            }
+            auto a256 = [](int64_t n) -> int64_t { return (n + 255) & ~int64_t{255}; };
+            const int64_t slot_elems = (a256(3 * CV * 2) + a256(3 * CK * 2) + a256(3 * CQ * 2)) / 2;
+            const int64_t slot = c.attrs.get_i64("slot", -1);
+            const int64_t n_slots = c.attrs.get_i64("n_slots", 0);
+            if (n_slots <= 0 || slot < 0 || slot >= n_slots || sn.dims[0] < 1 ||
+                sn.dims[1] != n_slots * slot_elems) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq_snap@v2: invalid snap shape or slot");
+            }
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 3 ||
+                    !TensorDesc::make_dense(DType::BF16, {M, CV}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::BF16, {M, CK}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::BF16, {M, CQ}).same_shape_and_dtype(c.explicit_outputs[2])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq_snap@v2: output mismatch");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            const int64_t M = c.inputs[0].dims[0];
+            out.push_back(TensorDesc::make_dense(DType::BF16, {M, c.inputs[0].dims[1]}));
+            out.push_back(TensorDesc::make_dense(DType::BF16, {M, c.inputs[1].dims[1]}));
+            out.push_back(TensorDesc::make_dense(DType::BF16, {M, c.inputs[2].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
     // Additive v2 ops for Dory2 mixer/MLP primitives:
     //   core.dory2_conv1d_silu@v2: K=4 causal depthwise conv1d + SiLU, zero bias, in-place state[3, C].
     {

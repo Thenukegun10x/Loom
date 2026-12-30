@@ -896,6 +896,99 @@ int main() {
     test_conv1d_vkq_case(opset, kernels, stream, "pf", 1024, 9216, 1536, 512, seq_pos(1024), true, 11024u);
     test_conv1d_vkq_case(opset, kernels, stream, "pf", 2048, 9216, 1536, 512, seq_pos(2048), true, 12048u);
 
+    // Snapshot parity: dory2_conv1d_silu_vkq_snap(M=4, snap_toks=3, slot=2, n_slots=4) == exact per-step states
+    {
+        constexpr int M = 4, CV = 9216, CK = 1536, CQ = 512, n_slots = 4, slot = 2, snap_toks = 3;
+        auto a256 = [](int64_t n) -> int64_t { return (n + 255) & ~int64_t{255}; };
+        const int64_t cv_e = a256(3LL * CV * 2) / 2;
+        const int64_t ck_e = a256(3LL * CK * 2) / 2;
+        const int64_t cq_e = a256(3LL * CQ * 2) / 2;
+        const int64_t slot_e = cv_e + ck_e + cq_e;
+        std::mt19937 rng(19001u);
+        std::normal_distribution<float> dist(0.0f, 0.5f);
+        auto fill = [&](size_t n) {
+            std::vector<uint16_t> b(n);
+            for (auto& x : b) x = f32_to_bf16_rn(dist(rng));
+            return b;
+        };
+        auto hv = fill(static_cast<size_t>(M) * CV);
+        auto hk = fill(static_cast<size_t>(M) * CK);
+        auto hq = fill(static_cast<size_t>(M) * CQ);
+        auto hw = fill(static_cast<size_t>(CV + CK + CQ) * 4);
+        auto hsv = fill(3u * CV), hsk = fill(3u * CK), hsq = fill(3u * CQ);
+        auto pos = seq_pos(M);
+        std::vector<uint16_t> wv(hw.begin(), hw.begin() + static_cast<ptrdiff_t>(CV) * 4);
+        std::vector<uint16_t> wk(hw.begin() + static_cast<ptrdiff_t>(CV) * 4, hw.begin() + static_cast<ptrdiff_t>(CV + CK) * 4);
+        std::vector<uint16_t> wq(hw.begin() + static_cast<ptrdiff_t>(CV + CK) * 4, hw.end());
+        std::vector<std::vector<uint16_t>> rsv(snap_toks), rsk(snap_toks), rsq(snap_toks);
+        std::vector<uint16_t> sv_cur = hsv, sk_cur = hsk, sq_cur = hsq;
+        for (int t = 0; t < snap_toks; ++t) {
+            std::vector<float> dummy;
+            std::vector<int32_t> p1 = {pos[t]};
+            std::vector<uint16_t> v1(hv.begin() + t * CV, hv.begin() + (t + 1) * CV);
+            std::vector<uint16_t> k1(hk.begin() + t * CK, hk.begin() + (t + 1) * CK);
+            std::vector<uint16_t> q1(hq.begin() + t * CQ, hq.begin() + (t + 1) * CQ);
+            conv1d_ref(1, CV, v1, wv, p1, sv_cur, dummy);
+            conv1d_ref(1, CK, k1, wk, p1, sk_cur, dummy);
+            conv1d_ref(1, CQ, q1, wq, p1, sq_cur, dummy);
+            rsv[t] = sv_cur; rsk[t] = sk_cur; rsq[t] = sq_cur;
+        }
+        GraphBuilder gb(opset, "core", 2);
+        uint32_t tv=0, tk=0, tq=0, tw=0, tsv=0, tsk=0, tsq=0, tp=0, tsn=0;
+        CHECK(gb.add_input("v", TensorDesc::make_dense(DType::BF16, {M, CV}), tv).is_ok());
+        CHECK(gb.add_input("k", TensorDesc::make_dense(DType::BF16, {M, CK}), tk).is_ok());
+        CHECK(gb.add_input("q", TensorDesc::make_dense(DType::BF16, {M, CQ}), tq).is_ok());
+        CHECK(gb.add_input("w", TensorDesc::make_dense(DType::BF16, {CV + CK + CQ, 1, 4}), tw).is_ok());
+        CHECK(gb.add_input("sv", TensorDesc::make_dense(DType::BF16, {3, CV}), tsv).is_ok());
+        CHECK(gb.add_input("sk", TensorDesc::make_dense(DType::BF16, {3, CK}), tsk).is_ok());
+        CHECK(gb.add_input("sq", TensorDesc::make_dense(DType::BF16, {3, CQ}), tsq).is_ok());
+        CHECK(gb.add_input("pos", TensorDesc::make_dense(DType::INT32, {M}), tp).is_ok());
+        CHECK(gb.add_input("sn", TensorDesc::make_dense(DType::BF16, {snap_toks, n_slots * slot_e}), tsn).is_ok());
+        AttrMap attrs; attrs.set("slot", static_cast<int64_t>(slot)); attrs.set("n_slots", static_cast<int64_t>(n_slots));
+        std::vector<uint32_t> outs;
+        CHECK(gb.add_node("core", "dory2_conv1d_silu_vkq_snap", {tv, tk, tq, tw, tsv, tsk, tsq, tp, tsn}, 3, attrs, {}, outs).is_ok());
+        CHECK(gb.mark_output(outs[0], "yv").is_ok() && gb.mark_output(outs[1], "yk").is_ok() && gb.mark_output(outs[2], "yq").is_ok());
+        Graph g; CHECK(gb.finalize(g).is_ok());
+        CompileOptions opts; opts.device = DeviceType::Hip; opts.target_arch = "gfx1201";
+        Executable exec; CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+        uint16_t *dv=hip_alloc_copy(hv), *dk=hip_alloc_copy(hk), *dq=hip_alloc_copy(hq), *dw=hip_alloc_copy(hw);
+        uint16_t *dsv=hip_alloc_copy(hsv), *dsk=hip_alloc_copy(hsk), *dsq=hip_alloc_copy(hsq);
+        int32_t* dpos=hip_alloc_copy(pos);
+        uint16_t *dyv=nullptr, *dyk=nullptr, *dyq=nullptr, *dsn=nullptr;
+        const size_t sn_elems = static_cast<size_t>(snap_toks) * n_slots * slot_e;
+        CHECK(hipMalloc(&dyv, static_cast<size_t>(M)*CV*2) == hipSuccess);
+        CHECK(hipMalloc(&dyk, static_cast<size_t>(M)*CK*2) == hipSuccess);
+        CHECK(hipMalloc(&dyq, static_cast<size_t>(M)*CQ*2) == hipSuccess);
+        CHECK(hipMalloc(&dsn, sn_elems*2) == hipSuccess && hipMemset(dsn, 0, sn_elems*2) == hipSuccess);
+        Bindings bind(exec);
+        CHECK(bind.set_input(0,dv).is_ok() && bind.set_input(1,dk).is_ok() && bind.set_input(2,dq).is_ok() &&
+              bind.set_input(3,dw).is_ok() && bind.set_input(4,dsv).is_ok() && bind.set_input(5,dsk).is_ok() &&
+              bind.set_input(6,dsq).is_ok() && bind.set_input(7,dpos).is_ok() && bind.set_input(8,dsn).is_ok() &&
+              bind.set_output(0,dyv).is_ok() && bind.set_output(1,dyk).is_ok() && bind.set_output(2,dyq).is_ok());
+        CHECK(exec.run(bind, stream).is_ok());
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        std::vector<uint16_t> hsn(sn_elems);
+        CHECK(hipMemcpy(hsn.data(), dsn, sn_elems * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess);
+        for (int t = 0; t < snap_toks; ++t) {
+            for (int sl = 0; sl < n_slots; ++sl) {
+                const uint16_t* p = hsn.data() + (static_cast<size_t>(t) * n_slots + sl) * slot_e;
+                if (sl == slot) {
+                    CHECK(std::memcmp(p, rsv[t].data(), 3u * CV * 2) == 0);
+                    CHECK(std::memcmp(p + cv_e, rsk[t].data(), 3u * CK * 2) == 0);
+                    CHECK(std::memcmp(p + cv_e + ck_e, rsq[t].data(), 3u * CQ * 2) == 0);
+                    std::printf("[conv1d_vkq_snap t=%d slot=%d] BIT-EXACT OK\n", t, sl);
+                } else {
+                    uint32_t nz = 0;
+                    for (int64_t i = 0; i < slot_e; ++i) nz |= p[i];
+                    CHECK(nz == 0);
+                }
+            }
+        }
+        (void)hipFree(dv); (void)hipFree(dk); (void)hipFree(dq); (void)hipFree(dw);
+        (void)hipFree(dsv); (void)hipFree(dsk); (void)hipFree(dsq); (void)hipFree(dpos);
+        (void)hipFree(dyv); (void)hipFree(dyk); (void)hipFree(dyq); (void)hipFree(dsn);
+    }
+
     (void)hipStreamDestroy(stream);
     std::printf("ALL CHECKS PASSED\n");
     return 0;

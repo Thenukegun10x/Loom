@@ -315,6 +315,166 @@ def make_dory2_gdp_decode_launcher(dtype_str: str = "bf16", num_waves: int = 4):
     return launch, sample_args
 
 
+def make_dory2_gdp_decode_snap_launcher(dtype_str: str = "bf16", num_waves: int = 4):
+    """Multi-wave coalesced GDP decode kernel with per-token FP32 state snapshots.
+
+    Writes post-token state for every token t < SNAP_TOKS into:
+      SNAP[(t * N_SLOTS + SLOT) * STRIDE_ELEMS + vh * 64 * 32 + dk * 32 + dv]
+    so speculative rejection rollback is a single contiguous D2D memcpy across all layers.
+    """
+    assert dtype_str == "bf16"
+    assert num_waves in (2, 4, 8)
+    k_iters = _DK // num_waves
+    block_size = num_waves * 32
+    elem_ty = fx.BFloat16
+
+    @fx.struct
+    class CoalSnapShared:
+        red: fx.Array[fx.Float32, 8 * num_waves * _DV, 16]
+        kss: fx.Array[fx.Float32, 8 * num_waves, 16]
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _gdp_decode_snap_kernel(
+        Q: fx.Pointer,        # BF16 [M, KH, 64]
+        K: fx.Pointer,        # BF16 [M, 3, KH, 64]
+        V: fx.Pointer,        # BF16 [M, 3, VH, 32]
+        A: fx.Pointer,        # BF16 [M, VH]
+        B: fx.Pointer,        # BF16 [M, 3, VH]
+        A_LOG: fx.Pointer,    # BF16 [VH]
+        DT_BIAS: fx.Pointer,  # BF16 [VH]
+        STATE: fx.Pointer,    # FP32 [VH, 64, 32] (in-place)
+        SNAP: fx.Pointer,     # FP32 [SNAP_TOKS, N_SLOTS * STRIDE_ELEMS]
+        OUT: fx.Pointer,      # BF16 [M, VH, 32]
+        M: fx.Int32,
+        KH: fx.Int32,
+        VH: fx.Int32,
+        N_SLOTS: fx.Int32,
+        SLOT: fx.Int32,
+        SNAP_TOKS: fx.Int32,
+        STRIDE_ELEMS: fx.Int32,
+    ):
+        vh = fx.block_idx.x
+        tid = fx.thread_idx.x
+        w = tid // fx.Int32(32)
+        dv = tid % fx.Int32(32)
+
+        if vh < VH:
+            smem = fx.SharedAllocator().allocate(CoalSnapShared).peek()
+            red_p = smem.red.ptr
+            kss_p = smem.kss.ptr
+            groups = VH // KH
+            kh = vh // groups
+            neg_exp_a = fx.Float32(-1.0) * _fast_exp(A_LOG[vh].to(fx.Float32))
+            dt_b = DT_BIAS[vh].to(fx.Float32)
+
+            st_buf = fx.rocdl.make_buffer_tensor(fx.make_view(STATE, fx.make_layout(VH * _DK * _DV, 1)))
+            sn_buf = fx.rocdl.make_buffer_tensor(
+                fx.make_view(SNAP, fx.make_layout(SNAP_TOKS * N_SLOTS * STRIDE_ELEMS, 1))
+            )
+            st_base = vh * fx.Int32(_DK * _DV) + w * fx.Int32(k_iters * _DV) + dv
+            s_init = [st_buf[st_base + fx.Int32(i * _DV)] for i in range_constexpr(k_iters)]
+
+            def _token_step(t, st_raw):
+                tok_slot = (t & fx.Int32(1)) * fx.Int32(4)
+                a_v = A[t * VH + vh].to(fx.Float32)
+                decay = _fast_exp(neg_exp_a * _fast_softplus(a_v + dt_b))
+                st_d = [fx.Float32(st_raw[i]) * decay for i in range_constexpr(k_iters)]
+
+                for hs in range_constexpr(_M_STEPS):
+                    sl = tok_slot + fx.Int32(hs)
+                    r_off = sl * fx.Int32(num_waves * _DV)
+                    ks_off = sl * fx.Int32(num_waves)
+                    k_base = ((t * fx.Int32(_M_STEPS) + fx.Int32(hs)) * KH + kh) * fx.Int32(_DK) + w * fx.Int32(k_iters)
+                    k_raw = [K[k_base + fx.Int32(i)].to(fx.Float32) for i in range_constexpr(k_iters)]
+                    kss = fx.Float32(0.0)
+                    dot = fx.Float32(0.0)
+                    for i in range_constexpr(k_iters):
+                        kr = k_raw[i]
+                        kss = kss + kr * kr
+                        dot = dot + kr * st_d[i]
+                    _scf_if_void(dv == fx.Int32(0), lambda: kss_p.__setitem__(ks_off + w, kss))
+                    red_p[r_off + w * fx.Int32(_DV) + dv] = dot
+                    _wg_barrier()
+
+                    kss_tot = fx.Float32(0.0)
+                    dot_tot = fx.Float32(0.0)
+                    for ww in range_constexpr(num_waves):
+                        kss_tot = kss_tot + kss_p[ks_off + fx.Int32(ww)]
+                        dot_tot = dot_tot + red_p[r_off + fx.Int32(ww * _DV) + dv]
+                    k_inv = fmath.rsqrt(kss_tot + fx.Float32(_L2_EPS))
+                    v_val = V[((t * fx.Int32(_M_STEPS) + fx.Int32(hs)) * VH + vh) * fx.Int32(_DV) + dv].to(fx.Float32)
+                    beta = _fast_sigmoid(B[(t * fx.Int32(_M_STEPS) + fx.Int32(hs)) * VH + vh].to(fx.Float32))
+                    delta = beta * (v_val - dot_tot * k_inv) * k_inv
+                    st_d = [st_d[i] + k_raw[i] * delta for i in range_constexpr(k_iters)]
+
+                sl_q = tok_slot + fx.Int32(_M_STEPS)
+                r_off_q = sl_q * fx.Int32(num_waves * _DV)
+                ks_off_q = sl_q * fx.Int32(num_waves)
+                q_base = (t * KH + kh) * fx.Int32(_DK) + w * fx.Int32(k_iters)
+                qss = fx.Float32(0.0)
+                ov = fx.Float32(0.0)
+                for i in range_constexpr(k_iters):
+                    qr = Q[q_base + fx.Int32(i)].to(fx.Float32)
+                    qss = qss + qr * qr
+                    ov = ov + qr * st_d[i]
+                _scf_if_void(dv == fx.Int32(0), lambda: kss_p.__setitem__(ks_off_q + w, qss))
+                red_p[r_off_q + w * fx.Int32(_DV) + dv] = ov
+                _wg_barrier()
+
+                def _write_o():
+                    qss_tot = fx.Float32(0.0)
+                    o_tot = fx.Float32(0.0)
+                    for ww in range_constexpr(num_waves):
+                        qss_tot = qss_tot + kss_p[ks_off_q + fx.Int32(ww)]
+                        o_tot = o_tot + red_p[r_off_q + fx.Int32(ww * _DV) + dv]
+                    q_inv = fmath.rsqrt(qss_tot + fx.Float32(_L2_EPS)) * fx.Float32(_INV_SQRT_DK)
+                    OUT[(t * VH + vh) * fx.Int32(_DV) + dv] = (o_tot * q_inv).to(elem_ty)
+
+                _scf_if_void(w == fx.Int32(0), _write_o)
+
+                def _write_snap():
+                    sn_base = (t * N_SLOTS + SLOT) * STRIDE_ELEMS + st_base
+                    for i in range_constexpr(k_iters):
+                        sn_buf[sn_base + fx.Int32(i * _DV)] = fx.Float32(st_d[i])
+
+                _scf_if_void(t < SNAP_TOKS, _write_snap)
+                return st_d
+
+            st_out = _scf_for_iter(fx.Int32(0), M, fx.Int32(1), s_init, _token_step)
+            for i in range_constexpr(k_iters):
+                st_buf[st_base + fx.Int32(i * _DV)] = fx.Float32(st_out[i])
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer,
+        A: fx.Pointer, B: fx.Pointer, A_LOG: fx.Pointer, DT_BIAS: fx.Pointer,
+        STATE: fx.Pointer, SNAP: fx.Pointer, OUT: fx.Pointer,
+        M: fx.Int32, KH: fx.Int32, VH: fx.Int32,
+        N_SLOTS: fx.Int32, SLOT: fx.Int32, SNAP_TOKS: fx.Int32, STRIDE_ELEMS: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _gdp_decode_snap_kernel(
+            Q, K, V, A, B, A_LOG, DT_BIAS, STATE, SNAP, OUT,
+            M, KH, VH, N_SLOTS, SLOT, SNAP_TOKS, STRIDE_ELEMS,
+        ).launch(
+            grid=(fx.max(VH, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pf = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        return (
+            pb, pb, pb, pb, pb, pb, pb, pf, pf, pb,
+            fx.Int32(4), fx.Int32(8), fx.Int32(96),
+            fx.Int32(56), fx.Int32(0), fx.Int32(3), fx.Int32(96 * 64 * 32),
+            fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
 # ---------------------------------------------------------------------------
 # 2. 3-stage L3-windowed parallel Chunkwise WY + BF16 WMMA prefill (M >= 16)
 # ---------------------------------------------------------------------------
