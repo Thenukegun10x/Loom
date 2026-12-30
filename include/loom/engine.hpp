@@ -48,6 +48,7 @@ struct EngineConfig {
     bool cpu_miss = false;              // Compute missed Inkling L20+ INT8 experts on CPU (zero-copy row-major vpdpbusd)
     int32_t cpu_miss_threads = 0;       // 0 = auto (physical cores, capped at 8)
     bool offload_embeddings = false;    // Pin untied BF16 embedding table in RAM (saves VRAM even when resident)
+    int32_t loops = 0;                  // Dory2: recurrent loop count (0 = model default, else 1..8)
     bool last_loop = false;             // Dory2: share one KV slot across recurrent loops (keeps last loop's KV)
     std::string target_arch = "gfx1201";
     int device_index = -1;              // -1 = auto-select matching target_arch

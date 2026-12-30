@@ -6848,6 +6848,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     } else {
         if (s.use_dory2) {
             uint32_t d2_loops = s.cfg.n_recurrent_loops ? s.cfg.n_recurrent_loops : 4u;
+            if (s.eng_cfg.loops != 0) {
+                if (s.eng_cfg.loops < 1 || s.eng_cfg.loops > 8) {
+                    return Status::error(StatusCode::InvalidArg, "Dory2 --loops must be in [1, 8]");
+                }
+                d2_loops = static_cast<uint32_t>(s.eng_cfg.loops);
+            }
             if (const char* el = std::getenv("LOOM_DORY2_LOOPS"); el && el[0]) {
                 const int lv = std::atoi(el);
                 if (lv >= 1 && lv <= 8) d2_loops = static_cast<uint32_t>(lv);
