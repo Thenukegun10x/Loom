@@ -348,6 +348,14 @@ int main() {
         const auto by_arch = lookup_sampling_preset("custom-quant-file", "minicpm5_moe");
         CHECK(by_arch.matched && by_arch.preset != nullptr && by_arch.preset->name == "minicpm5");
 
+        // Dory2.0-4B official generation_config.json / model card defaults (temperature=1.0, top_p=0.95).
+        const auto dory2 = lookup_sampling_preset("dory2.0-4b-int8", "dory2");
+        CHECK(dory2.matched && dory2.preset != nullptr && dory2.preset->name == "dory2");
+        CHECK(dory2.config.temperature == 1.0 && dory2.config.top_p == 0.95 &&
+              dory2.config.top_k == 0 && dory2.config.min_p == 0.0 && dory2.config.repetition_penalty == 1.0);
+        const auto dory2_arch = lookup_sampling_preset("custom-dory-file", "dory2");
+        CHECK(dory2_arch.matched && dory2_arch.preset != nullptr && dory2_arch.preset->name == "dory2");
+
         // Zaya-1.5-8B official model card defaults (temperature=0.6, top_p=0.95).
         const auto zaya = lookup_sampling_preset("zaya-1.5-8b-mtp-int8", "zaya");
         CHECK(zaya.matched && zaya.preset != nullptr && zaya.preset->name == "zaya");

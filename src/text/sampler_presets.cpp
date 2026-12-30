@@ -54,6 +54,15 @@ const std::vector<SamplingPreset>& sampler_preset_registry() {
             SamplerConfig{},
         },
         {
+            "dory2",
+            "NVIDIA Nemotron Labs",
+            "generation_config.json / Dory2.0-4B model card",
+            {"dory2.0", "dory2", "dory-2"},
+            make_cfg(/*temperature=*/1.0, /*top_p=*/0.95, /*top_k=*/0, /*min_p=*/0.0, /*repetition_penalty=*/1.0),
+            false,
+            SamplerConfig{},
+        },
+        {
             "zaya",
             "Zyphra",
             "ZAYA1.5-8B-Diffusion model card",
