@@ -870,6 +870,51 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(li8_qkv4_preq)); !st) return st;
 
+    // Standalone per-token RWHT+INT8 activation quantizer matching linear_i8_w8a8_preq@v2.
+    {
+        OpSchema aq;
+        aq.domain = "core";
+        aq.name = "act_rwht_quant_a8_pt";
+        aq.since_version = 2;
+        aq.min_inputs = 1;
+        aq.max_inputs = 1;
+        aq.min_outputs = 2;
+        aq.max_outputs = 2;
+        aq.inputs = {{"x", dtype_bit(DType::BF16), false, false}};
+        aq.outputs = {
+            {"x_q", dtype_bit(DType::INT32), false, false},
+            {"x_scale", dtype_bit(DType::FP32), false, false},
+        };
+        aq.attrs = {
+            {"rot_block", AttrKind::I64, false, true, int64_t{0}},
+            {"rot_seed", AttrKind::I64, false, true, int64_t{1337}},
+        };
+        aq.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        aq.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            if (x.rank != 2 || x.dtype != DType::BF16 || x.layout != LayoutKind::DenseContiguous ||
+                x.dims[0] <= 0 || x.dims[1] <= 0 || (x.dims[1] % 128) != 0) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.act_rwht_quant_a8_pt@v2: x [M, K] BF16 with K % 128 == 0 required");
+            }
+            const int64_t rb = c.attrs.get_i64("rot_block", 0);
+            if (rb != 0 && rb != 128) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.act_rwht_quant_a8_pt@v2: rot_block must be 0 or 128");
+            }
+            return Status::ok();
+        };
+        aq.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            const int64_t M = c.inputs[0].dims[0];
+            const int64_t K = c.inputs[0].dims[1];
+            out.push_back(TensorDesc::make_dense(DType::INT32, {M, K / 4}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {M, 1}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(aq)); !st) return st;
+    }
+
     // Additive v2 ops: pre-quantized INT8 W8A8 linears consuming (x_q [M,K/4] INT32, x_scale [M,1] FP32).
     OpSchema li8_preq;
     li8_preq.domain = "core";

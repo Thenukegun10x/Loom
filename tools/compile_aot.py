@@ -3602,6 +3602,31 @@ static Status launch_linear_i8_w8a8_gemv_bf16(void* const* bufs, const LaunchCon
     return Status::ok();
 }}
 
+static Status launch_act_rwht_quant_a8_pt_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xd.dims[1]);
+    if (M <= 0 || K <= 0 || (K % 128) != 0) {{
+        return Status::error(StatusCode::InvalidArg, "act_rwht_quant_a8_pt: invalid M/K");
+    }}
+    const size_t xsum_b = linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(int32_t));
+    if (!ctx.workspace || ctx.workspace_bytes < xsum_b) {{
+        return Status::error(StatusCode::OutOfMemory, "act_rwht_quant_a8_pt workspace too small");
+    }}
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_block", 0) : 0);
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    if (rot_block != 0 && rot_block != 128) {{
+        return Status::error(StatusCode::InvalidArg, "act_rwht_quant_a8_pt: rot_block must be 0 or 128");
+    }}
+    const int32_t rc = linear_i8_w8a8_quant_pt(
+        bufs[0], bufs[ctx.num_inputs], bufs[ctx.num_inputs + 1], ctx.workspace,
+        M, K, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "act_rwht_quant_a8_pt failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+
 static Status launch_linear_i8_w8a8_preq_bf16(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& xqd = ctx.inputs[0];
     const int32_t M = static_cast<int32_t>(xqd.dims[0]);
@@ -3983,6 +4008,34 @@ def _emit_linear_i8_w8a8_reg(entry_ids: set, arch: str) -> str:
             return linear_i8_w8a8_workspace_bytes(M, static_cast<int32_t>(K));
         }};
         ke.launch = launch_linear_i8_w8a8_gemv_bf16;
+        ke.init_module = init_linear_i8_w8a8_pair_bf16;
+        ke.unload_module = unload_linear_i8_w8a8_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+    if (const OpSchema* s = opset.resolve("core", "act_rwht_quant_a8_pt", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_act_rwht_quant_a8_pt_nosum_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16}};
+        ke.output_dtypes = {{DType::INT32, DType::FP32}};
+        ke.hip_graph_safe = true;
+        ke.priority = 200;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 1 || !q.outputs || q.outputs->size() != 2) return false;
+            const TensorDesc& xd = (*q.inputs)[0];
+            return xd.rank == 2 && xd.dtype == DType::BF16 && xd.layout == LayoutKind::DenseContiguous &&
+                   xd.dims[0] > 0 && xd.dims[1] > 0 && (xd.dims[1] % 128) == 0;
+        }};
+        ke.workspace_fn = [](const KernelMatchQuery& q) -> size_t {{
+            if (!q.inputs || q.inputs->empty()) return 0;
+            const int64_t M = (*q.inputs)[0].dims[0];
+            return (M > 0) ? linear_i8_w8a8_align256(static_cast<size_t>(M) * sizeof(int32_t)) : 0;
+        }};
+        ke.launch = launch_act_rwht_quant_a8_pt_bf16;
         ke.init_module = init_linear_i8_w8a8_pair_bf16;
         ke.unload_module = unload_linear_i8_w8a8_pair_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;

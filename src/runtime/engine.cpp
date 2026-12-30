@@ -1959,6 +1959,59 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
         out = o[0];
         return Status::ok();
     };
+    struct Dory2I8Meta {
+        const WeightTensor* wt = nullptr;
+        const WeightTensor* ws = nullptr;
+        const LoomQuantEntry* qe = nullptr;
+        int64_t rot_block = 0;
+        int64_t rot_seed = 1337;
+    };
+    auto get_i8_meta = [&](const std::string& wn, Dory2I8Meta& m) -> bool {
+        if (!loom_c) return false;
+        const WeightTensor* wt = weights.find(wn);
+        if (!wt || wt->desc.dtype != DType::INT8) return false;
+        const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+        if (!qe || qe->scale_tensor.empty()) return false;
+        const WeightTensor* ws = weights.find(qe->scale_tensor);
+        if (!ws || ws->desc.dtype != DType::FP16) return false;
+        m.wt = wt;
+        m.ws = ws;
+        m.qe = qe;
+        m.rot_block = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+        m.rot_seed = static_cast<int64_t>(qe->rot_seed);
+        return true;
+    };
+    auto same_i8 = [](const Dory2I8Meta& a, const Dory2I8Meta& b) {
+        return a.rot_block == b.rot_block && a.rot_seed == b.rot_seed;
+    };
+    auto emit_quant_a8 = [&](uint32_t x, const Dory2I8Meta& m, uint32_t& xq, uint32_t& xs) -> Status {
+        AttrMap qa;
+        qa.set("rot_block", m.rot_block);
+        qa.set("rot_seed", m.rot_seed);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "act_rwht_quant_a8_pt", {x}, 2, qa, {}, o); !st) return st;
+        xq = o[0];
+        xs = o[1];
+        return Status::ok();
+    };
+    auto emit_qkv_preq = [&](uint32_t xq, uint32_t xs,
+                             const std::string& n0, const Dory2I8Meta& m0,
+                             const std::string& n1, const Dory2I8Meta& m1,
+                             const std::string& n2, const Dory2I8Meta& m2,
+                             uint32_t& y0, uint32_t& y1, uint32_t& y2) -> Status {
+        uint32_t w0 = 0, s0 = 0, w1 = 0, s1 = 0, w2 = 0, s2 = 0;
+        if (Status st = bind_in(n0, m0.wt->desc, m0.wt->device_ptr, w0); !st) return st;
+        if (Status st = bind_in(m0.qe->scale_tensor, m0.ws->desc, m0.ws->device_ptr, s0); !st) return st;
+        if (Status st = bind_in(n1, m1.wt->desc, m1.wt->device_ptr, w1); !st) return st;
+        if (Status st = bind_in(m1.qe->scale_tensor, m1.ws->desc, m1.ws->device_ptr, s1); !st) return st;
+        if (Status st = bind_in(n2, m2.wt->desc, m2.wt->device_ptr, w2); !st) return st;
+        if (Status st = bind_in(m2.qe->scale_tensor, m2.ws->desc, m2.ws->device_ptr, s2); !st) return st;
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "linear_i8_w8a8_qkv_preq",
+                                    {xq, xs, w0, s0, w1, s1, w2, s2}, 3, AttrMap{}, {}, o); !st) return st;
+        y0 = o[0]; y1 = o[1]; y2 = o[2];
+        return Status::ok();
+    };
 
     AttrMap sdpa_attrs;
     sdpa_attrs.set("scale", 1.0 / std::sqrt(static_cast<double>(D)));
@@ -2036,12 +2089,25 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
             if (Status st = bind_in(tag + "_sgdp", TensorDesc::make_dense(DType::FP32, {VH, DK, DV}), d2.gdp_state_ptrs[gdp_slot], sgdp); !st) return st;
 
             uint32_t vp = 0, kp = 0, qp = 0, zp = 0, ap = 0, bp = 0, alog = 0, dtb = 0, nw = 0;
-            if (Status st = linear(hn, mp + "v_proj.weight", vp); !st) return st;
-            if (Status st = linear(hn, mp + "k_proj.weight", kp); !st) return st;
-            if (Status st = linear(hn, mp + "q_proj.weight", qp); !st) return st;
-            if (Status st = linear(hn, mp + "z_proj.weight", zp); !st) return st;
-            if (Status st = linear(hn, mp + "a_proj.weight", ap); !st) return st;
-            if (Status st = linear(hn, mp + "b_proj.weight", bp); !st) return st;
+            const std::string vn = mp + "v_proj.weight", kn = mp + "k_proj.weight", qn = mp + "q_proj.weight";
+            const std::string zn = mp + "z_proj.weight", an = mp + "a_proj.weight", bn = mp + "b_proj.weight";
+            Dory2I8Meta mv, mk, mq, mz, ma, mb;
+            if (get_i8_meta(vn, mv) && get_i8_meta(kn, mk) && get_i8_meta(qn, mq) &&
+                get_i8_meta(zn, mz) && get_i8_meta(an, ma) && get_i8_meta(bn, mb) &&
+                same_i8(mv, mk) && same_i8(mv, mq) && same_i8(mv, mz) && same_i8(mv, ma) && same_i8(mv, mb)) {
+                uint32_t xq = 0, xs = 0;
+                if (Status st = emit_quant_a8(hn, mv, xq, xs); !st) return st;
+                // Place v (9216) in slot 0 so M>=768 picks large-tile wmma 128x256x64.
+                if (Status st = emit_qkv_preq(xq, xs, vn, mv, kn, mk, qn, mq, vp, kp, qp); !st) return st;
+                if (Status st = emit_qkv_preq(xq, xs, zn, mz, bn, mb, an, ma, zp, bp, ap); !st) return st;
+            } else {
+                if (Status st = linear(hn, vn, vp); !st) return st;
+                if (Status st = linear(hn, kn, kp); !st) return st;
+                if (Status st = linear(hn, qn, qp); !st) return st;
+                if (Status st = linear(hn, zn, zp); !st) return st;
+                if (Status st = linear(hn, an, ap); !st) return st;
+                if (Status st = linear(hn, bn, bp); !st) return st;
+            }
             if (Status st = bind_w(mp + "A_log", alog); !st) return st;
             if (Status st = bind_w(mp + "dt_bias", dtb); !st) return st;
             if (Status st = bind_w(mp + "norm.weight", nw); !st) return st;
@@ -2063,9 +2129,18 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
         } else if (kind == 1u) {
             const std::string mp = pfx + "mixer.";
             uint32_t qp = 0, kp = 0, vp = 0, q3 = 0, k3 = 0, v3 = 0, o2 = 0;
-            if (Status st = linear(hn, mp + "q_proj.weight", qp); !st) return st;
-            if (Status st = linear(hn, mp + "k_proj.weight", kp); !st) return st;
-            if (Status st = linear(hn, mp + "v_proj.weight", vp); !st) return st;
+            const std::string qn = mp + "q_proj.weight", kn = mp + "k_proj.weight", vn = mp + "v_proj.weight";
+            Dory2I8Meta mq, mk, mv;
+            if (get_i8_meta(qn, mq) && get_i8_meta(kn, mk) && get_i8_meta(vn, mv) &&
+                same_i8(mq, mk) && same_i8(mq, mv)) {
+                uint32_t xq = 0, xs = 0;
+                if (Status st = emit_quant_a8(hn, mq, xq, xs); !st) return st;
+                if (Status st = emit_qkv_preq(xq, xs, qn, mq, kn, mk, vn, mv, qp, kp, vp); !st) return st;
+            } else {
+                if (Status st = linear(hn, qn, qp); !st) return st;
+                if (Status st = linear(hn, kn, kp); !st) return st;
+                if (Status st = linear(hn, vn, vp); !st) return st;
+            }
             if (Status st = reshape(qp, {Mi, HQ, D}, q3); !st) return st;
             if (Status st = reshape(kp, {Mi, HKV, D}, k3); !st) return st;
             if (Status st = reshape(vp, {Mi, HKV, D}, v3); !st) return st;
