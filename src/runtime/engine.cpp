@@ -5756,6 +5756,45 @@ struct HybridPrefixCheckpoint {
     }
 };
 
+struct ParkedKvPlane {
+    std::vector<uint8_t> k;
+    std::vector<uint8_t> v;
+    std::vector<uint8_t> ks;
+    std::vector<uint8_t> vs;
+    size_t row_bytes = 0;
+    size_t scale_row_bytes = 0;
+    size_t total_bytes() const { return k.size() + v.size() + ks.size() + vs.size(); }
+};
+
+struct ParkedPrefixSlot {
+    std::vector<int32_t> tokens;
+    uint64_t last_used_seq = 0;
+    HybridArch arch = HybridArch::Generic;
+    uint32_t kv_layers = 0;
+    DType kv_dtype = DType::BF16;
+    uint32_t num_loops = 0;
+    bool last_loop_kv = false;
+    bool has_d2_draft = false;
+    uint32_t d2_draft_loops = 0;
+    bool has_dflash2 = false;
+    bool has_companion = false;
+    bool has_dflare_ctx = false;
+    int64_t draft_ctx_len = 0;
+    int64_t draft_kv_start_pos = 0;
+    bool draft_kv_valid = false;
+    std::vector<ParkedKvPlane> target_kv;   // Flat [0..tokens.size()); for Inkling, global slots only.
+    std::vector<ParkedKvPlane> draft_kv;    // d2_draft / dflash2: [0..tokens.size()); companion: [0..draft_ctx_len).
+    std::vector<HybridPrefixCheckpoint> ckpts; // Saved checkpoints <= tokens.size() (sorted asc).
+
+    size_t total_bytes() const {
+        size_t n = tokens.size() * sizeof(int32_t);
+        for (const auto& p : target_kv) n += p.total_bytes();
+        for (const auto& p : draft_kv) n += p.total_bytes();
+        for (const auto& c : ckpts) n += c.total_bytes();
+        return n;
+    }
+};
+
 struct DiskPrefixMeta {
     HybridArch arch = HybridArch::Generic;
     uint32_t kv_layers = 0;
@@ -6654,6 +6693,9 @@ struct LoomEngine::Impl {
     std::vector<uint16_t> h_logits;
     std::vector<int32_t> cached_kv_tokens;
     std::vector<HybridPrefixCheckpoint> hybrid_ckpts;
+    std::vector<ParkedPrefixSlot> parked_slots;
+    size_t parked_budget_bytes = 2048ull * 1024ull * 1024ull; // LOOM_PREFIX_CACHE_RAM_MB (0 disables)
+    uint64_t parked_lru_seq = 0;
     int64_t draft_ctx_len = 0;
     int64_t draft_kv_start_pos = 0;
     bool draft_kv_valid = false;
@@ -7114,20 +7156,333 @@ struct LoomEngine::Impl {
         return true;
     }
 
-    const HybridPrefixCheckpoint* find_hybrid_ckpt(size_t max_len, bool need_d2_draft,
-                                                   bool need_dflare_ctx) const {
-        const HybridArch arch = hybrid_arch();
-        for (auto it = hybrid_ckpts.rbegin(); it != hybrid_ckpts.rend(); ++it) {
+    static bool copy_kv_to_host_planes(const KvCache& kvc, uint32_t rows,
+                                       std::vector<ParkedKvPlane>& out, hipStream_t st) {
+        out.clear();
+        if (rows == 0) return true;
+        if (hipStreamSynchronize(st) != hipSuccess) return false;
+        const size_t elem = kvc.is_int8() ? 1u : dtype_size_bytes(kvc.config().dtype);
+        const size_t row_b = static_cast<size_t>(kvc.config().num_kv_heads) *
+                             static_cast<size_t>(kvc.config().head_dim) * elem;
+        const size_t sc_row_b = kvc.is_int8()
+            ? static_cast<size_t>(kvc.config().num_kv_heads) * 4u * sizeof(uint16_t) : 0u;
+        const size_t dbytes = static_cast<size_t>(rows) * row_b;
+        const size_t sbytes = static_cast<size_t>(rows) * sc_row_b;
+        out.resize(kvc.config().num_layers);
+        for (uint32_t l = 0; l < kvc.config().num_layers; ++l) {
+            auto& pl = out[l];
+            pl.row_bytes = row_b;
+            pl.scale_row_bytes = sc_row_b;
+            pl.k.resize(dbytes);
+            pl.v.resize(dbytes);
+            if (hipMemcpy(pl.k.data(), kvc.layer_k(l), dbytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(pl.v.data(), kvc.layer_v(l), dbytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                out.clear();
+                return false;
+            }
+            if (sbytes > 0u) {
+                pl.ks.resize(sbytes);
+                pl.vs.resize(sbytes);
+                if (hipMemcpy(pl.ks.data(), kvc.layer_k_scale(l), sbytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                    hipMemcpy(pl.vs.data(), kvc.layer_v_scale(l), sbytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                    out.clear();
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static bool copy_kv_from_host_planes(KvCache& kvc, uint32_t rows,
+                                         const std::vector<ParkedKvPlane>& in, hipStream_t st) {
+        if (rows == 0) return true;
+        if (in.size() != kvc.config().num_layers) return false;
+        for (uint32_t l = 0; l < kvc.config().num_layers; ++l) {
+            const auto& pl = in[l];
+            const size_t dbytes = static_cast<size_t>(rows) * pl.row_bytes;
+            const size_t sbytes = static_cast<size_t>(rows) * pl.scale_row_bytes;
+            if (dbytes > pl.k.size() || dbytes > pl.v.size()) return false;
+            if (hipMemcpyAsync(kvc.layer_k(l), pl.k.data(), dbytes, hipMemcpyHostToDevice, st) != hipSuccess ||
+                hipMemcpyAsync(kvc.layer_v(l), pl.v.data(), dbytes, hipMemcpyHostToDevice, st) != hipSuccess) {
+                return false;
+            }
+            if (sbytes > 0u) {
+                if (sbytes > pl.ks.size() || sbytes > pl.vs.size()) return false;
+                if (hipMemcpyAsync(kvc.layer_k_scale(l), pl.ks.data(), sbytes, hipMemcpyHostToDevice, st) != hipSuccess ||
+                    hipMemcpyAsync(kvc.layer_v_scale(l), pl.vs.data(), sbytes, hipMemcpyHostToDevice, st) != hipSuccess) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool copy_ink_global_to_host_planes(uint32_t rows, std::vector<ParkedKvPlane>& out) const {
+        out.clear();
+        if (rows == 0) return true;
+        if (hipStreamSynchronize(stream) != hipSuccess) return false;
+        const size_t elem = use_inkling_kv_i8 ? 1u : sizeof(uint16_t);
+        const size_t row_b = static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * elem;
+        const size_t sc_row_b = use_inkling_kv_i8
+            ? static_cast<size_t>(cfg.num_key_value_heads) * 4u * sizeof(uint16_t) : 0u;
+        const int64_t full_cap = static_cast<int64_t>(kv_seq_cap);
+        for (size_t slot = 0; slot < inkling_kv_caps.size(); ++slot) {
+            if (inkling_kv_caps[slot] < full_cap) continue; // Local sliding slots live in checkpoint state blobs.
+            ParkedKvPlane pl;
+            pl.row_bytes = row_b;
+            pl.scale_row_bytes = sc_row_b;
+            const size_t dbytes = static_cast<size_t>(rows) * row_b;
+            const size_t sbytes = static_cast<size_t>(rows) * sc_row_b;
+            pl.k.resize(dbytes);
+            pl.v.resize(dbytes);
+            if (hipMemcpy(pl.k.data(), inkling_kv_k[slot], dbytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(pl.v.data(), inkling_kv_v[slot], dbytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                out.clear();
+                return false;
+            }
+            if (sbytes > 0u) {
+                pl.ks.resize(sbytes);
+                pl.vs.resize(sbytes);
+                if (hipMemcpy(pl.ks.data(), inkling_kv_ks[slot], sbytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                    hipMemcpy(pl.vs.data(), inkling_kv_vs[slot], sbytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                    out.clear();
+                    return false;
+                }
+            }
+            out.push_back(std::move(pl));
+        }
+        return true;
+    }
+
+    bool copy_ink_global_from_host_planes(uint32_t rows, const std::vector<ParkedKvPlane>& in) const {
+        if (rows == 0) return true;
+        const int64_t full_cap = static_cast<int64_t>(kv_seq_cap);
+        size_t gi = 0;
+        for (size_t slot = 0; slot < inkling_kv_caps.size(); ++slot) {
+            if (inkling_kv_caps[slot] < full_cap) continue;
+            if (gi >= in.size()) return false;
+            const auto& pl = in[gi++];
+            const size_t dbytes = static_cast<size_t>(rows) * pl.row_bytes;
+            const size_t sbytes = static_cast<size_t>(rows) * pl.scale_row_bytes;
+            if (dbytes > pl.k.size() || dbytes > pl.v.size()) return false;
+            if (hipMemcpyAsync(inkling_kv_k[slot], pl.k.data(), dbytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
+                hipMemcpyAsync(inkling_kv_v[slot], pl.v.data(), dbytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return false;
+            }
+            if (sbytes > 0u) {
+                if (sbytes > pl.ks.size() || sbytes > pl.vs.size()) return false;
+                if (hipMemcpyAsync(inkling_kv_ks[slot], pl.ks.data(), sbytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
+                    hipMemcpyAsync(inkling_kv_vs[slot], pl.vs.data(), sbytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
+                    return false;
+                }
+            }
+        }
+        return gi == in.size();
+    }
+
+    static const HybridPrefixCheckpoint* find_ckpt_in_list(
+        const std::vector<HybridPrefixCheckpoint>& list,
+        HybridArch arch, uint32_t kv_layers, DType kv_dtype,
+        bool is_dory2, uint32_t num_loops, bool last_loop_kv,
+        size_t max_len, bool need_d2_draft, uint32_t d2_loops,
+        bool need_dflare_ctx) {
+        for (auto it = list.rbegin(); it != list.rend(); ++it) {
             if (it->token_len == 0 || it->token_len > max_len) continue;
-            if (it->arch != arch || it->kv_layers != kv.config().num_layers ||
-                it->kv_dtype != kv.config().dtype) continue;
-            if (use_dory2 && (it->num_loops != dory2_rt.num_loops ||
-                              it->last_loop_kv != dory2_rt.last_loop_kv)) continue;
-            if (need_d2_draft && (!it->has_d2_draft || it->d2_draft_loops != d2_draft_loops)) continue;
+            if (it->arch != arch || it->kv_layers != kv_layers || it->kv_dtype != kv_dtype) continue;
+            if (is_dory2 && (it->num_loops != num_loops || it->last_loop_kv != last_loop_kv)) continue;
+            if (need_d2_draft && (!it->has_d2_draft || it->d2_draft_loops != d2_loops)) continue;
             if (need_dflare_ctx && !it->has_dflare_ctx) continue;
             return &(*it);
         }
         return nullptr;
+    }
+
+    bool slot_matches_config(const ParkedPrefixSlot& sl, bool need_d2_draft,
+                             bool need_dflash2, bool need_companion) const {
+        if (sl.arch != hybrid_arch() || sl.kv_layers != kv.config().num_layers ||
+            sl.kv_dtype != kv.config().dtype) return false;
+        if (use_dory2 && (sl.num_loops != dory2_rt.num_loops ||
+                          sl.last_loop_kv != dory2_rt.last_loop_kv)) return false;
+        if (need_d2_draft && (!sl.has_d2_draft || sl.d2_draft_loops != d2_draft_loops)) return false;
+        if (need_dflash2 && !sl.has_dflash2) return false;
+        if (need_companion && !sl.has_companion) return false;
+        return true;
+    }
+
+    bool park_live_conversation(bool run_d2_draft, bool run_dflash2, bool run_companion) {
+        if (parked_budget_bytes == 0 || cached_kv_tokens.size() < 32u) return false;
+        const bool is_hyb = is_hybrid_model();
+        size_t park_len = cached_kv_tokens.size();
+        const HybridPrefixCheckpoint* top_ck = nullptr;
+        if (is_hyb) {
+            top_ck = find_hybrid_ckpt(cached_kv_tokens.size(), run_d2_draft, false);
+            if (!top_ck || top_ck->token_len < 32u) return false;
+            park_len = top_ck->token_len;
+        }
+
+        ParkedPrefixSlot sl;
+        sl.tokens.assign(cached_kv_tokens.begin(), cached_kv_tokens.begin() + static_cast<ptrdiff_t>(park_len));
+        sl.last_used_seq = ++parked_lru_seq;
+        sl.arch = hybrid_arch();
+        sl.kv_layers = kv.config().num_layers;
+        sl.kv_dtype = kv.config().dtype;
+        sl.num_loops = use_dory2 ? dory2_rt.num_loops : 0u;
+        sl.last_loop_kv = use_dory2 ? dory2_rt.last_loop_kv : false;
+        sl.has_d2_draft = run_d2_draft && use_dory2_loop_draft;
+        sl.d2_draft_loops = sl.has_d2_draft ? d2_draft_loops : 0u;
+        sl.has_dflash2 = run_dflash2;
+        sl.has_companion = run_companion;
+        sl.has_dflare_ctx = run_companion && dcfg.dflare && (d_dflare_ctx_row != nullptr);
+
+        if (is_hyb) {
+            // Keep up to 3 checkpoints: top_ck, plus largest < park_len (history), plus earliest pinned (system).
+            for (const auto& ck : hybrid_ckpts) {
+                if (ck.token_len == top_ck->token_len) {
+                    sl.ckpts.push_back(ck);
+                    break;
+                }
+            }
+            const HybridPrefixCheckpoint* hist_ck = nullptr;
+            const HybridPrefixCheckpoint* pin_ck = nullptr;
+            for (const auto& ck : hybrid_ckpts) {
+                if (ck.token_len == 0 || ck.token_len >= park_len) continue;
+                if (sl.has_d2_draft && (!ck.has_d2_draft || ck.d2_draft_loops != sl.d2_draft_loops)) continue;
+                if (ck.pinned_earliest && !pin_ck) pin_ck = &ck;
+                hist_ck = &ck;
+            }
+            if (hist_ck && (!pin_ck || hist_ck->token_len != pin_ck->token_len)) {
+                sl.ckpts.push_back(*hist_ck);
+            }
+            if (pin_ck) sl.ckpts.push_back(*pin_ck);
+            std::sort(sl.ckpts.begin(), sl.ckpts.end(),
+                      [](const HybridPrefixCheckpoint& a, const HybridPrefixCheckpoint& b) {
+                          return a.token_len < b.token_len;
+                      });
+        }
+
+        // Copy KV rows [0..park_len).
+        const uint32_t rows = static_cast<uint32_t>(park_len);
+        if (use_inkling) {
+            if (!copy_ink_global_to_host_planes(rows, sl.target_kv)) return false;
+        } else {
+            if (!copy_kv_to_host_planes(kv, rows, sl.target_kv, stream)) return false;
+        }
+        if (sl.has_d2_draft) {
+            if (!copy_kv_to_host_planes(dory2_draft_kv, rows, sl.draft_kv, stream)) return false;
+        } else if (sl.has_dflash2) {
+            if (!copy_kv_to_host_planes(draft_kv, rows, sl.draft_kv, stream)) return false;
+        } else if (sl.has_companion && draft_kv_valid && draft_ctx_len > 0 &&
+                   static_cast<int64_t>(park_len) > draft_kv_start_pos &&
+                   static_cast<int64_t>(park_len) <= draft_kv_start_pos + draft_ctx_len) {
+            const uint32_t d_rows = static_cast<uint32_t>(static_cast<int64_t>(park_len) - draft_kv_start_pos);
+            if (!copy_kv_to_host_planes(draft_kv, d_rows, sl.draft_kv, stream)) return false;
+            sl.draft_ctx_len = static_cast<int64_t>(d_rows);
+            sl.draft_kv_start_pos = draft_kv_start_pos;
+            sl.draft_kv_valid = true;
+        }
+
+        const size_t sl_bytes = sl.total_bytes();
+        if (sl_bytes > parked_budget_bytes) return false;
+
+        // Replace any existing slot that is an exact match or strict prefix of the outgoing conversation.
+        parked_slots.erase(
+            std::remove_if(parked_slots.begin(), parked_slots.end(),
+                           [&](const ParkedPrefixSlot& ex) {
+                               if (!slot_matches_config(ex, sl.has_d2_draft, sl.has_dflash2, sl.has_companion)) return false;
+                               if (ex.tokens.size() > sl.tokens.size()) return false;
+                               return std::equal(ex.tokens.begin(), ex.tokens.end(), sl.tokens.begin());
+                           }),
+            parked_slots.end());
+
+        parked_slots.push_back(std::move(sl));
+        constexpr size_t kMaxParkedSlots = 8u;
+        auto total_mem = [&]() -> size_t {
+            size_t tot = 0;
+            for (const auto& s : parked_slots) tot += s.total_bytes();
+            return tot;
+        };
+        while (parked_slots.size() > 1u &&
+               (parked_slots.size() > kMaxParkedSlots || total_mem() > parked_budget_bytes)) {
+            auto victim = std::min_element(parked_slots.begin(), parked_slots.end(),
+                                           [](const ParkedPrefixSlot& a, const ParkedPrefixSlot& b) {
+                                               return a.last_used_seq < b.last_used_seq;
+                                           });
+            parked_slots.erase(victim);
+        }
+        return true;
+    }
+
+    int find_best_parked_slot(const std::vector<int32_t>& prompt_ids,
+                              bool need_d2_draft, bool need_dflash2, bool need_companion,
+                              int64_t prompt_tail_start,
+                              size_t& out_hit_len, bool& out_draft_hit) const {
+        out_hit_len = 0;
+        out_draft_hit = false;
+        int best_idx = -1;
+        uint64_t best_seq = 0;
+        const bool is_hyb = is_hybrid_model();
+        const bool need_df_ctx = need_companion && dcfg.dflare && (d_dflare_ctx_row != nullptr);
+        for (size_t i = 0; i < parked_slots.size(); ++i) {
+            const auto& sl = parked_slots[i];
+            if (!slot_matches_config(sl, need_d2_draft, need_dflash2, need_companion)) continue;
+            size_t lcp = longest_common_prefix(sl.tokens, prompt_ids);
+            if (lcp >= prompt_ids.size()) lcp = prompt_ids.size() - 1;
+            if (lcp == 0) continue;
+            size_t cand_len = 0;
+            bool cand_dhit = false;
+            if (is_hyb) {
+                const HybridPrefixCheckpoint* ck = find_ckpt_in_list(
+                    sl.ckpts, sl.arch, sl.kv_layers, sl.kv_dtype,
+                    use_dory2, sl.num_loops, sl.last_loop_kv,
+                    lcp, need_d2_draft, sl.d2_draft_loops, false);
+                if (ck && need_companion) {
+                    const size_t L = ck->token_len;
+                    const bool in_dwin =
+                        sl.draft_kv_valid &&
+                        static_cast<int64_t>(L) > sl.draft_kv_start_pos &&
+                        static_cast<int64_t>(L) <= sl.draft_kv_start_pos + sl.draft_ctx_len &&
+                        (!need_df_ctx || ck->has_dflare_ctx);
+                    if (in_dwin) {
+                        cand_dhit = true;
+                    } else if (static_cast<int64_t>(L) > prompt_tail_start) {
+                        ck = find_ckpt_in_list(
+                            sl.ckpts, sl.arch, sl.kv_layers, sl.kv_dtype,
+                            use_dory2, sl.num_loops, sl.last_loop_kv,
+                            static_cast<size_t>(prompt_tail_start), need_d2_draft, sl.d2_draft_loops, false);
+                    }
+                }
+                if (ck) cand_len = ck->token_len;
+            } else {
+                cand_len = lcp;
+                if (need_companion) {
+                    const bool in_dwin =
+                        sl.draft_kv_valid &&
+                        static_cast<int64_t>(cand_len) > sl.draft_kv_start_pos &&
+                        static_cast<int64_t>(cand_len) <= sl.draft_kv_start_pos + sl.draft_ctx_len;
+                    if (in_dwin) {
+                        cand_dhit = true;
+                    } else if (static_cast<int64_t>(cand_len) > prompt_tail_start) {
+                        cand_len = static_cast<size_t>(prompt_tail_start);
+                    }
+                }
+            }
+            if (cand_len > out_hit_len || (cand_len > 0 && cand_len == out_hit_len && sl.last_used_seq > best_seq)) {
+                out_hit_len = cand_len;
+                out_draft_hit = cand_dhit;
+                best_idx = static_cast<int>(i);
+                best_seq = sl.last_used_seq;
+            }
+        }
+        return best_idx;
+    }
+
+    const HybridPrefixCheckpoint* find_hybrid_ckpt(size_t max_len, bool need_d2_draft,
+                                                   bool need_dflare_ctx) const {
+        return find_ckpt_in_list(
+            hybrid_ckpts, hybrid_arch(), kv.config().num_layers, kv.config().dtype,
+            use_dory2, use_dory2 ? dory2_rt.num_loops : 0u,
+            use_dory2 ? dory2_rt.last_loop_kv : false,
+            max_len, need_d2_draft, d2_draft_loops, need_dflare_ctx);
     }
 
     void clear_prefix_cache_unlocked() {
@@ -7150,6 +7505,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     Impl& s = *eng->impl_;
     s.eng_cfg = cfg_in;
     s.eng_cfg.max_seq = std::max<uint32_t>(64u, s.eng_cfg.max_seq);
+    if (const char* env_ram = std::getenv("LOOM_PREFIX_CACHE_RAM_MB"); env_ram && env_ram[0]) {
+        const long mb = std::strtol(env_ram, nullptr, 10);
+        s.parked_budget_bytes = (mb > 0) ? (static_cast<size_t>(mb) * 1024ull * 1024ull) : 0ull;
+    }
     s.chunk_size = s.eng_cfg.chunk_size;
 
     s.dev_idx = select_hip_device(s.eng_cfg.target_arch, s.eng_cfg.device_index, s.dev_name, s.dev_arch);
@@ -9744,6 +10103,7 @@ Status LoomEngine::generate_audio(const std::vector<int32_t>& prompt_ids, int ma
 void LoomEngine::clear_prefix_cache() {
     std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->clear_prefix_cache_unlocked();
+    impl_->parked_slots.clear();
 }
 
 Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
@@ -10115,41 +10475,150 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         ? std::max<int64_t>(0, static_cast<int64_t>(req.prompt_ids.size()) - s.draft_window_eff)
         : 0;
 
-    // 2. In-VRAM longest-common-prefix reuse (when disk cache didn't hit).
-    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty()) {
-        size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
-        // Always execute at least the last prompt token so h_logits is freshly computed.
-        if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
-        if (s.is_hybrid_model()) {
-            const bool need_d2 = run_dory2_loop_draft;
-            const bool need_df_ctx = run_companion && s.dcfg.dflare && (s.d_dflare_ctx_row != nullptr);
-            const HybridPrefixCheckpoint* ck = nullptr;
+    // 2. In-VRAM live LCP reuse + host-RAM multi-slot LRU swap-in (when disk cache didn't hit).
+    if (!prefix_hit && req.reuse_prefix) {
+        const bool need_d2 = run_dory2_loop_draft;
+        const bool need_df_ctx = run_companion && s.dcfg.dflare && (s.d_dflare_ctx_row != nullptr);
+        const bool is_hyb = s.is_hybrid_model();
+
+        // Probe live VRAM slot without mutating state yet.
+        size_t live_hit_len = 0;
+        bool live_dhit = false;
+        const HybridPrefixCheckpoint* live_ck = nullptr;
+        if (!s.cached_kv_tokens.empty()) {
+            size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
+            if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
             if (lcp > 0) {
-                ck = s.find_hybrid_ckpt(lcp, need_d2, false);
-                if (ck && run_companion) {
-                    const size_t L = ck->token_len;
-                    const bool in_dwin =
-                        s.draft_kv_valid &&
-                        static_cast<int64_t>(L) > s.draft_kv_start_pos &&
-                        static_cast<int64_t>(L) <= s.draft_kv_start_pos + s.draft_ctx_len &&
-                        (!need_df_ctx || ck->has_dflare_ctx);
-                    if (in_dwin) {
-                        draft_prefix_hit = true;
-                    } else if (static_cast<int64_t>(L) > prompt_tail_start) {
-                        ck = s.find_hybrid_ckpt(static_cast<size_t>(prompt_tail_start), need_d2, false);
+                if (is_hyb) {
+                    live_ck = s.find_hybrid_ckpt(lcp, need_d2, false);
+                    if (live_ck && run_companion) {
+                        const size_t L = live_ck->token_len;
+                        const bool in_dwin =
+                            s.draft_kv_valid &&
+                            static_cast<int64_t>(L) > s.draft_kv_start_pos &&
+                            static_cast<int64_t>(L) <= s.draft_kv_start_pos + s.draft_ctx_len &&
+                            (!need_df_ctx || live_ck->has_dflare_ctx);
+                        if (in_dwin) live_dhit = true;
+                        else if (static_cast<int64_t>(L) > prompt_tail_start) {
+                            live_ck = s.find_hybrid_ckpt(static_cast<size_t>(prompt_tail_start), need_d2, false);
+                        }
+                    }
+                    if (live_ck) live_hit_len = live_ck->token_len;
+                } else {
+                    live_hit_len = lcp;
+                    if (run_companion) {
+                        const bool in_dwin =
+                            s.draft_kv_valid &&
+                            static_cast<int64_t>(live_hit_len) > s.draft_kv_start_pos &&
+                            static_cast<int64_t>(live_hit_len) <= s.draft_kv_start_pos + s.draft_ctx_len;
+                        if (in_dwin) live_dhit = true;
+                        else if (static_cast<int64_t>(live_hit_len) > prompt_tail_start) {
+                            live_hit_len = static_cast<size_t>(prompt_tail_start);
+                        }
                     }
                 }
             }
-            if (ck && ck->token_len > 0) {
-                const size_t L = ck->token_len;
+        }
+
+        // Probe parked host-RAM LRU slots; swap in if one matches strictly more tokens than live VRAM.
+        size_t parked_hit_len = 0;
+        bool parked_dhit = false;
+        const int parked_idx = (s.parked_budget_bytes > 0 && !s.parked_slots.empty())
+            ? s.find_best_parked_slot(req.prompt_ids, need_d2, run_dflash2, run_companion,
+                                      prompt_tail_start, parked_hit_len, parked_dhit)
+            : -1;
+
+        if (parked_idx >= 0 && parked_hit_len > live_hit_len) {
+            ParkedPrefixSlot chosen = std::move(s.parked_slots[static_cast<size_t>(parked_idx)]);
+            s.parked_slots.erase(s.parked_slots.begin() + parked_idx);
+            // Save outgoing live conversation before overwriting VRAM.
+            (void)s.park_live_conversation(run_dory2_loop_draft, run_dflash2, run_companion);
+
+            const size_t L = parked_hit_len;
+            const uint32_t rows = static_cast<uint32_t>(L);
+            const bool kv_ok = s.use_inkling
+                ? s.copy_ink_global_from_host_planes(rows, chosen.target_kv)
+                : s.copy_kv_from_host_planes(s.kv, rows, chosen.target_kv, s.stream);
+            if (!kv_ok) {
+                s.clear_prefix_cache_unlocked();
+                return Status::error(StatusCode::BackendError, "failed restoring parked prefix KV");
+            }
+            if (is_hyb) {
+                const HybridPrefixCheckpoint* ck = s.find_ckpt_in_list(
+                    chosen.ckpts, chosen.arch, chosen.kv_layers, chosen.kv_dtype,
+                    s.use_dory2, chosen.num_loops, chosen.last_loop_kv,
+                    L, need_d2, chosen.d2_draft_loops, false);
+                if (!ck) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::Internal, "parked hybrid checkpoint vanished");
+                }
+                if (!s.copy_spans_h2d(s.collect_target_state_spans(), ck->target_blobs, s.stream)) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "failed restoring parked hybrid state");
+                }
+                if (need_d2) {
+                    if (!s.copy_kv_from_host_planes(s.dory2_draft_kv, rows, chosen.draft_kv, s.stream) ||
+                        !s.copy_spans_h2d(s.collect_draft_state_spans(true), ck->draft_blobs, s.stream)) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "failed restoring parked Dory2 draft prefix");
+                    }
+                    if (Status st = s.dory2_draft_kv.truncate(static_cast<int32_t>(L), s.stream); !st) return st;
+                    d2_draft_prefix_hit = true;
+                }
+                if (run_dflash2) {
+                    if (!s.copy_kv_from_host_planes(s.draft_kv, rows, chosen.draft_kv, s.stream)) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "failed restoring parked DFlash2 draft KV");
+                    }
+                    if (Status st = s.draft_kv.truncate(static_cast<int32_t>(L), s.stream); !st) return st;
+                    dflash2_prefix_hit = true;
+                }
+                if (need_df_ctx && parked_dhit) {
+                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, ck->dflare_ctx_blob.data(),
+                                               ck->dflare_ctx_blob.size(), hipMemcpyHostToDevice, s.stream),
+                                "H2D parked dflare ctx restore")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "failed restoring parked DFlare ctx row");
+                    }
+                }
+                s.hybrid_ckpts = std::move(chosen.ckpts);
+                s.trim_hybrid_ckpts_after(L);
+            } else {
+                s.hybrid_ckpts.clear();
+            }
+            if (Status st = s.kv.truncate(static_cast<int32_t>(L), s.stream); !st) return st;
+            if (parked_dhit) {
+                const int64_t new_dlen = static_cast<int64_t>(L) - chosen.draft_kv_start_pos;
+                if (!s.copy_kv_from_host_planes(s.draft_kv, static_cast<uint32_t>(new_dlen), chosen.draft_kv, s.stream)) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "failed restoring parked companion draft KV");
+                }
+                if (Status st = s.draft_kv.truncate(static_cast<int32_t>(new_dlen), s.stream); !st) return st;
+                s.draft_ctx_len = new_dlen;
+                s.draft_kv_start_pos = chosen.draft_kv_start_pos;
+                s.draft_kv_valid = true;
+                draft_prefix_hit = true;
+            } else if (run_companion) {
+                s.draft_ctx_len = 0;
+                s.draft_kv_start_pos = prompt_tail_start;
+            }
+            s.cached_kv_tokens.assign(chosen.tokens.begin(), chosen.tokens.begin() + static_cast<ptrdiff_t>(L));
+            pf_pos = L;
+            prefix_hit = true;
+            prefix_hit_len = static_cast<int64_t>(L);
+            out.cached_tokens = L;
+        } else if (live_hit_len > 0) {
+            const size_t L = live_hit_len;
+            draft_prefix_hit = live_dhit;
+            if (is_hyb) {
                 const auto tspans = s.collect_target_state_spans();
-                if (!s.copy_spans_h2d(tspans, ck->target_blobs, s.stream)) {
+                if (!s.copy_spans_h2d(tspans, live_ck->target_blobs, s.stream)) {
                     s.clear_prefix_cache_unlocked();
                     return Status::error(StatusCode::BackendError, "failed restoring hybrid prefix state");
                 }
                 if (need_d2) {
                     const auto dspans = s.collect_draft_state_spans(true);
-                    if (!s.copy_spans_h2d(dspans, ck->draft_blobs, s.stream)) {
+                    if (!s.copy_spans_h2d(dspans, live_ck->draft_blobs, s.stream)) {
                         s.clear_prefix_cache_unlocked();
                         return Status::error(StatusCode::BackendError, "failed restoring Dory2 draft prefix state");
                     }
@@ -10161,57 +10630,32 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     dflash2_prefix_hit = true;
                 }
                 if (need_df_ctx && draft_prefix_hit) {
-                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, ck->dflare_ctx_blob.data(),
-                                               ck->dflare_ctx_blob.size(), hipMemcpyHostToDevice, s.stream),
+                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, live_ck->dflare_ctx_blob.data(),
+                                               live_ck->dflare_ctx_blob.size(), hipMemcpyHostToDevice, s.stream),
                                 "H2D dflare ctx restore")) {
                         s.clear_prefix_cache_unlocked();
                         return Status::error(StatusCode::BackendError, "failed restoring DFlare ctx row");
                     }
                 }
-                if (Status st = s.kv.truncate(static_cast<int32_t>(L), s.stream); !st) return st;
-                if (draft_prefix_hit) {
-                    const int64_t new_dlen = static_cast<int64_t>(L) - s.draft_kv_start_pos;
-                    if (Status st = s.draft_kv.truncate(static_cast<int32_t>(new_dlen), s.stream); !st) return st;
-                    s.draft_ctx_len = new_dlen;
-                } else if (run_companion) {
-                    s.draft_ctx_len = 0;
-                    s.draft_kv_start_pos = prompt_tail_start;
-                }
                 s.trim_hybrid_ckpts_after(L);
-                pf_pos = L;
-                prefix_hit = true;
-                prefix_hit_len = static_cast<int64_t>(L);
-                out.cached_tokens = L;
-            } else {
-                s.hybrid_ckpts.clear();
             }
+            if (Status st = s.kv.truncate(static_cast<int32_t>(L), s.stream); !st) return st;
+            if (draft_prefix_hit) {
+                const int64_t new_dlen = static_cast<int64_t>(L) - s.draft_kv_start_pos;
+                if (Status st = s.draft_kv.truncate(static_cast<int32_t>(new_dlen), s.stream); !st) return st;
+                s.draft_ctx_len = new_dlen;
+            } else if (run_companion) {
+                s.draft_ctx_len = 0;
+                s.draft_kv_start_pos = prompt_tail_start;
+            }
+            pf_pos = L;
+            prefix_hit = true;
+            prefix_hit_len = static_cast<int64_t>(L);
+            out.cached_tokens = L;
         } else {
-            if (run_companion) {
-                const bool lcp_in_draft_win =
-                    s.draft_kv_valid &&
-                    static_cast<int64_t>(lcp) > s.draft_kv_start_pos &&
-                    static_cast<int64_t>(lcp) <= s.draft_kv_start_pos + s.draft_ctx_len;
-                if (lcp_in_draft_win) {
-                    draft_prefix_hit = true;
-                } else if (static_cast<int64_t>(lcp) > prompt_tail_start) {
-                    lcp = static_cast<size_t>(prompt_tail_start);
-                }
-            }
-            if (lcp > 0) {
-                if (Status st = s.kv.truncate(static_cast<int32_t>(lcp), s.stream); !st) return st;
-                if (draft_prefix_hit) {
-                    const int64_t new_dlen = static_cast<int64_t>(lcp) - s.draft_kv_start_pos;
-                    if (Status st = s.draft_kv.truncate(static_cast<int32_t>(new_dlen), s.stream); !st) return st;
-                    s.draft_ctx_len = new_dlen;
-                } else if (run_companion) {
-                    s.draft_ctx_len = 0;
-                    s.draft_kv_start_pos = prompt_tail_start;
-                }
-                pf_pos = lcp;
-                prefix_hit = true;
-                prefix_hit_len = static_cast<int64_t>(lcp);
-                out.cached_tokens = lcp;
-            }
+            // Complete miss: park outgoing live conversation in host RAM before overwriting VRAM.
+            (void)s.park_live_conversation(run_dory2_loop_draft, run_dflash2, run_companion);
+            s.hybrid_ckpts.clear();
         }
     }
     if (!draft_prefix_hit) {

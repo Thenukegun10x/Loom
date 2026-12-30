@@ -901,7 +901,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         messages = it->second.conversation;
     }
     if (!instructions.empty()) {
-        if (!messages.empty() && messages[0].role == "system") {
+        if (!messages.empty() && (messages[0].role == "system" || messages[0].role == "developer")) {
             messages[0].content = instructions;
         } else {
             messages.insert(messages.begin(), ChatMessage{"system", instructions, "", {}});
@@ -1084,11 +1084,12 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             if (!std::equal(pfx_ids.begin(), pfx_ids.end(), prompt_ids.begin())) return;
             prefix_checkpoints.push_back(pfx_ids.size());
         };
-        if (messages[0].role == "system" || !tools_json.empty()) {
+        const bool first_is_sys = (messages[0].role == "system" || messages[0].role == "developer");
+        if (first_is_sys || !tools_json.empty()) {
             ChatRenderOptions sys_opts = r_opts;
             sys_opts.add_generation_prompt = false;
             std::vector<ChatMessage> sys_msgs;
-            if (messages[0].role == "system") sys_msgs.push_back(messages[0]);
+            if (first_is_sys) sys_msgs.push_back(messages[0]);
             add_ckpt_if_prefix(render_chat_prompt(sys_msgs, sys_opts), 64u, 0u);
         }
         ChatRenderOptions hist_opts = r_opts;
