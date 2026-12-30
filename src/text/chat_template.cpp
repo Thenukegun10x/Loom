@@ -1108,6 +1108,160 @@ bool lfm3_default_enable_thinking(std::string_view hint) {
     return hint.find("enable_thinking | default(false)") == std::string_view::npos;
 }
 
+void append_dory2_extra_keys(std::string& out, const JsonValue& dict,
+                             const std::vector<std::string_view>& handled) {
+    if (!dict.is_object()) return;
+    const auto& obj = std::get<JsonObject>(dict.v);
+    for (const auto& [k, v] : obj) {
+        bool is_handled = false;
+        for (std::string_view hk : handled) {
+            if (k == hk) { is_handled = true; break; }
+        }
+        if (is_handled) continue;
+        out.append("\n<");
+        out.append(k);
+        out.push_back('>');
+        if (v.is_object() || v.is_array()) {
+            out.append(json_tojson_value(v));
+        } else if (v.is_string()) {
+            out.append(std::get<std::string>(v.v));
+        } else if (v.is_bool()) {
+            out.append(std::get<bool>(v.v) ? "True" : "False");
+        } else if (v.is_null()) {
+            out.append("None");
+        } else {
+            out.append(json_compact_value(v));
+        }
+        out.append("</");
+        out.append(k);
+        out.push_back('>');
+    }
+}
+
+std::string format_dory2_tools_block(const std::vector<std::string>& tools_json) {
+    std::string out = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+    for (const std::string& tj : tools_json) {
+        JsonValue root;
+        JsonParser parser(tj, 32u);
+        if (!parser.parse(root) || !root.is_object()) continue;
+        const JsonValue* fn_v = &root;
+        if (const JsonValue* nested = root.get("function"); nested && nested->is_object()) {
+            fn_v = nested;
+        }
+        const JsonValue* name_v = fn_v->get("name");
+        const std::string name = (name_v && name_v->is_string()) ? std::get<std::string>(name_v->v) : std::string();
+        out.append("\n<function>\n<name>");
+        out.append(name);
+        out.append("</name>");
+        if (const JsonValue* desc_v = fn_v->get("description"); desc_v && desc_v->is_string()) {
+            out.append("\n<description>");
+            out.append(trim_ws(std::get<std::string>(desc_v->v)));
+            out.append("</description>");
+        }
+        out.append("\n<parameters>");
+        const JsonValue* params_v = fn_v->get("parameters");
+        if (params_v && params_v->is_object()) {
+            if (const JsonValue* props_v = params_v->get("properties"); props_v && props_v->is_object()) {
+                for (const auto& [pname, pf] : std::get<JsonObject>(props_v->v)) {
+                    out.append("\n<parameter>\n<name>");
+                    out.append(pname);
+                    out.append("</name>");
+                    if (pf.is_object()) {
+                        if (const JsonValue* tv = pf.get("type")) {
+                            out.append("\n<type>");
+                            out.append(tv->is_string() ? std::get<std::string>(tv->v) : json_compact_value(*tv));
+                            out.append("</type>");
+                        }
+                        if (const JsonValue* dv = pf.get("description"); dv && dv->is_string()) {
+                            out.append("\n<description>");
+                            out.append(trim_ws(std::get<std::string>(dv->v)));
+                            out.append("</description>");
+                        }
+                        if (const JsonValue* ev = pf.get("enum")) {
+                            out.append("\n<enum>");
+                            out.append(json_tojson_value(*ev));
+                            out.append("</enum>");
+                        }
+                        append_dory2_extra_keys(out, pf, {"name", "type", "description", "enum"});
+                    }
+                    out.append("\n</parameter>");
+                }
+            }
+            append_dory2_extra_keys(out, *params_v, {"type", "properties", "required"});
+            if (const JsonValue* req_v = params_v->get("required")) {
+                out.append("\n<required>");
+                out.append(json_tojson_value(*req_v));
+                out.append("</required>");
+            }
+        }
+        out.append("\n</parameters>");
+        append_dory2_extra_keys(out, *fn_v, {"type", "name", "description", "parameters"});
+        out.append("\n</function>");
+    }
+    out.append(
+        "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+        "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+        "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+        "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+        "</IMPORTANT>");
+    return out;
+}
+
+std::string format_dory2_tool_calls(const std::vector<ToolCallItem>& calls) {
+    std::string out;
+    for (const auto& tc : calls) {
+        out.append("<tool_call>\n<function=");
+        out.append(tc.name);
+        out.append(">\n");
+        bool wrote = false;
+        if (!tc.arguments_json.empty()) {
+            JsonValue parsed;
+            JsonParser ap(tc.arguments_json, 32u);
+            if (ap.parse(parsed) && parsed.is_object()) {
+                const auto& obj = std::get<JsonObject>(parsed.v);
+                std::vector<std::string> keys;
+                keys.reserve(obj.size());
+                for (const auto& [k, _] : obj) keys.push_back(k);
+                std::sort(keys.begin(), keys.end());
+                for (const std::string& k : keys) {
+                    const JsonValue& v = obj.at(k);
+                    out.append("<parameter=");
+                    out.append(k);
+                    out.append(">\n");
+                    if (v.is_string()) {
+                        out.append(std::get<std::string>(v.v));
+                    } else if (v.is_bool()) {
+                        out.append(std::get<bool>(v.v) ? "True" : "False");
+                    } else if (v.is_null()) {
+                        out.append("None");
+                    } else if (v.is_object() || v.is_array()) {
+                        out.append(json_tojson_value(v));
+                    } else {
+                        out.append(json_compact_value(v));
+                    }
+                    out.append("\n</parameter>\n");
+                }
+                wrote = true;
+            }
+        }
+        if (!wrote) {
+            for (const auto& kv : tc.params) {
+                out.append("<parameter=");
+                out.append(kv.first);
+                out.append(">\n");
+                out.append(kv.second);
+                out.append("\n</parameter>\n");
+            }
+        }
+        out.append("</function>\n</tool_call>\n");
+    }
+    return out;
+}
+
 std::string format_inkling2_tool_declare(const std::vector<std::string>& tools_json) {
     std::string out = "<|message_system|>tool_declare<|content_xml|>[";
     for (size_t i = 0; i < tools_json.size(); ++i) {
@@ -1196,6 +1350,11 @@ ChatTemplateKind detect_chat_template_kind(std::string_view template_hint) {
         template_hint.find("<parameter=") != std::string_view::npos &&
         template_hint.find("render_tool_calls") != std::string_view::npos) {
         return ChatTemplateKind::Lfm3;
+    }
+    if (template_hint.find("render_extra_keys") != std::string_view::npos &&
+        template_hint.find("truncate_history_thinking") != std::string_view::npos &&
+        template_hint.find("<parameter=") != std::string_view::npos) {
+        return ChatTemplateKind::Dory2;
     }
     if (template_hint.find("<|im_start|>") != std::string_view::npos) {
         return ChatTemplateKind::ChatML;
@@ -1544,6 +1703,104 @@ std::string render_chat_prompt(const std::vector<ChatMessage>& messages, const C
             } else {
                 out.append("<think></think>");
             }
+        }
+        return out;
+    }
+
+    if (kind == ChatTemplateKind::Dory2) {
+        std::string out;
+        if (!opts.bos_token.empty()) out.append(opts.bos_token);
+
+        const bool first_is_sys = !messages.empty() && (normalize_role(messages[0].role) == "system");
+        std::string sys_prompt = first_is_sys ? messages[0].content : std::string();
+        out.append("<|im_start|>system\n");
+        out.append(sys_prompt);
+        if (!opts.tools_json.empty()) {
+            if (!sys_prompt.empty()) out.append("\n\n");
+            out.append(format_dory2_tools_block(opts.tools_json));
+        }
+        out.append("<|im_end|>\n");
+
+        const size_t start_idx = first_is_sys ? 1 : 0;
+        int64_t last_user_idx = -1;
+        for (size_t i = start_idx; i < messages.size(); ++i) {
+            if (normalize_role(messages[i].role) == "user") {
+                last_user_idx = static_cast<int64_t>(i);
+            }
+        }
+        const bool think_enabled = (opts.enable_thinking != 0);
+
+        for (size_t i = start_idx; i < messages.size(); ++i) {
+            const std::string role = normalize_role(messages[i].role);
+            if (role == "assistant") {
+                std::string content;
+                if (!trim_ws(messages[i].reasoning_content).empty()) {
+                    content = "<think>\n" + messages[i].reasoning_content + "</think>" + messages[i].content;
+                } else {
+                    content = messages[i].content;
+                    if (content.find("<think>") == std::string::npos &&
+                        content.find("</think>") == std::string::npos) {
+                        content = "<think></think>" + content;
+                    }
+                }
+                const bool keep_thinking = !(static_cast<int64_t>(i) < last_user_idx);
+                if (!messages[i].tool_calls.empty()) {
+                    out.append("<|im_start|>assistant\n");
+                    if (!trim_ws(content).empty()) {
+                        if (keep_thinking) {
+                            out.append(trim_ws(content));
+                            out.push_back('\n');
+                        } else {
+                            std::string c = content;
+                            if (const size_t close_pos = c.find("</think>"); close_pos != std::string::npos) {
+                                c = c.substr(close_pos + 8);
+                            } else if (const size_t open_pos = c.find("<think>"); open_pos != std::string::npos) {
+                                c = c.substr(0, open_pos);
+                            }
+                            out.append("<think></think>");
+                            out.append(c);
+                            out.push_back('\n');
+                        }
+                    } else {
+                        out.append("<think></think>");
+                    }
+                    out.append(format_dory2_tool_calls(messages[i].tool_calls));
+                    out.append("<|im_end|>\n");
+                } else if (keep_thinking) {
+                    out.append("<|im_start|>assistant\n");
+                    out.append(trim_ws(content));
+                    out.append("<|im_end|>\n");
+                } else {
+                    std::string c = content;
+                    if (c.find("<think>") != std::string::npos && c.find("</think>") != std::string::npos) {
+                        const size_t close_pos = c.rfind("</think>");
+                        c = "<think></think>" + c.substr(close_pos + 8);
+                    }
+                    const std::string_view ct = trim_ws(c);
+                    out.append("<|im_start|>assistant\n");
+                    if (!ct.empty()) out.append(ct);
+                    out.append("<|im_end|>\n");
+                }
+            } else if (role == "tool") {
+                const bool prev_is_tool = (i > start_idx) && (normalize_role(messages[i - 1].role) == "tool");
+                const bool next_is_tool = (i + 1 < messages.size()) && (normalize_role(messages[i + 1].role) == "tool");
+                if (!prev_is_tool) out.append("<|im_start|>user\n");
+                out.append("<tool_response>\n");
+                out.append(messages[i].content);
+                out.append("\n</tool_response>\n");
+                if (!next_is_tool) out.append("<|im_end|>\n");
+            } else {
+                out.append("<|im_start|>");
+                out.append(role);
+                out.push_back('\n');
+                out.append(messages[i].content);
+                out.append("<|im_end|>\n");
+            }
+        }
+
+        if (opts.add_generation_prompt) {
+            out.append(think_enabled ? "<|im_start|>assistant\n<think>\n"
+                                     : "<|im_start|>assistant\n<think></think>");
         }
         return out;
     }

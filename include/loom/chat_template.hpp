@@ -33,6 +33,7 @@ enum class ChatTemplateKind : uint8_t {
     Inkling2 = 4, // <|message_system|><|content_text|>Thinking effort level: ...<|end_message|>
     Lfm2 = 5,     // ChatML + List of tools + <|tool_call_start|>[fn(k='v')]<|tool_call_end|>
     Lfm3 = 6,     // ChatML + <tools> JSON lines + <tool_call><function=fn><parameter=k>...</parameter></function></tool_call>
+    Dory2 = 7,    // ChatML + always-present system turn + XML <tools><function><name>... + <think>\n default
 };
 
 struct ChatRenderOptions {

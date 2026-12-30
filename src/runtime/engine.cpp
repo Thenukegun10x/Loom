@@ -976,7 +976,8 @@ Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& c
                                  const WeightStore& weights, const LoomContainer* loom_c,
                                  void* hidden_ptr,
                                  Graph& out_graph, std::vector<InputBind>& out_binds,
-                                 int32_t act_group_override = -1) {
+                                 int32_t act_group_override = -1,
+                                 const char* norm_weight_name = "model.embedding_norm.weight") {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -995,7 +996,7 @@ Status build_lfm3_lm_head_graph(const OpsetRegistry& opset, const ModelConfig& c
     // d_h_last is a single hidden row; this graph always runs M=1.
     if (Status st = bind_in("hidden", TensorDesc::make_dense(DType::BF16, {1, H}),
                             hidden_ptr, h); !st) return st;
-    if (Status st = bind_w("model.embedding_norm.weight", w_norm); !st) return st;
+    if (Status st = bind_w(norm_weight_name ? norm_weight_name : "model.embedding_norm.weight", w_norm); !st) return st;
     AttrMap na;
     na.set("eps", cfg.rms_norm_eps);
     std::vector<uint32_t> tmp;
@@ -1560,6 +1561,611 @@ Status build_lfm3_decoder_graph(const OpsetRegistry& opset, const ModelConfig& c
         if (Status st = gb.mark_output(amax[0], "greedy_tok"); !st) return st;
     }
     if (Status st = mark_lfm3_taps(); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+// Dory2 looped hybrid runtime state (precomputed loop conditioning + per-loop GDP/conv states).
+struct Dory2LayerCondPtrs {
+    void* scale_in = nullptr;  // [H] BF16: 1 + gamma_head(c)
+    void* beta_in = nullptr;   // [H] BF16: beta_head(c)
+    void* ad_gate = nullptr;   // [R] BF16: adapter_gate(c)
+    void* gate_out = nullptr;  // [H] BF16: 1 + gate_head(c)
+};
+
+struct Dory2SeamCondPtrs {
+    void* entry_gamma = nullptr;  // [H] BF16: 1 + entry_gamma(c)
+    void* entry_beta = nullptr;   // [H] BF16: entry_beta(c)
+    void* input_mix = nullptr;    // [H] BF16: input_mix(c)
+    void* exit_gate = nullptr;    // [H] BF16: (loop==0 ? 1 : 0) + exit_gate(c)
+};
+
+struct Dory2RuntimeState {
+    uint32_t num_loops = 4u;
+    bool last_loop_kv = false;
+    void* cond_slab = nullptr;
+    size_t cond_bytes = 0;
+    void* gdp_slab = nullptr;
+    size_t gdp_bytes = 0;
+    void* conv_slab = nullptr;
+    size_t conv_bytes = 0;
+    void* su_base_alpha = nullptr;  // [H] BF16: softplus(base_alpha_raw)
+
+    // Indexed by (loop * n_rec + (l - n_in)) for recurrent layers, and output pass at end.
+    std::vector<Dory2LayerCondPtrs> rec_cond;
+    std::vector<Dory2LayerCondPtrs> out_cond;
+    std::vector<Dory2SeamCondPtrs> seam_cond;
+
+    // Slot maps (indexed sequentially by GDP layer execution order across input/loops/output).
+    uint32_t n_gdp_in = 0, n_gdp_rec = 0, n_gdp_out = 0;
+    uint32_t n_attn_in = 0, n_attn_rec = 0, n_attn_out = 0;
+    std::vector<void*> gdp_state_ptrs;
+    std::vector<void*> conv_v_ptrs;
+    std::vector<void*> conv_k_ptrs;
+    std::vector<void*> conv_q_ptrs;
+
+    void release() {
+        if (cond_slab) { (void)hipFree(cond_slab); cond_slab = nullptr; }
+        if (gdp_slab) { (void)hipFree(gdp_slab); gdp_slab = nullptr; }
+        if (conv_slab) { (void)hipFree(conv_slab); conv_slab = nullptr; }
+        su_base_alpha = nullptr;
+        rec_cond.clear();
+        out_cond.clear();
+        seam_cond.clear();
+        gdp_state_ptrs.clear();
+        conv_v_ptrs.clear();
+        conv_k_ptrs.clear();
+        conv_q_ptrs.clear();
+    }
+};
+
+static inline float dory2_bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline uint16_t dory2_f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+static inline void dory2_sinusoidal(float v, uint32_t dim, std::vector<float>& out, size_t off) {
+    const uint32_t half = dim / 2u;
+    const float log100 = std::log(100.0f);
+    for (uint32_t i = 0; i < half; ++i) {
+        const float freq = std::exp(-log100 * static_cast<float>(i) / static_cast<float>(half));
+        const float a = v * freq * 100.0f;
+        out[off + i] = std::cos(a);
+        out[off + half + i] = std::sin(a);
+    }
+}
+
+static Status dory2_dl_bf16(const WeightStore& weights, const std::string& name, std::vector<float>& out) {
+    const WeightTensor* wt = weights.find(name);
+    if (!wt || wt->desc.dtype != DType::BF16) {
+        return Status::error(StatusCode::NotFound, "missing BF16 Dory2 weight: " + name);
+    }
+    size_t n = 0;
+    if (!wt->desc.numel(n)) return Status::error(StatusCode::VerifyFailed, "bad numel: " + name);
+    std::vector<uint16_t> raw(n);
+    if (hipMemcpy(raw.data(), wt->device_ptr, n * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) {
+        return Status::error(StatusCode::BackendError, "hipMemcpy D2H failed: " + name);
+    }
+    out.resize(n);
+    for (size_t i = 0; i < n; ++i) out[i] = dory2_bf16_to_f32(raw[i]);
+    return Status::ok();
+}
+
+static void dory2_lin_f32(const std::vector<float>& W, const std::vector<float>* b,
+                          uint32_t out_d, uint32_t in_d,
+                          const std::vector<float>& x, std::vector<float>& y) {
+    y.resize(out_d);
+    for (uint32_t o = 0; o < out_d; ++o) {
+        const float* wr = W.data() + static_cast<size_t>(o) * in_d;
+        double acc = b ? static_cast<double>((*b)[o]) : 0.0;
+        for (uint32_t i = 0; i < in_d; ++i) acc += static_cast<double>(wr[i]) * static_cast<double>(x[i]);
+        y[o] = static_cast<float>(acc);
+    }
+}
+
+static Status init_dory2_runtime(const ModelConfig& cfg, const WeightStore& weights,
+                                 uint32_t num_loops, bool last_loop_kv, Dory2RuntimeState& st) {
+    st.release();
+    st.num_loops = std::max<uint32_t>(1u, num_loops);
+    st.last_loop_kv = last_loop_kv;
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t C = cfg.loop_conditioning_hidden_size ? cfg.loop_conditioning_hidden_size : 256u;
+    const uint32_t R = cfg.loop_adapter_rank ? cfg.loop_adapter_rank : 256u;
+    const uint32_t max_loops = cfg.loop_conditioning_max_loops ? cfg.loop_conditioning_max_loops : 4u;
+    const uint32_t n_in = cfg.n_input_layers;
+    const uint32_t n_rec = cfg.n_recurrent_layers;
+    const uint32_t n_out = cfg.n_output_layers;
+    if (n_in + n_rec + n_out != cfg.num_hidden_layers) {
+        return Status::error(StatusCode::VerifyFailed, "Dory2 n_input+n_recurrent+n_output != num_hidden_layers");
+    }
+
+    // Count GDP & attention layers in each segment.
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        const uint8_t kind = cfg.dory2_layer_kind(l);
+        const bool is_gdp = (kind == 3u);
+        const bool is_attn = (kind == 1u);
+        if (l < n_in) { st.n_gdp_in += is_gdp; st.n_attn_in += is_attn; }
+        else if (l < n_in + n_rec) { st.n_gdp_rec += is_gdp; st.n_attn_rec += is_attn; }
+        else { st.n_gdp_out += is_gdp; st.n_attn_out += is_attn; }
+    }
+
+    // Precompute loop conditioning vectors c[0..num_loops] in FP32 (matching BF16 checkpoint weights).
+    std::vector<float> lc_w0, lc_b0, lc_w2, lc_b2;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_conditioner.mlp.0.weight", lc_w0); !s) return s;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_conditioner.mlp.0.bias", lc_b0); !s) return s;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_conditioner.mlp.2.weight", lc_w2); !s) return s;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_conditioner.mlp.2.bias", lc_b2); !s) return s;
+
+    const float budget = std::min<float>(static_cast<float>(st.num_loops), static_cast<float>(max_loops)) /
+                         static_cast<float>(max_loops);
+    std::vector<std::vector<float>> conds(st.num_loops + 1u);
+    for (uint32_t t = 0; t <= st.num_loops; ++t) {
+        const float prog = (t < st.num_loops) ? (static_cast<float>(t + 1u) / static_cast<float>(st.num_loops)) : 1.0f;
+        std::vector<float> emb(2u * C, 0.0f), mid, out;
+        dory2_sinusoidal(prog, C, emb, 0u);
+        dory2_sinusoidal(budget, C, emb, C);
+        for (float& v : emb) v = dory2_bf16_to_f32(dory2_f32_to_bf16(v));
+        dory2_lin_f32(lc_w0, &lc_b0, C, 2u * C, emb, mid);
+        for (float& v : mid) v = dory2_bf16_to_f32(dory2_f32_to_bf16(v / (1.0f + std::exp(-v))));
+        dory2_lin_f32(lc_w2, &lc_b2, C, C, mid, out);
+        for (float& v : out) v = dory2_bf16_to_f32(dory2_f32_to_bf16(v));
+        conds[t] = std::move(out);
+    }
+
+    auto align256 = [](size_t n) { return (n + 255u) & ~size_t{255u}; };
+    std::vector<uint8_t> blob;
+    auto push_bf16 = [&](const std::vector<float>& vals) -> size_t {
+        const size_t off = align256(blob.size());
+        blob.resize(off + vals.size() * sizeof(uint16_t), 0u);
+        auto* dst = reinterpret_cast<uint16_t*>(blob.data() + off);
+        for (size_t i = 0; i < vals.size(); ++i) dst[i] = dory2_f32_to_bf16(vals[i]);
+        return off;
+    };
+
+    // Base alpha = softplus(state_update.base_alpha_raw).
+    std::vector<float> base_alpha_raw;
+    if (Status s = dory2_dl_bf16(weights, "model.state_update.base_alpha_raw", base_alpha_raw); !s) return s;
+    for (float& v : base_alpha_raw) v = (v > 20.0f) ? v : std::log1pf(std::exp(v));
+    const size_t su_alpha_off = push_bf16(base_alpha_raw);
+
+    // Loop seam vectors for each loop t = 0..num_loops-1.
+    std::vector<float> eg_w, eg_b, eb_w, eb_b, im_w, im_b, xg_w, xg_b;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_seam.entry_gamma.weight", eg_w); !s) return s;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_seam.entry_gamma.bias", eg_b); !s) return s;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_seam.entry_beta.weight", eb_w); !s) return s;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_seam.entry_beta.bias", eb_b); !s) return s;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_seam.exit_gate.weight", xg_w); !s) return s;
+    if (Status s = dory2_dl_bf16(weights, "model.loop_seam.exit_gate.bias", xg_b); !s) return s;
+    if (cfg.loop_input_mixing) {
+        if (Status s = dory2_dl_bf16(weights, "model.loop_seam.input_mix.weight", im_w); !s) return s;
+        if (Status s = dory2_dl_bf16(weights, "model.loop_seam.input_mix.bias", im_b); !s) return s;
+    }
+    struct SeamOff { size_t eg, eb, im, xg; };
+    std::vector<SeamOff> seam_offs(st.num_loops);
+    for (uint32_t t = 0; t < st.num_loops; ++t) {
+        std::vector<float> v_eg, v_eb, v_im(H, 0.0f), v_xg;
+        dory2_lin_f32(eg_w, &eg_b, H, C, conds[t], v_eg);
+        for (float& x : v_eg) x += 1.0f;
+        dory2_lin_f32(eb_w, &eb_b, H, C, conds[t], v_eb);
+        if (cfg.loop_input_mixing) dory2_lin_f32(im_w, &im_b, H, C, conds[t], v_im);
+        dory2_lin_f32(xg_w, &xg_b, H, C, conds[t], v_xg);
+        const float base_g = (t == 0u) ? 1.0f : 0.0f;
+        for (float& x : v_xg) x += base_g;
+        seam_offs[t] = {push_bf16(v_eg), push_bf16(v_eb), push_bf16(v_im), push_bf16(v_xg)};
+    }
+
+    struct LayerCondOff { size_t sc, be, ad, go; };
+    std::vector<LayerCondOff> rec_offs(static_cast<size_t>(st.num_loops) * n_rec);
+    std::vector<LayerCondOff> out_offs(n_out);
+    for (uint32_t l = n_in; l < cfg.num_hidden_layers; ++l) {
+        const std::string pfx = "model.layers." + std::to_string(l) + ".loop_conditioning.";
+        std::vector<float> gw, gb, bw, bb, aw, ab, gtw, gtb;
+        if (Status s = dory2_dl_bf16(weights, pfx + "gamma_head.weight", gw); !s) return s;
+        if (Status s = dory2_dl_bf16(weights, pfx + "gamma_head.bias", gb); !s) return s;
+        if (Status s = dory2_dl_bf16(weights, pfx + "beta_head.weight", bw); !s) return s;
+        if (Status s = dory2_dl_bf16(weights, pfx + "beta_head.bias", bb); !s) return s;
+        if (Status s = dory2_dl_bf16(weights, pfx + "adapter_gate.weight", aw); !s) return s;
+        if (Status s = dory2_dl_bf16(weights, pfx + "adapter_gate.bias", ab); !s) return s;
+        if (Status s = dory2_dl_bf16(weights, pfx + "gate_head.weight", gtw); !s) return s;
+        if (Status s = dory2_dl_bf16(weights, pfx + "gate_head.bias", gtb); !s) return s;
+        auto emit_one = [&](uint32_t c_idx) -> LayerCondOff {
+            std::vector<float> vg, vb, va, vgt;
+            dory2_lin_f32(gw, &gb, H, C, conds[c_idx], vg);
+            for (float& x : vg) x += 1.0f;
+            dory2_lin_f32(bw, &bb, H, C, conds[c_idx], vb);
+            dory2_lin_f32(aw, &ab, R, C, conds[c_idx], va);
+            dory2_lin_f32(gtw, &gtb, H, C, conds[c_idx], vgt);
+            for (float& x : vgt) x += 1.0f;
+            return {push_bf16(vg), push_bf16(vb), push_bf16(va), push_bf16(vgt)};
+        };
+        if (l < n_in + n_rec) {
+            for (uint32_t t = 0; t < st.num_loops; ++t) {
+                rec_offs[static_cast<size_t>(t) * n_rec + (l - n_in)] = emit_one(t);
+            }
+        } else {
+            out_offs[l - (n_in + n_rec)] = emit_one(st.num_loops);
+        }
+    }
+
+    st.cond_bytes = blob.size();
+    if (hipMalloc(&st.cond_slab, st.cond_bytes) != hipSuccess ||
+        hipMemcpy(st.cond_slab, blob.data(), st.cond_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+        st.release();
+        return Status::error(StatusCode::OutOfMemory, "failed allocating Dory2 loop conditioning slab");
+    }
+    auto* cbase = static_cast<uint8_t*>(st.cond_slab);
+    st.su_base_alpha = cbase + su_alpha_off;
+    st.seam_cond.resize(st.num_loops);
+    for (uint32_t t = 0; t < st.num_loops; ++t) {
+        st.seam_cond[t] = {cbase + seam_offs[t].eg, cbase + seam_offs[t].eb,
+                           cbase + seam_offs[t].im, cbase + seam_offs[t].xg};
+    }
+    st.rec_cond.resize(rec_offs.size());
+    for (size_t i = 0; i < rec_offs.size(); ++i) {
+        st.rec_cond[i] = {cbase + rec_offs[i].sc, cbase + rec_offs[i].be,
+                          cbase + rec_offs[i].ad, cbase + rec_offs[i].go};
+    }
+    st.out_cond.resize(out_offs.size());
+    for (size_t i = 0; i < out_offs.size(); ++i) {
+        st.out_cond[i] = {cbase + out_offs[i].sc, cbase + out_offs[i].be,
+                          cbase + out_offs[i].ad, cbase + out_offs[i].go};
+    }
+
+    // Allocate per-loop GDP FP32 state and split BF16 conv1d[3, C] states.
+    const uint32_t n_gdp_slots = st.n_gdp_in + st.num_loops * st.n_gdp_rec + st.n_gdp_out;
+    const uint32_t m_hh = cfg.linear_num_householder ? cfg.linear_num_householder : 3u;
+    const uint32_t kh = cfg.linear_num_key_heads ? cfg.linear_num_key_heads : 8u;
+    const uint32_t vh = cfg.linear_num_value_heads ? cfg.linear_num_value_heads : 96u;
+    const uint32_t dk = cfg.linear_key_head_dim ? cfg.linear_key_head_dim : 64u;
+    const uint32_t dv = cfg.linear_value_head_dim ? cfg.linear_value_head_dim : 32u;
+    const uint32_t vdim = vh * dv;
+    const uint32_t kdim = kh * dk;
+    const size_t gdp_stride = align256(static_cast<size_t>(vh) * dk * dv * sizeof(float));
+    const size_t cv_stride = align256(3u * static_cast<size_t>(m_hh * vdim) * sizeof(uint16_t));
+    const size_t ck_stride = align256(3u * static_cast<size_t>(m_hh * kdim) * sizeof(uint16_t));
+    const size_t cq_stride = align256(3u * static_cast<size_t>(kdim) * sizeof(uint16_t));
+    const size_t conv_slot_stride = cv_stride + ck_stride + cq_stride;
+
+    st.gdp_bytes = static_cast<size_t>(n_gdp_slots) * gdp_stride;
+    st.conv_bytes = static_cast<size_t>(n_gdp_slots) * conv_slot_stride;
+    if (hipMalloc(&st.gdp_slab, std::max<size_t>(256u, st.gdp_bytes)) != hipSuccess ||
+        hipMalloc(&st.conv_slab, std::max<size_t>(256u, st.conv_bytes)) != hipSuccess ||
+        hipMemset(st.gdp_slab, 0, st.gdp_bytes) != hipSuccess ||
+        hipMemset(st.conv_slab, 0, st.conv_bytes) != hipSuccess) {
+        st.release();
+        return Status::error(StatusCode::OutOfMemory, "failed allocating Dory2 GDP/conv state slabs");
+    }
+    st.gdp_state_ptrs.resize(n_gdp_slots);
+    st.conv_v_ptrs.resize(n_gdp_slots);
+    st.conv_k_ptrs.resize(n_gdp_slots);
+    st.conv_q_ptrs.resize(n_gdp_slots);
+    for (uint32_t i = 0; i < n_gdp_slots; ++i) {
+        st.gdp_state_ptrs[i] = static_cast<uint8_t*>(st.gdp_slab) + i * gdp_stride;
+        uint8_t* cb = static_cast<uint8_t*>(st.conv_slab) + i * conv_slot_stride;
+        st.conv_v_ptrs[i] = cb;
+        st.conv_k_ptrs[i] = cb + cv_stride;
+        st.conv_q_ptrs[i] = cb + cv_stride + ck_stride;
+    }
+    return Status::ok();
+}
+
+Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
+                                 const WeightStore& weights, const LoomContainer* loom_c,
+                                 KvCache& kv, const Dory2RuntimeState& d2,
+                                 uint32_t M, bool emit_lm_head,
+                                 void* d_tok_ids, Graph& out_graph,
+                                 std::vector<InputBind>& out_binds,
+                                 void* d_greedy_tok = nullptr, void* d_emb_in = nullptr) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    auto bind_w = [&](const std::string& name, uint32_t& tid) -> Status {
+        const WeightTensor* wt = weights.find(name);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing Dory2 weight: " + name);
+        return bind_in(name, wt->desc, wt->device_ptr, tid);
+    };
+
+    const int64_t Mi = static_cast<int64_t>(M);
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    const int64_t R = static_cast<int64_t>(cfg.loop_adapter_rank ? cfg.loop_adapter_rank : 256u);
+    const int64_t HQ = static_cast<int64_t>(cfg.num_attention_heads);
+    const int64_t HKV = static_cast<int64_t>(cfg.num_key_value_heads);
+    const int64_t D = static_cast<int64_t>(cfg.head_dim);
+    const int64_t m_hh = static_cast<int64_t>(cfg.linear_num_householder ? cfg.linear_num_householder : 3u);
+    const int64_t KH = static_cast<int64_t>(cfg.linear_num_key_heads ? cfg.linear_num_key_heads : 8u);
+    const int64_t VH = static_cast<int64_t>(cfg.linear_num_value_heads ? cfg.linear_num_value_heads : 96u);
+    const int64_t DK = static_cast<int64_t>(cfg.linear_key_head_dim ? cfg.linear_key_head_dim : 64u);
+    const int64_t DV = static_cast<int64_t>(cfg.linear_value_head_dim ? cfg.linear_value_head_dim : 32u);
+    const int64_t VDIM = VH * DV;
+    const int64_t KDIM = KH * DK;
+    const int64_t G_NORM = VDIM / KH; // 384 for Dory2.0-4B
+    const bool kv_i8 = (kv.config().dtype == DType::INT8);
+    const uint32_t max_seq = kv.config().max_seq_len;
+
+    uint32_t pos_tid = 0, seq_tid = 0;
+    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), kv.pos_ids_ptr(), pos_tid); !st) return st;
+    if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_tid); !st) return st;
+
+    uint32_t h = 0;
+    if (d_emb_in) {
+        if (Status st = bind_in("emb_in", TensorDesc::make_dense(DType::BF16, {Mi, H}), d_emb_in, h); !st) return st;
+    } else {
+        uint32_t tok_tid = 0, w_emb = 0;
+        if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_tid); !st) return st;
+        if (Status st = bind_w("model.embed_tokens.weight", w_emb); !st) return st;
+        std::vector<uint32_t> eo;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, eo); !st) return st;
+        h = eo[0];
+    }
+
+    AttrMap norm_attrs;
+    norm_attrs.set("eps", cfg.rms_norm_eps);
+    AttrMap lin_attrs;
+    lin_attrs.set("trans_b", true);
+    AttrMap gn_attrs;
+    gn_attrs.set("eps", cfg.rms_norm_eps);
+    gn_attrs.set("group_size", G_NORM);
+    gn_attrs.set("gate_before_norm", true);
+
+    auto linear = [&](uint32_t x, const std::string& wn, uint32_t& out) -> Status {
+        const WeightTensor* wt = weights.find(wn);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing Dory2 weight: " + wn);
+        uint32_t w = 0;
+        if (Status st = bind_w(wn, w); !st) return st;
+        std::vector<uint32_t> o;
+        if (wt->desc.dtype == DType::INT8) {
+            if (!loom_c) return Status::error(StatusCode::VerifyFailed, "Dory2 INT8 weight requires .loom QMET: " + wn);
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wn);
+            if (!qe || qe->scale_tensor.empty()) return Status::error(StatusCode::VerifyFailed, "missing QMET: " + wn);
+            const WeightTensor* ws = weights.find(qe->scale_tensor);
+            if (!ws) return Status::error(StatusCode::NotFound, "missing INT8 scales: " + wn);
+            uint32_t ws_tid = 0;
+            if (Status st = bind_in(qe->scale_tensor, ws->desc, ws->device_ptr, ws_tid); !st) return st;
+            AttrMap qa;
+            qa.set("trans_b", true);
+            qa.set("rot_block", (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i8_w8a8", {x, w, ws_tid}, 1, qa, {}, o); !st) return st;
+        } else {
+            if (Status st = gb.add_node("core", "linear", {x, w}, 1, lin_attrs, {}, o); !st) return st;
+        }
+        out = o[0];
+        return Status::ok();
+    };
+    auto reshape = [&](uint32_t x, const std::vector<int64_t>& sh, uint32_t& out) -> Status {
+        AttrMap a;
+        a.set("shape", sh);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "reshape", {x}, 1, a, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+    auto add = [&](uint32_t a, uint32_t b, uint32_t& out) -> Status {
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "add", {a, b}, 1, AttrMap{}, {}, o); !st) return st;
+        out = o[0];
+        return Status::ok();
+    };
+
+    AttrMap sdpa_attrs;
+    sdpa_attrs.set("scale", 1.0 / std::sqrt(static_cast<double>(D)));
+    sdpa_attrs.set("causal", true);
+    if (kv_i8) sdpa_attrs.set("sliding_window", int64_t{0});
+
+    auto bind_kv_slot = [&](uint32_t kv_slot, const std::string& tag,
+                            uint32_t& kc, uint32_t& vc, uint32_t& ks, uint32_t& vs) -> Status {
+        if (Status st = bind_in(tag + "_kc", kv.kv_desc(), kv.layer_k(kv_slot), kc); !st) return st;
+        if (Status st = bind_in(tag + "_vc", kv.kv_desc(), kv.layer_v(kv_slot), vc); !st) return st;
+        if (kv_i8) {
+            if (Status st = bind_in(tag + "_ks", kv.kv_scale_desc(), kv.layer_k_scale(kv_slot), ks); !st) return st;
+            if (Status st = bind_in(tag + "_vs", kv.kv_scale_desc(), kv.layer_v_scale(kv_slot), vs); !st) return st;
+        }
+        return Status::ok();
+    };
+
+    auto run_layer = [&](uint32_t l, uint32_t& x, const Dory2LayerCondPtrs* cond,
+                         uint32_t gdp_slot, uint32_t kv_slot, const std::string& tag) -> Status {
+        const std::string pfx = "model.layers." + std::to_string(l) + ".";
+        uint32_t hn = 0;
+        if (!cond) {
+            uint32_t wn = 0;
+            if (Status st = bind_w(pfx + "norm.weight", wn); !st) return st;
+            std::vector<uint32_t> no;
+            if (Status st = gb.add_node("core", "rmsnorm", {x, wn}, 1, norm_attrs, {}, no); !st) return st;
+            hn = no[0];
+        } else {
+            uint32_t wn = 0, sc = 0, be = 0, ad = 0;
+            if (Status st = bind_w(pfx + "norm.weight", wn); !st) return st;
+            if (Status st = bind_in(tag + "_sc", TensorDesc::make_dense(DType::BF16, {H}), cond->scale_in, sc); !st) return st;
+            if (Status st = bind_in(tag + "_be", TensorDesc::make_dense(DType::BF16, {H}), cond->beta_in, be); !st) return st;
+            if (Status st = bind_in(tag + "_ad", TensorDesc::make_dense(DType::BF16, {R}), cond->ad_gate, ad); !st) return st;
+            std::vector<uint32_t> ao, mg;
+            uint32_t dn = 0, up = 0;
+            if (Status st = gb.add_node("core", "dory2_adaln", {x, wn, sc, be}, 1, norm_attrs, {}, ao); !st) return st;
+            if (Status st = linear(ao[0], pfx + "loop_conditioning.down_proj.weight", dn); !st) return st;
+            if (Status st = gb.add_node("core", "dory2_mul_vec", {dn, ad}, 1, AttrMap{}, {}, mg); !st) return st;
+            if (Status st = linear(mg[0], pfx + "loop_conditioning.up_proj.weight", up); !st) return st;
+            if (Status st = add(ao[0], up, hn); !st) return st;
+        }
+
+        const uint8_t kind = cfg.dory2_layer_kind(l);
+        uint32_t mo = 0;
+        if (kind == 3u) {
+            const std::string mp = pfx + "mixer.";
+            const WeightTensor* cw = weights.find(mp + "conv1d.weight");
+            if (!cw || cw->desc.dtype != DType::BF16) {
+                return Status::error(StatusCode::NotFound, "missing BF16 Dory2 conv1d.weight: " + mp);
+            }
+            const int64_t cv_c = m_hh * VDIM;
+            const int64_t ck_c = m_hh * KDIM;
+            const int64_t cq_c = KDIM;
+            auto* cbase = static_cast<uint8_t*>(cw->device_ptr);
+            uint32_t wcv = 0, wck = 0, wcq = 0, scv = 0, sck = 0, scq = 0, sgdp = 0;
+            if (Status st = bind_in(tag + "_wcv", TensorDesc::make_dense(DType::BF16, {cv_c, 1, 4}), cbase, wcv); !st) return st;
+            if (Status st = bind_in(tag + "_wck", TensorDesc::make_dense(DType::BF16, {ck_c, 1, 4}), cbase + cv_c * 8, wck); !st) return st;
+            if (Status st = bind_in(tag + "_wcq", TensorDesc::make_dense(DType::BF16, {cq_c, 1, 4}), cbase + (cv_c + ck_c) * 8, wcq); !st) return st;
+            if (Status st = bind_in(tag + "_scv", TensorDesc::make_dense(DType::BF16, {3, cv_c}), d2.conv_v_ptrs[gdp_slot], scv); !st) return st;
+            if (Status st = bind_in(tag + "_sck", TensorDesc::make_dense(DType::BF16, {3, ck_c}), d2.conv_k_ptrs[gdp_slot], sck); !st) return st;
+            if (Status st = bind_in(tag + "_scq", TensorDesc::make_dense(DType::BF16, {3, cq_c}), d2.conv_q_ptrs[gdp_slot], scq); !st) return st;
+            if (Status st = bind_in(tag + "_sgdp", TensorDesc::make_dense(DType::FP32, {VH, DK, DV}), d2.gdp_state_ptrs[gdp_slot], sgdp); !st) return st;
+
+            uint32_t vp = 0, kp = 0, qp = 0, zp = 0, ap = 0, bp = 0, alog = 0, dtb = 0, nw = 0;
+            if (Status st = linear(hn, mp + "v_proj.weight", vp); !st) return st;
+            if (Status st = linear(hn, mp + "k_proj.weight", kp); !st) return st;
+            if (Status st = linear(hn, mp + "q_proj.weight", qp); !st) return st;
+            if (Status st = linear(hn, mp + "z_proj.weight", zp); !st) return st;
+            if (Status st = linear(hn, mp + "a_proj.weight", ap); !st) return st;
+            if (Status st = linear(hn, mp + "b_proj.weight", bp); !st) return st;
+            if (Status st = bind_w(mp + "A_log", alog); !st) return st;
+            if (Status st = bind_w(mp + "dt_bias", dtb); !st) return st;
+            if (Status st = bind_w(mp + "norm.weight", nw); !st) return st;
+
+            std::vector<uint32_t> vc, kc, qc, gdp_o, gn_o;
+            if (Status st = gb.add_node("core", "dory2_conv1d_silu", {vp, wcv, scv, pos_tid}, 1, AttrMap{}, {}, vc); !st) return st;
+            if (Status st = gb.add_node("core", "dory2_conv1d_silu", {kp, wck, sck, pos_tid}, 1, AttrMap{}, {}, kc); !st) return st;
+            if (Status st = gb.add_node("core", "dory2_conv1d_silu", {qp, wcq, scq, pos_tid}, 1, AttrMap{}, {}, qc); !st) return st;
+
+            uint32_t v4 = 0, k4 = 0, q3 = 0, b3 = 0, o2 = 0;
+            if (Status st = reshape(vc[0], {Mi, m_hh, VH, DV}, v4); !st) return st;
+            if (Status st = reshape(kc[0], {Mi, m_hh, KH, DK}, k4); !st) return st;
+            if (Status st = reshape(qc[0], {Mi, KH, DK}, q3); !st) return st;
+            if (Status st = reshape(bp, {Mi, m_hh, VH}, b3); !st) return st;
+            if (Status st = gb.add_node("core", "dory2_gdp", {q3, k4, v4, ap, b3, alog, dtb, sgdp}, 1, AttrMap{}, {}, gdp_o); !st) return st;
+            if (Status st = reshape(gdp_o[0], {Mi, VDIM}, o2); !st) return st;
+            if (Status st = gb.add_node("core", "dory2_gated_rmsnorm", {o2, zp, nw}, 1, gn_attrs, {}, gn_o); !st) return st;
+            if (Status st = linear(gn_o[0], mp + "out_proj.weight", mo); !st) return st;
+        } else if (kind == 1u) {
+            const std::string mp = pfx + "mixer.";
+            uint32_t qp = 0, kp = 0, vp = 0, q3 = 0, k3 = 0, v3 = 0, o2 = 0;
+            if (Status st = linear(hn, mp + "q_proj.weight", qp); !st) return st;
+            if (Status st = linear(hn, mp + "k_proj.weight", kp); !st) return st;
+            if (Status st = linear(hn, mp + "v_proj.weight", vp); !st) return st;
+            if (Status st = reshape(qp, {Mi, HQ, D}, q3); !st) return st;
+            if (Status st = reshape(kp, {Mi, HKV, D}, k3); !st) return st;
+            if (Status st = reshape(vp, {Mi, HKV, D}, v3); !st) return st;
+            uint32_t kc = 0, vc = 0, ks = 0, vs = 0;
+            if (Status st = bind_kv_slot(kv_slot, tag, kc, vc, ks, vs); !st) return st;
+            std::vector<uint32_t> no_out, ao;
+            if (kv_i8) {
+                if (Status st = gb.add_node("core", "kv_append_i8", {k3, v3, kc, vc, ks, vs, pos_tid}, 0, AttrMap{}, {}, no_out); !st) return st;
+                if (Status st = gb.add_node("core", "sdpa_kv_i8", {q3, kc, vc, ks, vs, seq_tid}, 1, sdpa_attrs, {}, ao); !st) return st;
+            } else {
+                if (Status st = gb.add_node("core", "kv_append", {k3, v3, kc, vc, pos_tid}, 0, AttrMap{}, {}, no_out); !st) return st;
+                if (Status st = gb.add_node("core", "sdpa", {q3, kc, vc, seq_tid}, 1, sdpa_attrs, {}, ao); !st) return st;
+            }
+            if (Status st = reshape(ao[0], {Mi, HQ * D}, o2); !st) return st;
+            if (Status st = linear(o2, mp + "o_proj.weight", mo); !st) return st;
+        } else {
+            const std::string mp = pfx + "mixer.";
+            uint32_t up = 0;
+            std::vector<uint32_t> r2;
+            if (Status st = linear(hn, mp + "up_proj.weight", up); !st) return st;
+            if (Status st = gb.add_node("core", "relu2", {up}, 1, AttrMap{}, {}, r2); !st) return st;
+            if (Status st = linear(r2[0], mp + "down_proj.weight", mo); !st) return st;
+        }
+
+        if (!cond) return add(x, mo, x);
+        uint32_t go = 0;
+        if (Status st = bind_in(tag + "_go", TensorDesc::make_dense(DType::BF16, {H}), cond->gate_out, go); !st) return st;
+        std::vector<uint32_t> ro;
+        if (Status st = gb.add_node("core", "dory2_res_gate", {x, mo, go}, 1, AttrMap{}, {}, ro); !st) return st;
+        x = ro[0];
+        return Status::ok();
+    };
+
+    const uint32_t n_in = cfg.n_input_layers;
+    const uint32_t n_rec = cfg.n_recurrent_layers;
+    uint32_t gdp_cursor = 0u, kv_cursor = 0u;
+    (void)max_seq;
+
+    for (uint32_t l = 0; l < n_in; ++l) {
+        const uint8_t kind = cfg.dory2_layer_kind(l);
+        const uint32_t gs = (kind == 3u) ? gdp_cursor++ : 0u;
+        const uint32_t ks = (kind == 1u) ? kv_cursor++ : 0u;
+        if (Status st = run_layer(l, h, nullptr, gs, ks, "in_l" + std::to_string(l)); !st) return st;
+    }
+    const uint32_t input_h = h;
+    uint32_t state = input_h;
+
+    uint32_t su_alpha_tid = 0, su_bias_tid = 0, seam_nw_tid = 0;
+    if (Status st = bind_in("d2_su_alpha", TensorDesc::make_dense(DType::BF16, {H}), d2.su_base_alpha, su_alpha_tid); !st) return st;
+    if (Status st = bind_w("model.state_update.proj.bias", su_bias_tid); !st) return st;
+    if (d2.num_loops > 1u) {
+        if (Status st = bind_w("model.loop_seam.entry_norm.weight", seam_nw_tid); !st) return st;
+    }
+    const uint32_t kv_rec_base = kv_cursor;
+    for (uint32_t loop = 0; loop < d2.num_loops; ++loop) {
+        const std::string lt = "lp" + std::to_string(loop);
+        uint32_t entry = 0;
+        if (Status st = add(state, input_h, entry); !st) return st;
+        uint32_t x = entry;
+        if (loop > 0u) {
+            uint32_t sg = 0, sb = 0, sm = 0;
+            if (Status st = bind_in(lt + "_sg", TensorDesc::make_dense(DType::BF16, {H}), d2.seam_cond[loop].entry_gamma, sg); !st) return st;
+            if (Status st = bind_in(lt + "_sb", TensorDesc::make_dense(DType::BF16, {H}), d2.seam_cond[loop].entry_beta, sb); !st) return st;
+            if (Status st = bind_in(lt + "_sm", TensorDesc::make_dense(DType::BF16, {H}), d2.seam_cond[loop].input_mix, sm); !st) return st;
+            std::vector<uint32_t> al, mx;
+            if (Status st = gb.add_node("core", "dory2_adaln", {entry, seam_nw_tid, sg, sb}, 1, norm_attrs, {}, al); !st) return st;
+            if (Status st = gb.add_node("core", "dory2_res_gate", {al[0], input_h, sm}, 1, AttrMap{}, {}, mx); !st) return st;
+            x = mx[0];
+        }
+        uint32_t rec_attn_i = 0u;
+        for (uint32_t l = n_in; l < n_in + n_rec; ++l) {
+            const uint8_t kind = cfg.dory2_layer_kind(l);
+            const uint32_t gs = (kind == 3u) ? gdp_cursor++ : 0u;
+            const uint32_t ks = (kind == 1u)
+                ? (kv_rec_base + (d2.last_loop_kv ? 0u : loop * d2.n_attn_rec) + rec_attn_i++)
+                : 0u;
+            const Dory2LayerCondPtrs& lc = d2.rec_cond[static_cast<size_t>(loop) * n_rec + (l - n_in)];
+            if (Status st = run_layer(l, x, &lc, gs, ks, lt + "_l" + std::to_string(l)); !st) return st;
+        }
+        uint32_t su_proj = 0, exit_g = 0;
+        if (Status st = linear(entry, "model.state_update.proj.weight", su_proj); !st) return st;
+        if (Status st = bind_in(lt + "_xg", TensorDesc::make_dense(DType::BF16, {H}), d2.seam_cond[loop].exit_gate, exit_g); !st) return st;
+        std::vector<uint32_t> so;
+        if (Status st = gb.add_node("core", "dory2_state_exit",
+                                    {state, x, su_proj, su_bias_tid, su_alpha_tid, exit_g}, 1, AttrMap{}, {}, so); !st) return st;
+        state = so[0];
+    }
+    kv_cursor = kv_rec_base + (d2.last_loop_kv ? 1u : d2.num_loops) * d2.n_attn_rec;
+
+    h = state;
+    for (uint32_t l = n_in + n_rec; l < cfg.num_hidden_layers; ++l) {
+        const uint8_t kind = cfg.dory2_layer_kind(l);
+        const uint32_t gs = (kind == 3u) ? gdp_cursor++ : 0u;
+        const uint32_t ks = (kind == 1u) ? kv_cursor++ : 0u;
+        const Dory2LayerCondPtrs& lc = d2.out_cond[l - (n_in + n_rec)];
+        if (Status st = run_layer(l, h, &lc, gs, ks, "out_l" + std::to_string(l)); !st) return st;
+    }
+
+    if (!emit_lm_head) {
+        if (Status st = gb.mark_output(h, "hidden"); !st) return st;
+        return gb.finalize(out_graph);
+    }
+    uint32_t wn_f = 0, logits = 0;
+    if (Status st = bind_w("model.norm_f.weight", wn_f); !st) return st;
+    std::vector<uint32_t> no;
+    if (Status st = gb.add_node("core", "rmsnorm", {h, wn_f}, 1, norm_attrs, {}, no); !st) return st;
+    if (Status st = linear(no[0], choose_lm_head_weight_name(cfg, weights), logits); !st) return st;
+    if (Status st = gb.mark_output(logits, "logits"); !st) return st;
+    if (d_greedy_tok) {
+        std::vector<uint32_t> am;
+        if (Status st = gb.add_node("core", "argmax", {logits}, 1, AttrMap{}, {}, am); !st) return st;
+        if (Status st = gb.mark_output(am[0], "greedy_tok"); !st) return st;
+    }
     return gb.finalize(out_graph);
 }
 
@@ -5288,6 +5894,8 @@ struct LoomEngine::Impl {
     bool use_inkling_kv_i8 = false;
     bool use_lfm3 = false;
     bool use_lfm2_moe = false;
+    bool use_dory2 = false;
+    Dory2RuntimeState dory2_rt;
     std::vector<void*> lfm3_conv;
     void* lfm3_conv_slab = nullptr;
     size_t lfm3_conv_bytes = 0;
@@ -5529,6 +6137,7 @@ struct LoomEngine::Impl {
         for (void* p : draft_allocs) {
             if (p) (void)hipFree(p);
         }
+        dory2_rt.release();
         if (stream) (void)hipStreamDestroy(stream);
     }
 
@@ -5887,6 +6496,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     s.use_inkling = s.cfg.is_inkling2_loop();
     s.use_lfm3 = s.cfg.is_lfm3();
     s.use_lfm2_moe = s.cfg.is_lfm2_moe();
+    s.use_dory2 = s.cfg.is_dory2();
     const auto t_load1 = std::chrono::steady_clock::now();
     s.load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
@@ -6120,7 +6730,26 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         kv_cfg.dtype = s.cfg.dtype;
         kv_cfg.max_batch_tokens = std::max<uint32_t>(16u, s.chunk_size);
     } else {
-        if (s.use_lfm3 || s.use_lfm2_moe) {
+        if (s.use_dory2) {
+            uint32_t d2_loops = s.cfg.n_recurrent_loops ? s.cfg.n_recurrent_loops : 4u;
+            if (const char* el = std::getenv("LOOM_DORY2_LOOPS"); el && el[0]) {
+                const int lv = std::atoi(el);
+                if (lv >= 1 && lv <= 8) d2_loops = static_cast<uint32_t>(lv);
+            }
+            bool d2_last_kv = (s.cfg.recurrent_kv_cache_mode == "last_loop");
+            if (const char* ek = std::getenv("LOOM_DORY2_KV_MODE"); ek && ek[0]) {
+                if (std::string(ek) == "last_loop") d2_last_kv = true;
+                else if (std::string(ek) == "per_loop") d2_last_kv = false;
+            }
+            if (Status st = init_dory2_runtime(s.cfg, *s.weights, d2_loops, d2_last_kv, s.dory2_rt); !st) return st;
+            const uint32_t rec_kv_mult = d2_last_kv ? 1u : d2_loops;
+            const uint32_t kv_layers = s.dory2_rt.n_attn_in + rec_kv_mult * s.dory2_rt.n_attn_rec + s.dory2_rt.n_attn_out;
+            kv_cfg.num_layers = kv_layers > 0u ? kv_layers : 1u;
+            std::fprintf(stderr, "[dory2] loops=%u kv_mode=%s kv_slots=%u gdp_slots=%u state=%.1fMB\n",
+                         d2_loops, d2_last_kv ? "last_loop" : "per_loop", kv_cfg.num_layers,
+                         static_cast<unsigned>(s.dory2_rt.gdp_state_ptrs.size()),
+                         static_cast<double>(s.dory2_rt.gdp_bytes + s.dory2_rt.conv_bytes) / (1024.0 * 1024.0));
+        } else if (s.use_lfm3 || s.use_lfm2_moe) {
             uint32_t kv_layers = 0u;
             for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
                 if (s.cfg.lfm3_layer_kind(l) != 0u) ++kv_layers;
@@ -6829,6 +7458,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                               has_tier ? s.expert_tier.get() : nullptr,
                                               false, true, InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_1, nullptr,
                                               s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs, tap_layers_ptr);
+        } else if (s.use_dory2) {
+            bst = build_dory2_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                            s.kv, s.dory2_rt, 1u, true, s.d_tok, g, binds,
+                                            greedy_out, s.d_emb_1);
         } else if (s.use_lfm3) {
             bst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, 1u, true,
                                            s.d_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
@@ -7244,6 +7877,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                    nullptr, has_tier ? s.expert_tier.get() : nullptr, true, false,
                                                    InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
                                                    s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs, tap_layers_ptr);
+            } else if (s.use_dory2) {
+                pbst = build_dory2_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                 s.kv, s.dory2_rt, s.chunk_size, false, s.d_chunk_tok,
+                                                 pg, pbinds, nullptr, s.d_emb_chunk);
             } else if (s.use_lfm3) {
                 pbst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, s.chunk_size, false,
                                                 s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
@@ -7271,6 +7908,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (s.use_inkling) {
                 if (Status st = build_inkling_lm_head_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                             s.d_h_last, lg, lbinds); !st) return st;
+            } else if (s.use_dory2) {
+                if (Status st = build_lfm3_lm_head_graph(s.opset, s.cfg, *s.weights,
+                                                         s.loom_weights.get(), s.d_h_last, lg, lbinds,
+                                                         s.eng_cfg.act_group, "model.norm_f.weight"); !st) return st;
             } else if (s.use_lfm3 || s.use_lfm2_moe) {
                 if (Status st = build_lfm3_lm_head_graph(s.opset, s.cfg, *s.weights,
                                                          s.loom_weights.get(), s.d_h_last, lg, lbinds,
@@ -7282,14 +7923,16 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = compile_capture(lg, lbinds, {s.d_logits}, s.lm_exec, s.lm_b); !st) return st;
             // Zaya/Inkling/LFM hybrid: keep smaller padded-tail prefill graphs so a large default
             // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
-            const bool lfm_hybrid = s.use_lfm3 || s.use_lfm2_moe;
+            const bool lfm_hybrid = s.use_lfm3 || s.use_lfm2_moe || s.use_dory2;
             if ((s.use_zaya || s.use_inkling || lfm_hybrid) &&
                 (!s.use_draft || (s.use_lfm3 && s.dcfg.dflash2))) {
                 const uint32_t zaya_ms[] = {64u, 256u, 512u};
                 const uint32_t lfm3_ms[] = {16u, 32u, 64u, 256u, 512u};
-                const uint32_t* tier_ms = lfm_hybrid ? lfm3_ms : zaya_ms;
-                const size_t n_tier_ms = lfm_hybrid ? (sizeof(lfm3_ms) / sizeof(lfm3_ms[0]))
-                                                    : (sizeof(zaya_ms) / sizeof(zaya_ms[0]));
+                const uint32_t dory2_ms[] = {2u, 4u, 8u, 16u, 32u, 64u, 256u, 512u};
+                const uint32_t* tier_ms = s.use_dory2 ? dory2_ms : (lfm_hybrid ? lfm3_ms : zaya_ms);
+                const size_t n_tier_ms = s.use_dory2 ? (sizeof(dory2_ms) / sizeof(dory2_ms[0]))
+                                                     : (lfm_hybrid ? (sizeof(lfm3_ms) / sizeof(lfm3_ms[0]))
+                                                                   : (sizeof(zaya_ms) / sizeof(zaya_ms[0])));
                 for (size_t ti = 0; ti < n_tier_ms; ++ti) {
                     const uint32_t tm = tier_ms[ti];
                     if (tm >= s.chunk_size) continue;
@@ -7304,6 +7947,10 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                            InklingStage::Full, 0u, 0u, nullptr, nullptr, s.d_emb_chunk, nullptr,
                                                            s.use_inkling_kv_i8, &s.inkling_kv_ks, &s.inkling_kv_vs,
                                                            tap_layers_ptr);
+                    } else if (s.use_dory2) {
+                        tbst = build_dory2_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                         s.kv, s.dory2_rt, tm, false, s.d_chunk_tok,
+                                                         tg, tbinds, nullptr, s.d_emb_chunk);
                     } else if (s.use_lfm3) {
                         tbst = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv, tm, false,
                                                         s.d_chunk_tok, s.d_lfm3_cos_full, s.d_lfm3_sin_full,
@@ -8079,6 +8726,13 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     if (s.expert_tier && s.expert_tier->active()) {
         s.expert_tier->reset_stats();
     }
+    if (s.use_dory2 && s.dory2_rt.gdp_slab && s.dory2_rt.gdp_bytes > 0) {
+        if (!hip_ok(hipMemsetAsync(s.dory2_rt.gdp_slab, 0, s.dory2_rt.gdp_bytes, s.stream), "dory2 gdp reset") ||
+            !hip_ok(hipMemsetAsync(s.dory2_rt.conv_slab, 0, s.dory2_rt.conv_bytes, s.stream), "dory2 conv reset")) {
+            s.clear_prefix_cache_unlocked();
+            return Status::error(StatusCode::BackendError, "failed resetting Dory2 state");
+        }
+    }
     if ((s.use_lfm3 || s.use_lfm2_moe) && s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
         if (!hip_ok(hipMemsetAsync(s.lfm3_conv_slab, 0, s.lfm3_conv_bytes, s.stream), "lfm conv reset")) {
             s.clear_prefix_cache_unlocked();
@@ -8336,7 +8990,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     }
 
     // 1. Optional disk prefix cache load.
-    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe && !s.use_dory2) {
         int64_t loaded_draft_ctx = 0;
         if (prefix_cache_load(req.prefix_cache_path, s.kv, s.cfg,
                               run_companion ? &s.draft_kv : nullptr,
@@ -8361,7 +9015,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         : 0;
 
     // 2. In-VRAM longest-common-prefix reuse (when disk cache didn't hit).
-    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe) {
+    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe && !s.use_dory2) {
         size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
         // Always execute at least the last prompt token so h_logits is freshly computed.
         if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
@@ -9164,7 +9818,52 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             }
         }
         const bool use_tail_tier = tail_tier < s.pf_tails.size();
-        if (tail_tokens > 0 && tail_tokens < s.chunk_size &&
+        if (s.use_dory2) {
+            // Exact unpadded tier peeling (GDP has no pos mask, so never feed pad rows into state).
+            while (req.prompt_ids.size() - pf_pos >= 2u) {
+                if (is_cancelled()) {
+                    s.clear_prefix_cache_unlocked();
+                    out.finish_reason = FinishReason::Cancelled;
+                    return Status::ok();
+                }
+                const size_t rem = req.prompt_ids.size() - pf_pos;
+                size_t best_idx = s.pf_tails.size();
+                uint32_t best_m = 0u;
+                for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
+                    if (s.pf_tails[ti].m <= rem && s.pf_tails[ti].m > best_m) {
+                        best_m = s.pf_tails[ti].m;
+                        best_idx = ti;
+                    }
+                }
+                if (best_idx >= s.pf_tails.size()) break;
+                const size_t cs = static_cast<size_t>(best_m);
+                if (s.h_embed_pin) {
+                    if (!hip_ok(hipStreamSynchronize(s.stream), "sync before dory2 emb") ||
+                        !s.gather_embed_rows(req.prompt_ids.data() + pf_pos, cs, s.h_emb_chunk_pin, err) ||
+                        !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin, cs * s.h_row_bytes,
+                                               hipMemcpyHostToDevice, s.stream), "H2D dory2 emb")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, err.empty() ? "H2D dory2 emb failed" : err);
+                    }
+                } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + pf_pos,
+                                                  cs * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D dory2 tok")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "H2D dory2 tok failed");
+                }
+                if (Status st = s.kv.prepare_step(static_cast<int32_t>(pf_pos), static_cast<int32_t>(cs),
+                                                  static_cast<int32_t>(cs), s.stream); !st) {
+                    s.clear_prefix_cache_unlocked();
+                    return st;
+                }
+                if (Status st = s.pf_tails[best_idx].exec.run(*s.pf_tails[best_idx].bind, s.stream); !st) {
+                    s.clear_prefix_cache_unlocked();
+                    return st;
+                }
+                last_chunk_row = cs - 1u;
+                pf_pos += cs;
+            }
+        }
+        if (tail_tokens > 0 && tail_tokens < s.chunk_size && !s.use_dory2 &&
             (use_tail_tier || tail_tokens >= kPaddedTailMinTokens)) {
             if (is_cancelled()) {
                 s.clear_prefix_cache_unlocked();
@@ -9378,7 +10077,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     const auto t_pf1 = std::chrono::steady_clock::now();
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe) {
+    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe && !s.use_dory2) {
         out.prefix_cache_disk_saved = prefix_cache_save(
             req.prefix_cache_path, s.kv, s.cfg,
             run_companion ? &s.draft_kv : nullptr,

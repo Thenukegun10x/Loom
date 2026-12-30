@@ -5709,12 +5709,81 @@ static Status launch_{gn_id}(void* const* bufs, const LaunchContext& ctx) {{
 static Status launch_{r2_id}(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& x = ctx.inputs[0];
     int64_t n64 = 1;
-    for (int i = 0; i < x.rank; ++i) n64 *= x.dims[i];
+    for (uint32_t i = 0; i < x.rank; ++i) n64 *= x.dims[i];
     if (n64 <= 0) return Status::ok();
     const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
     const int32_t rc = {r2_sym}_call(bufs[0], bufs[oi], static_cast<int32_t>(n64), ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "relu2 failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    al_id = "flydsl_dory2_adaln_bf16"
+    if al_id in entry_ids:
+        al_sym = f"loom_aot_{al_id}_{arch}"
+        parts.append(f"""
+static Status launch_{al_id}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t D = static_cast<int32_t>(x.dims[1]);
+    if (M <= 0 || D <= 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs ? ctx.attrs->get_f64("eps", 1e-5) : 1e-5);
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {al_sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi], M, D, eps, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_adaln failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    rg_id = "flydsl_dory2_res_gate_bf16"
+    if rg_id in entry_ids:
+        rg_sym = f"loom_aot_{rg_id}_{arch}"
+        parts.append(f"""
+static Status launch_{rg_id}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t D = static_cast<int32_t>(x.dims[1]);
+    if (M <= 0 || D <= 0) return Status::ok();
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {rg_sym}_call(bufs[0], bufs[1], bufs[2], bufs[oi], M, D, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_res_gate failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    mv_id = "flydsl_dory2_mul_vec_bf16"
+    if mv_id in entry_ids:
+        mv_sym = f"loom_aot_{mv_id}_{arch}"
+        parts.append(f"""
+static Status launch_{mv_id}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t D = static_cast<int32_t>(x.dims[1]);
+    if (M <= 0 || D <= 0) return Status::ok();
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {mv_sym}_call(bufs[0], bufs[1], bufs[oi], M, D, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_mul_vec failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    se_id = "flydsl_dory2_state_exit_bf16"
+    if se_id in entry_ids:
+        se_sym = f"loom_aot_{se_id}_{arch}"
+        parts.append(f"""
+static Status launch_{se_id}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& x = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(x.dims[0]);
+    const int32_t D = static_cast<int32_t>(x.dims[1]);
+    if (M <= 0 || D <= 0) return Status::ok();
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {se_sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[oi], M, D, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_state_exit failed (rc=" + std::to_string(rc) + ")");
     }}
     return Status::ok();
 }}
@@ -5821,6 +5890,78 @@ def _emit_dory2_ops_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_{r2_id};
         ke.init_module = init_{r2_id};
         ke.unload_module = unload_{r2_id};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    al_id = "flydsl_dory2_adaln_bf16"
+    if al_id in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_adaln", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id; ke.op_qualified_name = s->qualified_name(); ke.variant_id = "{al_id}";
+        ke.arch = "{arch}"; ke.backend = Backend::FlyDsl; ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true; ke.priority = 200;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            return x.dtype == DType::BF16 && x.rank == 2 && x.dims[0] >= 1 && x.dims[1] > 0 && (x.dims[1] % 8) == 0;
+        }};
+        ke.launch = launch_{al_id}; ke.init_module = init_{al_id}; ke.unload_module = unload_{al_id};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    rg_id = "flydsl_dory2_res_gate_bf16"
+    if rg_id in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_res_gate", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id; ke.op_qualified_name = s->qualified_name(); ke.variant_id = "{rg_id}";
+        ke.arch = "{arch}"; ke.backend = Backend::FlyDsl; ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true; ke.priority = 200;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 3 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            return x.dtype == DType::BF16 && x.rank == 2 && x.dims[0] >= 1 && x.dims[1] > 0 && (x.dims[1] % 8) == 0;
+        }};
+        ke.launch = launch_{rg_id}; ke.init_module = init_{rg_id}; ke.unload_module = unload_{rg_id};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    mv_id = "flydsl_dory2_mul_vec_bf16"
+    if mv_id in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_mul_vec", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id; ke.op_qualified_name = s->qualified_name(); ke.variant_id = "{mv_id}";
+        ke.arch = "{arch}"; ke.backend = Backend::FlyDsl; ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true; ke.priority = 200;
+        ke.input_dtypes = {{DType::BF16, DType::BF16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 2 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            return x.dtype == DType::BF16 && x.rank == 2 && x.dims[0] >= 1 && x.dims[1] > 0 && (x.dims[1] % 8) == 0;
+        }};
+        ke.launch = launch_{mv_id}; ke.init_module = init_{mv_id}; ke.unload_module = unload_{mv_id};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    se_id = "flydsl_dory2_state_exit_bf16"
+    if se_id in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_state_exit", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id; ke.op_qualified_name = s->qualified_name(); ke.variant_id = "{se_id}";
+        ke.arch = "{arch}"; ke.backend = Backend::FlyDsl; ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true; ke.priority = 200;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 6 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            return x.dtype == DType::BF16 && x.rank == 2 && x.dims[0] >= 1 && x.dims[1] > 0 && (x.dims[1] % 8) == 0;
+        }};
+        ke.launch = launch_{se_id}; ke.init_module = init_{se_id}; ke.unload_module = unload_{se_id};
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
 """)
@@ -7745,6 +7886,10 @@ def main() -> int:
             "dory2_conv1d_k4_commit",
             "dory2_gated_rmsnorm",
             "relu2",
+            "dory2_adaln",
+            "dory2_res_gate",
+            "dory2_mul_vec",
+            "dory2_state_exit",
         ):
             extra_deps.append(dory2_ops_file)
         if sdpa_d64_file and e.get("factory") in (

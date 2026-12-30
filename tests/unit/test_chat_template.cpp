@@ -472,6 +472,60 @@ void test_inkling2_template_and_tool_parse() {
           "leaves unclosed Inkling-2 tool call intact");
 }
 
+void test_dory2_template_and_tool_parse() {
+    const std::string hint =
+        "{% macro render_extra_keys(json_dict, handled_keys) %}{% endmacro %}"
+        "{%- set truncate_history_thinking = True %}"
+        "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\n";
+    check(detect_chat_template_kind(hint) == ChatTemplateKind::Dory2, "detects Dory2 template");
+
+    ChatRenderOptions opts;
+    opts.template_hint = hint;
+    opts.add_generation_prompt = true;
+    opts.enable_thinking = -1; // default True -> <think>\n
+    const std::string r_think = render_chat_prompt({{"user", "Hi", "", {}}}, opts);
+    check(r_think ==
+              "<|im_start|>system\n<|im_end|>\n"
+              "<|im_start|>user\nHi<|im_end|>\n"
+              "<|im_start|>assistant\n<think>\n",
+          "Dory2 default thinking prompt matches jinja");
+
+    opts.enable_thinking = 0;
+    const std::string r_nothink = render_chat_prompt({{"user", "Hi", "", {}}}, opts);
+    check(r_nothink ==
+              "<|im_start|>system\n<|im_end|>\n"
+              "<|im_start|>user\nHi<|im_end|>\n"
+              "<|im_start|>assistant\n<think></think>",
+          "Dory2 no-thinking prompt matches jinja");
+
+    opts.tools_json = {
+        R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"}},"required":["city"]}}})"
+    };
+    ToolCallItem tc;
+    tc.call_id = "call_1";
+    tc.name = "get_weather";
+    tc.arguments_json = R"({"city":"Paris"})";
+    opts.enable_thinking = 1;
+    opts.add_generation_prompt = false;
+    const std::vector<ChatMessage> msgs = {
+        {"user", "Weather in Paris?", "", {}},
+        {"assistant", "Calling tool.", "Need weather.", {tc}},
+        {"tool", "{\"temp\":20}", "", {}, "call_1", ""},
+        {"tool", "{\"wind\":5}", "", {}, "call_2", ""},
+        {"user", "Thanks", "", {}},
+    };
+    const std::string r_tools = render_chat_prompt(msgs, opts);
+    check(r_tools.find("<tools>\n<function>\n<name>get_weather</name>\n<description>Get weather</description>") !=
+              std::string::npos,
+          "Dory2 renders XML tool definition");
+    check(r_tools.find("<|im_start|>assistant\n<think></think>Calling tool.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n<|im_end|>\n") !=
+              std::string::npos,
+          "Dory2 truncates history thinking before last user turn and formats tool call");
+    check(r_tools.find("<|im_start|>user\n<tool_response>\n{\"temp\":20}\n</tool_response>\n<tool_response>\n{\"wind\":5}\n</tool_response>\n<|im_end|>\n") !=
+              std::string::npos,
+          "Dory2 groups consecutive tool responses inside one user turn");
+}
+
 } // namespace
 
 int main() {
@@ -483,6 +537,7 @@ int main() {
     test_lfm2_template_and_tool_parse();
     test_lfm3_template_and_tool_parse();
     test_inkling2_template_and_tool_parse();
+    test_dory2_template_and_tool_parse();
     if (g_failures == 0) {
         std::printf("[test_chat_template] ALL CHECKS PASSED\n");
         return 0;

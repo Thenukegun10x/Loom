@@ -1035,9 +1035,11 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     const bool lfm3_default_think =
         (chat_kind == ChatTemplateKind::Lfm3) &&
         (state.engine->chat_template().find("enable_thinking | default(false)") == std::string::npos);
+    const bool dory2_default_think = (chat_kind == ChatTemplateKind::Dory2);
     if (enable_thinking == -1 && chat_kind != ChatTemplateKind::Zaya &&
         chat_kind != ChatTemplateKind::Lfm2 &&
         chat_kind != ChatTemplateKind::Lfm3 &&
+        chat_kind != ChatTemplateKind::Dory2 &&
         state.engine->chat_template().find("<think>") != std::string::npos) {
         enable_thinking = 1;
     }
@@ -1164,7 +1166,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     const bool starts_in_reasoning =
         (chat_kind != ChatTemplateKind::Inkling2) &&
         ((enable_thinking == 1) ||
-         (enable_thinking == -1 && (chat_kind == ChatTemplateKind::Zaya || lfm3_default_think)));
+         (enable_thinking == -1 && (chat_kind == ChatTemplateKind::Zaya || lfm3_default_think || dory2_default_think)));
     if (starts_in_reasoning) {
         std::vector<StreamChunk> dummy;
         think_split.push("<think>", dummy);

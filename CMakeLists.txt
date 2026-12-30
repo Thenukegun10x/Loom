@@ -377,6 +377,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_dory2_conv1d_k4_commit_bf16
     flydsl_dory2_gated_rmsnorm_bf16
     flydsl_relu2_bf16
+    flydsl_dory2_adaln_bf16
+    flydsl_dory2_res_gate_bf16
+    flydsl_dory2_mul_vec_bf16
+    flydsl_dory2_state_exit_bf16
   )
 
   if(WIN32)

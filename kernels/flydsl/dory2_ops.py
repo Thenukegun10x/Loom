@@ -564,3 +564,268 @@ def make_relu2_launcher(dtype_str: str = "bf16"):
         return (pb, pb, fx.Int32(12288), fx.Stream(None))
 
     return launch, sample_args
+
+
+# ---------------------------------------------------------------------------
+# 4. Fused loop-conditioning / seam / state-update BF16 ops (Dory2 looped block)
+# ---------------------------------------------------------------------------
+
+def _wg_barrier():
+    attr = ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")])
+    gpu.barrier(address_spaces=attr)
+
+
+def make_dory2_adaln_launcher(dtype_str: str = "bf16"):
+    """Fused Dory2RMSNorm + AdaLN affine:
+      normed = (x * rsqrt(mean(x^2) + eps)).to(bf16) * w
+      y = normed * scale + beta
+    Matches Dory2RMSNorm + Dory2LoopConditioning / Dory2LoopSeam.entry.
+    One 128-thread CTA (4 waves) per row; register-cached single pass for D=3072.
+    """
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    waves = 4
+    block_size = waves * 32
+
+    @fx.struct
+    class AdaLnShared:
+        wsum: fx.Array[fx.Float32, waves, 16]
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(
+        X: fx.Pointer, W: fx.Pointer, SCALE: fx.Pointer, BETA: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, D: fx.Int32, eps: fx.Float32,
+    ):
+        row = fx.block_idx.x
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        if row < M:
+            n_v8 = D // fx.Int32(8)
+            row_v8 = row * n_v8
+            inv_d = fx.Float32(1.0) / D.to(fx.Float32)
+            g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            w_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(W, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+            s_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(SCALE, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+            b_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(BETA, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+            y_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            smem = fx.SharedAllocator().allocate(AdaLnShared).peek()
+            ws = smem.wsum
+            zero_f = fx.Float32(0.0)
+
+            def _reduce(local_ss, ws_p):
+                w_tot = _wave_sum_f32(local_ss)
+                if lane == fx.Int32(0):
+                    ws_p[warp] = w_tot
+                _wg_barrier()
+                tot = ws_p[0] + ws_p[1] + ws_p[2] + ws_p[3]
+                return fmath.rsqrt(tot * inv_d + eps)
+
+            if n_v8 == fx.Int32(384):
+                # Dory2 hidden_size=3072: exact 3 vec8/thread single-pass register-cached.
+                i0 = tid
+                i1 = tid + fx.Int32(128)
+                i2 = tid + fx.Int32(256)
+                x0 = _lv8_bf16(g_atom, x_g, row_v8 + i0)
+                x1 = _lv8_bf16(g_atom, x_g, row_v8 + i1)
+                x2 = _lv8_bf16(g_atom, x_g, row_v8 + i2)
+                x0f = x0.to(fx.Float32)
+                x1f = x1.to(fx.Float32)
+                x2f = x2.to(fx.Float32)
+                ss = zero_f
+                for e in range_constexpr(8):
+                    ss = ss + x0f[e] * x0f[e] + x1f[e] * x1f[e] + x2f[e] * x2f[e]
+                inv_rms = _reduce(ss, ws)
+                for idx, xf in ((i0, x0f), (i1, x1f), (i2, x2f)):
+                    wf = _lv8_bf16(g_atom, w_g, idx).to(fx.Float32)
+                    sf = _lv8_bf16(g_atom, s_g, idx).to(fx.Float32)
+                    bf = _lv8_bf16(g_atom, b_g, idx).to(fx.Float32)
+                    ov = fx.Vector.from_elements(
+                        [((xf[e] * inv_rms).to(elem_ty).to(fx.Float32) * wf[e]).to(elem_ty).to(fx.Float32) * sf[e] + bf[e]
+                         for e in range_constexpr(8)],
+                        fx.Float32,
+                    ).to(elem_ty)
+                    _sv8_bf16(g_atom, ov, y_g, row_v8 + idx)
+            else:
+                def _sum_step(i, acc):
+                    xf = _lv8_bf16(g_atom, x_g, row_v8 + i).to(fx.Float32)
+                    sc = fx.Float32(acc[0])
+                    for e in range_constexpr(8):
+                        sc = sc + xf[e] * xf[e]
+                    return [sc]
+
+                ss = fx.Float32(_scf_for_iter(tid, n_v8, fx.Int32(block_size), [zero_f], _sum_step)[0])
+                inv_rms = _reduce(ss, ws)
+
+                def _out_step(i, _):
+                    xf = _lv8_bf16(g_atom, x_g, row_v8 + i).to(fx.Float32)
+                    wf = _lv8_bf16(g_atom, w_g, i).to(fx.Float32)
+                    sf = _lv8_bf16(g_atom, s_g, i).to(fx.Float32)
+                    bf = _lv8_bf16(g_atom, b_g, i).to(fx.Float32)
+                    ov = fx.Vector.from_elements(
+                        [((xf[e] * inv_rms).to(elem_ty).to(fx.Float32) * wf[e]).to(elem_ty).to(fx.Float32) * sf[e] + bf[e]
+                         for e in range_constexpr(8)],
+                        fx.Float32,
+                    ).to(elem_ty)
+                    _sv8_bf16(g_atom, ov, y_g, row_v8 + i)
+                    return []
+
+                _scf_for_iter(tid, n_v8, fx.Int32(block_size), [], _out_step)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, W: fx.Pointer, SCALE: fx.Pointer, BETA: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, D: fx.Int32, eps: fx.Float32, stream: fx.Stream = fx.Stream(None),
+    ):
+        _kernel(X, W, SCALE, BETA, Y, M, D, eps).launch(
+            grid=(fx.max(M, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (pb, pb, pb, pb, pb, fx.Int32(1), fx.Int32(3072), fx.Float32(1e-5), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_dory2_res_gate_launcher(dtype_str: str = "bf16"):
+    """Fused broadcast-gated residual: Y[m, d] = X[m, d] + H[m, d] * G[d]. (D % 8 == 0)."""
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = 256
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(X: fx.Pointer, H: fx.Pointer, G: fx.Pointer, Y: fx.Pointer, M: fx.Int32, D: fx.Int32):
+        n_v8 = D // fx.Int32(8)
+        tot_v8 = M * n_v8
+        idx8 = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        if idx8 < tot_v8:
+            d8 = idx8 % n_v8
+            g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            h_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(H, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            gd_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(G, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+            y_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            xf = _lv8_bf16(g_atom, x_g, idx8).to(fx.Float32)
+            hf = _lv8_bf16(g_atom, h_g, idx8).to(fx.Float32)
+            gf = _lv8_bf16(g_atom, gd_g, d8).to(fx.Float32)
+            ov = fx.Vector.from_elements([xf[e] + hf[e] * gf[e] for e in range_constexpr(8)], fx.Float32).to(elem_ty)
+            _sv8_bf16(g_atom, ov, y_g, idx8)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, H: fx.Pointer, G: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, D: fx.Int32, stream: fx.Stream = fx.Stream(None),
+    ):
+        tot_v8 = M * (D // fx.Int32(8))
+        gx = (tot_v8 + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _kernel(X, H, G, Y, M, D).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (pb, pb, pb, pb, fx.Int32(1), fx.Int32(3072), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_dory2_mul_vec_launcher(dtype_str: str = "bf16"):
+    """Broadcast row multiply: Y[m, d] = X[m, d] * G[d]. (D % 8 == 0)."""
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = 256
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(X: fx.Pointer, G: fx.Pointer, Y: fx.Pointer, M: fx.Int32, D: fx.Int32):
+        n_v8 = D // fx.Int32(8)
+        tot_v8 = M * n_v8
+        idx8 = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        if idx8 < tot_v8:
+            d8 = idx8 % n_v8
+            g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            gd_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(G, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+            y_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            xf = _lv8_bf16(g_atom, x_g, idx8).to(fx.Float32)
+            gf = _lv8_bf16(g_atom, gd_g, d8).to(fx.Float32)
+            ov = fx.Vector.from_elements([xf[e] * gf[e] for e in range_constexpr(8)], fx.Float32).to(elem_ty)
+            _sv8_bf16(g_atom, ov, y_g, idx8)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, G: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, D: fx.Int32, stream: fx.Stream = fx.Stream(None),
+    ):
+        tot_v8 = M * (D // fx.Int32(8))
+        gx = (tot_v8 + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _kernel(X, G, Y, M, D).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (pb, pb, pb, fx.Int32(1), fx.Int32(256), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_dory2_state_exit_launcher(dtype_str: str = "bf16"):
+    """Fused Dory2StateUpdate + Dory2LoopSeam.exit:
+      step = exit_gate[d] * sigmoid(proj_out[m, d] + proj_bias[d]) * base_alpha[d]
+      Y[m, d] = state[m, d] + step * (x[m, d] - state[m, d])
+    """
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = 256
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(
+        STATE: fx.Pointer, X: fx.Pointer, PROJ: fx.Pointer,
+        BIAS: fx.Pointer, ALPHA: fx.Pointer, EXIT_G: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, D: fx.Int32,
+    ):
+        n_v8 = D // fx.Int32(8)
+        tot_v8 = M * n_v8
+        idx8 = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        if idx8 < tot_v8:
+            d8 = idx8 % n_v8
+            g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            s_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(STATE, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            p_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(PROJ, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            b_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(BIAS, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+            a_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(ALPHA, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+            eg_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(EXIT_G, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+            y_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * D, 1))), fx.make_layout(8, 1))
+            sf = _lv8_bf16(g_atom, s_g, idx8).to(fx.Float32)
+            xf = _lv8_bf16(g_atom, x_g, idx8).to(fx.Float32)
+            pf = _lv8_bf16(g_atom, p_g, idx8).to(fx.Float32)
+            bf = _lv8_bf16(g_atom, b_g, d8).to(fx.Float32)
+            af = _lv8_bf16(g_atom, a_g, d8).to(fx.Float32)
+            ef = _lv8_bf16(g_atom, eg_g, d8).to(fx.Float32)
+            ov = fx.Vector.from_elements(
+                [sf[e] + (ef[e] * _fast_sigmoid(pf[e] + bf[e]) * af[e]) * (xf[e] - sf[e])
+                 for e in range_constexpr(8)],
+                fx.Float32,
+            ).to(elem_ty)
+            _sv8_bf16(g_atom, ov, y_g, idx8)
+
+    @flyc.jit
+    def launch(
+        STATE: fx.Pointer, X: fx.Pointer, PROJ: fx.Pointer,
+        BIAS: fx.Pointer, ALPHA: fx.Pointer, EXIT_G: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, D: fx.Int32, stream: fx.Stream = fx.Stream(None),
+    ):
+        tot_v8 = M * (D // fx.Int32(8))
+        gx = (tot_v8 + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _kernel(STATE, X, PROJ, BIAS, ALPHA, EXIT_G, Y, M, D).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (pb, pb, pb, pb, pb, pb, pb, fx.Int32(1), fx.Int32(3072), fx.Stream(None))
+
+    return launch, sample_args

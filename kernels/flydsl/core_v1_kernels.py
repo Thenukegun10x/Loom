@@ -1880,6 +1880,10 @@ from dory2_ops import (
     make_dory2_conv1d_k4_commit_launcher,
     make_dory2_gated_rmsnorm_launcher,
     make_relu2_launcher,
+    make_dory2_adaln_launcher,
+    make_dory2_res_gate_launcher,
+    make_dory2_mul_vec_launcher,
+    make_dory2_state_exit_launcher,
 )
 from dflash2 import (
     make_dflash2_dconv_launcher,
@@ -2002,6 +2006,10 @@ FACTORIES = {
     "dory2_conv1d_k4_commit": make_dory2_conv1d_k4_commit_launcher,
     "dory2_gated_rmsnorm": make_dory2_gated_rmsnorm_launcher,
     "relu2": make_relu2_launcher,
+    "dory2_adaln": make_dory2_adaln_launcher,
+    "dory2_res_gate": make_dory2_res_gate_launcher,
+    "dory2_mul_vec": make_dory2_mul_vec_launcher,
+    "dory2_state_exit": make_dory2_state_exit_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
     "dflash2_topk": make_dflash2_topk_launcher,
     "dflash2_top2": make_dflash2_top2_launcher,

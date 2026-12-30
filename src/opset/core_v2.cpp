@@ -4771,6 +4771,131 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    //   core.dory2_adaln@v2: y = rmsnorm(x, w, eps) * scale + beta (BF16, matches Dory2RMSNorm).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_adaln"; s.since_version = 2;
+        s.min_inputs = 4; s.max_inputs = 4; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"weight", dtype_bit(DType::BF16), false, false},
+            {"scale", dtype_bit(DType::BF16), false, false},
+            {"beta", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-5}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& sc = c.inputs[2];
+            const TensorDesc& b = c.inputs[3];
+            if (x.dtype != DType::BF16 || w.dtype != DType::BF16 || sc.dtype != DType::BF16 || b.dtype != DType::BF16) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_adaln@v2: expected BF16 inputs");
+            }
+            if (x.rank != 2 || w.rank != 1 || sc.rank != 1 || b.rank != 1 ||
+                x.dims[1] <= 0 || (x.dims[1] % 8) != 0 ||
+                w.dims[0] != x.dims[1] || sc.dims[0] != x.dims[1] || b.dims[0] != x.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_adaln@v2: shape mismatch (D % 8 == 0 required)");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    //   core.dory2_res_gate@v2: y[m, d] = x[m, d] + h[m, d] * gate[d].
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_res_gate"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"h", dtype_bit(DType::BF16), false, false},
+            {"gate", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& h = c.inputs[1];
+            const TensorDesc& g = c.inputs[2];
+            if (x.dtype != DType::BF16 || h.dtype != DType::BF16 || g.dtype != DType::BF16 ||
+                x.rank != 2 || !x.same_shape(h) || g.rank != 1 || g.dims[0] != x.dims[1] || (x.dims[1] % 8) != 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_res_gate@v2: expected BF16 x,h[M,D], gate[D], D%8==0");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    //   core.dory2_mul_vec@v2: y[m, d] = x[m, d] * g[d].
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_mul_vec"; s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"g", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& g = c.inputs[1];
+            if (x.dtype != DType::BF16 || g.dtype != DType::BF16 ||
+                x.rank != 2 || g.rank != 1 || g.dims[0] != x.dims[1] || (x.dims[1] % 8) != 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_mul_vec@v2: expected BF16 x[M,D], g[D], D%8==0");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    //   core.dory2_state_exit@v2: y = state + (exit_gate * sigmoid(proj + bias) * base_alpha) * (x - state).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_state_exit"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"state", dtype_bit(DType::BF16), false, false},
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"proj", dtype_bit(DType::BF16), false, false},
+            {"bias", dtype_bit(DType::BF16), false, false},
+            {"base_alpha", dtype_bit(DType::BF16), false, false},
+            {"exit_gate", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& st = c.inputs[0];
+            if (st.dtype != DType::BF16 || st.rank != 2 || (st.dims[1] % 8) != 0 ||
+                !st.same_shape_and_dtype(c.inputs[1]) || !st.same_shape_and_dtype(c.inputs[2]) ||
+                c.inputs[3].dtype != DType::BF16 || c.inputs[3].rank != 1 || c.inputs[3].dims[0] != st.dims[1] ||
+                c.inputs[4].dtype != DType::BF16 || c.inputs[4].rank != 1 || c.inputs[4].dims[0] != st.dims[1] ||
+                c.inputs[5].dtype != DType::BF16 || c.inputs[5].rank != 1 || c.inputs[5].dims[0] != st.dims[1]) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_state_exit@v2: shape/dtype mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
 
     return registry.register_op(std::move(mred));
 }
