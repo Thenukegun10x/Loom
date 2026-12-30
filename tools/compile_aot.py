@@ -3670,20 +3670,24 @@ static int32_t linear_i8_w8a8_run_qkv(
     int32_t M, int32_t NQ, int32_t NK, int32_t NV, int32_t K, void* stream) {{
     int32_t rc = FLYDSL_AOT_SUCCESS;
     if (M >= 9 && (K % 128) == 0) {{
-        {"if (M < 768) {" if has_qkv_wmma else ""}
-        {"    rc = " + qkv_wmma_sym + "_call(x_q, x_s, wq, wsq, wk, wsk, wv, wsv, yq, yk, yv, M, NQ, NK, NV, K, stream);" if has_qkv_wmma else ""}
+        {"if (M >= 768 && (NQ >= 4096 || (M >= 1536 && NQ >= 3072 && (NK + NV) <= 512))) {" if has_qkv_wmma else ""}
+        {"    const int64_t grid_k = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(NK) + 255) / 256);" if has_qkv_wmma else ""}
+        {"    const int64_t grid_v = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(NV) + 255) / 256);" if has_qkv_wmma else ""}
+        {"    rc = " + wmma_sym + "_call(x_q, x_s, wq, wsq, yq, M, NQ, K, stream);" if has_qkv_wmma else ""}
+        {"    if (rc == FLYDSL_AOT_SUCCESS && (NK + NV) > 0) {" if has_qkv_wmma else ""}
+        {"        if (grid_k < 96 && grid_v < 96) {" if has_qkv_wmma else ""}
+        {"            rc = " + qkv_wmma_sym + "_call(x_q, x_s, wk, wsk, wv, wsv, wv, wsv, yk, yv, yv, M, NK, NV, 0, K, stream);" if has_qkv_wmma else ""}
+        {"        } else {" if has_qkv_wmma else ""}
+        {"            rc = linear_i8_w8a8_run_gemm(x_q, x_s, wk, wsk, yk, M, NK, K, stream);" if has_qkv_wmma else ""}
+        {"            if (rc == FLYDSL_AOT_SUCCESS) rc = linear_i8_w8a8_run_gemm(x_q, x_s, wv, wsv, yv, M, NV, K, stream);" if has_qkv_wmma else ""}
+        {"        }" if has_qkv_wmma else ""}
+        {"    }" if has_qkv_wmma else ""}
         {"} else {" if has_qkv_wmma else ""}
-        const int64_t grid_q = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(NQ) + 255) / 256);
-        rc = (M >= 768 && grid_q >= 128)
-            ? {wmma_sym}_call(x_q, x_s, wq, wsq, yq, M, NQ, K, stream)
-            : {wmma_s_sym}_call(x_q, x_s, wq, wsq, yq, M, NQ, K, stream);
-        if (rc == FLYDSL_AOT_SUCCESS) {{
-            rc = {wmma_s_sym}_call(x_q, x_s, wk, wsk, yk, M, NK, K, stream);
-        }}
-        if (rc == FLYDSL_AOT_SUCCESS) {{
-            rc = {wmma_s_sym}_call(x_q, x_s, wv, wsv, yv, M, NV, K, stream);
-        }}
+        {"    rc = " + qkv_wmma_sym + "_call(x_q, x_s, wq, wsq, wk, wsk, wv, wsv, yq, yk, yv, M, NQ, NK, NV, K, stream);" if has_qkv_wmma else ""}
         {"}" if has_qkv_wmma else ""}
+        {"" if has_qkv_wmma else "rc = linear_i8_w8a8_run_gemm(x_q, x_s, wq, wsq, yq, M, NQ, K, stream);"}
+        {"" if has_qkv_wmma else "if (rc == FLYDSL_AOT_SUCCESS) rc = linear_i8_w8a8_run_gemm(x_q, x_s, wk, wsk, yk, M, NK, K, stream);"}
+        {"" if has_qkv_wmma else "if (rc == FLYDSL_AOT_SUCCESS) rc = linear_i8_w8a8_run_gemm(x_q, x_s, wv, wsv, yv, M, NV, K, stream);"}
     }} else if (M == 1) {{
         rc = {qkv_m1_sym}_call(
             x_q, x_s, wq, wsq, wk, wsk, wv, wsv, yq, yk, yv, M, NQ, NK, NV, K, stream);

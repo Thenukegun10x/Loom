@@ -1513,15 +1513,17 @@ def _emit_wmma_i8_tile(
     cond = ((m0 + fx.Int32(BM)) <= M) & ((n0 + fx.Int32(BN)) <= N)
     if_ep = scf.IfOp(cond.ir_value(), [], has_else=True)
     with ir.InsertionPoint(if_ep.then_block):
-        for rn in range_constexpr(reg_n):
-            nr_g = n0 + wave_n * fx.Int32(reg_n * 16) + fx.Int32(rn * 16) + lw
-            wsv = WS[nr_g].to(fx.Float32)
-            for rm in range_constexpr(reg_m):
-                mr_base = m0 + wave_m * fx.Int32(reg_m * 16) + fx.Int32(rm * 16) + lg * fx.Int32(8)
-                out_v = acc_final[rm][rn]
-                for e in range_constexpr(8):
-                    mr_g = mr_base + fx.Int32(e)
-                    Y[mr_g * N + nr_g] = (_i32_to_f32(out_v[e]) * XS[mr_g] * wsv).to(fx.BFloat16)
+        # Iterate (rm, e, rn) so XS[mr_g] loads once per row and WS[nr_g] stays in reg_n VGPRs.
+        nr_gs = [n0 + wave_n * fx.Int32(reg_n * 16) + fx.Int32(rn * 16) + lw for rn in range_constexpr(reg_n)]
+        wsvs = [WS[nr_gs[rn]].to(fx.Float32) for rn in range_constexpr(reg_n)]
+        for rm in range_constexpr(reg_m):
+            mr_base = m0 + wave_m * fx.Int32(reg_m * 16) + fx.Int32(rm * 16) + lg * fx.Int32(8)
+            for e in range_constexpr(8):
+                mr_g = mr_base + fx.Int32(e)
+                xsv = XS[mr_g]
+                row_off = mr_g * N
+                for rn in range_constexpr(reg_n):
+                    Y[row_off + nr_gs[rn]] = (_i32_to_f32(acc_final[rm][rn][e]) * (xsv * wsvs[rn])).to(fx.BFloat16)
         scf.yield_([])
     with ir.InsertionPoint(if_ep.else_block):
         for rn in range_constexpr(reg_n):
