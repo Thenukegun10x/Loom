@@ -2159,26 +2159,6 @@
       "stabilize_ms": 1500,
       "regressions": [
         {
-          "kind": "kernel",
-          "id": "pf_sdpa_wmma_zaya_1024",
-          "metric": "us",
-          "baseline_commit": "65e6733",
-          "baseline": 109.32,
-          "current": 121.3,
-          "delta_pct": 11.0,
-          "variant_changed": false
-        },
-        {
-          "kind": "kernel",
-          "id": "dec_sdpa_slide_short",
-          "metric": "us",
-          "baseline_commit": "65e6733",
-          "baseline": 44.22,
-          "current": 57.04,
-          "delta_pct": 29.0,
-          "variant_changed": false
-        },
-        {
           "kind": "model",
           "id": "lfm3vl_short_df2_json",
           "metric": "dec_toks",

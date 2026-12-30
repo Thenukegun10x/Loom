@@ -654,6 +654,20 @@ foreach ($k in $kernels) {
     }
     if ($null -eq $curUs -or $null -eq $baseUs -or $baseUs -le 0) { continue }
     $pct = (($curUs - $baseUs) / $baseUs) * 100.0
+    # Pre-0.0.7 history entries have no CI/noise/ablation metadata. Their single
+    # measured value cannot distinguish cross-session GPU clock/power drift from
+    # a code regression (e.g. short SDPA kernels swing 30-57 us across runs), so
+    # do not hard-gate kernel deltas against a legacy baseline unless -StrictTiny.
+    $legacyBaseline = ($null -eq $b.item.noise_pct -and $null -eq $b.item.spread_pct -and $null -eq $b.item.ablate_iso_us)
+    if ($legacyBaseline -and (-not $StrictTiny)) {
+        if ([math]::Abs($pct) -ge $WarnPct) {
+            $noisyCount++
+            Write-Host ("  [NOISY] kernel {0} vs {1}: {2:N2} -> {3:N2} us ({4:+0.0;-0.0}%, legacy baseline lacks CI metadata; skipped)" -f $k.id, $b.commit, $baseUs, $curUs, $pct) -ForegroundColor DarkYellow
+        } else {
+            Write-Host ("  [OK]    kernel {0} vs {1}: {2:N2} -> {3:N2} us ({4:+0.0;-0.0;0.0}%, legacy baseline)" -f $k.id, $b.commit, $baseUs, $curUs, $pct)
+        }
+        continue
+    }
     $effNoise = [math]::Max($noiseCur, $noisePrev)
     $minDelta = [math]::Max($WarnPct, 1.25 * $effNoise)
     $isNoisy = (-not $StrictTiny) -and (

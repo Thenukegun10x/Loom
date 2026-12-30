@@ -326,10 +326,15 @@
           const sp = field === "pf_toks" ? m.pf_spread_pct : m.dec_spread_pct;
           return sp !== null && sp !== undefined ? Number(sp) : 2.0;
         };
+        // Pre-0.0.7 history entries lack CI/noise/ablation metadata and cannot
+        // distinguish cross-session GPU clock/power drift from a real regression.
+        const legacyKernel = (k) => (k.noise_pct === null || k.noise_pct === undefined) &&
+          (k.spread_pct === null || k.spread_pct === undefined) && !(k.ablate_iso_us > 0);
         if (prev) {
           for (const k of kernels) {
             const p = prevK.get(k.id);
             if (!p || !shapesCompatible(p.shape, k.shape) || p.calls !== k.calls) continue;
+            if (legacyKernel(p)) continue;
             let curUs = k.us, prevUs = p.us, noiseCur = noiseOfK(k), noisePrev = noiseOfK(p), metric = "µs";
             if (k.ablate_iso_us > 0 && p.ablate_iso_us > 0) {
               curUs = k.ablate_iso_us; prevUs = p.ablate_iso_us;
@@ -395,7 +400,9 @@
               const p = prevK.get(k.id);
               const tip = `Prev (${prev.commit}): ${fmt(p.us, 2)} µs · ${p.shape} · ${p.calls}×`;
               if (shapesCompatible(p.shape, k.shape) && p.variant === k.variant && p.calls === k.calls) {
-                delta = pctBadge(k.us, p.us, true, tip);
+                delta = legacyKernel(p)
+                  ? `<span class="badge flat" title="Legacy baseline lacks CI metadata; not comparable">legacy Δ</span>`
+                  : pctBadge(k.us, p.us, true, tip);
               } else {
                 delta = `<span class="badge flat" title="${esc(tip)}">shape Δ</span>`;
               }
