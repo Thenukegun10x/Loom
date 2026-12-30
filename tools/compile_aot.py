@@ -5788,6 +5788,50 @@ static Status launch_{se_id}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """)
+    aa_id = "flydsl_dory2_adaln_adapter_bf16"
+    if aa_id in entry_ids:
+        aa_sym = f"loom_aot_{aa_id}_{arch}"
+        parts.append(f"""
+static void* g_dory2_aa_scratch = nullptr;
+static int32_t g_dory2_aa_ctas = 64;
+static void init_flydsl_dory2_adaln_adapter_bundle() {{
+    init_{aa_id}();
+    int dev = 0;
+    if (hipGetDevice(&dev) == hipSuccess) {{
+        int cu = 64;
+        if (hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && cu > 0) {{
+            g_dory2_aa_ctas = (cu < 64) ? cu : 64;
+        }}
+    }}
+    if (!g_dory2_aa_scratch) {{
+        if (hipMalloc(&g_dory2_aa_scratch, 768u) == hipSuccess) {{
+            (void)hipMemset(g_dory2_aa_scratch, 0, 768u);
+        }}
+    }}
+}}
+static void unload_flydsl_dory2_adaln_adapter_bundle() {{
+    if (g_dory2_aa_scratch) {{
+        (void)hipFree(g_dory2_aa_scratch);
+        g_dory2_aa_scratch = nullptr;
+    }}
+    unload_{aa_id}();
+}}
+static Status launch_{aa_id}(void* const* bufs, const LaunchContext& ctx) {{
+    if (!g_dory2_aa_scratch) {{
+        return Status::error(StatusCode::BackendError, "dory2_adaln_adapter scratch not initialized");
+    }}
+    uint8_t* sc = static_cast<uint8_t*>(g_dory2_aa_scratch);
+    const float eps = static_cast<float>(ctx.attrs ? ctx.attrs->get_f64("eps", 1e-5) : 1e-5);
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {aa_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[oi],
+        sc, sc + 4, sc + 256, eps, g_dory2_aa_ctas, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_adaln_adapter failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
     return "".join(parts)
 
 
@@ -5962,6 +6006,30 @@ def _emit_dory2_ops_reg(entry_ids: set, arch: str) -> str:
             return x.dtype == DType::BF16 && x.rank == 2 && x.dims[0] >= 1 && x.dims[1] > 0 && (x.dims[1] % 8) == 0;
         }};
         ke.launch = launch_{se_id}; ke.init_module = init_{se_id}; ke.unload_module = unload_{se_id};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
+    aa_id = "flydsl_dory2_adaln_adapter_bf16"
+    if aa_id in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_adaln_adapter", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id; ke.op_qualified_name = s->qualified_name(); ke.variant_id = "{aa_id}";
+        ke.arch = "{arch}"; ke.backend = Backend::FlyDsl; ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true; ke.priority = 200;
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 7 || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            const TensorDesc& wd = (*q.inputs)[4];
+            const TensorDesc& wu = (*q.inputs)[6];
+            return x.dtype == DType::BF16 && x.rank == 2 && x.dims[0] == 1 && x.dims[1] == 3072 &&
+                   wd.dtype == DType::BF16 && wd.rank == 2 && wd.dims[0] == 256 && wd.dims[1] == 3072 &&
+                   wu.dtype == DType::BF16 && wu.rank == 2 && wu.dims[0] == 3072 && wu.dims[1] == 256;
+        }};
+        ke.launch = launch_{aa_id};
+        ke.init_module = init_flydsl_dory2_adaln_adapter_bundle;
+        ke.unload_module = unload_flydsl_dory2_adaln_adapter_bundle;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
 """)
@@ -7890,6 +7958,7 @@ def main() -> int:
             "dory2_res_gate",
             "dory2_mul_vec",
             "dory2_state_exit",
+            "dory2_adaln_adapter",
         ):
             extra_deps.append(dory2_ops_file)
         if sdpa_d64_file and e.get("factory") in (

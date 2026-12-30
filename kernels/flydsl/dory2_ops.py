@@ -17,6 +17,7 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import flydsl.expr.llvm as fllvm
 from flydsl.expr import math as fmath, range_constexpr
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, gpu, scf
@@ -827,5 +828,288 @@ def make_dory2_state_exit_launcher(dtype_str: str = "bf16"):
     def sample_args():
         pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
         return (pb, pb, pb, pb, pb, pb, pb, fx.Int32(1), fx.Int32(3072), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_dory2_adaln_adapter_launcher(dtype_str: str = "bf16", cache_mod: int = 2):
+    """Single-launch fused Dory2RMSNorm + AdaLN + gated low-rank adapter + residual (M=1, D=3072, R=256):
+      ao = ((x * rsqrt(mean(x^2)+eps)).to(bf16) * w_norm).to(bf16) * scale + beta
+      mg = (ao @ w_down^T).to(bf16) * ad_gate
+      y  = ao + (mg.to(bf16) @ w_up^T)
+    1 CTA/CU (grid_ctas <= min(num_cu, 64)), block=512 (16 wave32s/CU):
+      - Phase 0: tid < 384 loads 1 vec8 each (384 * 8 = 3072 exact) into LDS ao_s[3072] (6 KB).
+      - Phase 1: 4 waves (128 threads) per row x 4 rows/CTA; 3 vec8s/thread (ILP=3) -> MG_BUF[256].
+      - Agent-scope race-free generation barrier across grid_ctas.
+      - Phase 2: 1 wave32 per output row (1024 waves total on 64 CUs -> 3 exact rows/wave, ILP=3).
+    """
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    waves = 16
+    block_size = waves * 32
+    D = 3072
+    R = 256
+    d_v8 = D // 8   # 384
+    r_v8 = R // 8   # 32
+    inv_d = 1.0 / float(D)
+
+    @fx.struct
+    class AdapterShared:
+        ao: fx.Array[fx.BFloat16, D, 16]
+        mg: fx.Array[fx.BFloat16, R, 16]
+        wsum: fx.Array[fx.Float32, waves, 16]
+        gen: fx.Array[fx.Int32, 1, 16]
+
+    def _scf_if_void(cond, fn):
+        if_op = scf.IfOp(cond.ir_value(), [], has_else=False)
+        with ir.InsertionPoint(if_op.then_block):
+            fn()
+            scf.yield_([])
+
+    def _scf_if_else_void(cond, then_fn, else_fn):
+        if_op = scf.IfOp(cond.ir_value(), [], has_else=True)
+        with ir.InsertionPoint(if_op.then_block):
+            then_fn()
+            scf.yield_([])
+        with ir.InsertionPoint(if_op.else_block):
+            else_fn()
+            scf.yield_([])
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(
+        X: fx.Pointer, W_NORM: fx.Pointer, SCALE: fx.Pointer, BETA: fx.Pointer,
+        W_DOWN: fx.Pointer, AD_GATE: fx.Pointer, W_UP: fx.Pointer, Y: fx.Pointer,
+        BAR_CNT: fx.Pointer, BAR_GEN: fx.Pointer, MG_BUF: fx.Pointer,
+        eps: fx.Float32, grid_ctas: fx.Int32,
+    ):
+        bid = fx.block_idx.x
+        tid = fx.thread_idx.x
+        warp = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        zero = fx.Int32(0)
+        one = fx.Int32(1)
+        zero_f = fx.Float32(0.0)
+
+        smem = fx.SharedAllocator().allocate(AdapterShared).peek()
+        ao_s = smem.ao
+        mg_s = smem.mg
+        ws_s = smem.wsum
+        gen_s = smem.gen
+
+        g0 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+        gw = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 16)
+        x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+        wn_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(W_NORM, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+        sc_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(SCALE, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+        be_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(BETA, fx.make_layout(D, 1))), fx.make_layout(8, 1))
+        wd_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(W_DOWN, fx.make_layout(R * D, 1))), fx.make_layout(8, 1))
+        wu_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(W_UP, fx.make_layout(D * R, 1))), fx.make_layout(8, 1))
+
+        # Phase 0: Dory2RMSNorm + AdaLN into LDS ao_s[3072] (384 threads x 1 vec8 exact)
+        def _ld_gen():
+            g = fx.Int32(fllvm.generic_load(
+                BAR_GEN, dtype=fx.Int32,
+                memory_order=fllvm.AtomicOrdering.Acquire,
+                syncscope="agent",
+            ))
+            gen_s[zero] = g
+
+        _scf_if_void(tid == zero, _ld_gen)
+
+        active0 = tid < fx.Int32(d_v8)
+        x0_init = fx.Vector.from_elements([zero_f for _ in range_constexpr(8)], fx.Float32)
+        if_a0 = scf.IfOp(
+            active0.ir_value(),
+            [ir.VectorType.get([8], ir.F32Type.get()), ir.F32Type.get()],
+            has_else=True,
+        )
+        with ir.InsertionPoint(if_a0.then_block):
+            xf = _lv8_bf16(g0, x_g, tid).to(fx.Float32)
+            s = zero_f
+            for e in range_constexpr(8):
+                s = s + xf[e] * xf[e]
+            scf.yield_([xf.ir_value(), s.ir_value()])
+        with ir.InsertionPoint(if_a0.else_block):
+            scf.yield_([x0_init.ir_value(), zero_f.ir_value()])
+        x0f = fx.Vector(if_a0.results[0])
+        w_tot = _wave_sum_f32(fx.Float32(if_a0.results[1]))
+        _scf_if_void(lane == zero, lambda: ws_s.__setitem__(warp, w_tot))
+        _wg_barrier()
+        tot_ss = zero_f
+        for ww in range_constexpr(12):  # 384 / 32 = 12 active waves; waves 12..15 are 0
+            tot_ss = tot_ss + ws_s[fx.Int32(ww)]
+        inv_rms = fmath.rsqrt(tot_ss * fx.Float32(inv_d) + eps)
+
+        def _store_ao0():
+            wn0 = _lv8_bf16(g0, wn_g, tid).to(fx.Float32)
+            sc0 = _lv8_bf16(g0, sc_g, tid).to(fx.Float32)
+            be0 = _lv8_bf16(g0, be_g, tid).to(fx.Float32)
+            base0 = tid * fx.Int32(8)
+            for e in range_constexpr(8):
+                v = ((x0f[e] * inv_rms).to(elem_ty).to(fx.Float32) * wn0[e]).to(elem_ty).to(fx.Float32) * sc0[e] + be0[e]
+                ao_s[base0 + fx.Int32(e)] = v.to(elem_ty)
+
+        _scf_if_void(active0, _store_ao0)
+        _wg_barrier()
+
+        # Phase 1: down_proj [256, 3072] @ ao + mul_vec(ad_gate) -> MG_BUF
+        # 4 waves (128 threads) per row x 4 rows simultaneously per CTA; 3 vec8s/thread (ILP=3).
+        sub_id = tid // fx.Int32(128)       # 0..3
+        sub_tid = tid % fx.Int32(128)       # 0..127
+        sub_wave = sub_tid // fx.Int32(32)  # 0..3
+        step_r = grid_ctas * fx.Int32(4)
+        r_start = bid * fx.Int32(4)
+
+        ao_reg = [
+            ao_s[(fx.Int32(c * 128) + sub_tid) * fx.Int32(8) + fx.Int32(e)].to(fx.Float32)
+            for c in range_constexpr(3)
+            for e in range_constexpr(8)
+        ]
+
+        loop_r = scf.ForOp(r_start.ir_value(), fx.Int32(R).ir_value(), step_r.ir_value(), [])
+        with ir.InsertionPoint(loop_r.body):
+            r_blk = fx.Int32(loop_r.induction_variable)
+            r = r_blk + sub_id
+
+            def _do_row():
+                w_row_v8 = r * fx.Int32(d_v8)
+                # Issue all 3 128-bit loads back-to-back before FMAs (ILP=3).
+                w0 = _lv8_bf16(gw, wd_g, w_row_v8 + sub_tid)
+                w1 = _lv8_bf16(gw, wd_g, w_row_v8 + sub_tid + fx.Int32(128))
+                w2 = _lv8_bf16(gw, wd_g, w_row_v8 + sub_tid + fx.Int32(256))
+                w0f = w0.to(fx.Float32)
+                w1f = w1.to(fx.Float32)
+                w2f = w2.to(fx.Float32)
+                a = zero_f
+                for e in range_constexpr(8):
+                    a = a + w0f[e] * ao_reg[e] + w1f[e] * ao_reg[8 + e] + w2f[e] * ao_reg[16 + e]
+                return a
+
+            if_r = scf.IfOp((r < fx.Int32(R)).ir_value(), [ir.F32Type.get()], has_else=True)
+            with ir.InsertionPoint(if_r.then_block):
+                scf.yield_([_do_row().ir_value()])
+            with ir.InsertionPoint(if_r.else_block):
+                scf.yield_([zero_f.ir_value()])
+            wsum_r = _wave_sum_f32(fx.Float32(if_r.results[0]))
+            _scf_if_void(lane == zero, lambda: ws_s.__setitem__(sub_id * fx.Int32(4) + sub_wave, wsum_r))
+            _wg_barrier()
+
+            def _store_mg():
+                sb = sub_id * fx.Int32(4)
+                s_tot = (ws_s[sb] + ws_s[sb + one] + ws_s[sb + fx.Int32(2)] + ws_s[sb + fx.Int32(3)]).to(elem_ty).to(fx.Float32)
+                MG_BUF[r] = (s_tot * AD_GATE[r].to(fx.Float32)).to(elem_ty)
+
+            _scf_if_void((sub_tid == zero) & (r < fx.Int32(R)), _store_mg)
+            _wg_barrier()
+            scf.yield_([])
+
+        # Agent-scope race-free generation barrier across all grid_ctas CTAs.
+        def _grid_barrier():
+            my_gen = gen_s[zero]
+            fllvm.memory_fence(syncscope="agent", ordering=fllvm.AtomicOrdering.Release)
+            old = fx.Int32(fllvm.atomic_add(
+                BAR_CNT, one, syncscope="agent", ordering=fllvm.AtomicOrdering.AcqRel,
+            ))
+
+            def _last_cta():
+                fllvm.generic_store(
+                    BAR_CNT, zero,
+                    memory_order=fllvm.AtomicOrdering.Monotonic, syncscope="agent",
+                )
+                fllvm.generic_store(
+                    BAR_GEN, my_gen + one,
+                    memory_order=fllvm.AtomicOrdering.Release, syncscope="agent",
+                )
+
+            def _wait_cta():
+                while_op = scf.WhileOp([], [])
+                before = while_op.before.blocks.append()
+                after = while_op.after.blocks.append()
+                with ir.InsertionPoint(before):
+                    cur = fx.Int32(fllvm.generic_load(
+                        BAR_GEN, dtype=fx.Int32,
+                        memory_order=fllvm.AtomicOrdering.Acquire,
+                        syncscope="agent",
+                    ))
+                    scf.condition((cur == my_gen).ir_value(), [])
+                with ir.InsertionPoint(after):
+                    scf.yield_([])
+
+            _scf_if_else_void(old == (grid_ctas - one), _last_cta, _wait_cta)
+
+        _scf_if_void(tid == zero, _grid_barrier)
+        _wg_barrier()
+
+        # Phase 2: load MG_BUF[256] (bypass L1 via agent Monotonic load)
+        #          up_proj [3072, 256] @ mg + ao_s -> Y[3072]
+        # 1 wave32 per output row; on 64 CUs (1024 waves) unroll all 3 rows with ILP=3.
+        def _ld_mg():
+            mg_s[tid] = fllvm.generic_load(
+                MG_BUF + tid, dtype=elem_ty,
+                memory_order=fllvm.AtomicOrdering.Monotonic,
+                syncscope="agent",
+            )
+
+        _scf_if_void(tid < fx.Int32(R), _ld_mg)
+        _wg_barrier()
+
+        mg_base = lane * fx.Int32(8)
+        mg_reg = [mg_s[mg_base + fx.Int32(e)].to(fx.Float32) for e in range_constexpr(8)]
+        wave_id = bid * fx.Int32(waves) + warp
+        total_waves = grid_ctas * fx.Int32(waves)
+
+        def _up_fast64():
+            r0 = wave_id
+            r1 = wave_id + fx.Int32(1024)
+            r2 = wave_id + fx.Int32(2048)
+            wu0 = _lv8_bf16(gw, wu_g, r0 * fx.Int32(r_v8) + lane)
+            wu1 = _lv8_bf16(gw, wu_g, r1 * fx.Int32(r_v8) + lane)
+            wu2 = _lv8_bf16(gw, wu_g, r2 * fx.Int32(r_v8) + lane)
+            for rr, wuv in ((r0, wu0), (r1, wu1), (r2, wu2)):
+                wf = wuv.to(fx.Float32)
+                acc = zero_f
+                for e in range_constexpr(8):
+                    acc = acc + wf[e] * mg_reg[e]
+                tot = _wave_sum_f32(acc)
+                _scf_if_void(lane == zero, lambda r_cur=rr, t_cur=tot: Y.__setitem__(r_cur, (t_cur + ao_s[r_cur].to(fx.Float32)).to(elem_ty)))
+
+        def _up_generic():
+            loop_o = scf.ForOp(wave_id.ir_value(), fx.Int32(D).ir_value(), total_waves.ir_value(), [])
+            with ir.InsertionPoint(loop_o.body):
+                out_r = fx.Int32(loop_o.induction_variable)
+                wu = _lv8_bf16(gw, wu_g, out_r * fx.Int32(r_v8) + lane).to(fx.Float32)
+                acc = zero_f
+                for e in range_constexpr(8):
+                    acc = acc + wu[e] * mg_reg[e]
+                tot = _wave_sum_f32(acc)
+                _scf_if_void(lane == zero, lambda: Y.__setitem__(out_r, (tot + ao_s[out_r].to(fx.Float32)).to(elem_ty)))
+                scf.yield_([])
+
+        _scf_if_else_void(grid_ctas == fx.Int32(64), _up_fast64, _up_generic)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, W_NORM: fx.Pointer, SCALE: fx.Pointer, BETA: fx.Pointer,
+        W_DOWN: fx.Pointer, AD_GATE: fx.Pointer, W_UP: fx.Pointer, Y: fx.Pointer,
+        BAR_CNT: fx.Pointer, BAR_GEN: fx.Pointer, MG_BUF: fx.Pointer,
+        eps: fx.Float32, grid_ctas: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _kernel(
+            X, W_NORM, SCALE, BETA, W_DOWN, AD_GATE, W_UP, Y,
+            BAR_CNT, BAR_GEN, MG_BUF, eps, grid_ctas,
+        ).launch(
+            grid=(fx.max(grid_ctas, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (
+            pb, pb, pb, pb, pb, pb, pb, pb,
+            pi, pi, pb, fx.Float32(1e-5), fx.Int32(64), fx.Stream(None),
+        )
 
     return launch, sample_args

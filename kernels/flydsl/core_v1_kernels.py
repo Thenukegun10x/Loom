@@ -1884,6 +1884,7 @@ from dory2_ops import (
     make_dory2_res_gate_launcher,
     make_dory2_mul_vec_launcher,
     make_dory2_state_exit_launcher,
+    make_dory2_adaln_adapter_launcher,
 )
 from dflash2 import (
     make_dflash2_dconv_launcher,
@@ -2010,6 +2011,7 @@ FACTORIES = {
     "dory2_res_gate": make_dory2_res_gate_launcher,
     "dory2_mul_vec": make_dory2_mul_vec_launcher,
     "dory2_state_exit": make_dory2_state_exit_launcher,
+    "dory2_adaln_adapter": make_dory2_adaln_adapter_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
     "dflash2_topk": make_dflash2_topk_launcher,
     "dflash2_top2": make_dflash2_top2_launcher,

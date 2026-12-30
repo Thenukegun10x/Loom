@@ -445,6 +445,122 @@ void test_relu2_case(
     (void)hipFree(dx); (void)hipFree(dy);
 }
 
+void test_adaln_adapter_case(
+    const OpsetRegistry& opset,
+    const KernelRegistry& kernels,
+    hipStream_t stream) {
+    constexpr int D = 3072;
+    constexpr int R = 256;
+    constexpr float eps = 1e-5f;
+    std::mt19937 rng(801u);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::normal_distribution<float> wdist(0.0f, 0.04f);
+
+    std::vector<uint16_t> x(D), wn(D), sc(D), be(D), wd(static_cast<size_t>(R) * D), ad(R), wu(static_cast<size_t>(D) * R);
+    for (auto& v : x) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : wn) v = f32_to_bf16_rn(0.8f + wdist(rng));
+    for (auto& v : sc) v = f32_to_bf16_rn(1.0f + wdist(rng));
+    for (auto& v : be) v = f32_to_bf16_rn(wdist(rng));
+    for (auto& v : wd) v = f32_to_bf16_rn(wdist(rng));
+    for (auto& v : ad) v = f32_to_bf16_rn(0.3f + dist(rng) * 0.2f);
+    for (auto& v : wu) v = f32_to_bf16_rn(wdist(rng));
+
+    // Reference matching Dory2RMSNorm + AdaLN + gated low-rank adapter + residual.
+    double ss = 0.0;
+    for (int i = 0; i < D; ++i) {
+        const float xf = bf16_to_f32(x[i]);
+        ss += static_cast<double>(xf) * xf;
+    }
+    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / D) + eps);
+    std::vector<float> ao(D);
+    for (int i = 0; i < D; ++i) {
+        const float n1 = bf16_to_f32(f32_to_bf16_rn(bf16_to_f32(x[i]) * inv_rms));
+        const float n2 = bf16_to_f32(f32_to_bf16_rn(n1 * bf16_to_f32(wn[i])));
+        ao[i] = bf16_to_f32(f32_to_bf16_rn(n2 * bf16_to_f32(sc[i]) + bf16_to_f32(be[i])));
+    }
+    std::vector<float> mg(R);
+    for (int r = 0; r < R; ++r) {
+        double acc = 0.0;
+        const size_t base = static_cast<size_t>(r) * D;
+        for (int c = 0; c < D; ++c) acc += static_cast<double>(ao[c]) * bf16_to_f32(wd[base + c]);
+        const float dn = bf16_to_f32(f32_to_bf16_rn(static_cast<float>(acc)));
+        mg[r] = bf16_to_f32(f32_to_bf16_rn(dn * bf16_to_f32(ad[r])));
+    }
+    std::vector<float> y_ref(D);
+    for (int o = 0; o < D; ++o) {
+        double acc = 0.0;
+        const size_t base = static_cast<size_t>(o) * R;
+        for (int r = 0; r < R; ++r) acc += static_cast<double>(mg[r]) * bf16_to_f32(wu[base + r]);
+        y_ref[o] = ao[o] + static_cast<float>(acc);
+    }
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tx = 0, twn = 0, tsc = 0, tbe = 0, twd = 0, tad = 0, twu = 0;
+    CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {1, D}), tx).is_ok());
+    CHECK(gb.add_input("wn", TensorDesc::make_dense(DType::BF16, {D}), twn).is_ok());
+    CHECK(gb.add_input("sc", TensorDesc::make_dense(DType::BF16, {D}), tsc).is_ok());
+    CHECK(gb.add_input("be", TensorDesc::make_dense(DType::BF16, {D}), tbe).is_ok());
+    CHECK(gb.add_input("wd", TensorDesc::make_dense(DType::BF16, {R, D}), twd).is_ok());
+    CHECK(gb.add_input("ad", TensorDesc::make_dense(DType::BF16, {R}), tad).is_ok());
+    CHECK(gb.add_input("wu", TensorDesc::make_dense(DType::BF16, {D, R}), twu).is_ok());
+    AttrMap attrs;
+    attrs.set("eps", static_cast<double>(eps));
+    std::vector<uint32_t> outs;
+    CHECK(gb.add_node("core", "dory2_adaln_adapter", {tx, twn, tsc, tbe, twd, tad, twu}, 1, attrs, {}, outs).is_ok());
+    CHECK(gb.mark_output(outs[0], "y").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    Executable exec;
+    Status st = Executable::compile(g, opset, kernels, opts, exec);
+    if (!st) std::fprintf(stderr, "[adaln_adapter] compile failed: %s\n", st.message.c_str());
+    CHECK(st.is_ok());
+
+    uint16_t* dx = hip_alloc_copy(x);
+    uint16_t* dwn = hip_alloc_copy(wn);
+    uint16_t* dsc = hip_alloc_copy(sc);
+    uint16_t* dbe = hip_alloc_copy(be);
+    uint16_t* dwd = hip_alloc_copy(wd);
+    uint16_t* dad = hip_alloc_copy(ad);
+    uint16_t* dwu = hip_alloc_copy(wu);
+    uint16_t* dy = nullptr;
+    CHECK(hipMalloc(&dy, static_cast<size_t>(D) * sizeof(uint16_t)) == hipSuccess);
+
+    Bindings bind(exec);
+    CHECK(bind.set_input(0, dx).is_ok());
+    CHECK(bind.set_input(1, dwn).is_ok());
+    CHECK(bind.set_input(2, dsc).is_ok());
+    CHECK(bind.set_input(3, dbe).is_ok());
+    CHECK(bind.set_input(4, dwd).is_ok());
+    CHECK(bind.set_input(5, dad).is_ok());
+    CHECK(bind.set_input(6, dwu).is_ok());
+    CHECK(bind.set_output(0, dy).is_ok());
+
+    // Stress-test 200 consecutive back-to-back launches (verifies race-free barrier generation reset).
+    for (int i = 0; i < 200; ++i) {
+        CHECK(exec.run(bind, stream).is_ok());
+    }
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    auto y_got = hip_download_bf16(dy, D);
+    double y_rel = rel_l2(y_got, y_ref);
+    double y_mx = max_abs(y_got, y_ref);
+    CHECK(y_rel < 1e-2);
+
+    double ev_us = 0.0, wall_us = 0.0;
+    bench_exec(exec, bind, stream, ev_us, wall_us);
+    const double bytes = (2.0 * R * D + 5.0 * D + R) * 2.0; // ~3.18 MB (weights L2-warm in bench loop)
+    const double gbps = (ev_us > 0.0) ? (bytes / (ev_us * 1e3)) : 0.0;
+    std::printf("[adaln_adapter M=1 D=3072 R=256] rel=%.3e mx=%.3e ev=%.2fus wall=%.2fus (%.1f GB/s)\n",
+                y_rel, y_mx, ev_us, wall_us, gbps);
+
+    (void)hipFree(dx); (void)hipFree(dwn); (void)hipFree(dsc); (void)hipFree(dbe);
+    (void)hipFree(dwd); (void)hipFree(dad); (void)hipFree(dwu); (void)hipFree(dy);
+}
+
 } // namespace
 
 int main() {
@@ -498,6 +614,8 @@ int main() {
     test_relu2_case(opset, kernels, stream, 12288, true, 701u);
     test_relu2_case(opset, kernels, stream, 12293, false, 702u); // tail check with N >= 64
     test_relu2_case(opset, kernels, stream, 12288LL * 1024, true, 703u);
+
+    test_adaln_adapter_case(opset, kernels, stream);
 
     (void)hipStreamDestroy(stream);
     std::printf("ALL CHECKS PASSED\n");

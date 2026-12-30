@@ -1992,13 +1992,26 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
             if (Status st = bind_in(tag + "_sc", TensorDesc::make_dense(DType::BF16, {H}), cond->scale_in, sc); !st) return st;
             if (Status st = bind_in(tag + "_be", TensorDesc::make_dense(DType::BF16, {H}), cond->beta_in, be); !st) return st;
             if (Status st = bind_in(tag + "_ad", TensorDesc::make_dense(DType::BF16, {R}), cond->ad_gate, ad); !st) return st;
-            std::vector<uint32_t> ao, mg;
-            uint32_t dn = 0, up = 0;
-            if (Status st = gb.add_node("core", "dory2_adaln", {x, wn, sc, be}, 1, norm_attrs, {}, ao); !st) return st;
-            if (Status st = linear(ao[0], pfx + "loop_conditioning.down_proj.weight", dn); !st) return st;
-            if (Status st = gb.add_node("core", "dory2_mul_vec", {dn, ad}, 1, AttrMap{}, {}, mg); !st) return st;
-            if (Status st = linear(mg[0], pfx + "loop_conditioning.up_proj.weight", up); !st) return st;
-            if (Status st = add(ao[0], up, hn); !st) return st;
+            const WeightTensor* down_wt = weights.find(pfx + "loop_conditioning.down_proj.weight");
+            const WeightTensor* up_wt = weights.find(pfx + "loop_conditioning.up_proj.weight");
+            if (M == 1u && H == 3072 && R == 256 && down_wt && up_wt &&
+                down_wt->desc.dtype == DType::BF16 && up_wt->desc.dtype == DType::BF16) {
+                uint32_t wd = 0, wu = 0;
+                if (Status st = bind_w(pfx + "loop_conditioning.down_proj.weight", wd); !st) return st;
+                if (Status st = bind_w(pfx + "loop_conditioning.up_proj.weight", wu); !st) return st;
+                std::vector<uint32_t> fo;
+                if (Status st = gb.add_node("core", "dory2_adaln_adapter",
+                                            {x, wn, sc, be, wd, ad, wu}, 1, norm_attrs, {}, fo); !st) return st;
+                hn = fo[0];
+            } else {
+                std::vector<uint32_t> ao, mg;
+                uint32_t dn = 0, up = 0;
+                if (Status st = gb.add_node("core", "dory2_adaln", {x, wn, sc, be}, 1, norm_attrs, {}, ao); !st) return st;
+                if (Status st = linear(ao[0], pfx + "loop_conditioning.down_proj.weight", dn); !st) return st;
+                if (Status st = gb.add_node("core", "dory2_mul_vec", {dn, ad}, 1, AttrMap{}, {}, mg); !st) return st;
+                if (Status st = linear(mg[0], pfx + "loop_conditioning.up_proj.weight", up); !st) return st;
+                if (Status st = add(ao[0], up, hn); !st) return st;
+            }
         }
 
         const uint8_t kind = cfg.dory2_layer_kind(l);

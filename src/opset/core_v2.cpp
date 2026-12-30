@@ -4896,6 +4896,45 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    //   core.dory2_adaln_adapter@v2: single-launch fused AdaLN + gated low-rank adapter + residual (M=1, D=3072, R=256).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_adaln_adapter"; s.since_version = 2;
+        s.min_inputs = 7; s.max_inputs = 7; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"w_norm", dtype_bit(DType::BF16), false, false},
+            {"scale", dtype_bit(DType::BF16), false, false},
+            {"beta", dtype_bit(DType::BF16), false, false},
+            {"w_down", dtype_bit(DType::BF16), false, false},
+            {"ad_gate", dtype_bit(DType::BF16), false, false},
+            {"w_up", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-5}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& wd = c.inputs[4];
+            const TensorDesc& wu = c.inputs[6];
+            if (x.dtype != DType::BF16 || x.rank != 2 || x.dims[0] != 1 || x.dims[1] != 3072 ||
+                c.inputs[1].dtype != DType::BF16 || c.inputs[1].rank != 1 || c.inputs[1].dims[0] != 3072 ||
+                c.inputs[2].dtype != DType::BF16 || c.inputs[2].rank != 1 || c.inputs[2].dims[0] != 3072 ||
+                c.inputs[3].dtype != DType::BF16 || c.inputs[3].rank != 1 || c.inputs[3].dims[0] != 3072 ||
+                wd.dtype != DType::BF16 || wd.rank != 2 || wd.dims[0] != 256 || wd.dims[1] != 3072 ||
+                c.inputs[5].dtype != DType::BF16 || c.inputs[5].rank != 1 || c.inputs[5].dims[0] != 256 ||
+                wu.dtype != DType::BF16 || wu.rank != 2 || wu.dims[0] != 3072 || wu.dims[1] != 256) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_adaln_adapter@v2: shape/dtype mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
 
     return registry.register_op(std::move(mred));
 }
