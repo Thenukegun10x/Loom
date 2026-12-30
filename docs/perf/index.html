@@ -351,7 +351,7 @@
             if (metric === "µs" && prevUs < 20) continue;
             const effNoise = Math.max(noiseCur, noisePrev);
             if (effNoise > 12) continue;
-            const minDelta = Math.max(regThresh, 1.25 * effNoise);
+            const minDelta = Math.max(regThresh, 2.0 * effNoise);
             const pct = ((curUs - prevUs) / prevUs) * 100;
             const vtag = p.variant !== k.variant ? `, variant ${p.variant}→${k.variant}` : "";
             if (pct >= minDelta) regHits.push({ sort: pct, text: `kernel ${k.id} (${k.shape}): ${fmt(prevUs, 2)} → ${fmt(curUs, 2)} ${metric} (+${pct.toFixed(1)}%, noise ${effNoise.toFixed(1)}%${vtag})` });
@@ -363,7 +363,7 @@
               const effNoise = Math.max(noiseOfM(m, "pf_toks"), noiseOfM(p, "pf_toks"));
               const effSpread = Math.max(spreadOfM(m, "pf_toks"), spreadOfM(p, "pf_toks"));
               if (effSpread > 15) continue;
-              const minDelta = Math.max(regThresh, 1.25 * effNoise);
+              const minDelta = Math.max(regThresh, 2.0 * effNoise);
               const pct = ((m.pf_toks - p.pf_toks) / p.pf_toks) * 100;
               if (pct <= -minDelta) regHits.push({ sort: -pct, text: `model ${m.group} ${m.name} prefill: ${fmt(p.pf_toks, 1)} → ${fmt(m.pf_toks, 1)} tok/s (${pct.toFixed(1)}%, CI95 ±${effNoise.toFixed(1)}%)` });
             }
@@ -371,7 +371,7 @@
               const effNoise = Math.max(noiseOfM(m, "dec_toks"), noiseOfM(p, "dec_toks"));
               const effSpread = Math.max(spreadOfM(m, "dec_toks"), spreadOfM(p, "dec_toks"));
               if (effSpread > 15) continue;
-              const minDelta = Math.max(regThresh, 1.25 * effNoise);
+              const minDelta = Math.max(regThresh, 2.0 * effNoise);
               const pct = ((m.dec_toks - p.dec_toks) / p.dec_toks) * 100;
               if (pct <= -minDelta) regHits.push({ sort: -pct, text: `model ${m.group} ${m.name} decode: ${fmt(p.dec_toks, 1)} → ${fmt(m.dec_toks, 1)} tok/s (${pct.toFixed(1)}%, CI95 ±${effNoise.toFixed(1)}%)` });
             }

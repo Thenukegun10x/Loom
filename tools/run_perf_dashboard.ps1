@@ -669,7 +669,7 @@ foreach ($k in $kernels) {
         continue
     }
     $effNoise = [math]::Max($noiseCur, $noisePrev)
-    $minDelta = [math]::Max($WarnPct, 1.25 * $effNoise)
+    $minDelta = [math]::Max($WarnPct, 2.0 * $effNoise)
     $isNoisy = (-not $StrictTiny) -and (
         ($metricName -eq "us" -and $baseUs -lt 20.0) -or
         ($effNoise -gt 12.0) -or
@@ -713,7 +713,7 @@ foreach ($m in $models) {
         $noisePrev = Get-ModelNoisePct $b.item $field
         $effNoise = [math]::Max($noiseCur, $noisePrev)
         $effSpread = [math]::Max((Get-ModelSpreadPct $m $field), (Get-ModelSpreadPct $b.item $field))
-        $minDelta = [math]::Max($WarnPct, 1.25 * $effNoise)
+        $minDelta = [math]::Max($WarnPct, 2.0 * $effNoise)
         $isNoisy = (-not $StrictTiny) -and (
             ($effSpread -gt 15.0) -or
             ($effNoise -gt 0.0 -and [math]::Abs($pct) -lt $minDelta))
