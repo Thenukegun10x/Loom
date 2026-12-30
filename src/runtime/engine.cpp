@@ -1857,6 +1857,8 @@ static Status init_dory2_runtime(const ModelConfig& cfg, const WeightStore& weig
     return Status::ok();
 }
 
+enum class Dory2GraphStage : uint8_t { Full = 0, InOnly = 1, RecAndOut = 2 };
+
 Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
                                  const WeightStore& weights, const LoomContainer* loom_c,
                                  KvCache& kv, const Dory2RuntimeState& d2,
@@ -1865,7 +1867,10 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
                                  std::vector<InputBind>& out_binds,
                                  void* d_greedy_tok = nullptr, void* d_emb_in = nullptr,
                                  void* d_gdp_snap = nullptr, void* d_conv_snap = nullptr,
-                                 uint32_t snap_toks = 0u) {
+                                 uint32_t snap_toks = 0u,
+                                 Dory2GraphStage stage = Dory2GraphStage::Full,
+                                 void* d_input_h_in = nullptr,
+                                 bool emit_input_h = false) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -1896,8 +1901,13 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
     const int64_t G_NORM = VDIM / KH; // 384 for Dory2.0-4B
     const bool kv_i8 = (kv.config().dtype == DType::INT8);
     const uint32_t max_seq = kv.config().max_seq_len;
-    const bool use_snap = (d_gdp_snap != nullptr && d_conv_snap != nullptr && snap_toks > 0u);
-    const uint32_t n_gdp_slots = static_cast<uint32_t>(d2.gdp_state_ptrs.size());
+    const bool run_in = (stage != Dory2GraphStage::RecAndOut);
+    const bool run_rec_out = (stage != Dory2GraphStage::InOnly);
+    const uint32_t gdp_base = run_in ? 0u : d2.n_gdp_in;
+    const uint32_t n_snap_slots = run_in
+        ? static_cast<uint32_t>(d2.gdp_state_ptrs.size())
+        : (d2.num_loops * d2.n_gdp_rec + d2.n_gdp_out);
+    const bool use_snap = run_rec_out && (d_gdp_snap != nullptr && d_conv_snap != nullptr && snap_toks > 0u);
     uint32_t gdp_snap_tid = 0, conv_snap_tid = 0;
     if (use_snap) {
         auto a256_sz = [](size_t n) -> size_t { return (n + 255u) & ~size_t{255u}; };
@@ -1913,12 +1923,12 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
         if (Status st = bind_in("d2_gdp_snap",
                                 TensorDesc::make_dense(DType::FP32,
                                                        {static_cast<int64_t>(snap_toks),
-                                                        static_cast<int64_t>(n_gdp_slots) * gdp_stride_elems}),
+                                                        static_cast<int64_t>(n_snap_slots) * gdp_stride_elems}),
                                 d_gdp_snap, gdp_snap_tid); !st) return st;
         if (Status st = bind_in("d2_conv_snap",
                                 TensorDesc::make_dense(DType::BF16,
                                                        {static_cast<int64_t>(snap_toks),
-                                                        static_cast<int64_t>(n_gdp_slots) * conv_slot_elems}),
+                                                        static_cast<int64_t>(n_snap_slots) * conv_slot_elems}),
                                 d_conv_snap, conv_snap_tid); !st) return st;
     }
 
@@ -1927,7 +1937,12 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
     if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_tid); !st) return st;
 
     uint32_t h = 0;
-    if (d_emb_in) {
+    if (!run_in) {
+        if (!d_input_h_in) {
+            return Status::error(StatusCode::InvalidArg, "Dory2 RecAndOut stage requires d_input_h_in");
+        }
+        if (Status st = bind_in("input_h_in", TensorDesc::make_dense(DType::BF16, {Mi, H}), d_input_h_in, h); !st) return st;
+    } else if (d_emb_in) {
         if (Status st = bind_in("emb_in", TensorDesc::make_dense(DType::BF16, {Mi, H}), d_emb_in, h); !st) return st;
     } else {
         uint32_t tok_tid = 0, w_emb = 0;
@@ -2110,10 +2125,10 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
             if (Status st = bind_in(tag + "_wcv", TensorDesc::make_dense(DType::BF16, {cv_c, 1, 4}), cbase, wcv); !st) return st;
             if (Status st = bind_in(tag + "_wck", TensorDesc::make_dense(DType::BF16, {ck_c, 1, 4}), cbase + cv_c * 8, wck); !st) return st;
             if (Status st = bind_in(tag + "_wcq", TensorDesc::make_dense(DType::BF16, {cq_c, 1, 4}), cbase + (cv_c + ck_c) * 8, wcq); !st) return st;
-            if (Status st = bind_in(tag + "_scv", TensorDesc::make_dense(DType::BF16, {3, cv_c}), d2.conv_v_ptrs[gdp_slot], scv); !st) return st;
-            if (Status st = bind_in(tag + "_sck", TensorDesc::make_dense(DType::BF16, {3, ck_c}), d2.conv_k_ptrs[gdp_slot], sck); !st) return st;
-            if (Status st = bind_in(tag + "_scq", TensorDesc::make_dense(DType::BF16, {3, cq_c}), d2.conv_q_ptrs[gdp_slot], scq); !st) return st;
-            if (Status st = bind_in(tag + "_sgdp", TensorDesc::make_dense(DType::FP32, {VH, DK, DV}), d2.gdp_state_ptrs[gdp_slot], sgdp); !st) return st;
+            if (Status st = bind_in(tag + "_scv", TensorDesc::make_dense(DType::BF16, {3, cv_c}), d2.conv_v_ptrs[gdp_base + gdp_slot], scv); !st) return st;
+            if (Status st = bind_in(tag + "_sck", TensorDesc::make_dense(DType::BF16, {3, ck_c}), d2.conv_k_ptrs[gdp_base + gdp_slot], sck); !st) return st;
+            if (Status st = bind_in(tag + "_scq", TensorDesc::make_dense(DType::BF16, {3, cq_c}), d2.conv_q_ptrs[gdp_base + gdp_slot], scq); !st) return st;
+            if (Status st = bind_in(tag + "_sgdp", TensorDesc::make_dense(DType::FP32, {VH, DK, DV}), d2.gdp_state_ptrs[gdp_base + gdp_slot], sgdp); !st) return st;
 
             uint32_t vp = 0, kp = 0, qp = 0, zp = 0, ap = 0, bp = 0, alog = 0, dtb = 0, nw = 0;
             const std::string vn = mp + "v_proj.weight", kn = mp + "k_proj.weight", qn = mp + "q_proj.weight";
@@ -2149,7 +2164,7 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
                 if (Status st = bind_in(tag + "_wvkq", TensorDesc::make_dense(DType::BF16, {cv_c + ck_c + cq_c, 1, 4}), cbase, wvkq); !st) return st;
                 AttrMap snap_attrs;
                 snap_attrs.set("slot", static_cast<int64_t>(gdp_slot));
-                snap_attrs.set("n_slots", static_cast<int64_t>(n_gdp_slots));
+                snap_attrs.set("n_slots", static_cast<int64_t>(n_snap_slots));
                 std::vector<uint32_t> vkqc;
                 if (Status st = gb.add_node("core", "dory2_conv1d_silu_vkq_snap",
                                             {vp, kp, qp, wvkq, scv, sck, scq, pos_tid, conv_snap_tid},
@@ -2258,16 +2273,22 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
 
     const uint32_t n_in = cfg.n_input_layers;
     const uint32_t n_rec = cfg.n_recurrent_layers;
-    uint32_t gdp_cursor = 0u, kv_cursor = 0u;
+    uint32_t gdp_cursor = 0u, kv_cursor = run_in ? 0u : d2.n_attn_in;
     (void)max_seq;
 
-    for (uint32_t l = 0; l < n_in; ++l) {
-        const uint8_t kind = cfg.dory2_layer_kind(l);
-        const uint32_t gs = (kind == 3u) ? gdp_cursor++ : 0u;
-        const uint32_t ks = (kind == 1u) ? kv_cursor++ : 0u;
-        if (Status st = run_layer(l, h, nullptr, gs, ks, "in_l" + std::to_string(l)); !st) return st;
+    if (run_in) {
+        for (uint32_t l = 0; l < n_in; ++l) {
+            const uint8_t kind = cfg.dory2_layer_kind(l);
+            const uint32_t gs = (kind == 3u) ? gdp_cursor++ : 0u;
+            const uint32_t ks = (kind == 1u) ? kv_cursor++ : 0u;
+            if (Status st = run_layer(l, h, nullptr, gs, ks, "in_l" + std::to_string(l)); !st) return st;
+        }
     }
     const uint32_t input_h = h;
+    if (stage == Dory2GraphStage::InOnly) {
+        if (Status st = gb.mark_output(input_h, "input_h"); !st) return st;
+        return gb.finalize(out_graph);
+    }
     uint32_t state = input_h;
 
     uint32_t su_alpha_tid = 0, su_bias_tid = 0, seam_nw_tid = 0;
@@ -2335,6 +2356,9 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
         std::vector<uint32_t> am;
         if (Status st = gb.add_node("core", "argmax", {logits}, 1, AttrMap{}, {}, am); !st) return st;
         if (Status st = gb.mark_output(am[0], "greedy_tok"); !st) return st;
+    }
+    if (emit_input_h) {
+        if (Status st = gb.mark_output(input_h, "input_h"); !st) return st;
     }
     return gb.finalize(out_graph);
 }
@@ -6079,15 +6103,22 @@ struct LoomEngine::Impl {
     void* d2_dft_tok = nullptr;
     void* d2_dft_logits = nullptr;
     void* d2_dft_greedy = nullptr;
+    void* d2_dft_ih_1 = nullptr;
+    void* d2_dft_ih_m2 = nullptr;
+    void* d2_dft_ih_buf = nullptr;
     void* d2_dft_m2_tok = nullptr;
     void* d2_dft_m2_logits = nullptr;
     void* d2_dft_m2_greedy = nullptr;
     void* d2_vf_tok = nullptr;
     void* d2_vf_logits = nullptr;
     void* d2_vf_argmax = nullptr;
+    void* d2_tgt_m1_logits = nullptr;
+    void* d2_tgt_m1_greedy = nullptr;
     void* d2_dft_emb_1 = nullptr;
     void* d2_dft_m2_emb = nullptr;
     void* d2_vf_emb = nullptr;
+    size_t d2_tgt_in_gdp_bytes = 0;
+    size_t d2_tgt_in_conv_bytes = 0;
     int32_t* h_d2_dft_tok = nullptr;
     int32_t* h_d2_dft_greedy = nullptr;
     int32_t* h_d2_dft_m2_tok = nullptr;
@@ -6099,8 +6130,12 @@ struct LoomEngine::Impl {
     void* h_d2_vf_emb_pin = nullptr;
     Executable d2_dft_dec_exec;
     std::unique_ptr<Bindings> d2_dft_dec_b;
-    Executable d2_dft_m2_exec;
-    std::unique_ptr<Bindings> d2_dft_m2_b;
+    Executable d2_in_m1_exec;
+    std::unique_ptr<Bindings> d2_in_m1_b;
+    Executable d2_dft_ro_m2_exec;
+    std::unique_ptr<Bindings> d2_dft_ro_m2_b;
+    Executable d2_tgt_ro_m1_exec;
+    std::unique_ptr<Bindings> d2_tgt_ro_m1_b;
     Executable d2_vf_exec;
     std::unique_ptr<Bindings> d2_vf_b;
     std::vector<void*> lfm3_conv;
@@ -6353,12 +6388,17 @@ struct LoomEngine::Impl {
         if (d2_dft_tok) (void)hipFree(d2_dft_tok);
         if (d2_dft_logits) (void)hipFree(d2_dft_logits);
         if (d2_dft_greedy) (void)hipFree(d2_dft_greedy);
+        if (d2_dft_ih_1) (void)hipFree(d2_dft_ih_1);
+        if (d2_dft_ih_m2) (void)hipFree(d2_dft_ih_m2);
+        if (d2_dft_ih_buf) (void)hipFree(d2_dft_ih_buf);
         if (d2_dft_m2_tok) (void)hipFree(d2_dft_m2_tok);
         if (d2_dft_m2_logits) (void)hipFree(d2_dft_m2_logits);
         if (d2_dft_m2_greedy) (void)hipFree(d2_dft_m2_greedy);
         if (d2_vf_tok) (void)hipFree(d2_vf_tok);
         if (d2_vf_logits) (void)hipFree(d2_vf_logits);
         if (d2_vf_argmax) (void)hipFree(d2_vf_argmax);
+        if (d2_tgt_m1_logits) (void)hipFree(d2_tgt_m1_logits);
+        if (d2_tgt_m1_greedy) (void)hipFree(d2_tgt_m1_greedy);
         if (d2_dft_emb_1) (void)hipFree(d2_dft_emb_1);
         if (d2_dft_m2_emb) (void)hipFree(d2_dft_m2_emb);
         if (d2_vf_emb) (void)hipFree(d2_vf_emb);
@@ -8691,8 +8731,18 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         dkv_cfg.max_batch_tokens = std::max<uint32_t>(16u, s.chunk_size);
         if (Status st = KvCache::create(dkv_cfg, s.dory2_draft_kv); !st) return st;
 
-        const size_t tgt_gdp_sn_b = static_cast<size_t>(d) * s.dory2_rt.gdp_bytes;
-        const size_t tgt_conv_sn_b = static_cast<size_t>(d) * s.dory2_rt.conv_bytes;
+        // Target verify reuses input_layers (0..n_in-1) from draft, so target snapshots
+        // only cover rec+out GDP/conv slots (saves ~20% snapshot VRAM and rollback traffic).
+        const size_t n_tgt_tot = s.dory2_rt.gdp_state_ptrs.size();
+        const size_t gdp_slot_b = n_tgt_tot > 0u ? (s.dory2_rt.gdp_bytes / n_tgt_tot) : 0u;
+        const size_t conv_slot_b = n_tgt_tot > 0u ? (s.dory2_rt.conv_bytes / n_tgt_tot) : 0u;
+        s.d2_tgt_in_gdp_bytes = static_cast<size_t>(s.dory2_rt.n_gdp_in) * gdp_slot_b;
+        s.d2_tgt_in_conv_bytes = static_cast<size_t>(s.dory2_rt.n_gdp_in) * conv_slot_b;
+        const size_t tgt_ro_gdp_b = s.dory2_rt.gdp_bytes - s.d2_tgt_in_gdp_bytes;
+        const size_t tgt_ro_conv_b = s.dory2_rt.conv_bytes - s.d2_tgt_in_conv_bytes;
+
+        const size_t tgt_gdp_sn_b = static_cast<size_t>(d) * tgt_ro_gdp_b;
+        const size_t tgt_conv_sn_b = static_cast<size_t>(d) * tgt_ro_conv_b;
         const size_t dft_gdp_sn_b = static_cast<size_t>(d) * s.dory2_draft_rt.gdp_bytes;
         const size_t dft_conv_sn_b = static_cast<size_t>(d) * s.dory2_draft_rt.conv_bytes;
         if (hipMalloc(&s.d2_tgt_gdp_snap, std::max<size_t>(256u, tgt_gdp_sn_b)) != hipSuccess ||
@@ -8702,12 +8752,17 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             hipMalloc(&s.d2_dft_tok, sizeof(int32_t)) != hipSuccess ||
             hipMalloc(&s.d2_dft_logits, s.logits_bytes) != hipSuccess ||
             hipMalloc(&s.d2_dft_greedy, sizeof(int32_t)) != hipSuccess ||
+            hipMalloc(&s.d2_dft_ih_1, s.h_row_bytes) != hipSuccess ||
+            hipMalloc(&s.d2_dft_ih_m2, 2u * s.h_row_bytes) != hipSuccess ||
+            hipMalloc(&s.d2_dft_ih_buf, static_cast<size_t>(vn) * s.h_row_bytes) != hipSuccess ||
             hipMalloc(&s.d2_dft_m2_tok, 2u * sizeof(int32_t)) != hipSuccess ||
             hipMalloc(&s.d2_dft_m2_logits, 2u * s.logits_bytes) != hipSuccess ||
             hipMalloc(&s.d2_dft_m2_greedy, 2u * sizeof(int32_t)) != hipSuccess ||
             hipMalloc(&s.d2_vf_tok, static_cast<size_t>(vn) * sizeof(int32_t)) != hipSuccess ||
             hipMalloc(&s.d2_vf_logits, static_cast<size_t>(vn) * s.logits_bytes) != hipSuccess ||
             hipMalloc(&s.d2_vf_argmax, static_cast<size_t>(vn) * sizeof(int32_t)) != hipSuccess ||
+            hipMalloc(&s.d2_tgt_m1_logits, s.logits_bytes) != hipSuccess ||
+            hipMalloc(&s.d2_tgt_m1_greedy, sizeof(int32_t)) != hipSuccess ||
             hipHostMalloc(&s.h_d2_dft_tok, 2u * sizeof(int32_t), 0) != hipSuccess ||
             hipHostMalloc(&s.h_d2_dft_greedy, sizeof(int32_t), 0) != hipSuccess ||
             hipHostMalloc(&s.h_d2_dft_m2_tok, 2u * sizeof(int32_t), 0) != hipSuccess ||
@@ -8726,28 +8781,57 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 return Status::error(StatusCode::OutOfMemory, "failed allocating Dory2 loop_draft embed buffers");
             }
         }
-        // Draft M=1 decode graph (always greedy proposals; target verification stays exact).
+        // Draft M=1 Full graph (emits input_h so verify skips input_layers 0..n_in-1).
         {
             Graph dg;
             std::vector<InputBind> dbinds;
             if (Status st = build_dory2_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                       s.dory2_draft_kv, s.dory2_draft_rt, 1u, true,
                                                       s.d2_dft_tok, dg, dbinds,
-                                                      s.d2_dft_greedy, s.d2_dft_emb_1); !st) return st;
-            if (Status st = compile_capture(dg, dbinds, {s.d2_dft_logits, s.d2_dft_greedy},
+                                                      s.d2_dft_greedy, s.d2_dft_emb_1,
+                                                      nullptr, nullptr, 0u,
+                                                      Dory2GraphStage::Full, nullptr, true); !st) return st;
+            if (Status st = compile_capture(dg, dbinds, {s.d2_dft_logits, s.d2_dft_greedy, s.d2_dft_ih_1},
                                             s.d2_dft_dec_exec, s.d2_dft_dec_b); !st) return st;
         }
-        // Draft M=2 catch-up graph: batches [prev_draft_last, bonus] on full-accept rounds
-        // so draft reads weights once instead of twice (~6.5 ms saved per full accept).
+        // Shared M=1 input_layers (0..n_in-1) graph: writes draft's in slots & d2_dft_ih_1.
+        {
+            Graph ig;
+            std::vector<InputBind> ibinds;
+            if (Status st = build_dory2_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                      s.dory2_draft_kv, s.dory2_draft_rt, 1u, false,
+                                                      s.d2_dft_tok, ig, ibinds,
+                                                      nullptr, s.d2_dft_emb_1,
+                                                      nullptr, nullptr, 0u,
+                                                      Dory2GraphStage::InOnly); !st) return st;
+            if (Status st = compile_capture(ig, ibinds, {s.d2_dft_ih_1},
+                                            s.d2_in_m1_exec, s.d2_in_m1_b); !st) return st;
+        }
+        // Draft M=2 RecAndOut catch-up graph: batches [prev_draft_last, bonus] reusing both input_h rows.
         {
             Graph dg2;
             std::vector<InputBind> dbinds2;
             if (Status st = build_dory2_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                       s.dory2_draft_kv, s.dory2_draft_rt, 2u, true,
-                                                      s.d2_dft_m2_tok, dg2, dbinds2,
-                                                      s.d2_dft_m2_greedy, s.d2_dft_m2_emb); !st) return st;
+                                                      nullptr, dg2, dbinds2,
+                                                      s.d2_dft_m2_greedy, nullptr,
+                                                      nullptr, nullptr, 0u,
+                                                      Dory2GraphStage::RecAndOut, s.d2_dft_ih_m2); !st) return st;
             if (Status st = compile_capture(dg2, dbinds2, {s.d2_dft_m2_logits, s.d2_dft_m2_greedy},
-                                            s.d2_dft_m2_exec, s.d2_dft_m2_b); !st) return st;
+                                            s.d2_dft_ro_m2_exec, s.d2_dft_ro_m2_b); !st) return st;
+        }
+        // Target M=1 RecAndOut graph for exact final-token AR tail fallback.
+        {
+            Graph tg1;
+            std::vector<InputBind> tbinds1;
+            if (Status st = build_dory2_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                      s.kv, s.dory2_rt, 1u, true,
+                                                      nullptr, tg1, tbinds1,
+                                                      s.d2_tgt_m1_greedy, nullptr,
+                                                      nullptr, nullptr, 0u,
+                                                      Dory2GraphStage::RecAndOut, s.d2_dft_ih_1); !st) return st;
+            if (Status st = compile_capture(tg1, tbinds1, {s.d2_tgt_m1_logits, s.d2_tgt_m1_greedy},
+                                            s.d2_tgt_ro_m1_exec, s.d2_tgt_ro_m1_b); !st) return st;
         }
         // Draft unpadded prefill tiers (reuses d_chunk_tok / d_emb_chunk / d_h_chunk after target prefill).
         if (s.use_chunked) {
@@ -8770,15 +8854,16 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 s.d2_dft_pf_tiers.push_back(std::move(tp));
             }
         }
-        // Target M=d+1 verify graph with zero-replay per-token snapshots for t=0..d-1.
+        // Target M=d+1 RecAndOut verify graph: skips input_layers (0..n_in-1) and snapshots rec+out only.
         {
             Graph vg;
             std::vector<InputBind> vbinds;
             if (Status st = build_dory2_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                       s.kv, s.dory2_rt, vn, true,
-                                                      s.d2_vf_tok, vg, vbinds,
-                                                      s.d2_vf_argmax, s.d2_vf_emb,
-                                                      s.d2_tgt_gdp_snap, s.d2_tgt_conv_snap, d); !st) return st;
+                                                      nullptr, vg, vbinds,
+                                                      s.d2_vf_argmax, nullptr,
+                                                      s.d2_tgt_gdp_snap, s.d2_tgt_conv_snap, d,
+                                                      Dory2GraphStage::RecAndOut, s.d2_dft_ih_buf); !st) return st;
             if (Status st = compile_capture(vg, vbinds, {s.d2_vf_logits, s.d2_vf_argmax},
                                             s.d2_vf_exec, s.d2_vf_b); !st) return st;
         }
@@ -8793,7 +8878,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         s.draft_info.vram_bytes = snap_bytes + s.dory2_draft_rt.gdp_bytes + s.dory2_draft_rt.conv_bytes +
                                   s.dory2_draft_kv.memory_bytes() + s.dory2_draft_rt.cond_bytes;
         std::fprintf(stderr,
-                     "[dory2 loop_draft] draft_loops=%u target_loops=%u drafts=%u verify_n=%u snap=%.1fMB dft_state=%.1fMB dft_kv=%.1fMB\n",
+                     "[dory2 loop_draft] draft_loops=%u target_loops=%u drafts=%u verify_n=%u in_reuse=1 snap=%.1fMB dft_state=%.1fMB dft_kv=%.1fMB\n",
                      s.d2_draft_loops, s.dory2_rt.num_loops, d, vn,
                      static_cast<double>(snap_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(s.dory2_draft_rt.gdp_bytes + s.dory2_draft_rt.conv_bytes) / (1024.0 * 1024.0),
@@ -10663,60 +10748,104 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 return s.d2_dft_dec_exec.run(*s.d2_dft_dec_b, s.stream);
             };
 
+            auto launch_d2_in_step = [&](int32_t tok, int32_t tok_pos, int pin_slot = 0) -> Status {
+                if (s.h_embed_pin) {
+                    if (tok < 0 || static_cast<uint64_t>(tok) >= s.embed_vocab) {
+                        return Status::error(StatusCode::InvalidArg, "Dory2 input token out of bounds");
+                    }
+                    if (!hip_ok(hipMemcpyAsync(s.d2_dft_emb_1,
+                                               static_cast<const uint8_t*>(s.h_embed_pin) + static_cast<size_t>(tok) * s.h_row_bytes,
+                                               s.h_row_bytes, hipMemcpyHostToDevice, s.stream), "H2D d2 in emb1")) {
+                        return Status::error(StatusCode::BackendError, "H2D d2 in emb1 failed");
+                    }
+                } else {
+                    s.h_d2_dft_tok[pin_slot] = tok;
+                    if (!hip_ok(hipMemcpyAsync(s.d2_dft_tok, &s.h_d2_dft_tok[pin_slot], sizeof(int32_t),
+                                               hipMemcpyHostToDevice, s.stream), "H2D d2 in tok")) {
+                        return Status::error(StatusCode::BackendError, "H2D d2 in tok failed");
+                    }
+                }
+                if (Status st = s.dory2_draft_kv.prepare_step(tok_pos, 1, 1, s.stream); !st) return st;
+                return s.d2_in_m1_exec.run(*s.d2_in_m1_b, s.stream);
+            };
+            const size_t tgt_ro_gdp_bytes = s.dory2_rt.gdp_bytes - s.d2_tgt_in_gdp_bytes;
+            const size_t tgt_ro_conv_bytes = s.dory2_rt.conv_bytes - s.d2_tgt_in_conv_bytes;
+
             while (static_cast<int32_t>(out.generated_ids.size()) < req.max_new_tokens) {
                 if (is_cancelled()) { cancelled = true; break; }
                 const int32_t rem_new = req.max_new_tokens - static_cast<int32_t>(out.generated_ids.size());
                 if (rem_new <= 1 || static_cast<int64_t>(p) + vn > static_cast<int64_t>(s.kv_seq_cap)) {
-                    if (!sampling_req && s.greedy_graph_ok) {
-                        int32_t tok_next = 0;
-                        if (!s.step_token_greedy(anchor_tok, p++, tok_next, err)) {
+                    // Use shared input_layers (d2_in_m1_exec) + target RecAndOut (d2_tgt_ro_m1_exec)
+                    // so target stays exact even though target's in slots weren't updated during spec rounds.
+                    if (Status st = launch_d2_in_step(anchor_tok, p); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (Status st = s.kv.prepare_step(p, 1, 1, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (Status st = s.d2_tgt_ro_m1_exec.run(*s.d2_tgt_ro_m1_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (!sampling_req) {
+                        if (!hip_ok(hipMemcpyAsync(s.h_d2_dft_greedy, s.d2_tgt_m1_greedy, sizeof(int32_t),
+                                                   hipMemcpyDeviceToHost, s.stream), "D2H d2 tail greedy") ||
+                            !hip_ok(hipStreamSynchronize(s.stream), "sync d2 tail greedy")) {
                             s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, err);
+                            return Status::error(StatusCode::BackendError, "D2H d2 tail greedy failed");
                         }
-                        anchor_tok = tok_next;
+                        anchor_tok = *s.h_d2_dft_greedy;
                         penalty_history.push_back(anchor_tok);
                         emit_tok(anchor_tok, 0.0, stop_hit, cancelled);
                     } else {
-                        if (!s.step_token(anchor_tok, p++, true, err)) {
+                        if (!hip_ok(hipMemcpyAsync(s.h_d2_vf_logits, s.d2_tgt_m1_logits, s.logits_bytes,
+                                                   hipMemcpyDeviceToHost, s.stream), "D2H d2 tail logits") ||
+                            !hip_ok(hipStreamSynchronize(s.stream), "sync d2 tail logits")) {
                             s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, err);
+                            return Status::error(StatusCode::BackendError, "D2H d2 tail logits failed");
                         }
                         SampleResult sr;
-                        if (Status st = sampler.sample_bf16(s.h_logits.data(), Veff,
+                        if (Status st = sampler.sample_bf16(s.h_d2_vf_logits, Veff,
                                                             penalty_history.data(), penalty_history.size(), sr); !st) return st;
                         anchor_tok = sr.token;
                         penalty_history.push_back(anchor_tok);
                         emit_tok(anchor_tok, sr.logprob, stop_hit, cancelled);
                     }
+                    ++p;
+                    pending_dft_catchup = false;
+                    if (stop_hit || cancelled) break;
                     continue;
                 }
 
-                // 1. Draft d tokens autoregressively at draft_loops, saving per-step snapshots.
-                //    After a full-accept round, batch [pending_dft_tok, anchor_tok] into M=2
-                //    so draft reads weights once instead of twice (~6.5 ms saved).
+                // 1. Draft d tokens autoregressively at draft_loops, saving per-step snapshots
+                //    and input_h[0..d-1] for verify reuse. On full-accept rounds, only run
+                //    input_layers for anchor_tok (M=1) and batch rec+out [prev_draft_last, anchor_tok] (M=2).
                 const auto t_dr0 = std::chrono::steady_clock::now();
                 for (int64_t j = 0; j < d; ++j) {
                     const int32_t cur_in = (j == 0) ? anchor_tok : draft_toks[static_cast<size_t>(j - 1)];
                     if (j == 0 && pending_dft_catchup) {
-                        s.h_d2_dft_m2_tok[0] = pending_dft_tok;
-                        s.h_d2_dft_m2_tok[1] = cur_in;
-                        if (s.h_embed_pin) {
-                            if (!s.gather_embed_rows(s.h_d2_dft_m2_tok, 2u, s.h_d2_dft_m2_emb_pin, err) ||
-                                !hip_ok(hipMemcpyAsync(s.d2_dft_m2_emb, s.h_d2_dft_m2_emb_pin,
-                                                       2u * s.h_row_bytes, hipMemcpyHostToDevice, s.stream), "H2D d2 dft m2 emb")) {
-                                s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, err.empty() ? "H2D d2 dft m2 emb failed" : err);
-                            }
-                        } else if (!hip_ok(hipMemcpyAsync(s.d2_dft_m2_tok, s.h_d2_dft_m2_tok,
-                                                          2u * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D d2 dft m2 tok")) {
+                        if (Status st = launch_d2_in_step(cur_in, p); !st) {
                             s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "H2D d2 dft m2 tok failed");
+                            return st;
+                        }
+                        uint8_t* ih_base = static_cast<uint8_t*>(s.d2_dft_ih_buf);
+                        uint8_t* ih_m2 = static_cast<uint8_t*>(s.d2_dft_ih_m2);
+                        if (!hip_ok(hipMemcpyAsync(ih_base, s.d2_dft_ih_1, s.h_row_bytes,
+                                                   hipMemcpyDeviceToDevice, s.stream), "D2D d2 ih0") ||
+                            !hip_ok(hipMemcpyAsync(ih_m2, ih_base + static_cast<size_t>(d) * s.h_row_bytes, s.h_row_bytes,
+                                                   hipMemcpyDeviceToDevice, s.stream), "D2D d2 ih_m2[0]") ||
+                            !hip_ok(hipMemcpyAsync(ih_m2 + s.h_row_bytes, s.d2_dft_ih_1, s.h_row_bytes,
+                                                   hipMemcpyDeviceToDevice, s.stream), "D2D d2 ih_m2[1]")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "Dory2 input_h M=2 staging failed");
                         }
                         if (Status st = s.dory2_draft_kv.prepare_step(p - 1, 2, 2, s.stream); !st) {
                             s.clear_prefix_cache_unlocked();
                             return st;
                         }
-                        if (Status st = s.d2_dft_m2_exec.run(*s.d2_dft_m2_b, s.stream); !st) {
+                        if (Status st = s.d2_dft_ro_m2_exec.run(*s.d2_dft_ro_m2_b, s.stream); !st) {
                             s.clear_prefix_cache_unlocked();
                             return st;
                         }
@@ -10740,7 +10869,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     }
                     uint8_t* dst_gdp = static_cast<uint8_t*>(s.d2_dft_gdp_snap) + static_cast<size_t>(j) * s.dory2_draft_rt.gdp_bytes;
                     uint8_t* dst_conv = static_cast<uint8_t*>(s.d2_dft_conv_snap) + static_cast<size_t>(j) * s.dory2_draft_rt.conv_bytes;
-                    if (!hip_ok(hipMemcpyAsync(dst_gdp, s.dory2_draft_rt.gdp_slab, s.dory2_draft_rt.gdp_bytes,
+                    uint8_t* dst_ih = static_cast<uint8_t*>(s.d2_dft_ih_buf) + static_cast<size_t>(j) * s.h_row_bytes;
+                    if (!hip_ok(hipMemcpyAsync(dst_ih, s.d2_dft_ih_1, s.h_row_bytes,
+                                               hipMemcpyDeviceToDevice, s.stream), "D2D d2 dft ih") ||
+                        !hip_ok(hipMemcpyAsync(dst_gdp, s.dory2_draft_rt.gdp_slab, s.dory2_draft_rt.gdp_bytes,
                                                hipMemcpyDeviceToDevice, s.stream), "D2D d2 dft gdp snap") ||
                         !hip_ok(hipMemcpyAsync(dst_conv, s.dory2_draft_rt.conv_slab, s.dory2_draft_rt.conv_bytes,
                                                hipMemcpyDeviceToDevice, s.stream), "D2D d2 dft conv snap") ||
@@ -10757,23 +10889,19 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 out.spec_rounds += 1;
                 out.spec_proposed += static_cast<int>(d);
 
-                // 2. Verify [anchor, d_0..d_{d-1}] in one target pass (saves snapshots for t=0..d-1).
+                // 2. Run input_layers (0..n_in-1) once for final draft token d_{d-1} at p+d,
+                //    then verify [anchor, d_0..d_{d-1}] using RecAndOut only (skips 14 in_layers
+                //    + 11 GDP/conv snapshots). Leaves draft's in slots at p+d for M=2 catch-up.
                 const auto t_vf0 = std::chrono::steady_clock::now();
-                s.h_d2_vf_tok[0] = anchor_tok;
-                for (int64_t j = 0; j < d; ++j) s.h_d2_vf_tok[1 + j] = draft_toks[static_cast<size_t>(j)];
-                if (s.h_embed_pin) {
-                    if (!s.gather_embed_rows(s.h_d2_vf_tok, static_cast<size_t>(vn), s.h_d2_vf_emb_pin, err) ||
-                        !hip_ok(hipMemcpyAsync(s.d2_vf_emb, s.h_d2_vf_emb_pin,
-                                               static_cast<size_t>(vn) * s.h_row_bytes,
-                                               hipMemcpyHostToDevice, s.stream), "H2D d2 vf emb")) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, err.empty() ? "H2D d2 vf emb failed" : err);
-                    }
-                } else if (!hip_ok(hipMemcpyAsync(s.d2_vf_tok, s.h_d2_vf_tok,
-                                                  static_cast<size_t>(vn) * sizeof(int32_t),
-                                                  hipMemcpyHostToDevice, s.stream), "H2D d2 vf tok")) {
+                if (Status st = launch_d2_in_step(draft_toks[static_cast<size_t>(d - 1)], p + static_cast<int32_t>(d)); !st) {
                     s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "H2D d2 vf tok failed");
+                    return st;
+                }
+                uint8_t* dst_ih_last = static_cast<uint8_t*>(s.d2_dft_ih_buf) + static_cast<size_t>(d) * s.h_row_bytes;
+                if (!hip_ok(hipMemcpyAsync(dst_ih_last, s.d2_dft_ih_1, s.h_row_bytes,
+                                           hipMemcpyDeviceToDevice, s.stream), "D2D d2 dft ih last")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "D2D d2 dft ih last failed");
                 }
                 if (Status st = s.kv.prepare_step(p, static_cast<int32_t>(vn), static_cast<int32_t>(vn), s.stream); !st) {
                     s.clear_prefix_cache_unlocked();
@@ -10853,16 +10981,18 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 out.spec_verify_ms += std::chrono::duration<double, std::milli>(t_vf1 - t_vf0).count();
                 out.spec_accepted += static_cast<int>(m);
 
-                // 4. Zero-replay snapshot restore (m < d) or defer 1-token draft catch-up to M=2 (m == d).
+                // 4. Zero-replay snapshot restore (m < d) or defer 1-token draft catch-up (m == d).
                 const int64_t r = m + 1;
                 if (m < d) {
-                    const uint8_t* src_tgdp = static_cast<const uint8_t*>(s.d2_tgt_gdp_snap) + static_cast<size_t>(m) * s.dory2_rt.gdp_bytes;
-                    const uint8_t* src_tconv = static_cast<const uint8_t*>(s.d2_tgt_conv_snap) + static_cast<size_t>(m) * s.dory2_rt.conv_bytes;
+                    const uint8_t* src_tgdp = static_cast<const uint8_t*>(s.d2_tgt_gdp_snap) + static_cast<size_t>(m) * tgt_ro_gdp_bytes;
+                    const uint8_t* src_tconv = static_cast<const uint8_t*>(s.d2_tgt_conv_snap) + static_cast<size_t>(m) * tgt_ro_conv_bytes;
+                    uint8_t* dst_tgdp = static_cast<uint8_t*>(s.dory2_rt.gdp_slab) + s.d2_tgt_in_gdp_bytes;
+                    uint8_t* dst_tconv = static_cast<uint8_t*>(s.dory2_rt.conv_slab) + s.d2_tgt_in_conv_bytes;
                     const uint8_t* src_dgdp = static_cast<const uint8_t*>(s.d2_dft_gdp_snap) + static_cast<size_t>(m) * s.dory2_draft_rt.gdp_bytes;
                     const uint8_t* src_dconv = static_cast<const uint8_t*>(s.d2_dft_conv_snap) + static_cast<size_t>(m) * s.dory2_draft_rt.conv_bytes;
-                    if (!hip_ok(hipMemcpyAsync(s.dory2_rt.gdp_slab, src_tgdp, s.dory2_rt.gdp_bytes,
+                    if (!hip_ok(hipMemcpyAsync(dst_tgdp, src_tgdp, tgt_ro_gdp_bytes,
                                                hipMemcpyDeviceToDevice, s.stream), "D2D d2 tgt gdp restore") ||
-                        !hip_ok(hipMemcpyAsync(s.dory2_rt.conv_slab, src_tconv, s.dory2_rt.conv_bytes,
+                        !hip_ok(hipMemcpyAsync(dst_tconv, src_tconv, tgt_ro_conv_bytes,
                                                hipMemcpyDeviceToDevice, s.stream), "D2D d2 tgt conv restore") ||
                         !hip_ok(hipMemcpyAsync(s.dory2_draft_rt.gdp_slab, src_dgdp, s.dory2_draft_rt.gdp_bytes,
                                                hipMemcpyDeviceToDevice, s.stream), "D2D d2 dft gdp restore") ||
