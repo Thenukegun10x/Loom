@@ -13411,6 +13411,60 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
             dump_profile_section("decode M=1", dprof, dwall_ms, out);
         }
     }
+    if (s.use_dory2_loop_draft) {
+        const int32_t p = static_cast<int32_t>(prompt_len);
+        const int32_t vn = static_cast<int32_t>(s.d2_verify_n);
+        const int32_t prof_tok = s.last_prompt_ids.empty() ? 0 : s.last_prompt_ids.back();
+        auto run_d2_prof = [&](const char* label, Executable& ex, Bindings& b) -> Status {
+            if (!section_enabled(label)) return Status::ok();
+            std::vector<Executable::NodeProfile> prof;
+            double wall_ms = 0.0;
+            ex.set_profile_ablate(true);
+            if (Status st = ex.profile_nodes(b, s.stream, 5, prof, &wall_ms); !st) return st;
+            dump_profile_section(label, prof, wall_ms, out);
+            return Status::ok();
+        };
+        // Draft M=1 step (Full stage, emits input_h) at position prompt_len.
+        if (section_enabled("dory2 draft M=1")) {
+            if (s.h_embed_pin) {
+                if (prof_tok >= 0 && static_cast<uint64_t>(prof_tok) < s.embed_vocab) {
+                    (void)hipMemcpyAsync(s.d2_dft_emb_1,
+                                         static_cast<const uint8_t*>(s.h_embed_pin) +
+                                             static_cast<size_t>(prof_tok) * s.h_row_bytes,
+                                         s.h_row_bytes, hipMemcpyHostToDevice, s.stream);
+                }
+            } else {
+                (void)hipMemcpyAsync(s.d2_dft_tok, &prof_tok, sizeof(int32_t), hipMemcpyHostToDevice, s.stream);
+            }
+            (void)s.dory2_draft_kv.prepare_step(p, 1, 1, s.stream);
+            if (Status st = run_d2_prof("dory2 draft M=1", s.d2_dft_dec_exec, *s.d2_dft_dec_b); !st) return st;
+        }
+        // Draft M=2 RecAndOut catch-up graph (used after a fully-accepted round).
+        if (section_enabled("dory2 draft M=2") && p >= 1) {
+            if (s.d2_dft_ih_m2 && s.d2_dft_ih_1) {
+                (void)hipMemcpyAsync(s.d2_dft_ih_m2, s.d2_dft_ih_1, s.h_row_bytes,
+                                     hipMemcpyDeviceToDevice, s.stream);
+                (void)hipMemcpyAsync(static_cast<uint8_t*>(s.d2_dft_ih_m2) + s.h_row_bytes,
+                                     s.d2_dft_ih_1, s.h_row_bytes, hipMemcpyDeviceToDevice, s.stream);
+            }
+            (void)s.dory2_draft_kv.prepare_step(p - 1, 2, 2, s.stream);
+            if (Status st = run_d2_prof("dory2 draft M=2", s.d2_dft_ro_m2_exec, *s.d2_dft_ro_m2_b); !st) return st;
+        }
+        // Target M=vn RecAndOut verify graph (input_h rows staged from draft's M=1 output).
+        if (section_enabled("dory2 verify") && p + vn <= static_cast<int32_t>(s.kv_seq_cap)) {
+            if (s.d2_dft_ih_buf && s.d2_dft_ih_1) {
+                for (int32_t i = 0; i < vn; ++i) {
+                    (void)hipMemcpyAsync(static_cast<uint8_t*>(s.d2_dft_ih_buf) +
+                                             static_cast<size_t>(i) * s.h_row_bytes,
+                                         s.d2_dft_ih_1, s.h_row_bytes, hipMemcpyDeviceToDevice, s.stream);
+                }
+            }
+            (void)s.kv.prepare_step(p, vn, vn, s.stream);
+            char vlabel[64];
+            std::snprintf(vlabel, sizeof(vlabel), "dory2 verify M=%d", vn);
+            if (Status st = run_d2_prof(vlabel, s.d2_vf_exec, *s.d2_vf_b); !st) return st;
+        }
+    }
     if (s.use_sf && (section_enabled("single-forward mixed M") ||
                      section_enabled("single-forward draft head") ||
                      section_enabled("single-forward markov"))) {
