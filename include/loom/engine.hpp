@@ -108,6 +108,7 @@ struct GenerateRequest {
     bool ignore_eos = false;
     DraftMode draft_mode = DraftMode::Auto;
     bool reuse_prefix = true;           // Reuse in-VRAM KV longest common prefix across turns
+    std::vector<size_t> prefix_checkpoints; // Optional extra token boundaries to checkpoint for hybrid prefix reuse
     std::string prefix_cache_path;      // Optional disk prefix cache file (save & load)
     bool capture_prefill_logits = false;
     const std::atomic<bool>* cancel = nullptr;

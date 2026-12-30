@@ -1063,8 +1063,37 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         return;
     }
     const int32_t bos = state.engine->model_config().bos_token_id;
-    if (bos >= 0 && (prompt_ids.empty() || prompt_ids[0] != bos)) {
-        prompt_ids.insert(prompt_ids.begin(), bos);
+    auto prepend_bos = [&](std::vector<int32_t>& ids) {
+        if (bos >= 0 && (ids.empty() || ids[0] != bos)) {
+            ids.insert(ids.begin(), bos);
+        }
+    };
+    prepend_bos(prompt_ids);
+
+    // Optional hybrid prefix checkpoint boundaries (system+tools and pre-generation history)
+    // so multi-turn chats with history-thinking truncation (Dory2/LFM3/Zaya) still hit KV cache.
+    std::vector<size_t> prefix_checkpoints;
+    if (chat_kind != ChatTemplateKind::Inkling2 && !messages.empty()) {
+        auto add_ckpt_if_prefix = [&](const std::string& pfx_str, size_t min_toks, size_t max_tail) {
+            if (pfx_str.empty()) return;
+            std::vector<int32_t> pfx_ids;
+            if (!state.engine->tokenizer().encode(pfx_str, pfx_ids, true)) return;
+            prepend_bos(pfx_ids);
+            if (pfx_ids.size() < min_toks || pfx_ids.size() >= prompt_ids.size()) return;
+            if (max_tail > 0 && (prompt_ids.size() - pfx_ids.size()) > max_tail) return;
+            if (!std::equal(pfx_ids.begin(), pfx_ids.end(), prompt_ids.begin())) return;
+            prefix_checkpoints.push_back(pfx_ids.size());
+        };
+        if (messages[0].role == "system" || !tools_json.empty()) {
+            ChatRenderOptions sys_opts = r_opts;
+            sys_opts.add_generation_prompt = false;
+            std::vector<ChatMessage> sys_msgs;
+            if (messages[0].role == "system") sys_msgs.push_back(messages[0]);
+            add_ckpt_if_prefix(render_chat_prompt(sys_msgs, sys_opts), 64u, 0u);
+        }
+        ChatRenderOptions hist_opts = r_opts;
+        hist_opts.add_generation_prompt = false;
+        add_ckpt_if_prefix(render_chat_prompt(messages, hist_opts), 32u, 16u);
     }
 
     const uint32_t max_seq = state.engine->max_seq();
@@ -1460,6 +1489,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     greq.sampler = sc;
     greq.draft_mode = DraftMode::Auto;
     greq.reuse_prefix = true;
+    greq.prefix_checkpoints = std::move(prefix_checkpoints);
     greq.cancel = cancel_flag.get();
     greq.on_token = [&](const TokenEvent& ev) -> bool {
         if (ev.is_eos) return true; // Let engine stop cleanly on EOS.

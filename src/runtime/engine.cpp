@@ -5718,101 +5718,307 @@ Status build_dflash2_commit_graph(const OpsetRegistry& opset, const ModelConfig&
     return gb.finalize(out_graph);
 }
 
+enum class HybridArch : uint8_t {
+    Generic = 0,
+    Zaya = 1,
+    Inkling = 2,
+    Lfm3 = 3,
+    Lfm2Moe = 4,
+    Dory2 = 5,
+};
+
+struct StateBlobDesc {
+    void* dev_ptr = nullptr;
+    size_t bytes = 0;
+    uint32_t tag = 0;
+};
+
+struct HybridPrefixCheckpoint {
+    size_t token_len = 0;
+    bool pinned_earliest = false;
+    HybridArch arch = HybridArch::Generic;
+    uint32_t kv_layers = 0;
+    DType kv_dtype = DType::BF16;
+    uint32_t num_loops = 0;
+    bool last_loop_kv = false;
+    bool has_d2_draft = false;
+    uint32_t d2_draft_loops = 0;
+    bool has_dflare_ctx = false;
+    std::vector<std::vector<uint8_t>> target_blobs;
+    std::vector<std::vector<uint8_t>> draft_blobs;
+    std::vector<uint8_t> dflare_ctx_blob;
+
+    size_t total_bytes() const {
+        size_t n = dflare_ctx_blob.size();
+        for (const auto& b : target_blobs) n += b.size();
+        for (const auto& b : draft_blobs) n += b.size();
+        return n;
+    }
+};
+
+struct DiskPrefixMeta {
+    HybridArch arch = HybridArch::Generic;
+    uint32_t kv_layers = 0;
+    DType kv_dtype = DType::BF16;
+    uint32_t num_loops = 0;
+    bool last_loop_kv = false;
+    uint32_t sliding_window_size = 0;
+    uint32_t conv_cache_size = 0;
+    bool has_d2_draft = false;
+    uint32_t d2_draft_loops = 0;
+    bool d2_draft_last_loop_kv = false;
+    bool has_dflash2 = false;
+    bool has_dflare = false;
+    bool has_companion = false;
+    bool inkling_kv_i8 = false;
+    const KvCache* d2_draft_kv = nullptr;
+    KvCache* d2_draft_kv_mut = nullptr;
+    const std::vector<void*>* ink_k = nullptr;
+    const std::vector<void*>* ink_v = nullptr;
+    const std::vector<void*>* ink_ks = nullptr;
+    const std::vector<void*>* ink_vs = nullptr;
+    const std::vector<int64_t>* ink_caps = nullptr;
+    int64_t ink_kv_seq_cap = 0;
+    std::vector<StateBlobDesc> target_state;
+    std::vector<StateBlobDesc> draft_state;
+    StateBlobDesc dflare_ctx_state{};
+};
+
+static constexpr uint32_t kPrefixFlagDory2LastLoop = 1u << 0;
+static constexpr uint32_t kPrefixFlagDory2Draft    = 1u << 1;
+static constexpr uint32_t kPrefixFlagDFlash2       = 1u << 2;
+static constexpr uint32_t kPrefixFlagDFlare        = 1u << 3;
+static constexpr uint32_t kPrefixFlagCompanion     = 1u << 4;
+static constexpr uint32_t kPrefixFlagInklingKvI8   = 1u << 5;
+static constexpr uint32_t kPrefixFlagDory2DftLast  = 1u << 6;
+
+struct LoomKvHeaderV2 {
+    char magic[8];
+    uint32_t version;
+    uint32_t arch;
+    uint32_t arch_flags;
+    uint32_t kv_dtype;
+    uint32_t kv_layers;
+    uint32_t target_layers, target_kv_heads, target_head_dim, target_hidden, vocab, target_align;
+    uint32_t num_loops, draft_loops, sliding_window_size, conv_cache_size;
+    uint32_t draft_kv_layers, draft_kv_heads, draft_head_dim, draft_hidden, draft_vocab;
+    uint32_t prefix_len, draft_kv_len, draft_ctx_len;
+    uint32_t num_target_blobs, num_draft_blobs, dflare_ctx_bytes, num_ink_slots;
+    uint32_t reserved0, reserved1;
+};
+
+static uint32_t disk_prefix_flags(const DiskPrefixMeta& m) {
+    uint32_t f = 0;
+    if (m.last_loop_kv) f |= kPrefixFlagDory2LastLoop;
+    if (m.has_d2_draft) f |= kPrefixFlagDory2Draft;
+    if (m.has_dflash2) f |= kPrefixFlagDFlash2;
+    if (m.has_dflare) f |= kPrefixFlagDFlare;
+    if (m.has_companion) f |= kPrefixFlagCompanion;
+    if (m.inkling_kv_i8) f |= kPrefixFlagInklingKvI8;
+    if (m.d2_draft_last_loop_kv) f |= kPrefixFlagDory2DftLast;
+    return f;
+}
+
+static bool write_kv_cache_prefix(std::ofstream& out, const KvCache& kv, uint32_t rows,
+                                  std::vector<uint8_t>& buf) {
+    if (rows == 0) return true;
+    const size_t elem = kv.is_int8() ? 1u : dtype_size_bytes(kv.config().dtype);
+    const size_t row_bytes = static_cast<size_t>(kv.config().num_kv_heads) *
+                             static_cast<size_t>(kv.config().head_dim) * elem;
+    const size_t data_bytes = static_cast<size_t>(rows) * row_bytes;
+    const size_t scale_bytes = kv.is_int8()
+        ? static_cast<size_t>(rows) * static_cast<size_t>(kv.config().num_kv_heads) * 4u * sizeof(uint16_t)
+        : 0u;
+    for (uint32_t l = 0; l < kv.config().num_layers; ++l) {
+        buf.resize(data_bytes);
+        if (hipMemcpy(buf.data(), kv.layer_k(l), data_bytes, hipMemcpyDeviceToHost) != hipSuccess) return false;
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(data_bytes));
+        if (hipMemcpy(buf.data(), kv.layer_v(l), data_bytes, hipMemcpyDeviceToHost) != hipSuccess) return false;
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(data_bytes));
+        if (scale_bytes > 0u) {
+            buf.resize(scale_bytes);
+            if (hipMemcpy(buf.data(), kv.layer_k_scale(l), scale_bytes, hipMemcpyDeviceToHost) != hipSuccess) return false;
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(scale_bytes));
+            if (hipMemcpy(buf.data(), kv.layer_v_scale(l), scale_bytes, hipMemcpyDeviceToHost) != hipSuccess) return false;
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(scale_bytes));
+        }
+    }
+    return static_cast<bool>(out);
+}
+
+static bool read_kv_cache_prefix(std::ifstream& in, KvCache& kv, uint32_t rows,
+                                 std::vector<uint8_t>& buf) {
+    if (rows == 0) return true;
+    const size_t elem = kv.is_int8() ? 1u : dtype_size_bytes(kv.config().dtype);
+    const size_t row_bytes = static_cast<size_t>(kv.config().num_kv_heads) *
+                             static_cast<size_t>(kv.config().head_dim) * elem;
+    const size_t data_bytes = static_cast<size_t>(rows) * row_bytes;
+    const size_t scale_bytes = kv.is_int8()
+        ? static_cast<size_t>(rows) * static_cast<size_t>(kv.config().num_kv_heads) * 4u * sizeof(uint16_t)
+        : 0u;
+    for (uint32_t l = 0; l < kv.config().num_layers; ++l) {
+        buf.resize(data_bytes);
+        if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(data_bytes))) return false;
+        if (hipMemcpy(kv.layer_k(l), buf.data(), data_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+        if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(data_bytes))) return false;
+        if (hipMemcpy(kv.layer_v(l), buf.data(), data_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+        if (scale_bytes > 0u) {
+            buf.resize(scale_bytes);
+            if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(scale_bytes))) return false;
+            if (hipMemcpy(kv.layer_k_scale(l), buf.data(), scale_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+            if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(scale_bytes))) return false;
+            if (hipMemcpy(kv.layer_v_scale(l), buf.data(), scale_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+        }
+    }
+    return true;
+}
+
+static bool write_state_blobs(std::ofstream& out, const std::vector<StateBlobDesc>& blobs,
+                              std::vector<uint8_t>& buf) {
+    for (const auto& bl : blobs) {
+        uint64_t sz = static_cast<uint64_t>(bl.bytes);
+        uint32_t tag = bl.tag;
+        out.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+        out.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
+        if (bl.bytes > 0u) {
+            buf.resize(bl.bytes);
+            if (hipMemcpy(buf.data(), bl.dev_ptr, bl.bytes, hipMemcpyDeviceToHost) != hipSuccess) return false;
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(bl.bytes));
+        }
+    }
+    return static_cast<bool>(out);
+}
+
+static bool read_state_blobs(std::ifstream& in, const std::vector<StateBlobDesc>& blobs,
+                             std::vector<std::vector<uint8_t>>& host_out) {
+    host_out.clear();
+    host_out.reserve(blobs.size());
+    for (const auto& bl : blobs) {
+        uint32_t tag = 0;
+        uint64_t sz = 0;
+        if (!in.read(reinterpret_cast<char*>(&tag), sizeof(tag)) ||
+            !in.read(reinterpret_cast<char*>(&sz), sizeof(sz))) return false;
+        if (tag != bl.tag || sz != static_cast<uint64_t>(bl.bytes)) return false;
+        std::vector<uint8_t> data(bl.bytes);
+        if (bl.bytes > 0u) {
+            if (!in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(bl.bytes))) return false;
+            if (hipMemcpy(bl.dev_ptr, data.data(), bl.bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+        }
+        host_out.push_back(std::move(data));
+    }
+    return true;
+}
+
 bool prefix_cache_save(const std::string& path, const KvCache& kv, const ModelConfig& cfg,
                        const KvCache* draft_kv, const DSparkConfig* dcfg, uint32_t draft_ctx_len,
-                       const std::vector<int32_t>& prompt_ids, const std::vector<uint16_t>& h_logits) {
+                       const std::vector<int32_t>& prompt_ids, const std::vector<uint16_t>& h_logits,
+                       const DiskPrefixMeta& meta) {
     if (path.empty() || prompt_ids.empty()) return true;
-    if (kv.is_int8()) {
-        std::fprintf(stderr, "[loom_engine] prefix cache save unsupported for int8 target KV cache\n");
-        return false;
-    }
-    if (kv.config().num_layers != cfg.num_hidden_layers) {
-        std::fprintf(stderr, "[loom_engine] prefix cache save unsupported for compact hybrid KV cache\n");
-        return false;
-    }
-    struct Header {
-        char magic[8];
-        uint32_t version;
-        uint32_t dtype;
-        uint32_t target_layers, target_kv_heads, target_head_dim, target_hidden, vocab, target_align;
-        uint32_t draft_layers, draft_kv_heads, draft_head_dim, draft_hidden, draft_vocab;
-        uint32_t prefix_len, draft_ctx_len;
-        uint32_t reserved0, reserved1;
-    } hdr{};
-    std::memcpy(hdr.magic, "LOOMKV01", 8);
-    hdr.version = 1;
-    hdr.dtype = static_cast<uint32_t>(cfg.dtype);
+    LoomKvHeaderV2 hdr{};
+    std::memcpy(hdr.magic, "LOOMKV02", 8);
+    hdr.version = 2;
+    hdr.arch = static_cast<uint32_t>(meta.arch);
+    hdr.arch_flags = disk_prefix_flags(meta);
+    hdr.kv_dtype = static_cast<uint32_t>(kv.config().dtype);
+    hdr.kv_layers = kv.config().num_layers;
     hdr.target_layers = cfg.num_hidden_layers;
     hdr.target_kv_heads = cfg.num_key_value_heads;
     hdr.target_head_dim = cfg.head_dim;
     hdr.target_hidden = cfg.hidden_size;
     hdr.vocab = cfg.vocab_size;
     hdr.target_align = kv.config().max_seq_len;
+    hdr.num_loops = meta.num_loops;
+    hdr.draft_loops = meta.d2_draft_loops;
+    hdr.sliding_window_size = meta.sliding_window_size;
+    hdr.conv_cache_size = meta.conv_cache_size;
     hdr.prefix_len = static_cast<uint32_t>(prompt_ids.size());
-    if (draft_kv && dcfg) {
-        hdr.draft_layers = static_cast<uint32_t>(dcfg->num_layers);
+    if (meta.has_d2_draft && meta.d2_draft_kv) {
+        hdr.draft_kv_layers = meta.d2_draft_kv->config().num_layers;
+        hdr.draft_kv_heads = meta.d2_draft_kv->config().num_kv_heads;
+        hdr.draft_head_dim = meta.d2_draft_kv->config().head_dim;
+        hdr.draft_hidden = cfg.hidden_size;
+        hdr.draft_vocab = cfg.vocab_size;
+        hdr.draft_kv_len = static_cast<uint32_t>(prompt_ids.size());
+        hdr.draft_ctx_len = static_cast<uint32_t>(prompt_ids.size());
+    } else if (draft_kv && dcfg) {
+        hdr.draft_kv_layers = draft_kv->config().num_layers;
         hdr.draft_kv_heads = static_cast<uint32_t>(dcfg->num_kv_heads);
         hdr.draft_head_dim = static_cast<uint32_t>(dcfg->head_dim);
         hdr.draft_hidden = static_cast<uint32_t>(dcfg->hidden_size);
         hdr.draft_vocab = static_cast<uint32_t>(dcfg->draft_vocab_size);
+        hdr.draft_kv_len = meta.has_dflash2 ? static_cast<uint32_t>(prompt_ids.size()) : draft_ctx_len;
         hdr.draft_ctx_len = draft_ctx_len;
     }
-    const size_t elem = dtype_size_bytes(cfg.dtype);
-    const size_t t_row = static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * elem;
+    hdr.num_target_blobs = static_cast<uint32_t>(meta.target_state.size());
+    hdr.num_draft_blobs = static_cast<uint32_t>(meta.draft_state.size());
+    hdr.dflare_ctx_bytes = (meta.has_dflare && meta.dflare_ctx_state.dev_ptr)
+                               ? static_cast<uint32_t>(meta.dflare_ctx_state.bytes) : 0u;
+    hdr.num_ink_slots = (meta.arch == HybridArch::Inkling && meta.ink_caps)
+                            ? static_cast<uint32_t>(meta.ink_caps->size()) : 0u;
+
     const std::string tmp = path + ".tmp";
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out) return false;
+    auto fail = [&]() -> bool {
+        out.close();
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    };
     out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     out.write(reinterpret_cast<const char*>(prompt_ids.data()),
               static_cast<std::streamsize>(prompt_ids.size() * sizeof(int32_t)));
     out.write(reinterpret_cast<const char*>(h_logits.data()),
               static_cast<std::streamsize>(h_logits.size() * sizeof(uint16_t)));
-    std::vector<uint8_t> layer_buf;
-    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
-        const size_t bytes = static_cast<size_t>(prompt_ids.size()) * t_row;
-        layer_buf.resize(bytes);
-        if (hipMemcpy(layer_buf.data(), kv.layer_k(l), bytes, hipMemcpyDeviceToHost) != hipSuccess) {
-            out.close();
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            return false;
+
+    std::vector<uint8_t> buf;
+    if (meta.arch == HybridArch::Inkling) {
+        if (!meta.ink_k || !meta.ink_v || !meta.ink_caps) return fail();
+        const size_t kv_elem = meta.inkling_kv_i8 ? 1u : sizeof(uint16_t);
+        const size_t kv_row = static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * kv_elem;
+        const size_t sc_row = meta.inkling_kv_i8
+            ? static_cast<size_t>(cfg.num_key_value_heads) * 4u * sizeof(uint16_t) : 0u;
+        for (uint32_t slot = 0; slot < hdr.num_ink_slots; ++slot) {
+            const int64_t cap = (*meta.ink_caps)[slot];
+            const bool is_local = (cap < meta.ink_kv_seq_cap);
+            const uint32_t rows = is_local ? static_cast<uint32_t>(cap) : hdr.prefix_len;
+            const size_t dbytes = static_cast<size_t>(rows) * kv_row;
+            const size_t sbytes = static_cast<size_t>(rows) * sc_row;
+            uint32_t tag = is_local ? 1u : 0u;
+            out.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+            out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+            buf.resize(dbytes);
+            if (hipMemcpy(buf.data(), (*meta.ink_k)[slot], dbytes, hipMemcpyDeviceToHost) != hipSuccess) return fail();
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(dbytes));
+            if (hipMemcpy(buf.data(), (*meta.ink_v)[slot], dbytes, hipMemcpyDeviceToHost) != hipSuccess) return fail();
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(dbytes));
+            if (sbytes > 0u) {
+                buf.resize(sbytes);
+                if (hipMemcpy(buf.data(), (*meta.ink_ks)[slot], sbytes, hipMemcpyDeviceToHost) != hipSuccess) return fail();
+                out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(sbytes));
+                if (hipMemcpy(buf.data(), (*meta.ink_vs)[slot], sbytes, hipMemcpyDeviceToHost) != hipSuccess) return fail();
+                out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(sbytes));
+            }
         }
-        out.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(bytes));
-        if (hipMemcpy(layer_buf.data(), kv.layer_v(l), bytes, hipMemcpyDeviceToHost) != hipSuccess) {
-            out.close();
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-        out.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(bytes));
+    } else {
+        if (!write_kv_cache_prefix(out, kv, hdr.prefix_len, buf)) return fail();
     }
-    if (draft_kv && dcfg && hdr.draft_ctx_len > 0) {
-        const size_t d_row = static_cast<size_t>(dcfg->num_kv_heads) * static_cast<size_t>(dcfg->head_dim) * 2u;
-        const size_t bytes = static_cast<size_t>(hdr.draft_ctx_len) * d_row;
-        layer_buf.resize(bytes);
-        for (int64_t l = 0; l < dcfg->num_layers; ++l) {
-            if (hipMemcpy(layer_buf.data(), draft_kv->layer_k(static_cast<uint32_t>(l)), bytes, hipMemcpyDeviceToHost) != hipSuccess) {
-                out.close();
-                std::error_code ec;
-                std::filesystem::remove(tmp, ec);
-                return false;
-            }
-            out.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(bytes));
-            if (hipMemcpy(layer_buf.data(), draft_kv->layer_v(static_cast<uint32_t>(l)), bytes, hipMemcpyDeviceToHost) != hipSuccess) {
-                out.close();
-                std::error_code ec;
-                std::filesystem::remove(tmp, ec);
-                return false;
-            }
-            out.write(reinterpret_cast<const char*>(layer_buf.data()), static_cast<std::streamsize>(bytes));
-        }
+
+    if (meta.has_d2_draft && meta.d2_draft_kv) {
+        if (!write_kv_cache_prefix(out, *meta.d2_draft_kv, hdr.draft_kv_len, buf)) return fail();
+    } else if (draft_kv && hdr.draft_kv_len > 0u) {
+        if (!write_kv_cache_prefix(out, *draft_kv, hdr.draft_kv_len, buf)) return fail();
+    }
+
+    if (!write_state_blobs(out, meta.target_state, buf)) return fail();
+    if (!write_state_blobs(out, meta.draft_state, buf)) return fail();
+    if (hdr.dflare_ctx_bytes > 0u) {
+        buf.resize(hdr.dflare_ctx_bytes);
+        if (hipMemcpy(buf.data(), meta.dflare_ctx_state.dev_ptr, hdr.dflare_ctx_bytes, hipMemcpyDeviceToHost) != hipSuccess) return fail();
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(hdr.dflare_ctx_bytes));
     }
     out.close();
-    if (!out) {
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
+    if (!out) return fail();
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -5826,34 +6032,109 @@ bool prefix_cache_save(const std::string& path, const KvCache& kv, const ModelCo
 bool prefix_cache_load(const std::string& path, KvCache& kv, const ModelConfig& cfg,
                        KvCache* draft_kv, const DSparkConfig* dcfg, int64_t draft_window_eff,
                        const std::vector<int32_t>& prompt_ids, std::vector<uint16_t>& h_logits,
-                       int64_t& hit_len_out, int64_t& draft_ctx_len_out) {
+                       const DiskPrefixMeta& meta,
+                       int64_t& hit_len_out, int64_t& draft_ctx_len_out,
+                       std::vector<std::vector<uint8_t>>& loaded_target_blobs,
+                       std::vector<std::vector<uint8_t>>& loaded_draft_blobs,
+                       std::vector<uint8_t>& loaded_dflare_ctx,
+                       bool& draft_loaded_out) {
     hit_len_out = 0;
     draft_ctx_len_out = 0;
+    draft_loaded_out = false;
+    loaded_target_blobs.clear();
+    loaded_draft_blobs.clear();
+    loaded_dflare_ctx.clear();
     if (path.empty() || prompt_ids.empty()) return false;
-    if (kv.is_int8() || kv.config().num_layers != cfg.num_hidden_layers) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
-    struct Header {
-        char magic[8];
-        uint32_t version;
-        uint32_t dtype;
-        uint32_t target_layers, target_kv_heads, target_head_dim, target_hidden, vocab, target_align;
-        uint32_t draft_layers, draft_kv_heads, draft_head_dim, draft_hidden, draft_vocab;
-        uint32_t prefix_len, draft_ctx_len;
-        uint32_t reserved0, reserved1;
-    } hdr{};
+    char magic[8] = {};
+    if (!in.read(magic, 8)) return false;
+
+    if (std::memcmp(magic, "LOOMKV01", 8) == 0) {
+        if (meta.arch != HybridArch::Generic || kv.is_int8() ||
+            kv.config().num_layers != cfg.num_hidden_layers) {
+            return false;
+        }
+        in.seekg(0);
+        struct Header {
+            char magic[8];
+            uint32_t version;
+            uint32_t dtype;
+            uint32_t target_layers, target_kv_heads, target_head_dim, target_hidden, vocab, target_align;
+            uint32_t draft_layers, draft_kv_heads, draft_head_dim, draft_hidden, draft_vocab;
+            uint32_t prefix_len, draft_ctx_len;
+            uint32_t reserved0, reserved1;
+        } hdr{};
+        if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+        if (hdr.version != 1) return false;
+        if (hdr.dtype != static_cast<uint32_t>(cfg.dtype) ||
+            hdr.target_layers != cfg.num_hidden_layers ||
+            hdr.target_kv_heads != cfg.num_key_value_heads ||
+            hdr.target_head_dim != cfg.head_dim ||
+            hdr.target_hidden != cfg.hidden_size ||
+            hdr.vocab != cfg.vocab_size) {
+            return false;
+        }
+        if (dcfg && draft_kv) {
+            if (hdr.draft_layers != static_cast<uint32_t>(dcfg->num_layers) ||
+                hdr.draft_kv_heads != static_cast<uint32_t>(dcfg->num_kv_heads) ||
+                hdr.draft_head_dim != static_cast<uint32_t>(dcfg->head_dim) ||
+                hdr.draft_hidden != static_cast<uint32_t>(dcfg->hidden_size) ||
+                hdr.draft_vocab != static_cast<uint32_t>(dcfg->draft_vocab_size)) {
+                return false;
+            }
+        }
+        if (hdr.prefix_len == 0 || hdr.prefix_len > static_cast<uint32_t>(prompt_ids.size())) return false;
+        std::vector<int32_t> ids(hdr.prefix_len);
+        if (!in.read(reinterpret_cast<char*>(ids.data()),
+                     static_cast<std::streamsize>(ids.size() * sizeof(int32_t)))) return false;
+        if (!std::equal(ids.begin(), ids.end(), prompt_ids.begin())) return false;
+        const int64_t expected_dcover = dcfg ? std::min<int64_t>(hdr.prefix_len, draft_window_eff) : 0;
+        if (dcfg && static_cast<int64_t>(hdr.draft_ctx_len) != expected_dcover) return false;
+        if (!in.read(reinterpret_cast<char*>(h_logits.data()),
+                     static_cast<std::streamsize>(h_logits.size() * sizeof(uint16_t)))) return false;
+        std::vector<uint8_t> buf;
+        if (!read_kv_cache_prefix(in, kv, hdr.prefix_len, buf)) return false;
+        if (draft_kv && dcfg && hdr.draft_ctx_len > 0) {
+            if (!read_kv_cache_prefix(in, *draft_kv, hdr.draft_ctx_len, buf)) return false;
+            draft_loaded_out = true;
+        }
+        hit_len_out = static_cast<int64_t>(hdr.prefix_len);
+        draft_ctx_len_out = static_cast<int64_t>(hdr.draft_ctx_len);
+        return true;
+    }
+
+    if (std::memcmp(magic, "LOOMKV02", 8) != 0) return false;
+    in.seekg(0);
+    LoomKvHeaderV2 hdr{};
     if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
-    if (std::memcmp(hdr.magic, "LOOMKV01", 8) != 0 || hdr.version != 1) return false;
-    if (hdr.dtype != static_cast<uint32_t>(cfg.dtype) ||
+    if (hdr.version != 2) return false;
+    const uint32_t want_flags = disk_prefix_flags(meta);
+    if (hdr.arch != static_cast<uint32_t>(meta.arch) ||
+        hdr.arch_flags != want_flags ||
+        hdr.kv_dtype != static_cast<uint32_t>(kv.config().dtype) ||
+        hdr.kv_layers != kv.config().num_layers ||
         hdr.target_layers != cfg.num_hidden_layers ||
         hdr.target_kv_heads != cfg.num_key_value_heads ||
         hdr.target_head_dim != cfg.head_dim ||
         hdr.target_hidden != cfg.hidden_size ||
-        hdr.vocab != cfg.vocab_size) {
+        hdr.vocab != cfg.vocab_size ||
+        hdr.num_loops != meta.num_loops ||
+        hdr.draft_loops != meta.d2_draft_loops ||
+        hdr.sliding_window_size != meta.sliding_window_size ||
+        hdr.conv_cache_size != meta.conv_cache_size ||
+        hdr.num_target_blobs != static_cast<uint32_t>(meta.target_state.size()) ||
+        hdr.num_draft_blobs != static_cast<uint32_t>(meta.draft_state.size())) {
         return false;
     }
-    if (dcfg && draft_kv) {
-        if (hdr.draft_layers != static_cast<uint32_t>(dcfg->num_layers) ||
+    if (meta.has_d2_draft && meta.d2_draft_kv_mut) {
+        if (hdr.draft_kv_layers != meta.d2_draft_kv_mut->config().num_layers ||
+            hdr.draft_kv_heads != meta.d2_draft_kv_mut->config().num_kv_heads ||
+            hdr.draft_head_dim != meta.d2_draft_kv_mut->config().head_dim) {
+            return false;
+        }
+    } else if (draft_kv && dcfg) {
+        if (hdr.draft_kv_layers != draft_kv->config().num_layers ||
             hdr.draft_kv_heads != static_cast<uint32_t>(dcfg->num_kv_heads) ||
             hdr.draft_head_dim != static_cast<uint32_t>(dcfg->head_dim) ||
             hdr.draft_hidden != static_cast<uint32_t>(dcfg->hidden_size) ||
@@ -5862,40 +6143,77 @@ bool prefix_cache_load(const std::string& path, KvCache& kv, const ModelConfig& 
         }
     }
     if (hdr.prefix_len == 0 || hdr.prefix_len > static_cast<uint32_t>(prompt_ids.size())) return false;
+    if (meta.has_companion && dcfg) {
+        const int64_t expected_dcover = std::min<int64_t>(hdr.prefix_len, draft_window_eff);
+        if (static_cast<int64_t>(hdr.draft_ctx_len) != expected_dcover ||
+            hdr.draft_kv_len != hdr.draft_ctx_len) {
+            return false;
+        }
+    }
+    if (meta.has_dflash2 && hdr.draft_kv_len != hdr.prefix_len) return false;
+    if (meta.has_d2_draft && hdr.draft_kv_len != hdr.prefix_len) return false;
+
     std::vector<int32_t> ids(hdr.prefix_len);
     if (!in.read(reinterpret_cast<char*>(ids.data()),
                  static_cast<std::streamsize>(ids.size() * sizeof(int32_t)))) return false;
     if (!std::equal(ids.begin(), ids.end(), prompt_ids.begin())) return false;
-    const int64_t expected_dcover = dcfg ? std::min<int64_t>(hdr.prefix_len, draft_window_eff) : 0;
-    if (dcfg && static_cast<int64_t>(hdr.draft_ctx_len) != expected_dcover) {
-        return false;
-    }
     if (!in.read(reinterpret_cast<char*>(h_logits.data()),
                  static_cast<std::streamsize>(h_logits.size() * sizeof(uint16_t)))) return false;
-    const size_t elem = dtype_size_bytes(cfg.dtype);
-    const size_t t_row = static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * elem;
-    std::vector<uint8_t> layer_buf;
-    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
-        const size_t bytes = static_cast<size_t>(hdr.prefix_len) * t_row;
-        layer_buf.resize(bytes);
-        if (!in.read(reinterpret_cast<char*>(layer_buf.data()), static_cast<std::streamsize>(bytes))) return false;
-        if (hipMemcpy(kv.layer_k(l), layer_buf.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
-        if (!in.read(reinterpret_cast<char*>(layer_buf.data()), static_cast<std::streamsize>(bytes))) return false;
-        if (hipMemcpy(kv.layer_v(l), layer_buf.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
-    }
-    if (draft_kv && dcfg) {
-        const size_t d_row = static_cast<size_t>(dcfg->num_kv_heads) * static_cast<size_t>(dcfg->head_dim) * 2u;
-        const uint32_t rows = hdr.draft_ctx_len;
-        if (rows > 0) {
-            const size_t bytes = static_cast<size_t>(rows) * d_row;
-            layer_buf.resize(bytes);
-            for (int64_t l = 0; l < dcfg->num_layers; ++l) {
-                if (!in.read(reinterpret_cast<char*>(layer_buf.data()), static_cast<std::streamsize>(bytes))) return false;
-                if (hipMemcpy(draft_kv->layer_k(static_cast<uint32_t>(l)), layer_buf.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
-                if (!in.read(reinterpret_cast<char*>(layer_buf.data()), static_cast<std::streamsize>(bytes))) return false;
-                if (hipMemcpy(draft_kv->layer_v(static_cast<uint32_t>(l)), layer_buf.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+
+    std::vector<uint8_t> buf;
+    if (meta.arch == HybridArch::Inkling) {
+        if (!meta.ink_k || !meta.ink_v || !meta.ink_caps ||
+            hdr.num_ink_slots != static_cast<uint32_t>(meta.ink_caps->size())) {
+            return false;
+        }
+        const size_t kv_elem = meta.inkling_kv_i8 ? 1u : sizeof(uint16_t);
+        const size_t kv_row = static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim) * kv_elem;
+        const size_t sc_row = meta.inkling_kv_i8
+            ? static_cast<size_t>(cfg.num_key_value_heads) * 4u * sizeof(uint16_t) : 0u;
+        for (uint32_t slot = 0; slot < hdr.num_ink_slots; ++slot) {
+            const int64_t cap = (*meta.ink_caps)[slot];
+            const bool is_local = (cap < meta.ink_kv_seq_cap);
+            const uint32_t expect_rows = is_local ? static_cast<uint32_t>(cap) : hdr.prefix_len;
+            uint32_t tag = 0, rows = 0;
+            if (!in.read(reinterpret_cast<char*>(&tag), sizeof(tag)) ||
+                !in.read(reinterpret_cast<char*>(&rows), sizeof(rows))) return false;
+            if (tag != (is_local ? 1u : 0u) || rows != expect_rows) return false;
+            const size_t dbytes = static_cast<size_t>(rows) * kv_row;
+            const size_t sbytes = static_cast<size_t>(rows) * sc_row;
+            buf.resize(dbytes);
+            if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(dbytes))) return false;
+            if (hipMemcpy((*meta.ink_k)[slot], buf.data(), dbytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+            if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(dbytes))) return false;
+            if (hipMemcpy((*meta.ink_v)[slot], buf.data(), dbytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+            if (sbytes > 0u) {
+                buf.resize(sbytes);
+                if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sbytes))) return false;
+                if (hipMemcpy((*meta.ink_ks)[slot], buf.data(), sbytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+                if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sbytes))) return false;
+                if (hipMemcpy((*meta.ink_vs)[slot], buf.data(), sbytes, hipMemcpyHostToDevice) != hipSuccess) return false;
             }
         }
+    } else {
+        if (!read_kv_cache_prefix(in, kv, hdr.prefix_len, buf)) return false;
+    }
+
+    if (meta.has_d2_draft && meta.d2_draft_kv_mut) {
+        if (!read_kv_cache_prefix(in, *meta.d2_draft_kv_mut, hdr.draft_kv_len, buf)) return false;
+        draft_loaded_out = true;
+    } else if (draft_kv && hdr.draft_kv_len > 0u) {
+        if (!read_kv_cache_prefix(in, *draft_kv, hdr.draft_kv_len, buf)) return false;
+        draft_loaded_out = true;
+    }
+
+    if (!read_state_blobs(in, meta.target_state, loaded_target_blobs)) return false;
+    if (!read_state_blobs(in, meta.draft_state, loaded_draft_blobs)) return false;
+    if (hdr.dflare_ctx_bytes > 0u) {
+        if (!meta.dflare_ctx_state.dev_ptr || hdr.dflare_ctx_bytes != meta.dflare_ctx_state.bytes) return false;
+        loaded_dflare_ctx.resize(hdr.dflare_ctx_bytes);
+        if (!in.read(reinterpret_cast<char*>(loaded_dflare_ctx.data()),
+                     static_cast<std::streamsize>(hdr.dflare_ctx_bytes))) return false;
+        if (hipMemcpy(meta.dflare_ctx_state.dev_ptr, loaded_dflare_ctx.data(),
+                      hdr.dflare_ctx_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
     }
     hit_len_out = static_cast<int64_t>(hdr.prefix_len);
     draft_ctx_len_out = static_cast<int64_t>(hdr.draft_ctx_len);
@@ -6323,6 +6641,7 @@ struct LoomEngine::Impl {
     // Reusable host logits staging + in-VRAM prefix reuse tracking.
     std::vector<uint16_t> h_logits;
     std::vector<int32_t> cached_kv_tokens;
+    std::vector<HybridPrefixCheckpoint> hybrid_ckpts;
     int64_t draft_ctx_len = 0;
     int64_t draft_kv_start_pos = 0;
     bool draft_kv_valid = false;
@@ -6594,8 +6913,214 @@ struct LoomEngine::Impl {
         }
     }
 
+    HybridArch hybrid_arch() const {
+        if (use_dory2) return HybridArch::Dory2;
+        if (use_lfm2_moe) return HybridArch::Lfm2Moe;
+        if (use_lfm3) return HybridArch::Lfm3;
+        if (use_inkling) return HybridArch::Inkling;
+        if (use_zaya) return HybridArch::Zaya;
+        return HybridArch::Generic;
+    }
+
+    bool is_hybrid_model() const {
+        return use_dory2 || use_lfm2_moe || use_lfm3 || use_inkling || use_zaya;
+    }
+
+    std::vector<StateBlobDesc> collect_target_state_spans() const {
+        std::vector<StateBlobDesc> out;
+        if (use_dory2) {
+            if (dory2_rt.gdp_slab && dory2_rt.gdp_bytes > 0) out.push_back({dory2_rt.gdp_slab, dory2_rt.gdp_bytes, 1u});
+            if (dory2_rt.conv_slab && dory2_rt.conv_bytes > 0) out.push_back({dory2_rt.conv_slab, dory2_rt.conv_bytes, 2u});
+        } else if (use_lfm3 || use_lfm2_moe) {
+            if (lfm3_conv_slab && lfm3_conv_bytes > 0) out.push_back({lfm3_conv_slab, lfm3_conv_bytes, 10u});
+        } else if (use_zaya) {
+            if (d_zaya_state_conv && zaya_state_conv_bytes > 0) out.push_back({d_zaya_state_conv, zaya_state_conv_bytes, 20u});
+            if (d_zaya_state_v && zaya_state_v_bytes > 0) out.push_back({d_zaya_state_v, zaya_state_v_bytes, 21u});
+        } else if (use_inkling) {
+            const int64_t kv_row = static_cast<int64_t>(cfg.num_key_value_heads) * cfg.head_dim;
+            const int64_t cdims[4] = {kv_row, kv_row, static_cast<int64_t>(cfg.hidden_size), static_cast<int64_t>(cfg.hidden_size)};
+            for (size_t i = 0; i < inkling_conv.size(); ++i) {
+                const size_t cb = 16u * static_cast<size_t>(cdims[i % 4u]) * sizeof(float);
+                if (inkling_conv[i] && cb > 0) out.push_back({inkling_conv[i], cb, 100u + static_cast<uint32_t>(i)});
+            }
+            const size_t elem_sz = use_inkling_kv_i8 ? sizeof(int8_t) : sizeof(uint16_t);
+            const int64_t full_cap = static_cast<int64_t>(kv_seq_cap);
+            for (size_t slot = 0; slot < inkling_kv_caps.size(); ++slot) {
+                const int64_t cap = inkling_kv_caps[slot];
+                if (cap >= full_cap) continue; // Global KV slots are flat [0..max_seq) and never ring-overwrite.
+                const size_t kv_bytes = static_cast<size_t>(cap) * static_cast<size_t>(kv_row) * elem_sz;
+                const uint32_t base_tag = 10000u + static_cast<uint32_t>(slot) * 4u;
+                out.push_back({inkling_kv_k[slot], kv_bytes, base_tag + 0u});
+                out.push_back({inkling_kv_v[slot], kv_bytes, base_tag + 1u});
+                if (use_inkling_kv_i8) {
+                    const size_t ks_bytes = static_cast<size_t>(cap) * static_cast<size_t>(cfg.num_key_value_heads) * 4u * sizeof(uint16_t);
+                    out.push_back({inkling_kv_ks[slot], ks_bytes, base_tag + 2u});
+                    out.push_back({inkling_kv_vs[slot], ks_bytes, base_tag + 3u});
+                }
+            }
+        }
+        return out;
+    }
+
+    std::vector<StateBlobDesc> collect_draft_state_spans(bool run_d2_draft) const {
+        std::vector<StateBlobDesc> out;
+        if (run_d2_draft && use_dory2_loop_draft) {
+            if (dory2_draft_rt.gdp_slab && dory2_draft_rt.gdp_bytes > 0) out.push_back({dory2_draft_rt.gdp_slab, dory2_draft_rt.gdp_bytes, 1u});
+            if (dory2_draft_rt.conv_slab && dory2_draft_rt.conv_bytes > 0) out.push_back({dory2_draft_rt.conv_slab, dory2_draft_rt.conv_bytes, 2u});
+        }
+        return out;
+    }
+
+    DiskPrefixMeta build_disk_prefix_meta(bool run_d2_draft, bool run_dflash2, bool run_companion) const {
+        DiskPrefixMeta m;
+        m.arch = hybrid_arch();
+        m.kv_layers = kv.config().num_layers;
+        m.kv_dtype = kv.config().dtype;
+        m.num_loops = use_dory2 ? dory2_rt.num_loops : 0u;
+        m.last_loop_kv = use_dory2 ? dory2_rt.last_loop_kv : false;
+        m.sliding_window_size = cfg.sliding_window_size;
+        m.conv_cache_size = cfg.conv_cache_size;
+        m.has_d2_draft = run_d2_draft && use_dory2_loop_draft;
+        m.d2_draft_loops = m.has_d2_draft ? d2_draft_loops : 0u;
+        m.d2_draft_last_loop_kv = m.has_d2_draft ? dory2_draft_rt.last_loop_kv : false;
+        m.has_dflash2 = run_dflash2;
+        m.has_dflare = run_companion && dcfg.dflare && (d_dflare_ctx_row != nullptr);
+        m.has_companion = run_companion;
+        m.inkling_kv_i8 = use_inkling && use_inkling_kv_i8;
+        m.d2_draft_kv = m.has_d2_draft ? &dory2_draft_kv : nullptr;
+        m.d2_draft_kv_mut = m.has_d2_draft ? const_cast<KvCache*>(&dory2_draft_kv) : nullptr;
+        if (use_inkling) {
+            m.ink_k = &inkling_kv_k;
+            m.ink_v = &inkling_kv_v;
+            m.ink_ks = use_inkling_kv_i8 ? &inkling_kv_ks : nullptr;
+            m.ink_vs = use_inkling_kv_i8 ? &inkling_kv_vs : nullptr;
+            m.ink_caps = &inkling_kv_caps;
+            m.ink_kv_seq_cap = static_cast<int64_t>(kv_seq_cap);
+        }
+        m.target_state = collect_target_state_spans();
+        m.draft_state = collect_draft_state_spans(run_d2_draft);
+        if (m.has_dflare) {
+            m.dflare_ctx_state = {d_dflare_ctx_row, static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t), 1u};
+        }
+        return m;
+    }
+
+    static bool copy_spans_d2h(const std::vector<StateBlobDesc>& spans,
+                               std::vector<std::vector<uint8_t>>& out, hipStream_t st) {
+        out.clear();
+        out.reserve(spans.size());
+        if (spans.empty()) return true;
+        if (hipStreamSynchronize(st) != hipSuccess) return false;
+        for (const auto& sp : spans) {
+            std::vector<uint8_t> buf(sp.bytes);
+            if (sp.bytes > 0u && hipMemcpy(buf.data(), sp.dev_ptr, sp.bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                return false;
+            }
+            out.push_back(std::move(buf));
+        }
+        return true;
+    }
+
+    static bool copy_spans_h2d(const std::vector<StateBlobDesc>& spans,
+                               const std::vector<std::vector<uint8_t>>& in, hipStream_t st) {
+        if (spans.size() != in.size()) return false;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            if (spans[i].bytes != in[i].size()) return false;
+            if (spans[i].bytes > 0u &&
+                hipMemcpyAsync(spans[i].dev_ptr, in[i].data(), spans[i].bytes,
+                               hipMemcpyHostToDevice, st) != hipSuccess) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void trim_hybrid_ckpts_after(size_t max_len) {
+        hybrid_ckpts.erase(
+            std::remove_if(hybrid_ckpts.begin(), hybrid_ckpts.end(),
+                           [max_len](const HybridPrefixCheckpoint& c) { return c.token_len > max_len; }),
+            hybrid_ckpts.end());
+    }
+
+    void store_hybrid_ckpt(HybridPrefixCheckpoint ckpt) {
+        if (ckpt.token_len == 0) return;
+        for (auto& existing : hybrid_ckpts) {
+            if (existing.token_len == ckpt.token_len) {
+                if (!ckpt.pinned_earliest) ckpt.pinned_earliest = existing.pinned_earliest;
+                existing = std::move(ckpt);
+                return;
+            }
+        }
+        hybrid_ckpts.push_back(std::move(ckpt));
+        std::sort(hybrid_ckpts.begin(), hybrid_ckpts.end(),
+                  [](const HybridPrefixCheckpoint& a, const HybridPrefixCheckpoint& b) {
+                      return a.token_len < b.token_len;
+                  });
+        constexpr size_t kMaxCkpts = 4u;
+        constexpr size_t kMaxHostBytes = 512ull * 1024ull * 1024ull;
+        auto total_mem = [&]() -> size_t {
+            size_t tot = 0;
+            for (const auto& c : hybrid_ckpts) tot += c.total_bytes();
+            return tot;
+        };
+        while (hybrid_ckpts.size() > 1u &&
+               (hybrid_ckpts.size() > kMaxCkpts || total_mem() > kMaxHostBytes)) {
+            size_t victim = 0u;
+            if (hybrid_ckpts.front().pinned_earliest && hybrid_ckpts.size() > 2u) {
+                victim = 1u;
+            }
+            hybrid_ckpts.erase(hybrid_ckpts.begin() + static_cast<ptrdiff_t>(victim));
+        }
+    }
+
+    bool save_hybrid_checkpoint_at(size_t token_len, bool pin_earliest,
+                                   bool run_d2_draft, bool has_dflare_ctx) {
+        if (!is_hybrid_model() || token_len == 0) return false;
+        HybridPrefixCheckpoint ck;
+        ck.token_len = token_len;
+        ck.pinned_earliest = pin_earliest;
+        ck.arch = hybrid_arch();
+        ck.kv_layers = kv.config().num_layers;
+        ck.kv_dtype = kv.config().dtype;
+        ck.num_loops = use_dory2 ? dory2_rt.num_loops : 0u;
+        ck.last_loop_kv = use_dory2 ? dory2_rt.last_loop_kv : false;
+        ck.has_d2_draft = run_d2_draft && use_dory2_loop_draft;
+        ck.d2_draft_loops = ck.has_d2_draft ? d2_draft_loops : 0u;
+        ck.has_dflare_ctx = has_dflare_ctx && (d_dflare_ctx_row != nullptr);
+        if (!copy_spans_d2h(collect_target_state_spans(), ck.target_blobs, stream)) return false;
+        if (ck.has_d2_draft) {
+            if (!copy_spans_d2h(collect_draft_state_spans(true), ck.draft_blobs, stream)) return false;
+        }
+        if (ck.has_dflare_ctx) {
+            const size_t hb = static_cast<size_t>(dcfg.hidden_size) * sizeof(uint16_t);
+            ck.dflare_ctx_blob.resize(hb);
+            if (hipMemcpy(ck.dflare_ctx_blob.data(), d_dflare_ctx_row, hb, hipMemcpyDeviceToHost) != hipSuccess) {
+                return false;
+            }
+        }
+        store_hybrid_ckpt(std::move(ck));
+        return true;
+    }
+
+    const HybridPrefixCheckpoint* find_hybrid_ckpt(size_t max_len, bool need_d2_draft,
+                                                   bool need_dflare_ctx) const {
+        const HybridArch arch = hybrid_arch();
+        for (auto it = hybrid_ckpts.rbegin(); it != hybrid_ckpts.rend(); ++it) {
+            if (it->token_len == 0 || it->token_len > max_len) continue;
+            if (it->arch != arch || it->kv_layers != kv.config().num_layers ||
+                it->kv_dtype != kv.config().dtype) continue;
+            if (use_dory2 && (it->num_loops != dory2_rt.num_loops ||
+                              it->last_loop_kv != dory2_rt.last_loop_kv)) continue;
+            if (need_d2_draft && (!it->has_d2_draft || it->d2_draft_loops != d2_draft_loops)) continue;
+            if (need_dflare_ctx && !it->has_dflare_ctx) continue;
+            return &(*it);
+        }
+        return nullptr;
+    }
+
     void clear_prefix_cache_unlocked() {
         cached_kv_tokens.clear();
+        hybrid_ckpts.clear();
         draft_ctx_len = 0;
         draft_kv_start_pos = 0;
         draft_kv_valid = false;
@@ -9204,28 +9729,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     if (s.expert_tier && s.expert_tier->active()) {
         s.expert_tier->reset_stats();
     }
-    if (s.use_dory2 && s.dory2_rt.gdp_slab && s.dory2_rt.gdp_bytes > 0) {
-        if (!hip_ok(hipMemsetAsync(s.dory2_rt.gdp_slab, 0, s.dory2_rt.gdp_bytes, s.stream), "dory2 gdp reset") ||
-            !hip_ok(hipMemsetAsync(s.dory2_rt.conv_slab, 0, s.dory2_rt.conv_bytes, s.stream), "dory2 conv reset")) {
-            s.clear_prefix_cache_unlocked();
-            return Status::error(StatusCode::BackendError, "failed resetting Dory2 state");
-        }
-    }
     const bool run_dory2_loop_draft = run_draft && s.use_dory2_loop_draft;
-    if (run_dory2_loop_draft) {
-        if (!hip_ok(hipMemsetAsync(s.dory2_draft_rt.gdp_slab, 0, s.dory2_draft_rt.gdp_bytes, s.stream), "dory2 dft gdp reset") ||
-            !hip_ok(hipMemsetAsync(s.dory2_draft_rt.conv_slab, 0, s.dory2_draft_rt.conv_bytes, s.stream), "dory2 dft conv reset")) {
-            s.clear_prefix_cache_unlocked();
-            return Status::error(StatusCode::BackendError, "failed resetting Dory2 draft state");
-        }
-        if (Status st = s.dory2_draft_kv.reset(s.stream); !st) return st;
-    }
-    if ((s.use_lfm3 || s.use_lfm2_moe) && s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
-        if (!hip_ok(hipMemsetAsync(s.lfm3_conv_slab, 0, s.lfm3_conv_bytes, s.stream), "lfm conv reset")) {
-            s.clear_prefix_cache_unlocked();
-            return Status::error(StatusCode::BackendError, "failed resetting LFM conv state");
-        }
-    }
     s.last_prompt_ids = req.prompt_ids;
     out.prompt_tokens = req.prompt_ids.size();
     out.used_draft = run_draft;
@@ -9478,23 +9982,56 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         return Status::ok();
     }
 
-    // 1. Optional disk prefix cache load.
-    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe && !s.use_dory2) {
+    // 1. Optional disk prefix cache load (supports LOOMKV01 legacy + LOOMKV02 hybrid/INT8).
+    bool d2_draft_prefix_hit = false;
+    bool dflash2_prefix_hit = false;
+    const DiskPrefixMeta disk_meta = s.build_disk_prefix_meta(run_dory2_loop_draft, run_dflash2, run_companion);
+    if (!req.prefix_cache_path.empty()) {
         int64_t loaded_draft_ctx = 0;
+        bool disk_draft_loaded = false;
+        std::vector<std::vector<uint8_t>> loaded_tgt, loaded_dft;
+        std::vector<uint8_t> loaded_dflare;
         if (prefix_cache_load(req.prefix_cache_path, s.kv, s.cfg,
-                              run_companion ? &s.draft_kv : nullptr,
-                              run_companion ? &s.dcfg : nullptr,
+                              (run_companion || run_dflash2) ? &s.draft_kv : nullptr,
+                              (run_companion || run_dflash2) ? &s.dcfg : nullptr,
                               s.draft_window_eff, req.prompt_ids, s.h_logits,
-                              prefix_hit_len, loaded_draft_ctx)) {
+                              disk_meta, prefix_hit_len, loaded_draft_ctx,
+                              loaded_tgt, loaded_dft, loaded_dflare, disk_draft_loaded)) {
             prefix_hit = true;
             out.prefix_cache_disk_hit = true;
             pf_pos = static_cast<size_t>(prefix_hit_len);
             out.cached_tokens = static_cast<size_t>(prefix_hit_len);
-            if (run_companion) {
+            if (Status st = s.kv.truncate(static_cast<int32_t>(prefix_hit_len), s.stream); !st) return st;
+            if (run_dory2_loop_draft && disk_draft_loaded) {
+                if (Status st = s.dory2_draft_kv.truncate(static_cast<int32_t>(prefix_hit_len), s.stream); !st) return st;
+                d2_draft_prefix_hit = true;
+            } else if (run_dflash2 && disk_draft_loaded) {
+                if (Status st = s.draft_kv.truncate(static_cast<int32_t>(prefix_hit_len), s.stream); !st) return st;
+                dflash2_prefix_hit = true;
+            } else if (run_companion && disk_draft_loaded) {
+                if (Status st = s.draft_kv.truncate(static_cast<int32_t>(loaded_draft_ctx), s.stream); !st) return st;
                 s.draft_ctx_len = loaded_draft_ctx;
                 s.draft_kv_start_pos = std::max<int64_t>(0, prefix_hit_len - loaded_draft_ctx);
                 s.draft_kv_valid = true;
                 draft_prefix_hit = true;
+            }
+            if (s.is_hybrid_model()) {
+                s.hybrid_ckpts.clear();
+                HybridPrefixCheckpoint ck;
+                ck.token_len = static_cast<size_t>(prefix_hit_len);
+                ck.pinned_earliest = true;
+                ck.arch = s.hybrid_arch();
+                ck.kv_layers = s.kv.config().num_layers;
+                ck.kv_dtype = s.kv.config().dtype;
+                ck.num_loops = s.use_dory2 ? s.dory2_rt.num_loops : 0u;
+                ck.last_loop_kv = s.use_dory2 ? s.dory2_rt.last_loop_kv : false;
+                ck.has_d2_draft = d2_draft_prefix_hit;
+                ck.d2_draft_loops = d2_draft_prefix_hit ? s.d2_draft_loops : 0u;
+                ck.has_dflare_ctx = disk_meta.has_dflare && !loaded_dflare.empty();
+                ck.target_blobs = std::move(loaded_tgt);
+                ck.draft_blobs = std::move(loaded_dft);
+                ck.dflare_ctx_blob = std::move(loaded_dflare);
+                s.store_hybrid_ckpt(std::move(ck));
             }
         }
     }
@@ -9504,37 +10041,102 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         : 0;
 
     // 2. In-VRAM longest-common-prefix reuse (when disk cache didn't hit).
-    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe && !s.use_dory2) {
+    if (!prefix_hit && req.reuse_prefix && !s.cached_kv_tokens.empty()) {
         size_t lcp = longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
         // Always execute at least the last prompt token so h_logits is freshly computed.
         if (lcp >= req.prompt_ids.size()) lcp = req.prompt_ids.size() - 1;
-        if (run_companion) {
-            const bool lcp_in_draft_win =
-                s.draft_kv_valid &&
-                static_cast<int64_t>(lcp) > s.draft_kv_start_pos &&
-                static_cast<int64_t>(lcp) <= s.draft_kv_start_pos + s.draft_ctx_len;
-            if (lcp_in_draft_win) {
-                draft_prefix_hit = true;
-            } else if (static_cast<int64_t>(lcp) > prompt_tail_start) {
-                // Target KV still reuses [0 .. prompt_tail_start - 1], while the uncached tail
-                // cleanly repopulates the entire DSpark draft sliding window.
-                lcp = static_cast<size_t>(prompt_tail_start);
+        if (s.is_hybrid_model()) {
+            const bool need_d2 = run_dory2_loop_draft;
+            const bool need_df_ctx = run_companion && s.dcfg.dflare && (s.d_dflare_ctx_row != nullptr);
+            const HybridPrefixCheckpoint* ck = nullptr;
+            if (lcp > 0) {
+                ck = s.find_hybrid_ckpt(lcp, need_d2, false);
+                if (ck && run_companion) {
+                    const size_t L = ck->token_len;
+                    const bool in_dwin =
+                        s.draft_kv_valid &&
+                        static_cast<int64_t>(L) > s.draft_kv_start_pos &&
+                        static_cast<int64_t>(L) <= s.draft_kv_start_pos + s.draft_ctx_len &&
+                        (!need_df_ctx || ck->has_dflare_ctx);
+                    if (in_dwin) {
+                        draft_prefix_hit = true;
+                    } else if (static_cast<int64_t>(L) > prompt_tail_start) {
+                        ck = s.find_hybrid_ckpt(static_cast<size_t>(prompt_tail_start), need_d2, false);
+                    }
+                }
             }
-        }
-        if (lcp > 0) {
-            if (Status st = s.kv.truncate(static_cast<int32_t>(lcp), s.stream); !st) return st;
-            if (draft_prefix_hit) {
-                const int64_t new_dlen = static_cast<int64_t>(lcp) - s.draft_kv_start_pos;
-                if (Status st = s.draft_kv.truncate(static_cast<int32_t>(new_dlen), s.stream); !st) return st;
-                s.draft_ctx_len = new_dlen;
-            } else if (run_companion) {
-                s.draft_ctx_len = 0;
-                s.draft_kv_start_pos = prompt_tail_start;
+            if (ck && ck->token_len > 0) {
+                const size_t L = ck->token_len;
+                const auto tspans = s.collect_target_state_spans();
+                if (!s.copy_spans_h2d(tspans, ck->target_blobs, s.stream)) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "failed restoring hybrid prefix state");
+                }
+                if (need_d2) {
+                    const auto dspans = s.collect_draft_state_spans(true);
+                    if (!s.copy_spans_h2d(dspans, ck->draft_blobs, s.stream)) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "failed restoring Dory2 draft prefix state");
+                    }
+                    if (Status st = s.dory2_draft_kv.truncate(static_cast<int32_t>(L), s.stream); !st) return st;
+                    d2_draft_prefix_hit = true;
+                }
+                if (run_dflash2) {
+                    if (Status st = s.draft_kv.truncate(static_cast<int32_t>(L), s.stream); !st) return st;
+                    dflash2_prefix_hit = true;
+                }
+                if (need_df_ctx && draft_prefix_hit) {
+                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, ck->dflare_ctx_blob.data(),
+                                               ck->dflare_ctx_blob.size(), hipMemcpyHostToDevice, s.stream),
+                                "H2D dflare ctx restore")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "failed restoring DFlare ctx row");
+                    }
+                }
+                if (Status st = s.kv.truncate(static_cast<int32_t>(L), s.stream); !st) return st;
+                if (draft_prefix_hit) {
+                    const int64_t new_dlen = static_cast<int64_t>(L) - s.draft_kv_start_pos;
+                    if (Status st = s.draft_kv.truncate(static_cast<int32_t>(new_dlen), s.stream); !st) return st;
+                    s.draft_ctx_len = new_dlen;
+                } else if (run_companion) {
+                    s.draft_ctx_len = 0;
+                    s.draft_kv_start_pos = prompt_tail_start;
+                }
+                s.trim_hybrid_ckpts_after(L);
+                pf_pos = L;
+                prefix_hit = true;
+                prefix_hit_len = static_cast<int64_t>(L);
+                out.cached_tokens = L;
+            } else {
+                s.hybrid_ckpts.clear();
             }
-            pf_pos = lcp;
-            prefix_hit = true;
-            prefix_hit_len = static_cast<int64_t>(lcp);
-            out.cached_tokens = lcp;
+        } else {
+            if (run_companion) {
+                const bool lcp_in_draft_win =
+                    s.draft_kv_valid &&
+                    static_cast<int64_t>(lcp) > s.draft_kv_start_pos &&
+                    static_cast<int64_t>(lcp) <= s.draft_kv_start_pos + s.draft_ctx_len;
+                if (lcp_in_draft_win) {
+                    draft_prefix_hit = true;
+                } else if (static_cast<int64_t>(lcp) > prompt_tail_start) {
+                    lcp = static_cast<size_t>(prompt_tail_start);
+                }
+            }
+            if (lcp > 0) {
+                if (Status st = s.kv.truncate(static_cast<int32_t>(lcp), s.stream); !st) return st;
+                if (draft_prefix_hit) {
+                    const int64_t new_dlen = static_cast<int64_t>(lcp) - s.draft_kv_start_pos;
+                    if (Status st = s.draft_kv.truncate(static_cast<int32_t>(new_dlen), s.stream); !st) return st;
+                    s.draft_ctx_len = new_dlen;
+                } else if (run_companion) {
+                    s.draft_ctx_len = 0;
+                    s.draft_kv_start_pos = prompt_tail_start;
+                }
+                pf_pos = lcp;
+                prefix_hit = true;
+                prefix_hit_len = static_cast<int64_t>(lcp);
+                out.cached_tokens = lcp;
+            }
         }
     }
     if (!draft_prefix_hit) {
@@ -9554,23 +10156,51 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         }
     }
 
-    if (s.use_zaya) {
-        if (!hip_ok(hipMemsetAsync(s.d_zaya_state_conv, 0, s.zaya_state_conv_bytes, s.stream), "zaya state_conv reset") ||
-            !hip_ok(hipMemsetAsync(s.d_zaya_state_v, 0, s.zaya_state_v_bytes, s.stream), "zaya state_v reset")) {
-            s.clear_prefix_cache_unlocked();
-            return Status::error(StatusCode::BackendError, "failed resetting Zaya CCA state");
-        }
-    }
-    if (s.use_inkling) {
-        const int64_t kv_row = static_cast<int64_t>(s.cfg.num_key_value_heads) * s.cfg.head_dim;
-        const int64_t cdims[4] = {kv_row, kv_row, static_cast<int64_t>(s.cfg.hidden_size), static_cast<int64_t>(s.cfg.hidden_size)};
-        for (size_t i = 0; i < s.inkling_conv.size(); ++i) {
-            const size_t cb = 16u * static_cast<size_t>(cdims[i % 4u]) * sizeof(float);
-            if (!hip_ok(hipMemsetAsync(s.inkling_conv[i], 0, cb, s.stream), "inkling conv reset")) {
+    // Reset recurrent state only on full prefill miss (never wipe restored checkpoints).
+    if (!prefix_hit) {
+        s.hybrid_ckpts.clear();
+        if (s.use_dory2 && s.dory2_rt.gdp_slab && s.dory2_rt.gdp_bytes > 0) {
+            if (!hip_ok(hipMemsetAsync(s.dory2_rt.gdp_slab, 0, s.dory2_rt.gdp_bytes, s.stream), "dory2 gdp reset") ||
+                !hip_ok(hipMemsetAsync(s.dory2_rt.conv_slab, 0, s.dory2_rt.conv_bytes, s.stream), "dory2 conv reset")) {
                 s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "failed resetting Inkling conv state");
+                return Status::error(StatusCode::BackendError, "failed resetting Dory2 state");
             }
         }
+        if ((s.use_lfm3 || s.use_lfm2_moe) && s.lfm3_conv_slab && s.lfm3_conv_bytes > 0) {
+            if (!hip_ok(hipMemsetAsync(s.lfm3_conv_slab, 0, s.lfm3_conv_bytes, s.stream), "lfm conv reset")) {
+                s.clear_prefix_cache_unlocked();
+                return Status::error(StatusCode::BackendError, "failed resetting LFM conv state");
+            }
+        }
+        if (s.use_zaya) {
+            if (!hip_ok(hipMemsetAsync(s.d_zaya_state_conv, 0, s.zaya_state_conv_bytes, s.stream), "zaya state_conv reset") ||
+                !hip_ok(hipMemsetAsync(s.d_zaya_state_v, 0, s.zaya_state_v_bytes, s.stream), "zaya state_v reset")) {
+                s.clear_prefix_cache_unlocked();
+                return Status::error(StatusCode::BackendError, "failed resetting Zaya CCA state");
+            }
+        }
+        if (s.use_inkling) {
+            const int64_t kv_row = static_cast<int64_t>(s.cfg.num_key_value_heads) * s.cfg.head_dim;
+            const int64_t cdims[4] = {kv_row, kv_row, static_cast<int64_t>(s.cfg.hidden_size), static_cast<int64_t>(s.cfg.hidden_size)};
+            for (size_t i = 0; i < s.inkling_conv.size(); ++i) {
+                const size_t cb = 16u * static_cast<size_t>(cdims[i % 4u]) * sizeof(float);
+                if (!hip_ok(hipMemsetAsync(s.inkling_conv[i], 0, cb, s.stream), "inkling conv reset")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "failed resetting Inkling conv state");
+                }
+            }
+        }
+    }
+    if (run_dory2_loop_draft && !d2_draft_prefix_hit) {
+        if (!hip_ok(hipMemsetAsync(s.dory2_draft_rt.gdp_slab, 0, s.dory2_draft_rt.gdp_bytes, s.stream), "dory2 dft gdp reset") ||
+            !hip_ok(hipMemsetAsync(s.dory2_draft_rt.conv_slab, 0, s.dory2_draft_rt.conv_bytes, s.stream), "dory2 dft conv reset")) {
+            s.clear_prefix_cache_unlocked();
+            return Status::error(StatusCode::BackendError, "failed resetting Dory2 draft state");
+        }
+        if (Status st = s.dory2_draft_kv.reset(s.stream); !st) return st;
+    }
+    if (run_dflash2 && !dflash2_prefix_hit) {
+        if (Status st = s.draft_kv.reset(s.stream); !st) return st;
     }
 
     // 3. Chunked prefill.
@@ -10194,320 +10824,48 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         }
         if ((req.prompt_ids.size() - pf_pos) < 16u) break;
         }
-    } else if (s.use_chunked) {
-        size_t last_chunk_row = static_cast<size_t>(s.chunk_size - 1u);
-        while (pf_pos + static_cast<size_t>(s.chunk_size) <= req.prompt_ids.size()) {
+        // Finish any <16-token tail for Inkling layer-major prefill, then checkpoint once.
+        for (size_t i = pf_pos; i < req.prompt_ids.size(); ++i) {
             if (is_cancelled()) {
                 s.clear_prefix_cache_unlocked();
                 out.finish_reason = FinishReason::Cancelled;
                 return Status::ok();
             }
-            const size_t cbytes = static_cast<size_t>(s.chunk_size) * sizeof(int32_t);
-            if (s.h_embed_pin) {
-                if (!hip_ok(hipStreamSynchronize(s.stream), "sync before emb gather") ||
-                    !s.gather_embed_rows(req.prompt_ids.data() + pf_pos, s.chunk_size, s.h_emb_chunk_pin, err) ||
-                    !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin,
-                                           static_cast<size_t>(s.chunk_size) * s.h_row_bytes,
-                                           hipMemcpyHostToDevice, s.stream), "H2D chunk emb")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, err.empty() ? "H2D chunk emb failed" : err);
-                }
-            } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D chunk_tok")) {
+            const bool last = (i + 1 == req.prompt_ids.size());
+            if (!s.step_token(req.prompt_ids[i], static_cast<int32_t>(i), last, err)) {
                 s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "H2D chunk_tok failed");
+                return Status::error(StatusCode::BackendError, err);
             }
-            if (Status st = s.kv.prepare_step(static_cast<int32_t>(pf_pos), static_cast<int32_t>(s.chunk_size),
-                                              static_cast<int32_t>(s.chunk_size), s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
-            }
-            if (Status st = s.pf_exec.run(*s.pf_b, s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
-            }
-            if (run_dflash2) {
-                if (Status st = run_dflash2_prefill_ctx(s.chunk_size); !st) {
-                    s.clear_prefix_cache_unlocked();
-                    return st;
-                }
-            }
-            if (run_companion) {
-                if (!draft_prefix_hit) {
-                    if (static_cast<int64_t>(pf_pos + s.chunk_size) > prompt_tail_start) {
-                        if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_prompt_pos.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk pos") ||
-                            !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_prompt_slot.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk append")) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "H2D ctx_chunk failed");
-                        }
-                        if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
-                            s.clear_prefix_cache_unlocked();
-                            return st;
-                        }
-                        if (s.dcfg.dflare) {
-                            const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
-                            const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
-                                                 static_cast<size_t>(s.chunk_size - 1) * hb;
-                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx chunk")) {
-                                s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "D2D dflare ctx chunk failed");
-                            }
-                        }
-                    }
-                } else {
-                    const int64_t old_cur = s.draft_ctx_len;
-                    int64_t drop = 0, new_len = 0;
-                    s.compute_ctx_update(static_cast<int64_t>(pf_pos), static_cast<int64_t>(s.chunk_size),
-                                         drop, new_len, planned_pos, planned_slots);
-                    if (drop > 0 && !s.shift_draft_cache(drop, err)) {
+            if (!run_companion) continue;
+            if (!draft_prefix_hit) {
+                if (ctx_prompt_slot[i] >= 0) {
+                    if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_1, &ctx_prompt_pos[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 pos") ||
+                        !hip_ok(hipMemcpyAsync(s.d_ctx_append_1, &ctx_prompt_slot[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 append")) {
                         s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, err);
+                        return Status::error(StatusCode::BackendError, "H2D ctx1 failed");
                     }
-                    for (uint32_t ci = 0; ci < s.chunk_size; ++ci) {
-                        ctx_prompt_pos[pf_pos + ci] = planned_pos[ci];
-                        ctx_prompt_slot[pf_pos + ci] = planned_slots[ci];
-                    }
-                    if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_prompt_pos.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk pos") ||
-                        !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_prompt_slot.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk append")) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, "H2D ctx_chunk failed");
-                    }
-                    if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
+                    if (Status st = s.ctx1_exec.run(*s.ctx1_b, s.stream); !st) {
                         s.clear_prefix_cache_unlocked();
                         return st;
                     }
                     if (s.dcfg.dflare) {
                         const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
-                        const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
-                                             static_cast<size_t>(s.chunk_size - 1) * hb;
-                        if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx chunk")) {
+                        if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, s.d_ctx_out_1, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx1")) {
                             s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "D2D dflare ctx chunk failed");
+                            return Status::error(StatusCode::BackendError, "D2D dflare ctx1 failed");
                         }
                     }
-                    s.advance_draft_start(static_cast<int64_t>(pf_pos), static_cast<int64_t>(s.chunk_size), old_cur, drop);
-                    s.draft_ctx_len = new_len;
                 }
-            }
-            pf_pos += static_cast<size_t>(s.chunk_size);
-        }
-        // A large remainder would otherwise run one M=1 decode step per token.
-        // Reuse the captured chunk graph with the real tail rows aligned to the
-        // causal window end, masked pos_ids (-1) for the leading pad rows, and
-        // seq_len set to the true prompt length. Small tails stay on M=1 steps.
-        const size_t kPaddedTailMinTokens = (s.expert_tier && s.expert_tier->active()) ? 16u : 32u;
-        const size_t tail_tokens = req.prompt_ids.size() - pf_pos;
-        size_t tail_tier = s.pf_tails.size();
-        if ((s.use_zaya || (s.use_inkling && tail_tokens >= 16u) ||
-             ((s.use_lfm3 || s.use_lfm2_moe) && tail_tokens > 0u)) && (!s.use_draft || s.use_dflash2) && tail_tokens > 0) {
-            for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
-                if (static_cast<size_t>(s.pf_tails[ti].m) >= tail_tokens) {
-                    tail_tier = ti;
-                    break;
-                }
-            }
-        }
-        const bool use_tail_tier = tail_tier < s.pf_tails.size();
-        if (s.use_dory2) {
-            // Exact unpadded tier peeling (GDP has no pos mask, so never feed pad rows into state).
-            while (req.prompt_ids.size() - pf_pos >= 2u) {
-                if (is_cancelled()) {
+            } else {
+                const int64_t old_cur = s.draft_ctx_len;
+                int64_t drop = 0, new_len = 0;
+                s.compute_ctx_update(static_cast<int64_t>(i), 1, drop, new_len, planned_pos, planned_slots);
+                if (drop > 0 && !s.shift_draft_cache(drop, err)) {
                     s.clear_prefix_cache_unlocked();
-                    out.finish_reason = FinishReason::Cancelled;
-                    return Status::ok();
+                    return Status::error(StatusCode::BackendError, err);
                 }
-                const size_t rem = req.prompt_ids.size() - pf_pos;
-                size_t best_idx = s.pf_tails.size();
-                uint32_t best_m = 0u;
-                for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
-                    if (s.pf_tails[ti].m <= rem && s.pf_tails[ti].m > best_m) {
-                        best_m = s.pf_tails[ti].m;
-                        best_idx = ti;
-                    }
-                }
-                if (best_idx >= s.pf_tails.size()) break;
-                const size_t cs = static_cast<size_t>(best_m);
-                if (s.h_embed_pin) {
-                    if (!hip_ok(hipStreamSynchronize(s.stream), "sync before dory2 emb") ||
-                        !s.gather_embed_rows(req.prompt_ids.data() + pf_pos, cs, s.h_emb_chunk_pin, err) ||
-                        !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin, cs * s.h_row_bytes,
-                                               hipMemcpyHostToDevice, s.stream), "H2D dory2 emb")) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, err.empty() ? "H2D dory2 emb failed" : err);
-                    }
-                } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + pf_pos,
-                                                  cs * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D dory2 tok")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "H2D dory2 tok failed");
-                }
-                if (Status st = s.kv.prepare_step(static_cast<int32_t>(pf_pos), static_cast<int32_t>(cs),
-                                                  static_cast<int32_t>(cs), s.stream); !st) {
-                    s.clear_prefix_cache_unlocked();
-                    return st;
-                }
-                if (Status st = s.pf_tails[best_idx].exec.run(*s.pf_tails[best_idx].bind, s.stream); !st) {
-                    s.clear_prefix_cache_unlocked();
-                    return st;
-                }
-                last_chunk_row = cs - 1u;
-                pf_pos += cs;
-            }
-        }
-        if (tail_tokens > 0 && tail_tokens < s.chunk_size && !s.use_dory2 &&
-            (use_tail_tier || tail_tokens >= kPaddedTailMinTokens)) {
-            if (is_cancelled()) {
-                s.clear_prefix_cache_unlocked();
-                out.finish_reason = FinishReason::Cancelled;
-                return Status::ok();
-            }
-            const size_t cs = use_tail_tier ? static_cast<size_t>(s.pf_tails[tail_tier].m)
-                                            : static_cast<size_t>(s.chunk_size);
-            Executable& tail_exec = use_tail_tier ? s.pf_tails[tail_tier].exec : s.pf_exec;
-            Bindings& tail_bind = use_tail_tier ? *s.pf_tails[tail_tier].bind : *s.pf_b;
-            const size_t cbytes = cs * sizeof(int32_t);
-            // Inkling reads POS[m] directly, so place real tail tokens at row 0
-            // with trailing -1 pads. Zaya/MiniCPM align query rows to window end.
-            const size_t kv_start = s.use_inkling ? pf_pos
-                                    : (req.prompt_ids.size() > cs ? (req.prompt_ids.size() - cs) : 0u);
-            const size_t row_off = pf_pos - kv_start;
-            std::vector<int32_t> host_tok(cs, req.prompt_ids[pf_pos]);
-            std::memcpy(host_tok.data() + row_off, req.prompt_ids.data() + pf_pos,
-                        tail_tokens * sizeof(int32_t));
-            if (s.h_embed_pin) {
-                if (!hip_ok(hipStreamSynchronize(s.stream), "sync before padded emb gather") ||
-                    !s.gather_embed_rows(host_tok.data(), cs, s.h_emb_chunk_pin, err) ||
-                    !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin,
-                                           cs * s.h_row_bytes, hipMemcpyHostToDevice, s.stream), "H2D padded chunk emb")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, err.empty() ? "H2D padded chunk emb failed" : err);
-                }
-            } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, host_tok.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded chunk_tok")) {
-                s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "H2D padded chunk_tok failed");
-            }
-            std::vector<int32_t> host_pos(cs, -1);
-            for (size_t j = 0; j < tail_tokens; ++j) {
-                host_pos[row_off + j] = static_cast<int32_t>(pf_pos + j);
-            }
-            if (Status st = s.kv.prepare_explicit(host_pos.data(), static_cast<int32_t>(cs),
-                                                  static_cast<int32_t>(req.prompt_ids.size()), s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
-            }
-            if (Status st = tail_exec.run(tail_bind, s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
-            }
-            if (run_dflash2) {
-                if (Status st = run_dflash2_prefill_ctx(static_cast<uint32_t>(cs)); !st) {
-                    s.clear_prefix_cache_unlocked();
-                    return st;
-                }
-            }
-            last_chunk_row = row_off + tail_tokens - 1u;
-            if (run_companion) {
-                if (!draft_prefix_hit) {
-                    if (static_cast<int64_t>(pf_pos + tail_tokens) > prompt_tail_start) {
-                        std::vector<int32_t> ctx_pos_h(cs, 0), ctx_app_h(cs, -1);
-                        for (size_t j = 0; j < tail_tokens; ++j) {
-                            ctx_pos_h[row_off + j] = ctx_prompt_pos[pf_pos + j];
-                            ctx_app_h[row_off + j] = ctx_prompt_slot[pf_pos + j];
-                        }
-                        if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_pos_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk pos") ||
-                            !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_app_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk append")) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "H2D padded ctx_chunk failed");
-                        }
-                        if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
-                            s.clear_prefix_cache_unlocked();
-                            return st;
-                        }
-                        if (s.dcfg.dflare) {
-                            const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
-                            const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
-                                                 last_chunk_row * hb;
-                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx tail")) {
-                                s.clear_prefix_cache_unlocked();
-                                return Status::error(StatusCode::BackendError, "D2D dflare ctx tail failed");
-                            }
-                        }
-                    }
-                } else {
-                    const int64_t old_cur = s.draft_ctx_len;
-                    int64_t drop = 0, new_len = 0;
-                    s.compute_ctx_update(static_cast<int64_t>(pf_pos), static_cast<int64_t>(tail_tokens),
-                                         drop, new_len, planned_pos, planned_slots);
-                    if (drop > 0 && !s.shift_draft_cache(drop, err)) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, err);
-                    }
-                    std::vector<int32_t> ctx_pos_h(cs, 0), ctx_app_h(cs, -1);
-                    for (size_t j = 0; j < tail_tokens; ++j) {
-                        ctx_prompt_pos[pf_pos + j] = planned_pos[j];
-                        ctx_prompt_slot[pf_pos + j] = planned_slots[j];
-                        ctx_pos_h[row_off + j] = planned_pos[j];
-                        ctx_app_h[row_off + j] = planned_slots[j];
-                    }
-                    if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_pos_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk pos") ||
-                        !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_app_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk append")) {
-                        s.clear_prefix_cache_unlocked();
-                        return Status::error(StatusCode::BackendError, "H2D padded ctx_chunk failed");
-                    }
-                    if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
-                        s.clear_prefix_cache_unlocked();
-                        return st;
-                    }
-                    if (s.dcfg.dflare) {
-                        const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
-                        const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
-                                             last_chunk_row * hb;
-                        if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx tail")) {
-                            s.clear_prefix_cache_unlocked();
-                            return Status::error(StatusCode::BackendError, "D2D dflare ctx tail failed");
-                        }
-                    }
-                    s.advance_draft_start(static_cast<int64_t>(pf_pos), static_cast<int64_t>(tail_tokens), old_cur, drop);
-                    s.draft_ctx_len = new_len;
-                }
-            }
-            pf_pos = req.prompt_ids.size();
-        }
-        if (pf_pos == req.prompt_ids.size() &&
-            !(prefix_hit && prefix_hit_len == static_cast<int64_t>(req.prompt_ids.size()))) {
-            uint8_t* last_row = static_cast<uint8_t*>(s.d_h_chunk) + last_chunk_row * s.h_row_bytes;
-            if (!hip_ok(hipMemcpyAsync(s.d_h_last, last_row, s.h_row_bytes, hipMemcpyDeviceToDevice, s.stream), "D2D h_last")) {
-                s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "D2D h_last failed");
-            }
-            if (Status st = s.lm_exec.run(*s.lm_b, s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
-            }
-            if (!hip_ok(hipMemcpyAsync(s.h_logits_pinned ? static_cast<void*>(s.h_logits_pinned)
-                                                         : static_cast<void*>(s.h_logits.data()),
-                                       s.d_logits, s.logits_bytes, hipMemcpyDeviceToHost, s.stream), "D2H logits") ||
-                !hip_ok(hipStreamSynchronize(s.stream), "sync logits")) {
-                s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "D2H/sync logits failed");
-            }
-            if (s.h_logits_pinned) std::memcpy(s.h_logits.data(), s.h_logits_pinned, s.logits_bytes);
-        }
-    }
-
-    // 4. Tail prefill tokens (M=1).
-    for (size_t i = pf_pos; i < req.prompt_ids.size(); ++i) {
-        if (is_cancelled()) {
-            s.clear_prefix_cache_unlocked();
-            out.finish_reason = FinishReason::Cancelled;
-            return Status::ok();
-        }
-        const bool last = (i + 1 == req.prompt_ids.size());
-        if (!s.step_token(req.prompt_ids[i], static_cast<int32_t>(i), last, err)) {
-            s.clear_prefix_cache_unlocked();
-            return Status::error(StatusCode::BackendError, err);
-        }
-        if (!run_companion) continue;
-        if (!draft_prefix_hit) {
-            if (ctx_prompt_slot[i] >= 0) {
+                ctx_prompt_pos[i] = planned_pos[0];
+                ctx_prompt_slot[i] = planned_slots[0];
                 if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_1, &ctx_prompt_pos[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 pos") ||
                     !hip_ok(hipMemcpyAsync(s.d_ctx_append_1, &ctx_prompt_slot[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 append")) {
                     s.clear_prefix_cache_unlocked();
@@ -10524,113 +10882,474 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                         return Status::error(StatusCode::BackendError, "D2D dflare ctx1 failed");
                     }
                 }
+                s.advance_draft_start(static_cast<int64_t>(i), 1, old_cur, drop);
+                s.draft_ctx_len = new_len;
             }
-        } else {
-            const int64_t old_cur = s.draft_ctx_len;
-            int64_t drop = 0, new_len = 0;
-            s.compute_ctx_update(static_cast<int64_t>(i), 1, drop, new_len, planned_pos, planned_slots);
-            if (drop > 0 && !s.shift_draft_cache(drop, err)) {
-                s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, err);
-            }
-            ctx_prompt_pos[i] = planned_pos[0];
-            ctx_prompt_slot[i] = planned_slots[0];
-            if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_1, &ctx_prompt_pos[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 pos") ||
-                !hip_ok(hipMemcpyAsync(s.d_ctx_append_1, &ctx_prompt_slot[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 append")) {
-                s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "H2D ctx1 failed");
-            }
-            if (Status st = s.ctx1_exec.run(*s.ctx1_b, s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
-            }
-            if (s.dcfg.dflare) {
-                const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
-                if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, s.d_ctx_out_1, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx1")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "D2D dflare ctx1 failed");
-                }
-            }
-            s.advance_draft_start(static_cast<int64_t>(i), 1, old_cur, drop);
-            s.draft_ctx_len = new_len;
         }
-    }
-    if (run_dory2_loop_draft) {
-        // Populate draft KV + GDP + conv state over the exact prompt tokens.
-        size_t dft_pf_pos = 0;
-        while (req.prompt_ids.size() - dft_pf_pos >= 2u && !s.d2_dft_pf_tiers.empty()) {
-            if (is_cancelled()) {
-                s.clear_prefix_cache_unlocked();
-                out.finish_reason = FinishReason::Cancelled;
-                return Status::ok();
+        pf_pos = req.prompt_ids.size();
+        if (s.is_hybrid_model()) {
+            const bool have_df = run_companion && s.dcfg.dflare && (s.d_dflare_ctx_row != nullptr);
+            (void)s.save_hybrid_checkpoint_at(req.prompt_ids.size(), false, false, have_df);
+        }
+    } else {
+        // Build sorted unique segment boundaries from optional caller hints (e.g. system/history)
+        // plus the full prompt end so hybrid models can reuse exact intermediate checkpoints.
+        std::vector<size_t> seg_ends;
+        if (s.is_hybrid_model() && !req.prefix_checkpoints.empty() && pf_pos < req.prompt_ids.size()) {
+            for (size_t cp : req.prefix_checkpoints) {
+                if (cp > pf_pos && cp < req.prompt_ids.size()) seg_ends.push_back(cp);
             }
-            const size_t rem = req.prompt_ids.size() - dft_pf_pos;
-            size_t best_idx = s.d2_dft_pf_tiers.size();
-            uint32_t best_m = 0u;
-            for (size_t ti = 0; ti < s.d2_dft_pf_tiers.size(); ++ti) {
-                if (s.d2_dft_pf_tiers[ti].m <= rem && s.d2_dft_pf_tiers[ti].m > best_m) {
-                    best_m = s.d2_dft_pf_tiers[ti].m;
-                    best_idx = ti;
+            std::sort(seg_ends.begin(), seg_ends.end());
+            seg_ends.erase(std::unique(seg_ends.begin(), seg_ends.end()), seg_ends.end());
+        }
+        if (pf_pos < req.prompt_ids.size()) {
+            seg_ends.push_back(req.prompt_ids.size());
+        }
+        size_t dft_pf_pos = (run_dory2_loop_draft && d2_draft_prefix_hit)
+                                ? static_cast<size_t>(prefix_hit_len) : 0u;
+        for (size_t si = 0; si < seg_ends.size(); ++si) {
+            const size_t seg_end = seg_ends[si];
+            const bool is_final_seg = (seg_end == req.prompt_ids.size());
+            const bool is_first_hint = s.is_hybrid_model() && !is_final_seg && si == 0u;
+            if (s.use_chunked) {
+                size_t last_chunk_row = static_cast<size_t>(s.chunk_size - 1u);
+                while (pf_pos + static_cast<size_t>(s.chunk_size) <= seg_end) {
+                    if (is_cancelled()) {
+                        s.clear_prefix_cache_unlocked();
+                        out.finish_reason = FinishReason::Cancelled;
+                        return Status::ok();
+                    }
+                    const size_t cbytes = static_cast<size_t>(s.chunk_size) * sizeof(int32_t);
+                    if (s.h_embed_pin) {
+                        if (!hip_ok(hipStreamSynchronize(s.stream), "sync before emb gather") ||
+                            !s.gather_embed_rows(req.prompt_ids.data() + pf_pos, s.chunk_size, s.h_emb_chunk_pin, err) ||
+                            !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin,
+                                                   static_cast<size_t>(s.chunk_size) * s.h_row_bytes,
+                                                   hipMemcpyHostToDevice, s.stream), "H2D chunk emb")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, err.empty() ? "H2D chunk emb failed" : err);
+                        }
+                    } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D chunk_tok")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D chunk_tok failed");
+                    }
+                    if (Status st = s.kv.prepare_step(static_cast<int32_t>(pf_pos), static_cast<int32_t>(s.chunk_size),
+                                                      static_cast<int32_t>(s.chunk_size), s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (Status st = s.pf_exec.run(*s.pf_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (run_dflash2) {
+                        if (Status st = run_dflash2_prefill_ctx(s.chunk_size); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                    }
+                    if (run_companion) {
+                        if (!draft_prefix_hit) {
+                            if (static_cast<int64_t>(pf_pos + s.chunk_size) > prompt_tail_start) {
+                                if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_prompt_pos.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk pos") ||
+                                    !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_prompt_slot.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk append")) {
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "H2D ctx_chunk failed");
+                                }
+                                if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
+                                    s.clear_prefix_cache_unlocked();
+                                    return st;
+                                }
+                                if (s.dcfg.dflare) {
+                                    const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                                    const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                                         static_cast<size_t>(s.chunk_size - 1) * hb;
+                                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx chunk")) {
+                                        s.clear_prefix_cache_unlocked();
+                                        return Status::error(StatusCode::BackendError, "D2D dflare ctx chunk failed");
+                                    }
+                                }
+                            }
+                        } else {
+                            const int64_t old_cur = s.draft_ctx_len;
+                            int64_t drop = 0, new_len = 0;
+                            s.compute_ctx_update(static_cast<int64_t>(pf_pos), static_cast<int64_t>(s.chunk_size),
+                                                 drop, new_len, planned_pos, planned_slots);
+                            if (drop > 0 && !s.shift_draft_cache(drop, err)) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, err);
+                            }
+                            for (uint32_t ci = 0; ci < s.chunk_size; ++ci) {
+                                ctx_prompt_pos[pf_pos + ci] = planned_pos[ci];
+                                ctx_prompt_slot[pf_pos + ci] = planned_slots[ci];
+                            }
+                            if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_prompt_pos.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk pos") ||
+                                !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_prompt_slot.data() + pf_pos, cbytes, hipMemcpyHostToDevice, s.stream), "H2D ctx_chunk append")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "H2D ctx_chunk failed");
+                            }
+                            if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
+                                s.clear_prefix_cache_unlocked();
+                                return st;
+                            }
+                            if (s.dcfg.dflare) {
+                                const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                                const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                                     static_cast<size_t>(s.chunk_size - 1) * hb;
+                                if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx chunk")) {
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "D2D dflare ctx chunk failed");
+                                }
+                            }
+                            s.advance_draft_start(static_cast<int64_t>(pf_pos), static_cast<int64_t>(s.chunk_size), old_cur, drop);
+                            s.draft_ctx_len = new_len;
+                        }
+                    }
+                    pf_pos += static_cast<size_t>(s.chunk_size);
                 }
-            }
-            if (best_idx >= s.d2_dft_pf_tiers.size()) break;
-            const size_t cs = static_cast<size_t>(best_m);
-            if (s.h_embed_pin) {
-                if (!hip_ok(hipStreamSynchronize(s.stream), "sync before d2 dft pf emb") ||
-                    !s.gather_embed_rows(req.prompt_ids.data() + dft_pf_pos, cs, s.h_emb_chunk_pin, err) ||
-                    !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin, cs * s.h_row_bytes,
-                                           hipMemcpyHostToDevice, s.stream), "H2D d2 dft pf emb")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, err.empty() ? "H2D d2 dft pf emb failed" : err);
+                const size_t kPaddedTailMinTokens = (s.expert_tier && s.expert_tier->active()) ? 16u : 32u;
+                const size_t tail_tokens = seg_end - pf_pos;
+                size_t tail_tier = s.pf_tails.size();
+                if ((s.use_zaya || (s.use_inkling && tail_tokens >= 16u) ||
+                     ((s.use_lfm3 || s.use_lfm2_moe) && tail_tokens > 0u)) && (!s.use_draft || s.use_dflash2) && tail_tokens > 0) {
+                    for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
+                        if (static_cast<size_t>(s.pf_tails[ti].m) >= tail_tokens) {
+                            tail_tier = ti;
+                            break;
+                        }
+                    }
                 }
-            } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + dft_pf_pos,
-                                              cs * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D d2 dft pf tok")) {
-                s.clear_prefix_cache_unlocked();
-                return Status::error(StatusCode::BackendError, "H2D d2 dft pf tok failed");
-            }
-            if (Status st = s.dory2_draft_kv.prepare_step(static_cast<int32_t>(dft_pf_pos),
-                                                          static_cast<int32_t>(cs),
+                const bool use_tail_tier = tail_tier < s.pf_tails.size();
+                if (s.use_dory2) {
+                    // Exact unpadded tier peeling (GDP has no pos mask, so never feed pad rows into state).
+                    while (seg_end - pf_pos >= 2u) {
+                        if (is_cancelled()) {
+                            s.clear_prefix_cache_unlocked();
+                            out.finish_reason = FinishReason::Cancelled;
+                            return Status::ok();
+                        }
+                        const size_t rem = seg_end - pf_pos;
+                        size_t best_idx = s.pf_tails.size();
+                        uint32_t best_m = 0u;
+                        for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
+                            if (s.pf_tails[ti].m <= rem && s.pf_tails[ti].m > best_m) {
+                                best_m = s.pf_tails[ti].m;
+                                best_idx = ti;
+                            }
+                        }
+                        if (best_idx >= s.pf_tails.size()) break;
+                        const size_t cs = static_cast<size_t>(best_m);
+                        if (s.h_embed_pin) {
+                            if (!hip_ok(hipStreamSynchronize(s.stream), "sync before dory2 emb") ||
+                                !s.gather_embed_rows(req.prompt_ids.data() + pf_pos, cs, s.h_emb_chunk_pin, err) ||
+                                !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin, cs * s.h_row_bytes,
+                                                       hipMemcpyHostToDevice, s.stream), "H2D dory2 emb")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, err.empty() ? "H2D dory2 emb failed" : err);
+                            }
+                        } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + pf_pos,
+                                                          cs * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D dory2 tok")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D dory2 tok failed");
+                        }
+                        if (Status st = s.kv.prepare_step(static_cast<int32_t>(pf_pos), static_cast<int32_t>(cs),
                                                           static_cast<int32_t>(cs), s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
-            }
-            if (Status st = s.d2_dft_pf_tiers[best_idx].exec.run(*s.d2_dft_pf_tiers[best_idx].bind, s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
-            }
-            dft_pf_pos += cs;
-        }
-        for (size_t i = dft_pf_pos; i < req.prompt_ids.size(); ++i) {
-            if (is_cancelled()) {
-                s.clear_prefix_cache_unlocked();
-                out.finish_reason = FinishReason::Cancelled;
-                return Status::ok();
-            }
-            const int32_t tid = req.prompt_ids[i];
-            if (s.h_embed_pin) {
-                if (tid < 0 || static_cast<uint64_t>(tid) >= s.embed_vocab ||
-                    !hip_ok(hipMemcpyAsync(s.d2_dft_emb_1,
-                                           static_cast<const uint8_t*>(s.h_embed_pin) + static_cast<size_t>(tid) * s.h_row_bytes,
-                                           s.h_row_bytes, hipMemcpyHostToDevice, s.stream), "H2D d2 dft pf emb1")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "H2D d2 dft pf emb1 failed");
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                        if (Status st = s.pf_tails[best_idx].exec.run(*s.pf_tails[best_idx].bind, s.stream); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                        last_chunk_row = cs - 1u;
+                        pf_pos += cs;
+                    }
                 }
-            } else {
-                *s.h_d2_dft_tok = tid;
-                if (!hip_ok(hipMemcpyAsync(s.d2_dft_tok, s.h_d2_dft_tok, sizeof(int32_t),
-                                           hipMemcpyHostToDevice, s.stream), "H2D d2 dft pf tok1") ||
-                    !hip_ok(hipStreamSynchronize(s.stream), "sync d2 dft pf tok1")) {
-                    s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "H2D d2 dft pf tok1 failed");
+                if (tail_tokens > 0 && tail_tokens < s.chunk_size && !s.use_dory2 &&
+                    (use_tail_tier || tail_tokens >= kPaddedTailMinTokens)) {
+                    if (is_cancelled()) {
+                        s.clear_prefix_cache_unlocked();
+                        out.finish_reason = FinishReason::Cancelled;
+                        return Status::ok();
+                    }
+                    const size_t cs = use_tail_tier ? static_cast<size_t>(s.pf_tails[tail_tier].m)
+                                                    : static_cast<size_t>(s.chunk_size);
+                    Executable& tail_exec = use_tail_tier ? s.pf_tails[tail_tier].exec : s.pf_exec;
+                    Bindings& tail_bind = use_tail_tier ? *s.pf_tails[tail_tier].bind : *s.pf_b;
+                    const size_t cbytes = cs * sizeof(int32_t);
+                    const size_t kv_start = s.use_inkling ? pf_pos
+                                            : (seg_end > cs ? (seg_end - cs) : 0u);
+                    const size_t row_off = pf_pos - kv_start;
+                    std::vector<int32_t> host_tok(cs, req.prompt_ids[pf_pos]);
+                    std::memcpy(host_tok.data() + row_off, req.prompt_ids.data() + pf_pos,
+                                tail_tokens * sizeof(int32_t));
+                    if (s.h_embed_pin) {
+                        if (!hip_ok(hipStreamSynchronize(s.stream), "sync before padded emb gather") ||
+                            !s.gather_embed_rows(host_tok.data(), cs, s.h_emb_chunk_pin, err) ||
+                            !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin,
+                                                   cs * s.h_row_bytes, hipMemcpyHostToDevice, s.stream), "H2D padded chunk emb")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, err.empty() ? "H2D padded chunk emb failed" : err);
+                        }
+                    } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, host_tok.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded chunk_tok")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D padded chunk_tok failed");
+                    }
+                    std::vector<int32_t> host_pos(cs, -1);
+                    for (size_t j = 0; j < tail_tokens; ++j) {
+                        host_pos[row_off + j] = static_cast<int32_t>(pf_pos + j);
+                    }
+                    if (Status st = s.kv.prepare_explicit(host_pos.data(), static_cast<int32_t>(cs),
+                                                          static_cast<int32_t>(seg_end), s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (Status st = tail_exec.run(tail_bind, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (run_dflash2) {
+                        if (Status st = run_dflash2_prefill_ctx(static_cast<uint32_t>(cs)); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                    }
+                    last_chunk_row = row_off + tail_tokens - 1u;
+                    if (run_companion) {
+                        if (!draft_prefix_hit) {
+                            if (static_cast<int64_t>(pf_pos + tail_tokens) > prompt_tail_start) {
+                                std::vector<int32_t> ctx_pos_h(cs, 0), ctx_app_h(cs, -1);
+                                for (size_t j = 0; j < tail_tokens; ++j) {
+                                    ctx_pos_h[row_off + j] = ctx_prompt_pos[pf_pos + j];
+                                    ctx_app_h[row_off + j] = ctx_prompt_slot[pf_pos + j];
+                                }
+                                if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_pos_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk pos") ||
+                                    !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_app_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk append")) {
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "H2D padded ctx_chunk failed");
+                                }
+                                if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
+                                    s.clear_prefix_cache_unlocked();
+                                    return st;
+                                }
+                                if (s.dcfg.dflare) {
+                                    const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                                    const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                                         last_chunk_row * hb;
+                                    if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx tail")) {
+                                        s.clear_prefix_cache_unlocked();
+                                        return Status::error(StatusCode::BackendError, "D2D dflare ctx tail failed");
+                                    }
+                                }
+                            }
+                        } else {
+                            const int64_t old_cur = s.draft_ctx_len;
+                            int64_t drop = 0, new_len = 0;
+                            s.compute_ctx_update(static_cast<int64_t>(pf_pos), static_cast<int64_t>(tail_tokens),
+                                                 drop, new_len, planned_pos, planned_slots);
+                            if (drop > 0 && !s.shift_draft_cache(drop, err)) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, err);
+                            }
+                            std::vector<int32_t> ctx_pos_h(cs, 0), ctx_app_h(cs, -1);
+                            for (size_t j = 0; j < tail_tokens; ++j) {
+                                ctx_prompt_pos[pf_pos + j] = planned_pos[j];
+                                ctx_prompt_slot[pf_pos + j] = planned_slots[j];
+                                ctx_pos_h[row_off + j] = planned_pos[j];
+                                ctx_app_h[row_off + j] = planned_slots[j];
+                            }
+                            if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_chunk, ctx_pos_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk pos") ||
+                                !hip_ok(hipMemcpyAsync(s.d_ctx_append_chunk, ctx_app_h.data(), cbytes, hipMemcpyHostToDevice, s.stream), "H2D padded ctx_chunk append")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "H2D padded ctx_chunk failed");
+                            }
+                            if (Status st = s.ctx_chunk_exec.run(*s.ctx_chunk_b, s.stream); !st) {
+                                s.clear_prefix_cache_unlocked();
+                                return st;
+                            }
+                            if (s.dcfg.dflare) {
+                                const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                                const uint8_t* src = static_cast<const uint8_t*>(s.d_ctx_out_chunk) +
+                                                     last_chunk_row * hb;
+                                if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, src, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx tail")) {
+                                    s.clear_prefix_cache_unlocked();
+                                    return Status::error(StatusCode::BackendError, "D2D dflare ctx tail failed");
+                                }
+                            }
+                            s.advance_draft_start(static_cast<int64_t>(pf_pos), static_cast<int64_t>(tail_tokens), old_cur, drop);
+                            s.draft_ctx_len = new_len;
+                        }
+                    }
+                    pf_pos = seg_end;
+                }
+                if (is_final_seg && pf_pos == seg_end &&
+                    !(prefix_hit && prefix_hit_len == static_cast<int64_t>(req.prompt_ids.size()))) {
+                    uint8_t* last_row = static_cast<uint8_t*>(s.d_h_chunk) + last_chunk_row * s.h_row_bytes;
+                    if (!hip_ok(hipMemcpyAsync(s.d_h_last, last_row, s.h_row_bytes, hipMemcpyDeviceToDevice, s.stream), "D2D h_last")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2D h_last failed");
+                    }
+                    if (Status st = s.lm_exec.run(*s.lm_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (!hip_ok(hipMemcpyAsync(s.h_logits_pinned ? static_cast<void*>(s.h_logits_pinned)
+                                                                 : static_cast<void*>(s.h_logits.data()),
+                                               s.d_logits, s.logits_bytes, hipMemcpyDeviceToHost, s.stream), "D2H logits") ||
+                        !hip_ok(hipStreamSynchronize(s.stream), "sync logits")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "D2H/sync logits failed");
+                    }
+                    if (s.h_logits_pinned) std::memcpy(s.h_logits.data(), s.h_logits_pinned, s.logits_bytes);
                 }
             }
-            if (Status st = s.dory2_draft_kv.prepare_step(static_cast<int32_t>(i), 1, 1, s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
+
+            // 4. Tail prefill tokens (M=1) up to seg_end.
+            for (size_t i = pf_pos; i < seg_end; ++i) {
+                if (is_cancelled()) {
+                    s.clear_prefix_cache_unlocked();
+                    out.finish_reason = FinishReason::Cancelled;
+                    return Status::ok();
+                }
+                const bool last = is_final_seg && (i + 1 == seg_end);
+                if (!s.step_token(req.prompt_ids[i], static_cast<int32_t>(i), last, err)) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, err);
+                }
+                if (!run_companion) continue;
+                if (!draft_prefix_hit) {
+                    if (ctx_prompt_slot[i] >= 0) {
+                        if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_1, &ctx_prompt_pos[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 pos") ||
+                            !hip_ok(hipMemcpyAsync(s.d_ctx_append_1, &ctx_prompt_slot[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 append")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D ctx1 failed");
+                        }
+                        if (Status st = s.ctx1_exec.run(*s.ctx1_b, s.stream); !st) {
+                            s.clear_prefix_cache_unlocked();
+                            return st;
+                        }
+                        if (s.dcfg.dflare) {
+                            const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                            if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, s.d_ctx_out_1, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx1")) {
+                                s.clear_prefix_cache_unlocked();
+                                return Status::error(StatusCode::BackendError, "D2D dflare ctx1 failed");
+                            }
+                        }
+                    }
+                } else {
+                    const int64_t old_cur = s.draft_ctx_len;
+                    int64_t drop = 0, new_len = 0;
+                    s.compute_ctx_update(static_cast<int64_t>(i), 1, drop, new_len, planned_pos, planned_slots);
+                    if (drop > 0 && !s.shift_draft_cache(drop, err)) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, err);
+                    }
+                    ctx_prompt_pos[i] = planned_pos[0];
+                    ctx_prompt_slot[i] = planned_slots[0];
+                    if (!hip_ok(hipMemcpyAsync(s.d_ctx_pos_1, &ctx_prompt_pos[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 pos") ||
+                        !hip_ok(hipMemcpyAsync(s.d_ctx_append_1, &ctx_prompt_slot[i], sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D ctx1 append")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D ctx1 failed");
+                    }
+                    if (Status st = s.ctx1_exec.run(*s.ctx1_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (s.dcfg.dflare) {
+                        const size_t hb = static_cast<size_t>(s.dcfg.hidden_size) * sizeof(uint16_t);
+                        if (!hip_ok(hipMemcpyAsync(s.d_dflare_ctx_row, s.d_ctx_out_1, hb, hipMemcpyDeviceToDevice, s.stream), "D2D dflare ctx1")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "D2D dflare ctx1 failed");
+                        }
+                    }
+                    s.advance_draft_start(static_cast<int64_t>(i), 1, old_cur, drop);
+                    s.draft_ctx_len = new_len;
+                }
             }
-            if (Status st = s.d2_dft_dec_exec.run(*s.d2_dft_dec_b, s.stream); !st) {
-                s.clear_prefix_cache_unlocked();
-                return st;
+            pf_pos = seg_end;
+
+            if (run_dory2_loop_draft) {
+                // Populate draft KV + GDP + conv state up to seg_end.
+                while (seg_end - dft_pf_pos >= 2u && !s.d2_dft_pf_tiers.empty()) {
+                    if (is_cancelled()) {
+                        s.clear_prefix_cache_unlocked();
+                        out.finish_reason = FinishReason::Cancelled;
+                        return Status::ok();
+                    }
+                    const size_t rem = seg_end - dft_pf_pos;
+                    size_t best_idx = s.d2_dft_pf_tiers.size();
+                    uint32_t best_m = 0u;
+                    for (size_t ti = 0; ti < s.d2_dft_pf_tiers.size(); ++ti) {
+                        if (s.d2_dft_pf_tiers[ti].m <= rem && s.d2_dft_pf_tiers[ti].m > best_m) {
+                            best_m = s.d2_dft_pf_tiers[ti].m;
+                            best_idx = ti;
+                        }
+                    }
+                    if (best_idx >= s.d2_dft_pf_tiers.size()) break;
+                    const size_t cs = static_cast<size_t>(best_m);
+                    if (s.h_embed_pin) {
+                        if (!hip_ok(hipStreamSynchronize(s.stream), "sync before d2 dft pf emb") ||
+                            !s.gather_embed_rows(req.prompt_ids.data() + dft_pf_pos, cs, s.h_emb_chunk_pin, err) ||
+                            !hip_ok(hipMemcpyAsync(s.d_emb_chunk, s.h_emb_chunk_pin, cs * s.h_row_bytes,
+                                                   hipMemcpyHostToDevice, s.stream), "H2D d2 dft pf emb")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, err.empty() ? "H2D d2 dft pf emb failed" : err);
+                        }
+                    } else if (!hip_ok(hipMemcpyAsync(s.d_chunk_tok, req.prompt_ids.data() + dft_pf_pos,
+                                                      cs * sizeof(int32_t), hipMemcpyHostToDevice, s.stream), "H2D d2 dft pf tok")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "H2D d2 dft pf tok failed");
+                    }
+                    if (Status st = s.dory2_draft_kv.prepare_step(static_cast<int32_t>(dft_pf_pos),
+                                                                  static_cast<int32_t>(cs),
+                                                                  static_cast<int32_t>(cs), s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (Status st = s.d2_dft_pf_tiers[best_idx].exec.run(*s.d2_dft_pf_tiers[best_idx].bind, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    dft_pf_pos += cs;
+                }
+                for (size_t i = dft_pf_pos; i < seg_end; ++i) {
+                    if (is_cancelled()) {
+                        s.clear_prefix_cache_unlocked();
+                        out.finish_reason = FinishReason::Cancelled;
+                        return Status::ok();
+                    }
+                    const int32_t tid = req.prompt_ids[i];
+                    if (s.h_embed_pin) {
+                        if (tid < 0 || static_cast<uint64_t>(tid) >= s.embed_vocab ||
+                            !hip_ok(hipMemcpyAsync(s.d2_dft_emb_1,
+                                                   static_cast<const uint8_t*>(s.h_embed_pin) + static_cast<size_t>(tid) * s.h_row_bytes,
+                                                   s.h_row_bytes, hipMemcpyHostToDevice, s.stream), "H2D d2 dft pf emb1")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D d2 dft pf emb1 failed");
+                        }
+                    } else {
+                        *s.h_d2_dft_tok = tid;
+                        if (!hip_ok(hipMemcpyAsync(s.d2_dft_tok, s.h_d2_dft_tok, sizeof(int32_t),
+                                                   hipMemcpyHostToDevice, s.stream), "H2D d2 dft pf tok1") ||
+                            !hip_ok(hipStreamSynchronize(s.stream), "sync d2 dft pf tok1")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "H2D d2 dft pf tok1 failed");
+                        }
+                    }
+                    if (Status st = s.dory2_draft_kv.prepare_step(static_cast<int32_t>(i), 1, 1, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                    if (Status st = s.d2_dft_dec_exec.run(*s.d2_dft_dec_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
+                }
+                dft_pf_pos = seg_end;
+            }
+            if (s.is_hybrid_model()) {
+                const bool have_df = run_companion && s.dcfg.dflare && (s.d_dflare_ctx_row != nullptr);
+                (void)s.save_hybrid_checkpoint_at(seg_end, is_first_hint, run_dory2_loop_draft, have_df);
             }
         }
     }
@@ -10645,13 +11364,14 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     const auto t_pf1 = std::chrono::steady_clock::now();
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-    if (!req.prefix_cache_path.empty() && !s.use_zaya && !s.use_inkling && !s.use_lfm3 && !s.use_lfm2_moe && !s.use_dory2) {
+    if (!req.prefix_cache_path.empty() &&
+        !(out.prefix_cache_disk_hit && prefix_hit_len == static_cast<int64_t>(req.prompt_ids.size()))) {
         out.prefix_cache_disk_saved = prefix_cache_save(
             req.prefix_cache_path, s.kv, s.cfg,
-            run_companion ? &s.draft_kv : nullptr,
-            run_companion ? &s.dcfg : nullptr,
+            (run_companion || run_dflash2) ? &s.draft_kv : nullptr,
+            (run_companion || run_dflash2) ? &s.dcfg : nullptr,
             static_cast<uint32_t>(s.draft_ctx_len),
-            req.prompt_ids, s.h_logits);
+            req.prompt_ids, s.h_logits, disk_meta);
     }
     if (req.capture_prefill_logits) {
         out.prefill_logits_bf16 = s.h_logits;
@@ -10729,6 +11449,9 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     emit_tok(next_tok, sr.logprob, stop_hit, cancelled);
                 }
                 if (stop_hit || cancelled) break;
+            }
+            if (s.is_hybrid_model() && s.cached_kv_tokens.size() > req.prompt_ids.size()) {
+                (void)s.save_hybrid_checkpoint_at(s.cached_kv_tokens.size(), false, false, false);
             }
         } else if (run_dory2_loop_draft) {
             const int64_t d = static_cast<int64_t>(s.d2_spec_d);
