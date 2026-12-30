@@ -4736,6 +4736,75 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    //   core.dory2_conv1d_silu_vkq@v2: fused [v, k, q] K=4 causal depthwise conv1d + SiLU.
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_conv1d_silu_vkq"; s.since_version = 2;
+        s.min_inputs = 8; s.max_inputs = 8;
+        s.min_outputs = 3; s.max_outputs = 3;
+        s.inputs = {
+            {"v", dtype_bit(DType::BF16), false, false},
+            {"k", dtype_bit(DType::BF16), false, false},
+            {"q", dtype_bit(DType::BF16), false, false},
+            {"weight", dtype_bit(DType::BF16), false, false},
+            {"state_v", dtype_bit(DType::BF16), false, true},
+            {"state_k", dtype_bit(DType::BF16), false, true},
+            {"state_q", dtype_bit(DType::BF16), false, true},
+            {"pos", dtype_bit(DType::INT32), false, false},
+        };
+        s.outputs = {
+            {"yv", dtype_bit(DType::BF16), false, false},
+            {"yk", dtype_bit(DType::BF16), false, false},
+            {"yq", dtype_bit(DType::BF16), false, false},
+        };
+        s.flags = OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& v = c.inputs[0];
+            const TensorDesc& k = c.inputs[1];
+            const TensorDesc& q = c.inputs[2];
+            const TensorDesc& w = c.inputs[3];
+            const TensorDesc& sv = c.inputs[4];
+            const TensorDesc& sk = c.inputs[5];
+            const TensorDesc& sq = c.inputs[6];
+            const TensorDesc& pos = c.inputs[7];
+            if (v.dtype != DType::BF16 || k.dtype != DType::BF16 || q.dtype != DType::BF16 ||
+                w.dtype != DType::BF16 || sv.dtype != DType::BF16 || sk.dtype != DType::BF16 ||
+                sq.dtype != DType::BF16 || pos.dtype != DType::INT32) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq@v2: dtype mismatch");
+            }
+            if (v.rank != 2 || k.rank != 2 || q.rank != 2 || w.rank != 3 ||
+                sv.rank != 2 || sk.rank != 2 || sq.rank != 2 || pos.rank != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq@v2: rank mismatch");
+            }
+            const int64_t M = v.dims[0], CV = v.dims[1], CK = k.dims[1], CQ = q.dims[1];
+            if (M < 0 || CV <= 0 || CK <= 0 || CQ <= 0 ||
+                k.dims[0] != M || q.dims[0] != M || pos.dims[0] != M ||
+                w.dims[0] != CV + CK + CQ || w.dims[1] != 1 || w.dims[2] != 4 ||
+                sv.dims[0] != 3 || sv.dims[1] != CV ||
+                sk.dims[0] != 3 || sk.dims[1] != CK ||
+                sq.dims[0] != 3 || sq.dims[1] != CQ) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq@v2: shape mismatch");
+            }
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 3 ||
+                    !TensorDesc::make_dense(DType::BF16, {M, CV}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::BF16, {M, CK}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::BF16, {M, CQ}).same_shape_and_dtype(c.explicit_outputs[2])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.dory2_conv1d_silu_vkq@v2: output shape/dtype mismatch");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            const int64_t M = c.inputs[0].dims[0];
+            out.push_back(TensorDesc::make_dense(DType::BF16, {M, c.inputs[0].dims[1]}));
+            out.push_back(TensorDesc::make_dense(DType::BF16, {M, c.inputs[1].dims[1]}));
+            out.push_back(TensorDesc::make_dense(DType::BF16, {M, c.inputs[2].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
     //   core.dory2_gated_rmsnorm@v2: grouped RMSNorm + SiLU gate (FP32 accumulation).
     {
         OpSchema s;

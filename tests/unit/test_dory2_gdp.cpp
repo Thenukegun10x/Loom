@@ -492,10 +492,10 @@ int main() {
     hipStream_t stream{};
     CHECK(hipStreamCreate(&stream) == hipSuccess);
 
-    // Auto-dispatch graph check (M=1..15 -> decode, M>=16 -> 3-stage WY prefill w/ workspace)
+    // Auto-dispatch graph check (M=1 -> decode, M>=2 -> 3-stage T_WS WY prefill w/ workspace)
     run_case(opset, kernels, stream, 1, "", false, true, 1e-2f, 2e-3f, 1337u);
-    run_case(opset, kernels, stream, 7, "", false, true, 1e-2f, 2e-3f, 1338u);
-    run_case(opset, kernels, stream, 15, "", false, true, 1e-2f, 2e-3f, 1339u);
+    run_case(opset, kernels, stream, 7, "", false, true, 2e-2f, 2e-2f, 1338u);
+    run_case(opset, kernels, stream, 15, "", false, true, 2e-2f, 2e-2f, 1339u);
 
     // Forced decode parity & timing (including multi-token race check & adversarial)
     run_case(opset, kernels, stream, 1, "flydsl_dory2_gdp_decode_bf16", false, true, 1e-2f, 2e-3f, 1337u);

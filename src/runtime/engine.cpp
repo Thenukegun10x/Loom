@@ -2112,15 +2112,26 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
             if (Status st = bind_w(mp + "dt_bias", dtb); !st) return st;
             if (Status st = bind_w(mp + "norm.weight", nw); !st) return st;
 
-            std::vector<uint32_t> vc, kc, qc, gdp_o, gn_o;
-            if (Status st = gb.add_node("core", "dory2_conv1d_silu", {vp, wcv, scv, pos_tid}, 1, AttrMap{}, {}, vc); !st) return st;
-            if (Status st = gb.add_node("core", "dory2_conv1d_silu", {kp, wck, sck, pos_tid}, 1, AttrMap{}, {}, kc); !st) return st;
-            if (Status st = gb.add_node("core", "dory2_conv1d_silu", {qp, wcq, scq, pos_tid}, 1, AttrMap{}, {}, qc); !st) return st;
+            uint32_t vc_t = 0, kc_t = 0, qc_t = 0;
+            std::vector<uint32_t> gdp_o, gn_o;
+            if ((cv_c % 8 == 0) && (ck_c % 8 == 0) && (cq_c % 8 == 0)) {
+                uint32_t wvkq = 0;
+                if (Status st = bind_in(tag + "_wvkq", TensorDesc::make_dense(DType::BF16, {cv_c + ck_c + cq_c, 1, 4}), cbase, wvkq); !st) return st;
+                std::vector<uint32_t> vkqc;
+                if (Status st = gb.add_node("core", "dory2_conv1d_silu_vkq", {vp, kp, qp, wvkq, scv, sck, scq, pos_tid}, 3, AttrMap{}, {}, vkqc); !st) return st;
+                vc_t = vkqc[0]; kc_t = vkqc[1]; qc_t = vkqc[2];
+            } else {
+                std::vector<uint32_t> vc, kc, qc;
+                if (Status st = gb.add_node("core", "dory2_conv1d_silu", {vp, wcv, scv, pos_tid}, 1, AttrMap{}, {}, vc); !st) return st;
+                if (Status st = gb.add_node("core", "dory2_conv1d_silu", {kp, wck, sck, pos_tid}, 1, AttrMap{}, {}, kc); !st) return st;
+                if (Status st = gb.add_node("core", "dory2_conv1d_silu", {qp, wcq, scq, pos_tid}, 1, AttrMap{}, {}, qc); !st) return st;
+                vc_t = vc[0]; kc_t = kc[0]; qc_t = qc[0];
+            }
 
             uint32_t v4 = 0, k4 = 0, q3 = 0, b3 = 0, o2 = 0;
-            if (Status st = reshape(vc[0], {Mi, m_hh, VH, DV}, v4); !st) return st;
-            if (Status st = reshape(kc[0], {Mi, m_hh, KH, DK}, k4); !st) return st;
-            if (Status st = reshape(qc[0], {Mi, KH, DK}, q3); !st) return st;
+            if (Status st = reshape(vc_t, {Mi, m_hh, VH, DV}, v4); !st) return st;
+            if (Status st = reshape(kc_t, {Mi, m_hh, KH, DK}, k4); !st) return st;
+            if (Status st = reshape(qc_t, {Mi, KH, DK}, q3); !st) return st;
             if (Status st = reshape(bp, {Mi, m_hh, VH}, b3); !st) return st;
             if (Status st = gb.add_node("core", "dory2_gdp", {q3, k4, v4, ap, b3, alog, dtb, sgdp}, 1, AttrMap{}, {}, gdp_o); !st) return st;
             if (Status st = reshape(gdp_o[0], {Mi, VDIM}, o2); !st) return st;

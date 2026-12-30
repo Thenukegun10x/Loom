@@ -190,8 +190,8 @@ def make_dory2_gdp_decode_launcher(dtype_str: str = "bf16", num_waves: int = 4):
 
     @fx.struct
     class CoalShared:
-        red: fx.Array[fx.Float32, num_waves * _DV, 16]
-        kss: fx.Array[fx.Float32, num_waves, 16]
+        red: fx.Array[fx.Float32, 8 * num_waves * _DV, 16]
+        kss: fx.Array[fx.Float32, 8 * num_waves, 16]
 
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _gdp_decode_kernel(
@@ -227,11 +227,16 @@ def make_dory2_gdp_decode_launcher(dtype_str: str = "bf16", num_waves: int = 4):
             s_init = [st_buf[st_base + fx.Int32(i * _DV)] for i in range_constexpr(k_iters)]
 
             def _token_step(t, st_raw):
+                # 2-token x 4-step ring in LDS cuts barriers from 8 -> 4 per token for all M.
+                tok_slot = (t & fx.Int32(1)) * fx.Int32(4)
                 a_v = A[t * VH + vh].to(fx.Float32)
                 decay = _fast_exp(neg_exp_a * _fast_softplus(a_v + dt_b))
                 st_d = [fx.Float32(st_raw[i]) * decay for i in range_constexpr(k_iters)]
 
                 for hs in range_constexpr(_M_STEPS):
+                    sl = tok_slot + fx.Int32(hs)
+                    r_off = sl * fx.Int32(num_waves * _DV)
+                    ks_off = sl * fx.Int32(num_waves)
                     k_base = ((t * fx.Int32(_M_STEPS) + fx.Int32(hs)) * KH + kh) * fx.Int32(_DK) + w * fx.Int32(k_iters)
                     k_raw = [K[k_base + fx.Int32(i)].to(fx.Float32) for i in range_constexpr(k_iters)]
                     kss = fx.Float32(0.0)
@@ -240,22 +245,24 @@ def make_dory2_gdp_decode_launcher(dtype_str: str = "bf16", num_waves: int = 4):
                         kr = k_raw[i]
                         kss = kss + kr * kr
                         dot = dot + kr * st_d[i]
-                    _scf_if_void(dv == fx.Int32(0), lambda: kss_p.__setitem__(w, kss))
-                    red_p[w * fx.Int32(_DV) + dv] = dot
+                    _scf_if_void(dv == fx.Int32(0), lambda: kss_p.__setitem__(ks_off + w, kss))
+                    red_p[r_off + w * fx.Int32(_DV) + dv] = dot
                     _wg_barrier()
 
                     kss_tot = fx.Float32(0.0)
                     dot_tot = fx.Float32(0.0)
                     for ww in range_constexpr(num_waves):
-                        kss_tot = kss_tot + kss_p[fx.Int32(ww)]
-                        dot_tot = dot_tot + red_p[fx.Int32(ww * _DV) + dv]
+                        kss_tot = kss_tot + kss_p[ks_off + fx.Int32(ww)]
+                        dot_tot = dot_tot + red_p[r_off + fx.Int32(ww * _DV) + dv]
                     k_inv = fmath.rsqrt(kss_tot + fx.Float32(_L2_EPS))
                     v_val = V[((t * fx.Int32(_M_STEPS) + fx.Int32(hs)) * VH + vh) * fx.Int32(_DV) + dv].to(fx.Float32)
                     beta = _fast_sigmoid(B[(t * fx.Int32(_M_STEPS) + fx.Int32(hs)) * VH + vh].to(fx.Float32))
                     delta = beta * (v_val - dot_tot * k_inv) * k_inv
                     st_d = [st_d[i] + k_raw[i] * delta for i in range_constexpr(k_iters)]
-                    _wg_barrier()
 
+                sl_q = tok_slot + fx.Int32(_M_STEPS)
+                r_off_q = sl_q * fx.Int32(num_waves * _DV)
+                ks_off_q = sl_q * fx.Int32(num_waves)
                 q_base = (t * KH + kh) * fx.Int32(_DK) + w * fx.Int32(k_iters)
                 qss = fx.Float32(0.0)
                 ov = fx.Float32(0.0)
@@ -263,22 +270,20 @@ def make_dory2_gdp_decode_launcher(dtype_str: str = "bf16", num_waves: int = 4):
                     qr = Q[q_base + fx.Int32(i)].to(fx.Float32)
                     qss = qss + qr * qr
                     ov = ov + qr * st_d[i]
-                _scf_if_void(dv == fx.Int32(0), lambda: kss_p.__setitem__(w, qss))
-                red_p[w * fx.Int32(_DV) + dv] = ov
+                _scf_if_void(dv == fx.Int32(0), lambda: kss_p.__setitem__(ks_off_q + w, qss))
+                red_p[r_off_q + w * fx.Int32(_DV) + dv] = ov
                 _wg_barrier()
 
                 def _write_o():
                     qss_tot = fx.Float32(0.0)
                     o_tot = fx.Float32(0.0)
                     for ww in range_constexpr(num_waves):
-                        qss_tot = qss_tot + kss_p[fx.Int32(ww)]
-                        o_tot = o_tot + red_p[fx.Int32(ww * _DV) + dv]
+                        qss_tot = qss_tot + kss_p[ks_off_q + fx.Int32(ww)]
+                        o_tot = o_tot + red_p[r_off_q + fx.Int32(ww * _DV) + dv]
                     q_inv = fmath.rsqrt(qss_tot + fx.Float32(_L2_EPS)) * fx.Float32(_INV_SQRT_DK)
                     OUT[(t * VH + vh) * fx.Int32(_DV) + dv] = (o_tot * q_inv).to(elem_ty)
 
                 _scf_if_void(w == fx.Int32(0), _write_o)
-                # Guard kss_p/red_p before warps 1..N-1 advance to token t+1.
-                _wg_barrier()
                 return st_d
 
             st_out = _scf_for_iter(fx.Int32(0), M, fx.Int32(1), s_init, _token_step)

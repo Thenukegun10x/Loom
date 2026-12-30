@@ -1220,3 +1220,355 @@ def make_relu2_rwht_quant_a8_launcher(dtype_str: str = "bf16"):
         return (pb, pi, pf, fx.Int32(1), fx.Int32(128), fx.Int32(1337), fx.Stream(None))
 
     return launch, sample_args
+
+
+# ---------------------------------------------------------------------------
+# 10. Fused [v, k, q] K=4 causal depthwise conv1d + SiLU (128-bit vectorized)
+# ---------------------------------------------------------------------------
+
+def _scf_if_3v8(cond, then_fn, else_fn):
+    v8b = ir.VectorType.get([8], ir.BF16Type.get())
+    if_op = scf.IfOp(cond.ir_value(), [v8b, v8b, v8b], has_else=True)
+    with ir.InsertionPoint(if_op.then_block):
+        vals = then_fn()
+        scf.yield_([v.ir_value() for v in vals])
+    with ir.InsertionPoint(if_op.else_block):
+        vals = else_fn()
+        scf.yield_([v.ir_value() for v in vals])
+    return [fx.Vector(if_op.results[i]) for i in range(3)]
+
+
+def _scf_if_void_op(cond, body_fn):
+    if_op = scf.IfOp(cond.ir_value())
+    with ir.InsertionPoint(if_op.then_block):
+        body_fn()
+        scf.yield_([])
+
+
+def _load_w_k4_v8(g_atom, w_g, g_idx):
+    # W[C, 1, 4] BF16 -> 4 contiguous 128-bit loads for 8 channels (32 BF16).
+    wvs = [_lv8_bf16(g_atom, w_g, g_idx * fx.Int32(4) + fx.Int32(k)) for k in range_constexpr(4)]
+    w0, w1, w2, w3 = [], [], [], []
+    for k in range_constexpr(4):
+        wf = wvs[k].to(fx.Float32)
+        w0.append(wf[0]); w1.append(wf[1]); w2.append(wf[2]); w3.append(wf[3])
+        w0.append(wf[4]); w1.append(wf[5]); w2.append(wf[6]); w3.append(wf[7])
+    return w0, w1, w2, w3
+
+
+def _dispatch_vkq_seg(g, cv_g, ck_g, cq_g, v_fn, k_fn, q_fn):
+    if_v = scf.IfOp((g < cv_g).ir_value(), [], has_else=True)
+    with ir.InsertionPoint(if_v.then_block):
+        v_fn(g)
+        scf.yield_([])
+    with ir.InsertionPoint(if_v.else_block):
+        g_k = g - cv_g
+        if_k = scf.IfOp((g_k < ck_g).ir_value(), [], has_else=True)
+        with ir.InsertionPoint(if_k.then_block):
+            k_fn(g_k)
+            scf.yield_([])
+        with ir.InsertionPoint(if_k.else_block):
+            g_q = g_k - ck_g
+            _scf_if_void_op(g_q < cq_g, lambda: q_fn(g_q))
+            scf.yield_([])
+        scf.yield_([])
+
+
+def make_dory2_conv1d_silu_k4_vkq_dec_launcher(dtype_str: str = "bf16"):
+    """Fused [v, k, q] K=4 conv1d + SiLU decode kernel (M = 1..15).
+
+    block=32 (1 wave/CTA -> 44 CTAs for Dory2 11264 ch / 8). Each lane owns 8 contiguous
+    channels; all lanes in a wave belong uniformly to V, K, or Q (zero divergence).
+    """
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = 32
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(
+        V: fx.Pointer, K: fx.Pointer, Q: fx.Pointer, W: fx.Pointer,
+        SV: fx.Pointer, SK: fx.Pointer, SQ: fx.Pointer, POS: fx.Pointer,
+        YV: fx.Pointer, YK: fx.Pointer, YQ: fx.Pointer,
+        M: fx.Int32, CV: fx.Int32, CK: fx.Int32, CQ: fx.Int32,
+    ):
+        g = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        cv_g = CV // fx.Int32(8)
+        ck_g = CK // fx.Int32(8)
+        cq_g = CQ // fx.Int32(8)
+        tot_g = cv_g + ck_g + cq_g
+        if g < tot_g:
+            g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            w_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(W, fx.make_layout((CV + CK + CQ) * fx.Int32(4), 1))), fx.make_layout(8, 1))
+            w0, w1, w2, w3 = _load_w_k4_v8(g_atom, w_g, g)
+            zero_f = fx.Float32(0.0)
+
+            def _do_seg(X, ST, Y, g_loc, C_LOC):
+                g_dim = C_LOC // fx.Int32(8)
+                x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * C_LOC, 1))), fx.make_layout(8, 1))
+                st_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(ST, fx.make_layout(fx.Int32(3) * C_LOC, 1))), fx.make_layout(8, 1))
+                y_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * C_LOC, 1))), fx.make_layout(8, 1))
+                s0 = _lv8_bf16(g_atom, st_g, g_loc)
+                s1 = _lv8_bf16(g_atom, st_g, g_dim + g_loc)
+                s2 = _lv8_bf16(g_atom, st_g, fx.Int32(2) * g_dim + g_loc)
+
+                def _step(m, st):
+                    st0, st1, st2 = fx.Vector(st[0]), fx.Vector(st[1]), fx.Vector(st[2])
+                    valid = POS[m] >= fx.Int32(0)
+                    xv = _lv8_bf16(g_atom, x_g, m * g_dim + g_loc)
+                    f0, f1, f2, fx_ = st0.to(fx.Float32), st1.to(fx.Float32), st2.to(fx.Float32), xv.to(fx.Float32)
+                    yv = fx.Vector.from_elements(
+                        [valid.select(_silu(f0[e] * w0[e] + f1[e] * w1[e] + f2[e] * w2[e] + fx_[e] * w3[e]), zero_f) for e in range_constexpr(8)],
+                        fx.Float32,
+                    ).to(elem_ty)
+                    _sv8_bf16(g_atom, yv, y_g, m * g_dim + g_loc)
+                    return [
+                        fx.Vector.from_elements([valid.select(st1[e], st0[e]) for e in range_constexpr(8)], elem_ty),
+                        fx.Vector.from_elements([valid.select(st2[e], st1[e]) for e in range_constexpr(8)], elem_ty),
+                        fx.Vector.from_elements([valid.select(xv[e], st2[e]) for e in range_constexpr(8)], elem_ty),
+                    ]
+
+                so = _scf_for_iter(fx.Int32(0), M, fx.Int32(1), [s0, s1, s2], _step)
+                _sv8_bf16(g_atom, fx.Vector(so[0]), st_g, g_loc)
+                _sv8_bf16(g_atom, fx.Vector(so[1]), st_g, g_dim + g_loc)
+                _sv8_bf16(g_atom, fx.Vector(so[2]), st_g, fx.Int32(2) * g_dim + g_loc)
+
+            _dispatch_vkq_seg(
+                g, cv_g, ck_g, cq_g,
+                lambda gl: _do_seg(V, SV, YV, gl, CV),
+                lambda gl: _do_seg(K, SK, YK, gl, CK),
+                lambda gl: _do_seg(Q, SQ, YQ, gl, CQ),
+            )
+
+    @flyc.jit
+    def launch(
+        V: fx.Pointer, K: fx.Pointer, Q: fx.Pointer, W: fx.Pointer,
+        SV: fx.Pointer, SK: fx.Pointer, SQ: fx.Pointer, POS: fx.Pointer,
+        YV: fx.Pointer, YK: fx.Pointer, YQ: fx.Pointer,
+        M: fx.Int32, CV: fx.Int32, CK: fx.Int32, CQ: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        tot_g = (CV + CK + CQ) // fx.Int32(8)
+        gx = (tot_g + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _kernel(V, K, Q, W, SV, SK, SQ, POS, YV, YK, YQ, M, CV, CK, CQ).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (pb, pb, pb, pb, pb, pb, pb, pi, pb, pb, pb,
+                fx.Int32(1), fx.Int32(9216), fx.Int32(1536), fx.Int32(512), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_dory2_conv1d_silu_k4_vkq_pf_launcher(dtype_str: str = "bf16", tile_m: int = 32):
+    """Fused [v, k, q] 2D-parallel K=4 conv1d + SiLU prefill kernel (STATE read-only).
+
+    block=128 (4 waves/CTA -> 11 CTAs x ceil(M/tile_m) = 704 CTAs at M=2048, 11.0 waves).
+    100% 128-bit BufferCopy128b on X, Y, ST, and W; wave-uniform V/K/Q dispatch.
+    """
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = 128
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(
+        V: fx.Pointer, K: fx.Pointer, Q: fx.Pointer, W: fx.Pointer,
+        SV: fx.Pointer, SK: fx.Pointer, SQ: fx.Pointer, POS: fx.Pointer,
+        YV: fx.Pointer, YK: fx.Pointer, YQ: fx.Pointer,
+        M: fx.Int32, CV: fx.Int32, CK: fx.Int32, CQ: fx.Int32,
+    ):
+        g = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        m0 = fx.block_idx.y * fx.Int32(tile_m)
+        cv_g = CV // fx.Int32(8)
+        ck_g = CK // fx.Int32(8)
+        cq_g = CQ // fx.Int32(8)
+        tot_g = cv_g + ck_g + cq_g
+        if g < tot_g and m0 < M:
+            m1 = fx.min(m0 + fx.Int32(tile_m), M)
+            g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            w_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(W, fx.make_layout((CV + CK + CQ) * fx.Int32(4), 1))), fx.make_layout(8, 1))
+            w0, w1, w2, w3 = _load_w_k4_v8(g_atom, w_g, g)
+            zero_f = fx.Float32(0.0)
+
+            p_ok = _scf_if_i1(
+                m0 >= fx.Int32(3),
+                lambda: (
+                    (POS[m0 - fx.Int32(1)] >= fx.Int32(0))
+                    & (POS[m0 - fx.Int32(2)] >= fx.Int32(0))
+                    & (POS[m0 - fx.Int32(3)] >= fx.Int32(0))
+                ),
+                lambda: fx.Boolean(False),
+            )
+
+            def _do_seg(X, ST, Y, g_loc, C_LOC):
+                g_dim = C_LOC // fx.Int32(8)
+                x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * C_LOC, 1))), fx.make_layout(8, 1))
+                st_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(ST, fx.make_layout(fx.Int32(3) * C_LOC, 1))), fx.make_layout(8, 1))
+                y_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(Y, fx.make_layout(M * C_LOC, 1))), fx.make_layout(8, 1))
+
+                def _seed_slow():
+                    st0_i = _lv8_bf16(g_atom, st_g, g_loc)
+                    st1_i = _lv8_bf16(g_atom, st_g, g_dim + g_loc)
+                    st2_i = _lv8_bf16(g_atom, st_g, fx.Int32(2) * g_dim + g_loc)
+                    def _scan(ri, st):
+                        a, b, c = fx.Vector(st[0]), fx.Vector(st[1]), fx.Vector(st[2])
+                        valid = POS[ri] >= fx.Int32(0)
+                        xv = _lv8_bf16(g_atom, x_g, ri * g_dim + g_loc)
+                        return [
+                            fx.Vector.from_elements([valid.select(b[e], a[e]) for e in range_constexpr(8)], elem_ty),
+                            fx.Vector.from_elements([valid.select(c[e], b[e]) for e in range_constexpr(8)], elem_ty),
+                            fx.Vector.from_elements([valid.select(xv[e], c[e]) for e in range_constexpr(8)], elem_ty),
+                        ]
+                    return [fx.Vector(v) for v in _scf_for_iter(fx.Int32(0), m0, fx.Int32(1), [st0_i, st1_i, st2_i], _scan)]
+
+                s0, s1, s2 = _scf_if_3v8(
+                    p_ok,
+                    lambda: [
+                        _lv8_bf16(g_atom, x_g, (m0 - fx.Int32(3)) * g_dim + g_loc),
+                        _lv8_bf16(g_atom, x_g, (m0 - fx.Int32(2)) * g_dim + g_loc),
+                        _lv8_bf16(g_atom, x_g, (m0 - fx.Int32(1)) * g_dim + g_loc),
+                    ],
+                    _seed_slow,
+                )
+
+                def _step(m, st):
+                    st0, st1, st2 = fx.Vector(st[0]), fx.Vector(st[1]), fx.Vector(st[2])
+                    valid = POS[m] >= fx.Int32(0)
+                    xv = _lv8_bf16(g_atom, x_g, m * g_dim + g_loc)
+                    f0, f1, f2, fx_ = st0.to(fx.Float32), st1.to(fx.Float32), st2.to(fx.Float32), xv.to(fx.Float32)
+                    yv = fx.Vector.from_elements(
+                        [valid.select(_silu(f0[e] * w0[e] + f1[e] * w1[e] + f2[e] * w2[e] + fx_[e] * w3[e]), zero_f) for e in range_constexpr(8)],
+                        fx.Float32,
+                    ).to(elem_ty)
+                    _sv8_bf16(g_atom, yv, y_g, m * g_dim + g_loc)
+                    return [
+                        fx.Vector.from_elements([valid.select(st1[e], st0[e]) for e in range_constexpr(8)], elem_ty),
+                        fx.Vector.from_elements([valid.select(st2[e], st1[e]) for e in range_constexpr(8)], elem_ty),
+                        fx.Vector.from_elements([valid.select(xv[e], st2[e]) for e in range_constexpr(8)], elem_ty),
+                    ]
+
+                _scf_for_iter(m0, m1, fx.Int32(1), [s0, s1, s2], _step)
+
+            _dispatch_vkq_seg(
+                g, cv_g, ck_g, cq_g,
+                lambda gl: _do_seg(V, SV, YV, gl, CV),
+                lambda gl: _do_seg(K, SK, YK, gl, CK),
+                lambda gl: _do_seg(Q, SQ, YQ, gl, CQ),
+            )
+
+    @flyc.jit
+    def launch(
+        V: fx.Pointer, K: fx.Pointer, Q: fx.Pointer, W: fx.Pointer,
+        SV: fx.Pointer, SK: fx.Pointer, SQ: fx.Pointer, POS: fx.Pointer,
+        YV: fx.Pointer, YK: fx.Pointer, YQ: fx.Pointer,
+        M: fx.Int32, CV: fx.Int32, CK: fx.Int32, CQ: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        tot_g = (CV + CK + CQ) // fx.Int32(8)
+        gx = (tot_g + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        gy = (M + fx.Int32(tile_m - 1)) // fx.Int32(tile_m)
+        _kernel(V, K, Q, W, SV, SK, SQ, POS, YV, YK, YQ, M, CV, CK, CQ).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(gy, fx.Int32(1)), 1),
+            block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (pb, pb, pb, pb, pb, pb, pb, pi, pb, pb, pb,
+                fx.Int32(2048), fx.Int32(9216), fx.Int32(1536), fx.Int32(512), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_dory2_conv1d_k4_vkq_commit_launcher(dtype_str: str = "bf16"):
+    """Fused [v, k, q] K=4 conv1d rolling STATE commit (block=32, 44 CTAs, 128-bit)."""
+    assert dtype_str == "bf16"
+    elem_ty = fx.BFloat16
+    block_size = 32
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _kernel(
+        V: fx.Pointer, K: fx.Pointer, Q: fx.Pointer,
+        SV: fx.Pointer, SK: fx.Pointer, SQ: fx.Pointer, POS: fx.Pointer,
+        M: fx.Int32, CV: fx.Int32, CK: fx.Int32, CQ: fx.Int32,
+    ):
+        g = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        cv_g = CV // fx.Int32(8)
+        ck_g = CK // fx.Int32(8)
+        cq_g = CQ // fx.Int32(8)
+        tot_g = cv_g + ck_g + cq_g
+        if g < tot_g:
+            g_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 16)
+            p_ok = _scf_if_i1(
+                M >= fx.Int32(3),
+                lambda: (
+                    (POS[M - fx.Int32(1)] >= fx.Int32(0))
+                    & (POS[M - fx.Int32(2)] >= fx.Int32(0))
+                    & (POS[M - fx.Int32(3)] >= fx.Int32(0))
+                ),
+                lambda: fx.Boolean(False),
+            )
+
+            def _do_seg(X, ST, g_loc, C_LOC):
+                g_dim = C_LOC // fx.Int32(8)
+                x_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * C_LOC, 1))), fx.make_layout(8, 1))
+                st_g = fx.logical_divide(fx.rocdl.make_buffer_tensor(fx.make_view(ST, fx.make_layout(fx.Int32(3) * C_LOC, 1))), fx.make_layout(8, 1))
+
+                def _scan_slow():
+                    s0_i = _lv8_bf16(g_atom, st_g, g_loc)
+                    s1_i = _lv8_bf16(g_atom, st_g, g_dim + g_loc)
+                    s2_i = _lv8_bf16(g_atom, st_g, fx.Int32(2) * g_dim + g_loc)
+                    def _scan(m, st):
+                        a, b, c = fx.Vector(st[0]), fx.Vector(st[1]), fx.Vector(st[2])
+                        valid = POS[m] >= fx.Int32(0)
+                        xv = _lv8_bf16(g_atom, x_g, m * g_dim + g_loc)
+                        return [
+                            fx.Vector.from_elements([valid.select(b[e], a[e]) for e in range_constexpr(8)], elem_ty),
+                            fx.Vector.from_elements([valid.select(c[e], b[e]) for e in range_constexpr(8)], elem_ty),
+                            fx.Vector.from_elements([valid.select(xv[e], c[e]) for e in range_constexpr(8)], elem_ty),
+                        ]
+                    return [fx.Vector(v) for v in _scf_for_iter(fx.Int32(0), M, fx.Int32(1), [s0_i, s1_i, s2_i], _scan)]
+
+                s0, s1, s2 = _scf_if_3v8(
+                    p_ok,
+                    lambda: [
+                        _lv8_bf16(g_atom, x_g, (M - fx.Int32(3)) * g_dim + g_loc),
+                        _lv8_bf16(g_atom, x_g, (M - fx.Int32(2)) * g_dim + g_loc),
+                        _lv8_bf16(g_atom, x_g, (M - fx.Int32(1)) * g_dim + g_loc),
+                    ],
+                    _scan_slow,
+                )
+                _sv8_bf16(g_atom, s0, st_g, g_loc)
+                _sv8_bf16(g_atom, s1, st_g, g_dim + g_loc)
+                _sv8_bf16(g_atom, s2, st_g, fx.Int32(2) * g_dim + g_loc)
+
+            _dispatch_vkq_seg(
+                g, cv_g, ck_g, cq_g,
+                lambda gl: _do_seg(V, SV, gl, CV),
+                lambda gl: _do_seg(K, SK, gl, CK),
+                lambda gl: _do_seg(Q, SQ, gl, CQ),
+            )
+
+    @flyc.jit
+    def launch(
+        V: fx.Pointer, K: fx.Pointer, Q: fx.Pointer,
+        SV: fx.Pointer, SK: fx.Pointer, SQ: fx.Pointer, POS: fx.Pointer,
+        M: fx.Int32, CV: fx.Int32, CK: fx.Int32, CQ: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        tot_g = (CV + CK + CQ) // fx.Int32(8)
+        gx = (tot_g + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _kernel(V, K, Q, SV, SK, SQ, POS, M, CV, CK, CQ).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        pi = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        return (pb, pb, pb, pb, pb, pb, pi,
+                fx.Int32(2048), fx.Int32(9216), fx.Int32(1536), fx.Int32(512), fx.Stream(None))
+
+    return launch, sample_args

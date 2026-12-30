@@ -5742,6 +5742,62 @@ static Status launch_flydsl_dory2_conv1d_silu_k4_pf_bundle(void* const* bufs, co
     return Status::ok();
 }}
 """)
+    vkq_dec_id = "flydsl_dory2_conv1d_silu_k4_vkq_dec_bf16"
+    vkq_pf_id = "flydsl_dory2_conv1d_silu_k4_vkq_pf_bf16"
+    vkq_cmt_id = "flydsl_dory2_conv1d_k4_vkq_commit_bf16"
+    if vkq_dec_id in entry_ids:
+        vkq_dec_sym = f"loom_aot_{vkq_dec_id}_{arch}"
+        parts.append(f"""
+static Status launch_{vkq_dec_id}(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t M = static_cast<int32_t>(ctx.inputs[0].dims[0]);
+    const int32_t CV = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    const int32_t CK = static_cast<int32_t>(ctx.inputs[1].dims[1]);
+    const int32_t CQ = static_cast<int32_t>(ctx.inputs[2].dims[1]);
+    if (M <= 0 || CV <= 0 || CK <= 0 || CQ <= 0) return Status::ok();
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    const int32_t rc = {vkq_dec_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+        bufs[oi], bufs[oi + 1], bufs[oi + 2], M, CV, CK, CQ, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_conv1d_silu_k4_vkq_dec failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if vkq_pf_id in entry_ids and vkq_cmt_id in entry_ids:
+        vkq_pf_sym = f"loom_aot_{vkq_pf_id}_{arch}"
+        vkq_cmt_sym = f"loom_aot_{vkq_cmt_id}_{arch}"
+        parts.append(f"""
+static void init_flydsl_dory2_conv1d_silu_k4_vkq_pf_bundle() {{
+    init_{vkq_pf_id}();
+    init_{vkq_cmt_id}();
+}}
+
+static void unload_flydsl_dory2_conv1d_silu_k4_vkq_pf_bundle() {{
+    unload_{vkq_pf_id}();
+    unload_{vkq_cmt_id}();
+}}
+
+static Status launch_flydsl_dory2_conv1d_silu_k4_vkq_pf_bundle(void* const* bufs, const LaunchContext& ctx) {{
+    const int32_t M = static_cast<int32_t>(ctx.inputs[0].dims[0]);
+    const int32_t CV = static_cast<int32_t>(ctx.inputs[0].dims[1]);
+    const int32_t CK = static_cast<int32_t>(ctx.inputs[1].dims[1]);
+    const int32_t CQ = static_cast<int32_t>(ctx.inputs[2].dims[1]);
+    if (M <= 0 || CV <= 0 || CK <= 0 || CQ <= 0) return Status::ok();
+    const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
+    int32_t rc = {vkq_pf_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7],
+        bufs[oi], bufs[oi + 1], bufs[oi + 2], M, CV, CK, CQ, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_conv1d_silu_k4_vkq_pf failed (rc=" + std::to_string(rc) + ")");
+    }}
+    rc = {vkq_cmt_sym}_call(bufs[0], bufs[1], bufs[2], bufs[4], bufs[5], bufs[6], bufs[7], M, CV, CK, CQ, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "dory2_conv1d_k4_vkq_commit failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
     gn_id = "flydsl_dory2_gated_rmsnorm_bf16"
     if gn_id in entry_ids:
         gn_sym = f"loom_aot_{gn_id}_{arch}"
@@ -5957,6 +6013,56 @@ def _emit_dory2_ops_reg(entry_ids: set, arch: str) -> str:
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}
 """)
+    vkq_dec_id = "flydsl_dory2_conv1d_silu_k4_vkq_dec_bf16"
+    vkq_pf_id = "flydsl_dory2_conv1d_silu_k4_vkq_pf_bf16"
+    vkq_cmt_id = "flydsl_dory2_conv1d_k4_vkq_commit_bf16"
+    vkq_entries = []
+    if vkq_dec_id in entry_ids:
+        vkq_entries.append((vkq_dec_id, 200, False))
+    if vkq_pf_id in entry_ids and vkq_cmt_id in entry_ids:
+        vkq_entries.append((vkq_pf_id, 300, True))
+    for kid, prio, is_pf in vkq_entries:
+        m_cond = "v_d.dims[0] >= 16" if is_pf else "v_d.dims[0] >= 1"
+        launch_fn = "launch_flydsl_dory2_conv1d_silu_k4_vkq_pf_bundle" if is_pf else f"launch_{kid}"
+        init_fn = "init_flydsl_dory2_conv1d_silu_k4_vkq_pf_bundle" if is_pf else f"init_{kid}"
+        unload_fn = "unload_flydsl_dory2_conv1d_silu_k4_vkq_pf_bundle" if is_pf else f"unload_{kid}"
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_conv1d_silu_vkq", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "{kid}";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.hip_graph_safe = true;
+        ke.priority = {prio};
+        ke.input_dtypes = {{DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::BF16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16, DType::BF16, DType::BF16}};
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 8 || !q.outputs || q.outputs->size() != 3) return false;
+            const TensorDesc& v_d = (*q.inputs)[0];
+            const TensorDesc& k_d = (*q.inputs)[1];
+            const TensorDesc& q_d = (*q.inputs)[2];
+            const TensorDesc& w_d = (*q.inputs)[3];
+            const TensorDesc& sv_d = (*q.inputs)[4];
+            const TensorDesc& sk_d = (*q.inputs)[5];
+            const TensorDesc& sq_d = (*q.inputs)[6];
+            const TensorDesc& p_d = (*q.inputs)[7];
+            if (v_d.dtype != DType::BF16 || k_d.dtype != DType::BF16 || q_d.dtype != DType::BF16 ||
+                w_d.dtype != DType::BF16 || sv_d.dtype != DType::BF16 || sk_d.dtype != DType::BF16 ||
+                sq_d.dtype != DType::BF16 || p_d.dtype != DType::INT32) return false;
+            if (v_d.rank != 2 || k_d.rank != 2 || q_d.rank != 2 || w_d.rank != 3 ||
+                sv_d.rank != 2 || sk_d.rank != 2 || sq_d.rank != 2 || p_d.rank != 1) return false;
+            if (w_d.dims[1] != 1 || w_d.dims[2] != 4 || sv_d.dims[0] != 3 || sk_d.dims[0] != 3 || sq_d.dims[0] != 3) return false;
+            const int64_t cv = v_d.dims[1], ck = k_d.dims[1], cq = q_d.dims[1];
+            return cv > 0 && ck > 0 && cq > 0 && (cv % 8 == 0) && (ck % 8 == 0) && (cq % 8 == 0) && {m_cond};
+        }};
+        ke.launch = {launch_fn};
+        ke.init_module = {init_fn};
+        ke.unload_module = {unload_fn};
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}
+""")
     gn_id = "flydsl_dory2_gated_rmsnorm_bf16"
     if gn_id in entry_ids:
         parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "dory2_gated_rmsnorm", 2)) {{
@@ -6144,7 +6250,7 @@ def _emit_dory2_gdp_reg(entry_ids: set, arch: str) -> str:
     if has_prefill:
         entries.append(("flydsl_dory2_gdp_prefill_bf16", 300, True))
     for kid, prio, is_prefill in entries:
-        m_cond = "q_d.dims[0] >= 16" if is_prefill else "q_d.dims[0] >= 1"
+        m_cond = "q_d.dims[0] >= 2" if is_prefill else "q_d.dims[0] >= 1"
         ws_line = "        ke.workspace_fn = workspace_dory2_gdp_prefill;\n" if is_prefill else ""
         init_fn = "init_flydsl_dory2_gdp_prefill_bundle" if is_prefill else f"init_{kid}"
         unload_fn = "unload_flydsl_dory2_gdp_prefill_bundle" if is_prefill else f"unload_{kid}"
@@ -8047,6 +8153,9 @@ def main() -> int:
             "dory2_conv1d_silu_k4_dec",
             "dory2_conv1d_silu_k4_pf",
             "dory2_conv1d_k4_commit",
+            "dory2_conv1d_silu_k4_vkq_dec",
+            "dory2_conv1d_silu_k4_vkq_pf",
+            "dory2_conv1d_k4_vkq_commit",
             "dory2_gated_rmsnorm",
             "relu2",
             "dory2_adaln",

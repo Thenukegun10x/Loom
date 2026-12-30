@@ -707,6 +707,121 @@ void test_relu2_rwht_quant_a8_case(
     (void)hipFree(dx); (void)hipFree(dxq); (void)hipFree(dxs);
 }
 
+void test_conv1d_vkq_case(
+    const OpsetRegistry& opset,
+    const KernelRegistry& kernels,
+    hipStream_t stream,
+    const char* label,
+    int M, int CV, int CK, int CQ,
+    const std::vector<int32_t>& pos,
+    bool bench, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    auto gen_bf16 = [&](size_t n) {
+        std::vector<uint16_t> out(n);
+        for (auto& v : out) v = f32_to_bf16_rn(dist(rng));
+        return out;
+    };
+    auto hv = gen_bf16(static_cast<size_t>(M) * CV);
+    auto hk = gen_bf16(static_cast<size_t>(M) * CK);
+    auto hq = gen_bf16(static_cast<size_t>(M) * CQ);
+    auto hw = gen_bf16(static_cast<size_t>(CV + CK + CQ) * 4);
+    auto hsv = gen_bf16(static_cast<size_t>(3) * CV);
+    auto hsk = gen_bf16(static_cast<size_t>(3) * CK);
+    auto hsq = gen_bf16(static_cast<size_t>(3) * CQ);
+
+    std::vector<uint16_t> wv(hw.begin(), hw.begin() + static_cast<size_t>(CV) * 4);
+    std::vector<uint16_t> wk(hw.begin() + static_cast<size_t>(CV) * 4, hw.begin() + static_cast<size_t>(CV + CK) * 4);
+    std::vector<uint16_t> wq(hw.begin() + static_cast<size_t>(CV + CK) * 4, hw.end());
+    std::vector<uint16_t> sv_ref = hsv, sk_ref = hsk, sq_ref = hsq;
+    std::vector<float> yv_ref, yk_ref, yq_ref;
+    conv1d_ref(M, CV, hv, wv, pos, sv_ref, yv_ref);
+    conv1d_ref(M, CK, hk, wk, pos, sk_ref, yk_ref);
+    conv1d_ref(M, CQ, hq, wq, pos, sq_ref, yq_ref);
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tv = 0, tk = 0, tq = 0, tw = 0, tsv = 0, tsk = 0, tsq = 0, tp = 0;
+    CHECK(gb.add_input("v", TensorDesc::make_dense(DType::BF16, {M, CV}), tv).is_ok());
+    CHECK(gb.add_input("k", TensorDesc::make_dense(DType::BF16, {M, CK}), tk).is_ok());
+    CHECK(gb.add_input("q", TensorDesc::make_dense(DType::BF16, {M, CQ}), tq).is_ok());
+    CHECK(gb.add_input("w", TensorDesc::make_dense(DType::BF16, {CV + CK + CQ, 1, 4}), tw).is_ok());
+    CHECK(gb.add_input("sv", TensorDesc::make_dense(DType::BF16, {3, CV}), tsv).is_ok());
+    CHECK(gb.add_input("sk", TensorDesc::make_dense(DType::BF16, {3, CK}), tsk).is_ok());
+    CHECK(gb.add_input("sq", TensorDesc::make_dense(DType::BF16, {3, CQ}), tsq).is_ok());
+    CHECK(gb.add_input("pos", TensorDesc::make_dense(DType::INT32, {M}), tp).is_ok());
+    std::vector<uint32_t> outs;
+    CHECK(gb.add_node("core", "dory2_conv1d_silu_vkq", {tv, tk, tq, tw, tsv, tsk, tsq, tp}, 3, AttrMap{}, {}, outs).is_ok());
+    CHECK(gb.mark_output(outs[0], "yv").is_ok());
+    CHECK(gb.mark_output(outs[1], "yk").is_ok());
+    CHECK(gb.mark_output(outs[2], "yq").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    Executable exec;
+    Status st = Executable::compile(g, opset, kernels, opts, exec);
+    if (!st) std::fprintf(stderr, "[conv1d_vkq %s M=%d] compile failed: %s\n", label, M, st.message.c_str());
+    CHECK(st.is_ok());
+
+    uint16_t* dv = hip_alloc_copy(hv);
+    uint16_t* dk = hip_alloc_copy(hk);
+    uint16_t* dq = hip_alloc_copy(hq);
+    uint16_t* dw = hip_alloc_copy(hw);
+    uint16_t* dsv = hip_alloc_copy(hsv);
+    uint16_t* dsk = hip_alloc_copy(hsk);
+    uint16_t* dsq = hip_alloc_copy(hsq);
+    int32_t* dpos = hip_alloc_copy(pos);
+    uint16_t *dyv = nullptr, *dyk = nullptr, *dyq = nullptr;
+    CHECK(hipMalloc(&dyv, static_cast<size_t>(M) * CV * sizeof(uint16_t)) == hipSuccess);
+    CHECK(hipMalloc(&dyk, static_cast<size_t>(M) * CK * sizeof(uint16_t)) == hipSuccess);
+    CHECK(hipMalloc(&dyq, static_cast<size_t>(M) * CQ * sizeof(uint16_t)) == hipSuccess);
+
+    Bindings bind(exec);
+    CHECK(bind.set_input(0, dv).is_ok());
+    CHECK(bind.set_input(1, dk).is_ok());
+    CHECK(bind.set_input(2, dq).is_ok());
+    CHECK(bind.set_input(3, dw).is_ok());
+    CHECK(bind.set_input(4, dsv).is_ok());
+    CHECK(bind.set_input(5, dsk).is_ok());
+    CHECK(bind.set_input(6, dsq).is_ok());
+    CHECK(bind.set_input(7, dpos).is_ok());
+    CHECK(bind.set_output(0, dyv).is_ok());
+    CHECK(bind.set_output(1, dyk).is_ok());
+    CHECK(bind.set_output(2, dyq).is_ok());
+
+    CHECK(exec.run(bind, stream).is_ok());
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    auto yv_got = hip_download_bf16(dyv, static_cast<size_t>(M) * CV);
+    auto yk_got = hip_download_bf16(dyk, static_cast<size_t>(M) * CK);
+    auto yq_got = hip_download_bf16(dyq, static_cast<size_t>(M) * CQ);
+    auto sv_got = hip_download_bf16(dsv, static_cast<size_t>(3) * CV);
+    auto sk_got = hip_download_bf16(dsk, static_cast<size_t>(3) * CK);
+    auto sq_got = hip_download_bf16(dsq, static_cast<size_t>(3) * CQ);
+    auto to_f = [](const std::vector<uint16_t>& b) {
+        std::vector<float> f(b.size());
+        for (size_t i = 0; i < b.size(); ++i) f[i] = bf16_to_f32(b[i]);
+        return f;
+    };
+    const double rv = rel_l2(yv_got, yv_ref), rk = rel_l2(yk_got, yk_ref), rq = rel_l2(yq_got, yq_ref);
+    const double rsv = rel_l2(sv_got, to_f(sv_ref)), rsk = rel_l2(sk_got, to_f(sk_ref)), rsq = rel_l2(sq_got, to_f(sq_ref));
+    CHECK(rv < 1e-2 && rk < 1e-2 && rq < 1e-2);
+    CHECK(rsv < 1e-6 && rsk < 1e-6 && rsq < 1e-6);
+
+    double ev_us = 0.0, wall_us = 0.0;
+    if (bench) bench_exec(exec, bind, stream, ev_us, wall_us);
+    const double bytes = (2.0 * M * (CV + CK + CQ) + 4.0 * (CV + CK + CQ) + 6.0 * (CV + CK + CQ)) * 2.0;
+    const double gbps = (ev_us > 0.0) ? (bytes / (ev_us * 1e3)) : 0.0;
+    std::printf("[conv1d_vkq %s M=%d] rel=(%.2e,%.2e,%.2e) st=(%.1e,%.1e,%.1e) ev=%.2fus wall=%.2fus (%.1f GB/s)\n",
+                label, M, rv, rk, rq, rsv, rsk, rsq, ev_us, wall_us, gbps);
+
+    (void)hipFree(dv); (void)hipFree(dk); (void)hipFree(dq); (void)hipFree(dw);
+    (void)hipFree(dsv); (void)hipFree(dsk); (void)hipFree(dsq); (void)hipFree(dpos);
+    (void)hipFree(dyv); (void)hipFree(dyk); (void)hipFree(dyq);
+}
+
 } // namespace
 
 int main() {
@@ -768,6 +883,18 @@ int main() {
     test_relu2_rwht_quant_a8_case(opset, kernels, stream, 16, 128, 1337, true, 903u);
     test_relu2_rwht_quant_a8_case(opset, kernels, stream, 1024, 128, 1337, true, 904u);
     test_relu2_rwht_quant_a8_case(opset, kernels, stream, 2048, 128, 1337, true, 905u);
+
+    test_conv1d_vkq_case(opset, kernels, stream, "dec", 1, 9216, 1536, 512, seq_pos(1), true, 1001u);
+    test_conv1d_vkq_case(opset, kernels, stream, "dec", 7, 9216, 1536, 512, seq_pos(7), true, 1007u);
+    test_conv1d_vkq_case(opset, kernels, stream, "dec", 15, 9216, 1536, 512, seq_pos(15), true, 1015u);
+    test_conv1d_vkq_case(opset, kernels, stream, "pf", 16, 9216, 1536, 512, seq_pos(16), true, 1016u);
+    {
+        auto p = seq_pos(47);
+        p[0] = -1; p[1] = -1; p[30] = -1; p[31] = -1; p[45] = -1; p[46] = -1;
+        test_conv1d_vkq_case(opset, kernels, stream, "pf_pad", 47, 9216, 1536, 512, p, false, 1047u);
+    }
+    test_conv1d_vkq_case(opset, kernels, stream, "pf", 1024, 9216, 1536, 512, seq_pos(1024), true, 11024u);
+    test_conv1d_vkq_case(opset, kernels, stream, "pf", 2048, 9216, 1536, 512, seq_pos(2048), true, 12048u);
 
     (void)hipStreamDestroy(stream);
     std::printf("ALL CHECKS PASSED\n");

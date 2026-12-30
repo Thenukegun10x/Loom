@@ -375,6 +375,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_dory2_conv1d_silu_k4_dec_bf16
     flydsl_dory2_conv1d_silu_k4_pf_bf16
     flydsl_dory2_conv1d_k4_commit_bf16
+    flydsl_dory2_conv1d_silu_k4_vkq_dec_bf16
+    flydsl_dory2_conv1d_silu_k4_vkq_pf_bf16
+    flydsl_dory2_conv1d_k4_vkq_commit_bf16
     flydsl_dory2_gated_rmsnorm_bf16
     flydsl_relu2_bf16
     flydsl_dory2_adaln_bf16
