@@ -155,7 +155,7 @@
       <div class="note-box" id="kernel-note">
         Measured on <strong>AMD Radeon RX 9070 XT (gfx1201)</strong> via <code>loom_run --profile</code> (with optional <code>LOOM_PROFILE_ABLATE=1</code> ABBA delta / isolation).
         Reference ceilings: <strong>640 GB/s</strong> GDDR6 bandwidth · <strong>~390 TFLOP/s</strong> INT8 peak.
-        Tiny <code>M=1</code> kernels include ~5–15 µs HIP event overhead; prefer <em>Ablate (µs)</em> when available.
+        Per-node HIP event timings inflate small kernels; <em>Ablate (µs)</em> is the event-free ABBA measurement and is preferred when available. <code>noise_pct</code> is the 95% CI half-width of the median.
         Percentage badges are only shown when <code>shape</code> (within 1% on <code>S_k</code>), <code>variant</code>, and <code>calls</code> match — otherwise a neutral <code>shape Δ</code> badge is shown.
       </div>
       <div class="toolbar">
@@ -308,29 +308,67 @@
         };
         const prevK = new Map(((prev && prev.kernels) || []).map(k => [k.id, k]));
         const prevM = new Map(((prev && prev.models) || []).map(m => [m.id, m]));
-        // Live regression warning banner (>= threshold%, excluding noisy high-spread/tiny entries).
+        // Live regression warning banner (noise-gated; prefers event-free ABBA ablation).
         const regEl = document.getElementById("reg-banner");
         const regThresh = Number(latest.regression_threshold_pct || 5.0);
         const regHits = [];
         const spreadOf = (n) => { const m = String(n || "").match(/spread\s+([0-9.]+)%/); return m ? Number(m[1]) : 0; };
+        const noiseOfK = (k) => k.noise_pct !== null && k.noise_pct !== undefined ? Number(k.noise_pct)
+          : (k.spread_pct !== null && k.spread_pct !== undefined ? Number(k.spread_pct) : spreadOf(k.note));
+        const spreadOfM = (m, field) => {
+          const v = field === "pf_toks" ? m.pf_spread_pct : m.dec_spread_pct;
+          return v !== null && v !== undefined ? Number(v) : 0;
+        };
+        const noiseOfM = (m, field) => {
+          const key = field === "pf_toks" ? "pf_noise_pct" : "dec_noise_pct";
+          const v = m[key];
+          if (v !== null && v !== undefined) return Number(v);
+          const sp = field === "pf_toks" ? m.pf_spread_pct : m.dec_spread_pct;
+          return sp !== null && sp !== undefined ? Number(sp) : 2.0;
+        };
         if (prev) {
           for (const k of kernels) {
             const p = prevK.get(k.id);
-            if (!p || !p.us || p.us <= 0 || !shapesCompatible(p.shape, k.shape) || p.variant !== k.variant || p.calls !== k.calls) continue;
-            if (p.us < 20 || spreadOf(k.note) > 15 || spreadOf(p.note) > 15) continue;
-            const pct = ((k.us - p.us) / p.us) * 100;
-            if (pct >= regThresh) regHits.push({ sort: pct, text: `kernel ${k.id} (${k.shape}): ${fmt(p.us, 2)} → ${fmt(k.us, 2)} µs (+${pct.toFixed(1)}%)` });
+            if (!p || !shapesCompatible(p.shape, k.shape) || p.calls !== k.calls) continue;
+            let curUs = k.us, prevUs = p.us, noiseCur = noiseOfK(k), noisePrev = noiseOfK(p), metric = "µs";
+            if (k.ablate_iso_us > 0 && p.ablate_iso_us > 0) {
+              curUs = k.ablate_iso_us; prevUs = p.ablate_iso_us;
+              noiseCur = Number(k.ablate_iso_noise_pct || 0); noisePrev = Number(p.ablate_iso_noise_pct || 0);
+              metric = "µs ABBA-iso";
+            } else if (k.ablate_us > 0 && p.ablate_us > 0) {
+              curUs = k.ablate_us; prevUs = p.ablate_us;
+              noiseCur = Number(k.ablate_noise_pct || 0); noisePrev = Number(p.ablate_noise_pct || 0);
+              metric = "µs ABBA";
+            } else if (k.event_inflated || p.event_inflated) {
+              continue; // event-profiled metric without a matching ablation baseline
+            }
+            if (!curUs || !prevUs || prevUs <= 0) continue;
+            if (metric === "µs" && prevUs < 20) continue;
+            const effNoise = Math.max(noiseCur, noisePrev);
+            if (effNoise > 12) continue;
+            const minDelta = Math.max(regThresh, 1.25 * effNoise);
+            const pct = ((curUs - prevUs) / prevUs) * 100;
+            const vtag = p.variant !== k.variant ? `, variant ${p.variant}→${k.variant}` : "";
+            if (pct >= minDelta) regHits.push({ sort: pct, text: `kernel ${k.id} (${k.shape}): ${fmt(prevUs, 2)} → ${fmt(curUs, 2)} ${metric} (+${pct.toFixed(1)}%, noise ${effNoise.toFixed(1)}%${vtag})` });
           }
           for (const m of models) {
             const p = prevM.get(m.id);
             if (!p || !workloadsCompatible(p.name, m.name)) continue;
             if (p.pf_toks >= 600 && m.pf_toks > 0) {
+              const effNoise = Math.max(noiseOfM(m, "pf_toks"), noiseOfM(p, "pf_toks"));
+              const effSpread = Math.max(spreadOfM(m, "pf_toks"), spreadOfM(p, "pf_toks"));
+              if (effSpread > 15) continue;
+              const minDelta = Math.max(regThresh, 1.25 * effNoise);
               const pct = ((m.pf_toks - p.pf_toks) / p.pf_toks) * 100;
-              if (pct <= -regThresh) regHits.push({ sort: -pct, text: `model ${m.group} ${m.name} prefill: ${fmt(p.pf_toks, 1)} → ${fmt(m.pf_toks, 1)} tok/s (${pct.toFixed(1)}%)` });
+              if (pct <= -minDelta) regHits.push({ sort: -pct, text: `model ${m.group} ${m.name} prefill: ${fmt(p.pf_toks, 1)} → ${fmt(m.pf_toks, 1)} tok/s (${pct.toFixed(1)}%, CI95 ±${effNoise.toFixed(1)}%)` });
             }
             if (p.dec_toks > 0 && m.dec_toks > 0) {
+              const effNoise = Math.max(noiseOfM(m, "dec_toks"), noiseOfM(p, "dec_toks"));
+              const effSpread = Math.max(spreadOfM(m, "dec_toks"), spreadOfM(p, "dec_toks"));
+              if (effSpread > 15) continue;
+              const minDelta = Math.max(regThresh, 1.25 * effNoise);
               const pct = ((m.dec_toks - p.dec_toks) / p.dec_toks) * 100;
-              if (pct <= -regThresh) regHits.push({ sort: -pct, text: `model ${m.group} ${m.name} decode: ${fmt(p.dec_toks, 1)} → ${fmt(m.dec_toks, 1)} tok/s (${pct.toFixed(1)}%)` });
+              if (pct <= -minDelta) regHits.push({ sort: -pct, text: `model ${m.group} ${m.name} decode: ${fmt(p.dec_toks, 1)} → ${fmt(m.dec_toks, 1)} tok/s (${pct.toFixed(1)}%, CI95 ±${effNoise.toFixed(1)}%)` });
             }
           }
         }

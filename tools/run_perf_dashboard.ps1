@@ -7,6 +7,18 @@
   .\tools\run_perf_dashboard.ps1 -WarnPct 5 -FailOnRegression
   .\tools\run_perf_dashboard.ps1 -NoWrite
   .\tools\run_perf_dashboard.ps1 -Publish
+
+.NOTES
+  Clock/power robustness:
+  - bench_attn stabilizes the GPU, records robust noise (IQR/MAD) and runs
+    adaptive rounds until noise <= 1.5%.
+  - Model workloads run adaptive warmed reps (Reps..MaxReps) until the sample
+    spread of prefill/decode throughput is <= AdaptiveTargetPct.
+  - LFM3 decode GEMV timings are event-free ABBA isolation via
+    LOOM_PROFILE_ABLATE=1 (+ LOOM_PROFILE_ABLATE_FILTER for the 5 tracked
+    kernels); event-inflated profile numbers are never regression-gated.
+  - Regression decisions require |delta| >= max(WarnPct, 1.25 * measured noise);
+    suppressed deltas are reported as NOISY.
 #>
 [CmdletBinding()]
 param(
@@ -17,6 +29,10 @@ param(
     [string]$Prompt128k = "",
     [string]$Prompt6k = "",
     [int]$Reps = 3,
+    [int]$MaxReps = 7,
+    [double]$AdaptiveTargetPct = 2.0,
+    [double]$UnknownNoisePct = 2.0,
+    [int]$StabilizeMs = 1500,
     [double]$WarnPct = 5.0,
     [string]$BaselineCommit = "",
     [switch]$FailOnRegression,
@@ -37,16 +53,51 @@ if (-not (Test-Path $historyPath)) { throw "history.json not found at $historyPa
 if ($Reps -lt 1) { $Reps = 1 }
 
 $commit = (git -C $repoRoot rev-parse --short HEAD).Trim()
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $tagRaw = (git -C $repoRoot describe --tags --exact-match HEAD 2>$null)
-$tag = if ($LASTEXITCODE -eq 0 -and $tagRaw) { $tagRaw.Trim() } else { "" }
+$tagExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+$tag = if ($tagExit -eq 0 -and $tagRaw) { $tagRaw.Trim() } else { "" }
 $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $gpuName = "AMD Radeon RX 9070 XT"
 $gpuArch = "gfx1201"
+if ($MaxReps -lt $Reps) { $MaxReps = $Reps }
 
 function Get-Median([double[]]$vals) {
     $valid = @($vals | Where-Object { $null -ne $_ } | Sort-Object)
     if ($valid.Count -eq 0) { return $null }
-    return [double]$valid[[int][math]::Floor($valid.Count / 2)]
+    $n = $valid.Count
+    if (($n % 2) -eq 1) { return [double]$valid[($n - 1) / 2] }
+    return 0.5 * ([double]$valid[$n / 2 - 1] + [double]$valid[$n / 2])
+}
+
+function Get-SampleStats([double[]]$vals) {
+    $valid = @($vals | Where-Object { $null -ne $_ } | Sort-Object)
+    $n = $valid.Count
+    if ($n -eq 0) {
+        return @{ median = $null; spread_pct = $null; noise_pct = $null; mad_pct = $null; n = 0 }
+    }
+    $med = if (($n % 2) -eq 1) { [double]$valid[[int](($n - 1) / 2)] } else { 0.5 * ([double]$valid[[int]($n / 2 - 1)] + [double]$valid[[int]($n / 2)]) }
+    if ($n -lt 2 -or $med -le 0.0) {
+        return @{ median = $med; spread_pct = 0.0; noise_pct = $null; mad_pct = $null; n = $n }
+    }
+    $spread = [double](($valid[$n - 1] - $valid[0]) / $med * 100.0)
+    if ($n -lt 3) {
+        return @{ median = $med; spread_pct = $spread; noise_pct = $null; mad_pct = $null; n = $n }
+    }
+    $devs = @($valid | ForEach-Object { [math]::Abs([double]$_ - $med) } | Sort-Object)
+    $mad = if (($n % 2) -eq 1) { [double]$devs[[int](($n - 1) / 2)] } else { 0.5 * ([double]$devs[[int]($n / 2 - 1)] + [double]$devs[[int]($n / 2)]) }
+    $madPct = $mad / $med * 100.0
+    # Standard error of the sample median: SE ~= 1.2533 * (1.4826 * MAD) / sqrt(n).
+    $se = 1.2533 * 1.4826 * $madPct / [math]::Sqrt($n)
+    $t95Table = @(0.0, 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086)
+    $t95 = if ($n -le 21) { [double]$t95Table[$n - 1] } else { 1.96 + 2.0 / $n }
+    $ci95Mad = $t95 * $se
+    # Sparse-outlier guard: MAD can collapse when >50% of samples are identical.
+    $ci95Range = $spread / (1.5 * [math]::Sqrt($n))
+    $ci95 = [math]::Max($ci95Mad, $ci95Range)
+    return @{ median = $med; spread_pct = $spread; noise_pct = $ci95; mad_pct = $madPct; n = $n }
 }
 
 function Parse-Run([string[]]$lines) {
@@ -99,11 +150,27 @@ function Invoke-LoomMedian([string]$label, [string[]]$loomArgs, [int]$reps) {
         $w = Invoke-NativeCapture $loomRun $loomArgs
         if ($w.exit_code -ne 0) { throw "loom_run failed during warmup for $label (exit $($w.exit_code))" }
     }
-    for ($i = 1; $i -le $reps; $i++) {
-        Write-Host "[perf]   run $i/$reps`: $label"
+    $maxRuns = [math]::Max($reps, $MaxReps)
+    $i = 0
+    while ($i -lt $maxRuns) {
+        $i++
+        Write-Host "[perf]   run $i/$maxRuns`: $label"
         $res = Invoke-NativeCapture $loomRun $loomArgs
         if ($res.exit_code -ne 0) { throw "loom_run failed for $label (exit $($res.exit_code))" }
         $runs += (Parse-Run $res.lines)
+        if ($i -ge $reps) {
+            # Single-rep workloads (e.g. expensive 128k) and -Reps 1 do not
+            # adapt: they have no reliable CI and are treated as unknown noise.
+            if ($reps -lt 3) { break }
+            $pfNow = @($runs | ForEach-Object { $_.pf_toks })
+            $decNow = @($runs | ForEach-Object { $_.dec_toks })
+            $msNow = @($runs | ForEach-Object { $_.dec_ms })
+            $stPf = Get-SampleStats $pfNow
+            $stDec = Get-SampleStats $decNow
+            $stMs = Get-SampleStats $msNow
+            $ciVals = @($stPf.noise_pct, $stDec.noise_pct, $stMs.noise_pct | Where-Object { $null -ne $_ })
+            if ($ciVals.Count -eq 3 -and (($ciVals | Measure-Object -Maximum).Maximum -le $AdaptiveTargetPct)) { break }
+        }
     }
     $pfVals = @($runs | ForEach-Object { $_.pf_toks })
     $decVals = @($runs | ForEach-Object { $_.dec_toks })
@@ -115,10 +182,20 @@ function Invoke-LoomMedian([string]$label, [string[]]$loomArgs, [int]$reps) {
     $vfVals = @($runs | ForEach-Object { $_.verify_ms })
     $cxVals = @($runs | ForEach-Object { $_.ctx_ms })
     $last = $runs[$runs.Count - 1]
+    $stPf = Get-SampleStats $pfVals
+    $stDec = Get-SampleStats $decVals
+    $stMs = Get-SampleStats $msVals
     return @{
-        pf_toks = Get-Median $pfVals
-        dec_toks = Get-Median $decVals
-        ms_tok = Get-Median $msVals
+        pf_toks = $stPf.median
+        dec_toks = $stDec.median
+        ms_tok = $stMs.median
+        pf_spread_pct = $stPf.spread_pct
+        dec_spread_pct = $stDec.spread_pct
+        ms_spread_pct = $stMs.spread_pct
+        pf_noise_pct = $stPf.noise_pct
+        dec_noise_pct = $stDec.noise_pct
+        ms_noise_pct = $stMs.noise_pct
+        reps = $runs.Count
         pf_n = $last.pf_n
         dec_n = $last.dec_n
         kv_mb = $last.kv_mb
@@ -180,40 +257,116 @@ function Get-SpreadPct([string]$note) {
 $kernels = [System.Collections.Generic.List[object]]::new()
 $models = [System.Collections.Generic.List[object]]::new()
 
-function Add-Kernel($id, $phase, $op, $variant, $shape, $calls, $us, $tflops, $gbs, $note) {
+function Add-Kernel($id, $phase, $op, $variant, $shape, $calls, $us, $tflops, $gbs, $note, $spreadPct = $null, $noisePct = $null, $eventInflated = $false) {
     $kernels.Add([ordered]@{
         id = $id; phase = $phase; op = $op; variant = $variant; shape = $shape
         calls = [int]$calls; us = [math]::Round([double]$us, 2)
+        spread_pct = if ($null -ne $spreadPct) { [math]::Round([double]$spreadPct, 2) } else { $null }
+        noise_pct = if ($null -ne $noisePct) { [math]::Round([double]$noisePct, 2) } else { $null }
+        event_inflated = [bool]$eventInflated
+        ablate_us = $null
+        ablate_iso_us = $null
+        ablate_noise_pct = $null
+        ablate_iso_noise_pct = $null
         tflops = if ($null -ne $tflops) { [math]::Round([double]$tflops, 2) } else { $null }
         gbs = if ($null -ne $gbs) { [math]::Round([double]$gbs, 1) } else { $null }
         note = $note
     })
 }
 
-function Add-Model($id, $group, $name, $pfToks, $decToks, $msTok, $kvMb, $notes) {
+function Add-Model($id, $group, $name, $pfToks, $decToks, $msTok, $kvMb, $notes, $reps = $null, $pfSpread = $null, $decSpread = $null, $pfNoise = $null, $decNoise = $null) {
     $models.Add([ordered]@{
         id = $id; group = $group; name = $name
         pf_toks = if ($null -ne $pfToks) { [math]::Round([double]$pfToks, 1) } else { $null }
         dec_toks = if ($null -ne $decToks) { [math]::Round([double]$decToks, 1) } else { $null }
         ms_tok = if ($null -ne $msTok) { [math]::Round([double]$msTok, 2) } else { $null }
         kv_mb = if ($null -ne $kvMb) { [math]::Round([double]$kvMb, 1) } else { $null }
+        pf_spread_pct = if ($null -ne $pfSpread) { [math]::Round([double]$pfSpread, 2) } else { $null }
+        dec_spread_pct = if ($null -ne $decSpread) { [math]::Round([double]$decSpread, 2) } else { $null }
+        pf_noise_pct = if ($null -ne $pfNoise) { [math]::Round([double]$pfNoise, 2) } else { $null }
+        dec_noise_pct = if ($null -ne $decNoise) { [math]::Round([double]$decNoise, 2) } else { $null }
+        reps = if ($null -ne $reps) { [int]$reps } else { $null }
         notes = $notes
     })
 }
 
+function Parse-AblateRows([string[]]$lines) {
+    $rows = @()
+    foreach ($ln in $lines) {
+        $s = "$ln"
+        if ($s -match "^\[ablate-row\]\s+delta_us=([0-9.-]+)\s+iso_us=([0-9.-]+)\s+delta_noise_pct=([0-9.-]+)\s+iso_noise_pct=([0-9.-]+)\s+calls=(\d+)\s+label=(.*)$") {
+            $rows += [ordered]@{
+                delta_us = [double]$Matches[1]
+                iso_us = [double]$Matches[2]
+                delta_noise_pct = [double]$Matches[3]
+                iso_noise_pct = [double]$Matches[4]
+                calls = [int]$Matches[5]
+                label = $Matches[6].Trim()
+            }
+        }
+    }
+    return $rows
+}
+
+function Apply-AblationRows($ablateRows) {
+    foreach ($row in $ablateRows) {
+        if ($row.label -match "^(\S+)\s+\(([^)]+)\)\s+\[([^\]]+)\]$") {
+            $op = $Matches[1]; $variant = $Matches[2]; $shape = $Matches[3]
+            # Map profile-label shapes to the dashboard display shapes.
+            if ($op -like "core.linear_i8_w8a8_preq@v2" -and $shape -eq "1x512->6144") {
+                $shape = "1x2048->6144"
+            } elseif ($op -like "core.linear_i8_w8a8_gu_silu_preq@v2" -and $shape -eq "1x512->7680") {
+                $shape = "1x2048->2x7680"
+            }
+            $hit = @($kernels | Where-Object {
+                $_.op -eq $op -and $_.variant -eq $variant -and $_.shape -eq $shape -and $_.calls -eq $row.calls
+            }) | Select-Object -First 1
+            if ($hit) {
+                $hit["ablate_us"] = [math]::Round($row.delta_us, 2)
+                $hit["ablate_iso_us"] = [math]::Round($row.iso_us, 2)
+                $hit["ablate_noise_pct"] = [math]::Round($row.delta_noise_pct, 2)
+                $hit["ablate_iso_noise_pct"] = [math]::Round($row.iso_noise_pct, 2)
+            } else {
+                Write-Warning "[perf] ablation row did not match any kernel: $($row.label)"
+            }
+        } else {
+            Write-Warning "[perf] could not parse ablation label: $($row.label)"
+        }
+    }
+}
+
 # 1. Fixed-shape deterministic attention suite (bench_attn.exe --json)
 if (Test-Path $benchAttn) {
-    Write-Host "[perf] Running bench_attn --json..."
-    $attnRes = Invoke-NativeCapture $benchAttn @("--json")
-    if ($attnRes.exit_code -ne 0) { throw "bench_attn failed (exit $($attnRes.exit_code)): $($attnRes.lines -join "`n")" }
-    $attnJson = ($attnRes.lines | Out-String)
-    # Extract pure JSON array from stdout/stderr mix if any banner printed.
-    $sIdx = $attnJson.IndexOf("[")
-    $eIdx = $attnJson.LastIndexOf("]")
-    if ($sIdx -lt 0 -or $eIdx -le $sIdx) { throw "Could not parse JSON from bench_attn output" }
-    $attnItems = ($attnJson.Substring($sIdx, $eIdx - $sIdx + 1)) | ConvertFrom-Json
+    Write-Host "[perf] Running bench_attn --json (stabilize ${StabilizeMs} ms, adaptive rounds)..."
+    $attnTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("loom_bench_attn_" + $PID + ".json")
+    Remove-Item $attnTmp -ErrorAction SilentlyContinue
+    $attnRes = Invoke-NativeCapture $benchAttn @(
+        "--json", "--json-out", $attnTmp, "--warmup", "20", "--rounds", "7", "--max-rounds", "21",
+        "--target-ci", "1.5", "--stabilize-ms", "$StabilizeMs"
+    )
+    if ($attnRes.exit_code -ne 0) {
+        Remove-Item $attnTmp -ErrorAction SilentlyContinue
+        throw "bench_attn failed (exit $($attnRes.exit_code)): $($attnRes.lines -join "`n")"
+    }
+    if (Test-Path $attnTmp) {
+        $attnJson = Get-Content $attnTmp -Raw
+        Remove-Item $attnTmp -ErrorAction SilentlyContinue
+        $attnItems = @($attnJson | ConvertFrom-Json)
+    } else {
+        # Fallback for an older binary without --json-out: extract the JSON array.
+        $jsonStart = -1; $jsonEnd = -1
+        for ($li = 0; $li -lt $attnRes.lines.Count; $li++) {
+            if ($jsonStart -lt 0 -and $attnRes.lines[$li].Trim() -eq "[") { $jsonStart = $li }
+            elseif ($jsonStart -ge 0 -and $attnRes.lines[$li].Trim() -eq "]") { $jsonEnd = $li; break }
+        }
+        if ($jsonStart -ge 0 -and $jsonEnd -gt $jsonStart) {
+            $attnItems = @(($attnRes.lines[$jsonStart..$jsonEnd] -join "`n") | ConvertFrom-Json)
+        } else {
+            throw "Could not parse JSON from bench_attn output (and --json-out file was not written)"
+        }
+    }
     foreach ($it in $attnItems) {
-        Add-Kernel $it.id $it.phase $it.op $it.variant $it.shape $it.calls $it.us $it.tflops $it.gbs $it.note
+        Add-Kernel $it.id $it.phase $it.op $it.variant $it.shape $it.calls $it.us $it.tflops $it.gbs $it.note $it.spread_pct $it.noise_pct $false
     }
 } else {
     Write-Warning "[perf] bench_attn.exe not found at $benchAttn — skipping attention suite."
@@ -221,7 +374,7 @@ if (Test-Path $benchAttn) {
 
 # 2. LFM3-VL-2B end-to-end (warmed median)
 if (Test-Path $Lfm3VlModel) {
-    Write-Host "[perf] Running LFM3-VL-2B benchmarks ($Reps reps)..."
+    Write-Host "[perf] Running LFM3-VL-2B benchmarks ($Reps..$MaxReps adaptive reps)..."
     $r = Invoke-LoomMedian "LFM3-VL-2B BF16 AR" @(
         "--model", $Lfm3VlModel, "--kv-dtype", "bf16", "--max-seq", "4096", "--chunk-size", "768",
         "--prompt", "Write a Python function to check if a number is prime. Return only the code.",
@@ -229,14 +382,14 @@ if (Test-Path $Lfm3VlModel) {
     ) $Reps
     if ($r.gpu) { $gpuName = $r.gpu }
     if ($r.arch) { $gpuArch = $r.arch }
-    Add-Model "lfm3vl_short_bf16_ar" "LFM3-VL-2B" "Short Code $([char]0x00B7) BF16 AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.dec_n) tok"
+    Add-Model "lfm3vl_short_bf16_ar" "LFM3-VL-2B" "Short Code $([char]0x00B7) BF16 AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.dec_n) tok" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
 
     $r = Invoke-LoomMedian "LFM3-VL-2B INT8 AR" @(
         "--model", $Lfm3VlModel, "--kv-dtype", "int8", "--max-seq", "4096", "--chunk-size", "768",
         "--prompt", "Write a Python function to check if a number is prime. Return only the code.",
         "--no-thinking", "--max-new", "128", "--temperature", "0"
     ) $Reps
-    Add-Model "lfm3vl_short_i8_ar" "LFM3-VL-2B" "Short Code $([char]0x00B7) INT8 KV AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.dec_n) tok"
+    Add-Model "lfm3vl_short_i8_ar" "LFM3-VL-2B" "Short Code $([char]0x00B7) INT8 KV AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.dec_n) tok" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
 
     if (Test-Path $Lfm3VlDraft) {
         $r = Invoke-LoomMedian "LFM3-VL-2B BF16 DFlash2 (code)" @(
@@ -244,14 +397,14 @@ if (Test-Path $Lfm3VlModel) {
             "--prompt", "Write a Python function to check if a number is prime. Return only the code.",
             "--no-thinking", "--max-new", "128", "--temperature", "0"
         ) $Reps
-        Add-Model "lfm3vl_short_df2_code" "LFM3-VL-2B" "Short Code $([char]0x00B7) BF16 DFlash2" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.tok_rnd) tok/rnd, $($r.acc)% acc"
+        Add-Model "lfm3vl_short_df2_code" "LFM3-VL-2B" "Short Code $([char]0x00B7) BF16 DFlash2" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.tok_rnd) tok/rnd, $($r.acc)% acc" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
 
         $r = Invoke-LoomMedian "LFM3-VL-2B BF16 DFlash2 (JSON)" @(
             "--model", $Lfm3VlModel, "--draft", $Lfm3VlDraft, "--kv-dtype", "bf16", "--max-seq", "4096", "--chunk-size", "768",
             "--prompt", "Return a JSON array of 5 objects with fields id (1-5), name, and role.",
             "--no-thinking", "--max-new", "128", "--temperature", "0"
         ) $Reps
-        Add-Model "lfm3vl_short_df2_json" "LFM3-VL-2B" "Short JSON $([char]0x00B7) BF16 DFlash2" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.tok_rnd) tok/rnd, $($r.acc)% acc"
+        Add-Model "lfm3vl_short_df2_json" "LFM3-VL-2B" "Short JSON $([char]0x00B7) BF16 DFlash2" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.tok_rnd) tok/rnd, $($r.acc)% acc" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
     }
 
     if ($Prompt128k -and (Test-Path $Prompt128k)) {
@@ -259,13 +412,13 @@ if (Test-Path $Lfm3VlModel) {
             "--model", $Lfm3VlModel, "--kv-dtype", "bf16", "--max-seq", "131072", "--chunk-size", "768",
             "--prompt-file", $Prompt128k, "--no-thinking", "--max-new", "32", "--temperature", "0"
         ) 1
-        Add-Model "lfm3vl_128k_bf16_ar" "LFM3-VL-2B" "128k ctx $([char]0x00B7) BF16 KV AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.pf_n) tok"
+        Add-Model "lfm3vl_128k_bf16_ar" "LFM3-VL-2B" "128k ctx $([char]0x00B7) BF16 KV AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.pf_n) tok" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
 
         $r = Invoke-LoomMedian "LFM3-VL-2B 128k INT8 AR" @(
             "--model", $Lfm3VlModel, "--kv-dtype", "int8", "--max-seq", "131072", "--chunk-size", "768",
             "--prompt-file", $Prompt128k, "--no-thinking", "--max-new", "32", "--temperature", "0"
         ) 1
-        Add-Model "lfm3vl_128k_i8_ar" "LFM3-VL-2B" "128k ctx $([char]0x00B7) INT8 KV AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.pf_n) tok"
+        Add-Model "lfm3vl_128k_i8_ar" "LFM3-VL-2B" "128k ctx $([char]0x00B7) INT8 KV AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.pf_n) tok" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
     }
 
     # Capture LFM3 decode GEMV kernel timings for regression tracking (matches 06a2b9e IDs).
@@ -276,11 +429,20 @@ if (Test-Path $Lfm3VlModel) {
         "--prompt", "Write a Python function to check if a number is prime. Return only the code.",
         "--no-thinking", "--max-new", "16", "--temperature", "0"
     )
-    $profRes = Invoke-NativeCapture $loomRun @(
-        "--model", $Lfm3VlModel, "--kv-dtype", "bf16", "--max-seq", "4096", "--chunk-size", "768",
-        "--prompt", "Write a Python function to check if a number is prime. Return only the code.",
-        "--no-thinking", "--max-new", "16", "--temperature", "0", "--profile"
-    )
+    $env:LOOM_PROFILE_SECTIONS = "decode"
+    $env:LOOM_PROFILE_ABLATE = "1"
+    $env:LOOM_PROFILE_ABLATE_FILTER = "1x2048->128000,1x7680->2048,1x512->6144,1x512->7680,1x2048->2048"
+    try {
+        $profRes = Invoke-NativeCapture $loomRun @(
+            "--model", $Lfm3VlModel, "--kv-dtype", "bf16", "--max-seq", "4096", "--chunk-size", "768",
+            "--prompt", "Write a Python function to check if a number is prime. Return only the code.",
+            "--no-thinking", "--max-new", "16", "--temperature", "0", "--profile"
+        )
+    } finally {
+        Remove-Item Env:LOOM_PROFILE_SECTIONS -ErrorAction SilentlyContinue
+        Remove-Item Env:LOOM_PROFILE_ABLATE -ErrorAction SilentlyContinue
+        Remove-Item Env:LOOM_PROFILE_ABLATE_FILTER -ErrorAction SilentlyContinue
+    }
     if ($profRes.exit_code -eq 0) {
         $decRows = Parse-ProfileLines $profRes.lines "decode"
         $lfm3Map = @(
@@ -296,8 +458,15 @@ if (Test-Path $Lfm3VlModel) {
                 $tflops = $spec.flops / ($hit.us * 1e-6) / 1e12
                 $gbs = $spec.bytes / ($hit.us * 1e-6) / 1e9
                 $dispShape = if ($spec.id -eq "dec_preq_1x512x6144") { "1x2048->6144" } elseif ($spec.id -eq "dec_gu_silu_1x512x7680") { "1x2048->2x7680" } else { $hit.shape }
-                Add-Kernel $spec.id $spec.phase $hit.op $hit.variant $dispShape $hit.calls $hit.us $tflops $gbs $spec.note
+                Add-Kernel $spec.id $spec.phase $hit.op $hit.variant $dispShape $hit.calls $hit.us $tflops $gbs $spec.note $null $null $true
             }
+        }
+        $ablateRows = Parse-AblateRows $profRes.lines
+        if ($ablateRows.Count -gt 0) {
+            Apply-AblationRows $ablateRows
+            Write-Host "[perf]   attached $($ablateRows.Count) ABBA ablation measurement(s)"
+        } else {
+            Write-Warning "[perf]   LFM3 --profile produced no ABBA ablation rows"
         }
     } else {
         Write-Warning "[perf] LFM3-VL-2B --profile exited $LASTEXITCODE"
@@ -306,12 +475,12 @@ if (Test-Path $Lfm3VlModel) {
 
 # 3. LFM2.5-8B-A1B + DSpark end-to-end & verify M=9 MoE kernels
 if (Test-Path $Lfm25Model) {
-    Write-Host "[perf] Running LFM2.5-8B-A1B benchmarks ($Reps reps)..."
+    Write-Host "[perf] Running LFM2.5-8B-A1B benchmarks ($Reps..$MaxReps adaptive reps)..."
     $r = Invoke-LoomMedian "LFM2.5-8B-A1B Capital AR" @(
         "--model", $Lfm25Model, "--kv-dtype", "bf16", "--max-seq", "65536", "--chunk-size", "1",
         "--prompt", "The capital of France is", "--no-thinking", "--max-new", "32", "--temperature", "0"
     ) $Reps
-    Add-Model "lfm25_capital_ar" "LFM2.5-8B-A1B" "Capital (in=14) $([char]0x00B7) BF16 AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.dec_n) tok"
+    Add-Model "lfm25_capital_ar" "LFM2.5-8B-A1B" "Capital (in=14) $([char]0x00B7) BF16 AR" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.dec_n) tok" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
 
     if (Test-Path $Lfm25Draft) {
         $r = Invoke-LoomMedian "LFM2.5-8B-A1B Capital DSpark" @(
@@ -319,7 +488,7 @@ if (Test-Path $Lfm25Model) {
             "--prompt", "The capital of France is", "--no-thinking", "--max-new", "32", "--temperature", "0"
         ) $Reps
         $roundTot = if ($null -ne $r.draft_ms -and $null -ne $r.verify_ms) { [math]::Round($r.draft_ms + $r.markov_ms + $r.verify_ms + $r.ctx_ms, 2) } else { $null }
-        Add-Model "lfm25_capital_dspark" "LFM2.5-8B-A1B" "Capital (in=14) $([char]0x00B7) BF16 DSpark" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.tok_rnd) tok/rnd, $($r.acc)% acc, round=$roundTot ms"
+        Add-Model "lfm25_capital_dspark" "LFM2.5-8B-A1B" "Capital (in=14) $([char]0x00B7) BF16 DSpark" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.tok_rnd) tok/rnd, $($r.acc)% acc, round=$roundTot ms" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
 
         $r = Invoke-LoomMedian "LFM2.5-8B-A1B Python DSpark" @(
             "--model", $Lfm25Model, "--draft", $Lfm25Draft, "--kv-dtype", "bf16", "--max-seq", "65536", "--chunk-size", "1024",
@@ -327,7 +496,7 @@ if (Test-Path $Lfm25Model) {
             "--no-thinking", "--max-new", "256", "--temperature", "0"
         ) $Reps
         $roundTot = if ($null -ne $r.draft_ms -and $null -ne $r.verify_ms) { [math]::Round($r.draft_ms + $r.markov_ms + $r.verify_ms + $r.ctx_ms, 2) } else { $null }
-        Add-Model "lfm25_python_dspark" "LFM2.5-8B-A1B" "Python (in=23) $([char]0x00B7) BF16 DSpark" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.tok_rnd) tok/rnd, $($r.acc)% acc, round=$roundTot ms"
+        Add-Model "lfm25_python_dspark" "LFM2.5-8B-A1B" "Python (in=23) $([char]0x00B7) BF16 DSpark" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.tok_rnd) tok/rnd, $($r.acc)% acc, round=$roundTot ms" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
 
         if ($Prompt6k -and (Test-Path $Prompt6k)) {
             $r = Invoke-LoomMedian "LFM2.5-8B-A1B 6k DSpark" @(
@@ -335,7 +504,7 @@ if (Test-Path $Lfm25Model) {
                 "--prompt-file", $Prompt6k, "--no-thinking", "--max-new", "128", "--temperature", "0"
             ) 1
             $roundTot = if ($null -ne $r.draft_ms -and $null -ne $r.verify_ms) { [math]::Round($r.draft_ms + $r.markov_ms + $r.verify_ms + $r.ctx_ms, 2) } else { $null }
-            Add-Model "lfm25_6k_dspark" "LFM2.5-8B-A1B" "6k ctx $([char]0x00B7) BF16 DSpark" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.pf_n) tok, $($r.tok_rnd) tok/rnd, $($r.acc)% acc, round=$roundTot ms"
+            Add-Model "lfm25_6k_dspark" "LFM2.5-8B-A1B" "6k ctx $([char]0x00B7) BF16 DSpark" $r.pf_toks $r.dec_toks $r.ms_tok $r.kv_mb "$($r.pf_n) tok, $($r.tok_rnd) tok/rnd, $($r.acc)% acc, round=$roundTot ms" $r.reps $r.pf_spread_pct $r.dec_spread_pct $r.pf_noise_pct $r.dec_noise_pct
         }
 
         Write-Host "[perf] Profiling LFM2.5-8B-A1B verify M=9 kernels..."
@@ -355,11 +524,11 @@ if (Test-Path $Lfm25Model) {
             $verRows = Parse-ProfileLines $lfm2ProfRes.lines "verify"
             $guHit = $verRows | Where-Object { $_.op -like "*moe_i4_w4a8_gu_silu*" } | Select-Object -First 1
             if ($guHit) {
-                Add-Kernel "lfm25_ver9_moe_gu" "MoE / CCA" $guHit.op $guHit.variant "M=9, I=1792, K=2048" $guHit.calls $guHit.us $null $null "LFM2.5 verify M=9 fastgrp"
+                Add-Kernel "lfm25_ver9_moe_gu" "MoE / CCA" $guHit.op $guHit.variant "M=9, I=1792, K=2048" $guHit.calls $guHit.us $null $null "LFM2.5 verify M=9 fastgrp (event profile)" $null 3.0 $false
             }
             $dnHit = $verRows | Where-Object { $_.op -like "*moe_i4_w4a8_down*" } | Select-Object -First 1
             if ($dnHit) {
-                Add-Kernel "lfm25_ver9_moe_down" "MoE / CCA" $dnHit.op $dnHit.variant "M=9, I=1792->2048" $dnHit.calls $dnHit.us $null $null "LFM2.5 verify M=9 fastgrp"
+                Add-Kernel "lfm25_ver9_moe_down" "MoE / CCA" $dnHit.op $dnHit.variant "M=9, I=1792->2048" $dnHit.calls $dnHit.us $null $null "LFM2.5 verify M=9 fastgrp (event profile)" $null 3.0 $false
             }
         }
     }
@@ -369,18 +538,32 @@ if (Test-Path $Lfm25Model) {
 $hist = Get-Content $historyPath -Raw | ConvertFrom-Json
 $priorRuns = @($hist.runs | Where-Object { $_.commit -ne $commit })
 
+function Find-KernelInRun($run, $id, $variant, $calls, $shape) {
+    $cands = @($run.kernels | Where-Object {
+        $_.id -eq $id -and $_.calls -eq $calls -and (Shapes-Compatible $_.shape $shape)
+    })
+    if ($cands.Count -eq 0) { return $null }
+    # Prefer an exact variant match within the latest compatible run, but if the
+    # variant id changed (new kernel implementation) compare against it instead
+    # of silently falling back to an older run's kernel.
+    $exact = @($cands | Where-Object { $_.variant -eq $variant }) | Select-Object -First 1
+    $item = if ($exact) { $exact } else { $cands | Select-Object -First 1 }
+    return @{
+        commit = $run.commit
+        item = $item
+        variant_mismatch = ($item.variant -ne $variant)
+    }
+}
+
 function Find-BaselineKernel($id, $variant, $calls, $shape) {
     if ($BaselineCommit) {
         $br = $priorRuns | Where-Object { $_.commit -eq $BaselineCommit } | Select-Object -First 1
         if (-not $br) { return $null }
-        $cand = @($br.kernels) | Where-Object { $_.id -eq $id -and $_.variant -eq $variant -and $_.calls -eq $calls -and (Shapes-Compatible $_.shape $shape) } | Select-Object -First 1
-        if ($cand) { return @{ commit = $br.commit; item = $cand } }
-        return $null
+        return Find-KernelInRun $br $id $variant $calls $shape
     }
     for ($i = $priorRuns.Count - 1; $i -ge 0; $i--) {
-        $br = $priorRuns[$i]
-        $cand = @($br.kernels) | Where-Object { $_.id -eq $id -and $_.variant -eq $variant -and $_.calls -eq $calls -and (Shapes-Compatible $_.shape $shape) } | Select-Object -First 1
-        if ($cand) { return @{ commit = $br.commit; item = $cand } }
+        $r = Find-KernelInRun $priorRuns[$i] $id $variant $calls $shape
+        if ($r) { return $r }
     }
     return $null
 }
@@ -401,36 +584,105 @@ function Find-BaselineModel($id, $name) {
     return $null
 }
 
+function Get-KernelNoisePct($item) {
+    if ($null -ne $item.noise_pct) { return [double]$item.noise_pct }
+    if ($null -ne $item.spread_pct) { return [double]$item.spread_pct }
+    return Get-SpreadPct $item.note
+}
+
+function Get-AblateNoisePct($item) {
+    if ($null -ne $item.ablate_noise_pct) { return [double]$item.ablate_noise_pct }
+    return 0.0
+}
+
+function Get-ModelSpreadPct($item, [string]$field) {
+    $prop = if ($field -eq "pf_toks") { "pf_spread_pct" } else { "dec_spread_pct" }
+    if ($null -ne $item.$prop) { return [double]$item.$prop }
+    return 0.0
+}
+
+function Get-ModelNoisePct($item, [string]$field) {
+    $prop = if ($field -eq "pf_toks") { "pf_noise_pct" } else { "dec_noise_pct" }
+    if ($null -ne $item.$prop) { return [double]$item.$prop }
+    return [double]$UnknownNoisePct
+}
+
 $regressions = [System.Collections.Generic.List[object]]::new()
 $noisyCount = 0
 $gainCount = 0
+$skippedAblate = 0
 
 Write-Host ""
-Write-Host "[perf] === Regression Check (threshold: ${WarnPct}%) ==="
+Write-Host "[perf] === Regression Check (threshold: ${WarnPct}%, noise-gated) ==="
 foreach ($k in $kernels) {
     $b = Find-BaselineKernel $k.id $k.variant $k.calls $k.shape
-    if (-not $b -or $null -eq $b.item.us -or $b.item.us -le 0) { continue }
-    $pct = (($k.us - $b.item.us) / $b.item.us) * 100.0
-    $spread = Get-SpreadPct $k.note
-    $prevSpread = Get-SpreadPct $b.item.note
-    $isNoisy = (-not $StrictTiny) -and ($b.item.us -lt 20.0 -or $spread -gt 15.0 -or $prevSpread -gt 15.0)
+    if (-not $b) { continue }
+    if ($b.variant_mismatch) {
+        Write-Host ("  [VARIANT] kernel {0}: {1} -> {2} (comparing timings across variants)" -f $k.id, $b.item.variant, $k.variant) -ForegroundColor DarkCyan
+    }
+    $metricName = "us"
+    $curUs = $k.us
+    $baseUs = $b.item.us
+    $noiseCur = Get-KernelNoisePct $k
+    $noisePrev = Get-KernelNoisePct $b.item
+    $hasCurIso = ($null -ne $k.ablate_iso_us -and [double]$k.ablate_iso_us -gt 0)
+    $hasPrevIso = ($null -ne $b.item.ablate_iso_us -and [double]$b.item.ablate_iso_us -gt 0)
+    $hasCurAbl = ($null -ne $k.ablate_us -and [double]$k.ablate_us -gt 0)
+    $hasPrevAbl = ($null -ne $b.item.ablate_us -and [double]$b.item.ablate_us -gt 0)
+    if ($hasCurIso -and $hasPrevIso) {
+        # Event-free ABBA isolation is the preferred metric when both runs have it
+        # (avoids noisy full-minus-skip subtraction for single-call kernels).
+        $metricName = "ablate_iso_us"
+        $curUs = [double]$k.ablate_iso_us
+        $baseUs = [double]$b.item.ablate_iso_us
+        $noiseCur = if ($null -ne $k.ablate_iso_noise_pct) { [double]$k.ablate_iso_noise_pct } else { 0.0 }
+        $noisePrev = if ($null -ne $b.item.ablate_iso_noise_pct) { [double]$b.item.ablate_iso_noise_pct } else { 0.0 }
+    } elseif ($hasCurAbl -and $hasPrevAbl) {
+        $metricName = "ablate_us"
+        $curUs = [double]$k.ablate_us
+        $baseUs = [double]$b.item.ablate_us
+        $noiseCur = Get-AblateNoisePct $k
+        $noisePrev = Get-AblateNoisePct $b.item
+    } elseif ([bool]$k.event_inflated -or [bool]$b.item.event_inflated) {
+        if ($StrictTiny) {
+            # keep legacy event comparison only in strict mode
+        } else {
+            Write-Host ("  [SKIP]  kernel {0} vs {1}: event-profiled metric without matching ABBA baseline" -f $k.id, $b.commit) -ForegroundColor DarkGray
+            $skippedAblate++
+            continue
+        }
+    }
+    if ($null -eq $curUs -or $null -eq $baseUs -or $baseUs -le 0) { continue }
+    $pct = (($curUs - $baseUs) / $baseUs) * 100.0
+    $effNoise = [math]::Max($noiseCur, $noisePrev)
+    $minDelta = [math]::Max($WarnPct, 1.25 * $effNoise)
+    $isNoisy = (-not $StrictTiny) -and (
+        ($metricName -eq "us" -and $baseUs -lt 20.0) -or
+        ($effNoise -gt 12.0) -or
+        ($effNoise -gt 0.0 -and [math]::Abs($pct) -lt $minDelta))
     if ($pct -ge $WarnPct) {
         if ($isNoisy) {
             $noisyCount++
-            Write-Host ("  [NOISY] kernel {0} vs {1}: {2:N2} -> {3:N2} us (+{4:N1}%, spread={5:N1}%)" -f $k.id, $b.commit, $b.item.us, $k.us, $pct, [math]::Max($spread, $prevSpread)) -ForegroundColor DarkYellow
+            Write-Host ("  [NOISY] kernel {0} vs {1}: {2:N2} -> {3:N2} us (+{4:N1}%, noise={5:N1}%)" -f $k.id, $b.commit, $baseUs, $curUs, $pct, $effNoise) -ForegroundColor DarkYellow
         } else {
-            Write-Host ("  [REG]   kernel {0} vs {1}: {2:N2} -> {3:N2} us (+{4:N1}%)" -f $k.id, $b.commit, $b.item.us, $k.us, $pct) -ForegroundColor Red
+            Write-Host ("  [REG]   kernel {0} vs {1}: {2:N2} -> {3:N2} us (+{4:N1}%, {5}, noise={6:N1}%)" -f $k.id, $b.commit, $baseUs, $curUs, $pct, $metricName, $effNoise) -ForegroundColor Red
             $regressions.Add([ordered]@{
-                kind = "kernel"; id = $k.id; metric = "us"; baseline_commit = $b.commit
-                baseline = [math]::Round([double]$b.item.us, 2); current = [math]::Round([double]$k.us, 2)
+                kind = "kernel"; id = $k.id; metric = $metricName; baseline_commit = $b.commit
+                baseline = [math]::Round([double]$baseUs, 2); current = [math]::Round([double]$curUs, 2)
                 delta_pct = [math]::Round($pct, 1)
+                variant_changed = [bool]$b.variant_mismatch
             })
         }
     } elseif ($pct -le -$WarnPct) {
-        $gainCount++
-        Write-Host ("  [GAIN]  kernel {0} vs {1}: {2:N2} -> {3:N2} us ({4:N1}%)" -f $k.id, $b.commit, $b.item.us, $k.us, $pct) -ForegroundColor Green
+        if ($isNoisy) {
+            $noisyCount++
+            Write-Host ("  [NOISY] kernel {0} vs {1}: {2:N2} -> {3:N2} us ({4:N1}%, noise={5:N1}%)" -f $k.id, $b.commit, $baseUs, $curUs, $pct, $effNoise) -ForegroundColor DarkYellow
+        } else {
+            $gainCount++
+            Write-Host ("  [GAIN]  kernel {0} vs {1}: {2:N2} -> {3:N2} us ({4:N1}%, {5})" -f $k.id, $b.commit, $baseUs, $curUs, $pct, $metricName) -ForegroundColor Green
+        }
     } else {
-        Write-Host ("  [OK]    kernel {0} vs {1}: {2:N2} -> {3:N2} us ({4:+0.0;-0.0;0.0}%)" -f $k.id, $b.commit, $b.item.us, $k.us, $pct)
+        Write-Host ("  [OK]    kernel {0} vs {1}: {2:N2} -> {3:N2} us ({4:+0.0;-0.0;0.0}%, {5}, noise={6:N1}%)" -f $k.id, $b.commit, $baseUs, $curUs, $pct, $metricName, $effNoise)
     }
 }
 
@@ -443,12 +695,20 @@ foreach ($m in $models) {
         if ($null -eq $prevV -or $null -eq $curV -or $prevV -le 0) { continue }
         $pct = (($curV - $prevV) / $prevV) * 100.0
         $isShortPf = ($field -eq "pf_toks" -and $prevV -lt 600.0)
+        $noiseCur = Get-ModelNoisePct $m $field
+        $noisePrev = Get-ModelNoisePct $b.item $field
+        $effNoise = [math]::Max($noiseCur, $noisePrev)
+        $effSpread = [math]::Max((Get-ModelSpreadPct $m $field), (Get-ModelSpreadPct $b.item $field))
+        $minDelta = [math]::Max($WarnPct, 1.25 * $effNoise)
+        $isNoisy = (-not $StrictTiny) -and (
+            ($effSpread -gt 15.0) -or
+            ($effNoise -gt 0.0 -and [math]::Abs($pct) -lt $minDelta))
         if ($pct -le -$WarnPct) {
-            if ($isShortPf -and (-not $StrictTiny)) {
+            if (($isShortPf -or $isNoisy) -and (-not $StrictTiny)) {
                 $noisyCount++
-                Write-Host ("  [NOISY] model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s ({5:N1}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct) -ForegroundColor DarkYellow
+                Write-Host ("  [NOISY] model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s ({5:N1}%, CI95=+/-{6:N1}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct, $effNoise) -ForegroundColor DarkYellow
             } else {
-                Write-Host ("  [REG]   model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s ({5:N1}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct) -ForegroundColor Red
+                Write-Host ("  [REG]   model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s ({5:N1}%, CI95=+/-{6:N1}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct, $effNoise) -ForegroundColor Red
                 $regressions.Add([ordered]@{
                     kind = "model"; id = $m.id; metric = $field; baseline_commit = $b.commit
                     baseline = [math]::Round([double]$prevV, 1); current = [math]::Round([double]$curV, 1)
@@ -456,23 +716,28 @@ foreach ($m in $models) {
                 })
             }
         } elseif ($pct -ge $WarnPct) {
-            $gainCount++
-            Write-Host ("  [GAIN]  model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s (+{5:N1}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct) -ForegroundColor Green
+            if ($isNoisy) {
+                $noisyCount++
+                Write-Host ("  [NOISY] model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s (+{5:N1}%, CI95=+/-{6:N1}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct, $effNoise) -ForegroundColor DarkYellow
+            } else {
+                $gainCount++
+                Write-Host ("  [GAIN]  model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s (+{5:N1}%, CI95=+/-{6:N1}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct, $effNoise) -ForegroundColor Green
+            }
         } else {
-            Write-Host ("  [OK]    model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s ({5:+0.0;-0.0;0.0}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct)
+            Write-Host ("  [OK]    model  {0}.{1} vs {2}: {3:N1} -> {4:N1} tok/s ({5:+0.0;-0.0;0.0}%, CI95=+/-{6:N1}%)" -f $m.id, $field, $b.commit, $prevV, $curV, $pct, $effNoise)
         }
     }
 }
 
 if ($regressions.Count -gt 0) {
-    Write-Warning "[perf] $($regressions.Count) REGRESSION(S) detected (>= ${WarnPct}%), $gainCount gain(s), $noisyCount noisy skipped."
+    Write-Warning "[perf] $($regressions.Count) REGRESSION(S) detected (>= ${WarnPct}%), $gainCount gain(s), $noisyCount noisy skipped, $skippedAblate ablation-pending skipped."
 } else {
-    Write-Host "[perf] No regressions >= ${WarnPct}% ($gainCount gain(s), $noisyCount noisy skipped)." -ForegroundColor Green
+    Write-Host "[perf] No regressions >= ${WarnPct}% ($gainCount gain(s), $noisyCount noisy skipped, $skippedAblate ablation-pending skipped)." -ForegroundColor Green
 }
 
 if (-not $NoWrite) {
     $runNote = if ($Notes) { $Notes } else {
-        "Schema-2 dashboard run (${Reps}x warmed median); $($regressions.Count) regression(s) >= ${WarnPct}%"
+        "Schema-2 dashboard run (${Reps}-${MaxReps}x adaptive warmed median, ${StabilizeMs} ms stabilize, noise-gated); $($regressions.Count) regression(s) >= ${WarnPct}%"
     }
     $newRun = [ordered]@{
         commit = $commit
@@ -482,6 +747,8 @@ if (-not $NoWrite) {
         arch = $gpuArch
         notes = $runNote
         regression_threshold_pct = $WarnPct
+        adaptive_reps = @{ min = $Reps; max = $MaxReps; target_spread_pct = $AdaptiveTargetPct }
+        stabilize_ms = $StabilizeMs
         regressions = @($regressions)
         kernels = @($kernels)
         models = @($models)

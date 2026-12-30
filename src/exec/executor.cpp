@@ -779,6 +779,24 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
             auto mm = std::minmax_element(v.begin(), v.end());
             return 0.5 * (*mm.second - *mm.first);
         };
+        // Repeated standalone bursts for graphs that have no isolation baseline
+        // (no pinned routing nodes): returns median and half-range across bursts.
+        auto time_single = [&](const CapturedGraph& cg, int reps, int rounds,
+                               double& out_med, double& out_spread) -> Status {
+            double sink = 0.0;
+            const int warm = std::min(reps, 4);
+            if (Status st = run_burst(cg, warm, sink); !st) return st;
+            std::vector<double> samples;
+            samples.reserve(static_cast<size_t>(rounds));
+            for (int r = 0; r < rounds; ++r) {
+                double v = 0.0;
+                if (Status st = run_burst(cg, reps, v); !st) return st;
+                samples.push_back(v);
+            }
+            out_med = median_of(samples);
+            out_spread = spread_of(samples);
+            return Status::ok();
+        };
         // Interleaved ABBA paired timing: runs [A, B, B, A] x abba_rounds, returns median(A - B) and half-range.
         auto time_pair_abba = [&](const CapturedGraph& a, const CapturedGraph& b,
                                   int reps, int abba_rounds,
@@ -904,9 +922,8 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
             if (pinned_count > 0) {
                 if (Status st = time_pair_abba(cg_keep, cg_pinned, ab_reps, ab_rounds, iso, iso_err, ka, pb); !st) return st;
             } else {
-                double warm = 0.0;
-                if (Status st = run_burst(cg_keep, 5, warm); !st) return st;
-                if (Status st = run_burst(cg_keep, std::max(ab_reps, 10), iso); !st) return st;
+                if (Status st = time_single(cg_keep, std::max(ab_reps, 10), std::max(4, ab_rounds * 4),
+                                            iso, iso_err); !st) return st;
             }
             std::fprintf(stderr, "[ablate] group %-12s nodes=%3zu delta=%7.3f +/- %.3f ms iso=%7.3f +/- %.3f ms\n",
                          grp.first.c_str(), cnt, d, d_err, iso, iso_err);
@@ -916,8 +933,30 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
         double sum_iso = 0.0;
         double full_min = 1e30, full_max = 0.0;
         std::vector<double> full_samples;
+        // Optional bucket filter: comma-separated substrings of labels. Makes
+        // ABBA ablation practical for a handful of hot kernels instead of the
+        // whole graph (e.g. dashboard profiling of 5 decode GEMVs).
+        std::vector<std::string> ablate_filter;
+        if (const char* flt = std::getenv("LOOM_PROFILE_ABLATE_FILTER"); flt && flt[0]) {
+            std::string fs(flt);
+            size_t p0 = 0;
+            while (p0 <= fs.size()) {
+                size_t p1 = fs.find(',', p0);
+                if (p1 == std::string::npos) p1 = fs.size();
+                if (p1 > p0) ablate_filter.push_back(fs.substr(p0, p1 - p0));
+                p0 = p1 + 1;
+            }
+        }
+        auto matches_ablate_filter = [&](const std::string& label) {
+            if (ablate_filter.empty()) return true;
+            for (const auto& s : ablate_filter) {
+                if (label.find(s) != std::string::npos) return true;
+            }
+            return false;
+        };
         std::vector<std::pair<double, std::string>> rows;
         for (const NodeProfile& np : out_summary) {
+            if (!matches_ablate_filter(np.label)) continue;
             std::vector<uint8_t> skip(nodes_.size(), 0);
             std::vector<uint8_t> keep(nodes_.size(), 1);
             bool pinned = false;
@@ -975,9 +1014,8 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
             if (pinned_count > 0) {
                 if (Status st = time_pair_abba(cg_keep, cg_pinned, ab_reps, ab_rounds, iso, iso_err, ka, pb); !st) return st;
             } else {
-                double warm = 0.0;
-                if (Status st = run_burst(cg_keep, 5, warm); !st) return st;
-                if (Status st = run_burst(cg_keep, std::max(ab_reps, 10), iso); !st) return st;
+                if (Status st = time_single(cg_keep, std::max(ab_reps, 10), std::max(4, ab_rounds * 4),
+                                            iso, iso_err); !st) return st;
             }
             sum_delta += d;
             sum_iso += iso;
@@ -986,6 +1024,14 @@ Status Executable::profile_nodes(const Bindings& bindings, void* stream, int ite
                           d_err, iso, iso_err, cnt,
                           cnt ? 1000.0 * d / cnt : 0.0, cnt ? 1000.0 * iso / cnt : 0.0);
             rows.emplace_back(d, std::string(buf) + np.label);
+            // Machine-readable row for tooling (per-node delta = in-context cost,
+            // iso = isolated cost; errs are ABBA half-ranges in ms).
+            const double d_us = cnt ? 1000.0 * d / cnt : 0.0;
+            const double i_us = cnt ? 1000.0 * iso / cnt : 0.0;
+            const double d_err_pct = (std::fabs(d) > 1e-9) ? 100.0 * d_err / std::fabs(d) : 0.0;
+            const double i_err_pct = (std::fabs(iso) > 1e-9) ? 100.0 * iso_err / std::fabs(iso) : 0.0;
+            std::fprintf(stderr, "[ablate-row] delta_us=%.2f iso_us=%.2f delta_noise_pct=%.2f iso_noise_pct=%.2f calls=%zu label=%s\n",
+                         d_us, i_us, d_err_pct, i_err_pct, cnt, np.label.c_str());
         }
         const double full_ref = full_samples.empty() ? full_ms : median_of(full_samples);
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
