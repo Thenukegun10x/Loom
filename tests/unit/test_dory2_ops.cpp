@@ -561,6 +561,90 @@ void test_adaln_adapter_case(
     (void)hipFree(dwd); (void)hipFree(dad); (void)hipFree(dwu); (void)hipFree(dy);
 }
 
+void test_adapter_epilogue_case(
+    const OpsetRegistry& opset,
+    const KernelRegistry& kernels,
+    hipStream_t stream,
+    int M,
+    uint32_t seed) {
+    constexpr int D = 3072;
+    constexpr int R = 256;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+    std::normal_distribution<float> wdist(0.0f, 0.04f);
+
+    std::vector<uint16_t> ao(static_cast<size_t>(M) * D), wd(static_cast<size_t>(R) * D), ad(R);
+    std::vector<uint16_t> wu(static_cast<size_t>(D) * R);
+    for (auto& v : ao) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : wd) v = f32_to_bf16_rn(wdist(rng));
+    for (auto& v : ad) v = f32_to_bf16_rn(0.3f + dist(rng) * 0.2f);
+    for (auto& v : wu) v = f32_to_bf16_rn(wdist(rng));
+
+    // Reference: down BF16 matmul -> BF16 gate multiply -> up BF16 matmul -> BF16 residual add.
+    std::vector<float> mg_ref(static_cast<size_t>(M) * R);
+    for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < R; ++r) {
+            double acc = 0.0;
+            const size_t wb = static_cast<size_t>(r) * D;
+            const size_t ab = static_cast<size_t>(m) * D;
+            for (int c = 0; c < D; ++c) acc += static_cast<double>(bf16_to_f32(ao[ab + c])) * bf16_to_f32(wd[wb + c]);
+            const float dn = bf16_to_f32(f32_to_bf16_rn(static_cast<float>(acc)));
+            mg_ref[static_cast<size_t>(m) * R + r] = bf16_to_f32(f32_to_bf16_rn(dn * bf16_to_f32(ad[r])));
+        }
+    }
+    std::vector<float> y_ref(static_cast<size_t>(M) * D);
+    for (int m = 0; m < M; ++m) {
+        for (int o = 0; o < D; ++o) {
+            double acc = 0.0;
+            const size_t wb = static_cast<size_t>(o) * R;
+            const size_t mb = static_cast<size_t>(m) * R;
+            for (int r = 0; r < R; ++r) acc += static_cast<double>(mg_ref[mb + r]) * bf16_to_f32(wu[wb + r]);
+            const float up = bf16_to_f32(f32_to_bf16_rn(static_cast<float>(acc)));
+            y_ref[static_cast<size_t>(m) * D + o] = bf16_to_f32(f32_to_bf16_rn(bf16_to_f32(ao[static_cast<size_t>(m) * D + o]) + up));
+        }
+    }
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t tao = 0, twd = 0, tad = 0, twu = 0;
+    CHECK(gb.add_input("ao", TensorDesc::make_dense(DType::BF16, {M, D}), tao).is_ok());
+    CHECK(gb.add_input("wd", TensorDesc::make_dense(DType::BF16, {R, D}), twd).is_ok());
+    CHECK(gb.add_input("ad", TensorDesc::make_dense(DType::BF16, {R}), tad).is_ok());
+    CHECK(gb.add_input("wu", TensorDesc::make_dense(DType::BF16, {D, R}), twu).is_ok());
+    AttrMap attrs; attrs.set("trans_b", true);
+    std::vector<uint32_t> dn, y;
+    CHECK(gb.add_node("core", "dory2_adapter_down", {tao, twd, tad}, 1, attrs, {}, dn).is_ok());
+    CHECK(gb.add_node("core", "dory2_adapter_up", {dn[0], twu, tao}, 1, attrs, {}, y).is_ok());
+    CHECK(gb.mark_output(y[0], "y").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+    CompileOptions opts; opts.device = DeviceType::Hip; opts.target_arch = "gfx1201";
+    Executable exec;
+    Status st = Executable::compile(g, opset, kernels, opts, exec);
+    if (!st) std::fprintf(stderr, "[adapter_epilogue M=%d] compile failed: %s\n", M, st.message.c_str());
+    CHECK(st.is_ok());
+
+    uint16_t* dao = hip_alloc_copy(ao);
+    uint16_t* dwd = hip_alloc_copy(wd);
+    uint16_t* dad = hip_alloc_copy(ad);
+    uint16_t* dwu = hip_alloc_copy(wu);
+    uint16_t* dy = nullptr;
+    CHECK(hipMalloc(&dy, static_cast<size_t>(M) * D * sizeof(uint16_t)) == hipSuccess);
+    Bindings bind(exec);
+    CHECK(bind.set_input(0, dao).is_ok() && bind.set_input(1, dwd).is_ok() &&
+          bind.set_input(2, dad).is_ok() && bind.set_input(3, dwu).is_ok() &&
+          bind.set_output(0, dy).is_ok());
+    CHECK(exec.run(bind, stream).is_ok());
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    auto y_got = hip_download_bf16(dy, static_cast<size_t>(M) * D);
+    const double y_rel = rel_l2(y_got, y_ref);
+    const float y_mx = max_abs(y_got, y_ref);
+    std::printf("[adapter_epilogue M=%d] rel=%.3e mx=%.3e\n", M, y_rel, y_mx);
+    CHECK(y_rel < 5e-3);
+
+    (void)hipFree(dao); (void)hipFree(dwd); (void)hipFree(dad); (void)hipFree(dwu); (void)hipFree(dy);
+}
+
 float fmix32_sign_flip_f32(float v, uint32_t k, uint32_t seed) {
     uint32_t x = seed ^ (k * 0x9E3779B1u);
     x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
@@ -877,6 +961,8 @@ int main() {
     test_relu2_case(opset, kernels, stream, 12288LL * 1024, true, 703u);
 
     test_adaln_adapter_case(opset, kernels, stream);
+    test_adapter_epilogue_case(opset, kernels, stream, 128, 1201u);
+    test_adapter_epilogue_case(opset, kernels, stream, 256, 1202u);
 
     test_relu2_rwht_quant_a8_case(opset, kernels, stream, 1, 0, 1337, true, 901u);
     test_relu2_rwht_quant_a8_case(opset, kernels, stream, 1, 128, 1337, true, 902u);

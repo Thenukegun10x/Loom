@@ -1690,3 +1690,237 @@ def make_dory2_conv1d_silu_k4_vkq_snap_launcher(dtype_str: str = "bf16"):
         )
 
     return launch, sample_args
+
+
+def make_dory2_adapter_linear_wmma_launcher(
+    dtype_str: str,
+    epilogue: str,
+    reg_m: int = 2,
+    reg_n: int = 2,
+    reg_k: int = 2,
+    waves_m: int = 2,
+    waves_n: int = 2,
+    group_m: int = 8,
+    a_k_pad: int = 8,
+    b_k_pad: int = 8,
+):
+    """BF16 WMMA GEMM with a fused Dory2 loop-conditioning adapter epilogue.
+
+    `epilogue == "mul_gate"`: C[m, n] = bf16(bf16(A @ B^T)[m, n] * G[n])
+      (fuses `linear` + `dory2_mul_vec` for the down projection).
+    `epilogue == "add_res"`:  C[m, n] = bf16(R[m, n] + bf16(A @ B^T)[m, n])
+      (fuses `linear` + `add` for the up projection).
+
+    Same tiling/LDS requirements as `linear_wmma`: M % BLOCK_M == 0,
+    N % BLOCK_N == 0, K % (2 * BLOCK_K) == 0, K >= 2 * BLOCK_K.
+    """
+    from flydsl.expr.typing import Vector as Vec
+
+    assert dtype_str == "bf16"
+    assert epilogue in ("mul_gate", "add_res")
+    WMMA_M, WMMA_N, WMMA_K, WAVE_SIZE = 16, 16, 16, 32
+    BLOCK_M = WMMA_M * reg_m * waves_m
+    BLOCK_N = WMMA_N * reg_n * waves_n
+    BLOCK_K = WMMA_K * reg_k
+    NUM_WAVES = waves_m * waves_n
+    THREADS_PER_BLOCK = NUM_WAVES * WAVE_SIZE
+    elem_cls = fx.BFloat16
+    load_vec = 128 // elem_cls.width
+    thrs_k = BLOCK_K // load_vec
+    thrs_m = THREADS_PER_BLOCK // thrs_k
+    assert thrs_k * thrs_m == THREADS_PER_BLOCK
+    assert BLOCK_M % thrs_m == 0 and BLOCK_N % thrs_m == 0
+    assert reg_k >= 2 and reg_k % 2 == 0
+
+    BLOCK_K_PAD_A = BLOCK_K + a_k_pad
+    BLOCK_K_PAD_B = BLOCK_K + b_k_pad
+    LDS_A_ELEMS = BLOCK_M * BLOCK_K_PAD_A
+    LDS_B_ELEMS = BLOCK_N * BLOCK_K_PAD_B
+    k_iters = BLOCK_K // WMMA_K
+    acc_size = (BLOCK_M * BLOCK_N) // THREADS_PER_BLOCK
+
+    @fx.struct
+    class WmmaShared:
+        a0: fx.Array[elem_cls, LDS_A_ELEMS, 16]
+        b0: fx.Array[elem_cls, LDS_B_ELEMS, 16]
+        a1: fx.Array[elem_cls, LDS_A_ELEMS, 16]
+        b1: fx.Array[elem_cls, LDS_B_ELEMS, 16]
+
+    @flyc.kernel(**({"known_block_size": [THREADS_PER_BLOCK, 1, 1]} if THREADS_PER_BLOCK > 256 else {}))
+    def _wmma_gemm_kernel(
+        arg_c: fx.Tensor,
+        arg_a: fx.Tensor,
+        arg_bt: fx.Tensor,
+        arg_e: fx.Pointer,
+        grid_m: fx.Int32,
+        grid_n: fx.Int32,
+        num_k_tiles: fx.Int32,
+        tiled_mma: fx.TiledMma,
+        tiled_copy_g2s: fx.TiledCopy,
+    ):
+        tid = fx.thread_idx.x
+        pid = fx.block_idx.x
+
+        gm_c = fx.Int32(group_m)
+        effective_group_m = (grid_m < gm_c).select(grid_m, gm_c)
+        num_pid_in_group = effective_group_m * grid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * effective_group_m
+        pid_in_group = pid % num_pid_in_group
+        bid_m = first_pid_m + (pid_in_group % effective_group_m)
+        bid_n = pid_in_group // effective_group_m
+
+        gA = fx.rocdl.make_buffer_tensor(arg_a)
+        gB = fx.rocdl.make_buffer_tensor(arg_bt)
+        gC = fx.rocdl.make_buffer_tensor(arg_c)
+        M = grid_m * fx.Int32(BLOCK_M)
+        N = grid_n * fx.Int32(BLOCK_N)
+        # `mul_gate` broadcasts G[n] along M via a stride-0 2D view so the C copy layout applies directly.
+        e_stride = (0, 1) if epilogue == "mul_gate" else (N, 1)
+        gE = fx.rocdl.make_buffer_tensor(fx.make_view(arg_e, fx.make_layout((M, N), e_stride)))
+
+        tA = fx.flat_divide(gA, fx.make_tile(BLOCK_M, BLOCK_K))[None, None, bid_m, None]
+        tB = fx.flat_divide(gB, fx.make_tile(BLOCK_N, BLOCK_K))[None, None, bid_n, None]
+        tC = fx.flat_divide(gC, fx.make_tile(BLOCK_M, BLOCK_N))[None, None, bid_m, bid_n]
+        tE = fx.flat_divide(gE, fx.make_tile(BLOCK_M, BLOCK_N))[None, None, bid_m, bid_n]
+
+        buf_copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), elem_cls)
+        uni_copy = fx.make_copy_atom(fx.UniversalCopy128b(), elem_cls)
+
+        thr_mma = tiled_mma.thr_slice(tid)
+        thr_g2s = tiled_copy_g2s.get_slice(tid)
+        thr_s2r_A = fx.make_tiled_copy_A(uni_copy, tiled_mma).get_slice(tid)
+        thr_s2r_B = fx.make_tiled_copy_B(uni_copy, tiled_mma).get_slice(tid)
+
+        lds = fx.SharedAllocator().allocate(WmmaShared).peek()
+        sA_stages = [
+            fx.make_view(arr.ptr, fx.make_layout((BLOCK_M, BLOCK_K), (BLOCK_K_PAD_A, 1))) for arr in (lds.a0, lds.a1)
+        ]
+        sB_stages = [
+            fx.make_view(arr.ptr, fx.make_layout((BLOCK_N, BLOCK_K), (BLOCK_K_PAD_B, 1))) for arr in (lds.b0, lds.b1)
+        ]
+
+        pA_g = thr_g2s.partition_S(tA)
+        pB_g = thr_g2s.partition_S(tB)
+        pA_s = [thr_g2s.partition_D(s) for s in sA_stages]
+        pB_s = [thr_g2s.partition_D(s) for s in sB_stages]
+        pA_s2r = [thr_s2r_A.partition_S(s) for s in sA_stages]
+        pB_s2r = [thr_s2r_B.partition_S(s) for s in sB_stages]
+
+        frag_copy_A = fx.make_fragment_like(pA_s[0][None, None, None])
+        frag_copy_B = fx.make_fragment_like(pB_s[0][None, None, None])
+        frag_A = thr_mma.make_fragment_A(sA_stages[0])
+        frag_B = thr_mma.make_fragment_B(sB_stages[0])
+        frag_C = thr_mma.make_fragment_C(tC)
+        frag_A_retile = thr_s2r_A.retile(frag_A)
+        frag_B_retile = thr_s2r_B.retile(frag_B)
+
+        copy_out = fx.make_copy_atom(fx.rocdl.BufferCopy(elem_cls.width), elem_cls)
+        copy_epi = fx.make_copy_atom(fx.rocdl.BufferCopy(elem_cls.width, 2), elem_cls)
+        thr_r2g_C = fx.make_tiled_copy_C(copy_out, tiled_mma).get_slice(tid)
+        thr_r2g_E = fx.make_tiled_copy_C(copy_epi, tiled_mma).get_slice(tid)
+        pC_g = thr_r2g_C.partition_S(tC)
+        pE_g = thr_r2g_E.partition_S(tE)
+        frag_C_out = fx.make_fragment_like(frag_C, elem_cls.ir_type)
+        frag_E_out = fx.make_fragment_like(frag_C, elem_cls.ir_type)
+        frag_C_retile = thr_r2g_C.retile(frag_C_out)
+        frag_E_retile = thr_r2g_E.retile(frag_E_out)
+
+        def gmem_to_reg(k_tile):
+            fx.copy(buf_copy, pA_g[None, None, None, k_tile], frag_copy_A)
+            fx.copy(buf_copy, pB_g[None, None, None, k_tile], frag_copy_B)
+
+        def reg_to_lds(stage):
+            fx.copy(uni_copy, frag_copy_A, pA_s[stage][None, None, None])
+            fx.copy(uni_copy, frag_copy_B, pB_s[stage][None, None, None])
+
+        def mma_kloop(stage):
+            for ki in fx.range_constexpr(k_iters):
+                fx.copy(uni_copy, pB_s2r[stage][None, None, ki], frag_B_retile[None, None, ki])
+                fx.copy(uni_copy, pA_s2r[stage][None, None, ki], frag_A_retile[None, None, ki])
+                fx.gemm(tiled_mma, frag_C, frag_A[None, None, ki], frag_B[None, None, ki], frag_C)
+
+        def compute_tile(stage, next_k_tile):
+            if fx.const_expr(next_k_tile is not None):
+                gmem_to_reg(next_k_tile)
+            mma_kloop(stage)
+            if fx.const_expr(next_k_tile is not None):
+                reg_to_lds(stage ^ 1)
+                fx.gpu.barrier()
+
+        loop_end = (num_k_tiles - fx.Int32(2)) // fx.Int32(2)
+        prefetch_epi = epilogue == "mul_gate"
+        if fx.const_expr(prefetch_epi):
+            # Long K-loop (down): overlap gate loads with MMA compute.
+            fx.copy(copy_epi, pE_g, frag_E_retile)
+        frag_C.fill(0)
+        gmem_to_reg(fx.Int32(0))
+        reg_to_lds(0)
+        fx.gpu.barrier()
+
+        for iv, state in fx.range(0, loop_end, 1, init=[frag_C.load()]):
+            frag_C.store(state[0])
+            k_base = iv * 2
+            compute_tile(0, k_base + 1)
+            compute_tile(1, k_base + 2)
+            results = yield [frag_C.load()]
+        frag_C.store(results)
+
+        compute_tile(0, num_k_tiles - fx.Int32(1))
+        compute_tile(1, None)
+        if fx.const_expr(not prefetch_epi):
+            # Short K-loop (up): load residual after MMA to avoid register pressure/spills.
+            fx.copy(copy_epi, pE_g, frag_E_retile)
+
+        acc_vec = Vec(frag_C.load())
+        e_vec = Vec(frag_E_out.load())
+        out_elems = (
+            [(acc_vec[p].to(elem_cls).to(fx.Float32) * e_vec[p].to(fx.Float32)).to(elem_cls)
+             for p in fx.range_constexpr(acc_size)]
+            if epilogue == "mul_gate" else
+            [(e_vec[p].to(fx.Float32) + acc_vec[p].to(elem_cls).to(fx.Float32)).to(elem_cls)
+             for p in fx.range_constexpr(acc_size)]
+        )
+        frag_C_out.store(fx.Vector.from_elements(out_elems, elem_cls))
+        fx.copy(copy_out, frag_C_retile, pC_g)
+
+    @flyc.jit
+    def launch_linear_wmma(
+        X: fx.Pointer, W: fx.Pointer, E: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        mma_atom = fx.make_mma_atom(fx.rocdl.WMMA(WMMA_M, WMMA_N, WMMA_K, elem_cls, fx.Float32))
+        tiled_mma = fx.make_tiled_mma(mma_atom, fx.make_layout((waves_m, waves_n, 1), (waves_n, 1, 0)))
+        tiled_copy_g2s = fx.make_tiled_copy(
+            fx.make_copy_atom(fx.UniversalCopy128b(), elem_cls),
+            fx.make_layout(
+                ((thrs_k, thrs_m), (1, load_vec)),
+                ((thrs_m * load_vec, 1), (1, thrs_m)),
+            ),
+            fx.make_tile(thrs_m, BLOCK_K),
+        )
+        arg_a_2d = fx.make_view(X, fx.make_layout((M, K), (K, 1)))
+        arg_bt_2d = fx.make_view(W, fx.make_layout((N, K), (K, 1)))
+        arg_c_2d = fx.make_view(Y, fx.make_layout((M, N), (N, 1)))
+        grid_m = M // fx.Int32(BLOCK_M)
+        grid_n = N // fx.Int32(BLOCK_N)
+        num_k_tiles = K // fx.Int32(BLOCK_K)
+        _wmma_gemm_kernel(
+            arg_c_2d, arg_a_2d, arg_bt_2d, E, grid_m, grid_n, num_k_tiles, tiled_mma, tiled_copy_g2s
+        ).launch(
+            grid=(grid_m * grid_n, 1, 1),
+            block=(THREADS_PER_BLOCK, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pb = flyc.from_c_void_p(elem_cls, None, assumed_align=16)
+        pe = flyc.from_c_void_p(elem_cls, None, assumed_align=16)
+        return (
+            pb, pb, pe, pb,
+            fx.Int32(128), fx.Int32(256), fx.Int32(256),
+            fx.Stream(None),
+        )
+
+    return launch_linear_wmma, sample_args

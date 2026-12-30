@@ -2099,13 +2099,27 @@ Status build_dory2_decoder_graph(const OpsetRegistry& opset, const ModelConfig& 
                                             {x, wn, sc, be, wd, ad, wu}, 1, norm_attrs, {}, fo); !st) return st;
                 hn = fo[0];
             } else {
-                std::vector<uint32_t> ao, mg;
-                uint32_t dn = 0, up = 0;
+                std::vector<uint32_t> ao;
                 if (Status st = gb.add_node("core", "dory2_adaln", {x, wn, sc, be}, 1, norm_attrs, {}, ao); !st) return st;
-                if (Status st = linear(ao[0], pfx + "loop_conditioning.down_proj.weight", dn); !st) return st;
-                if (Status st = gb.add_node("core", "dory2_mul_vec", {dn, ad}, 1, AttrMap{}, {}, mg); !st) return st;
-                if (Status st = linear(mg[0], pfx + "loop_conditioning.up_proj.weight", up); !st) return st;
-                if (Status st = add(ao[0], up, hn); !st) return st;
+                if (M >= 128 && (M % 128) == 0 && H == 3072 && R == 256 &&
+                    down_wt->desc.dtype == DType::BF16 && up_wt->desc.dtype == DType::BF16) {
+                    uint32_t wd = 0, wu = 0;
+                    if (Status st = bind_w(pfx + "loop_conditioning.down_proj.weight", wd); !st) return st;
+                    if (Status st = bind_w(pfx + "loop_conditioning.up_proj.weight", wu); !st) return st;
+                    std::vector<uint32_t> dn, fo;
+                    if (Status st = gb.add_node("core", "dory2_adapter_down",
+                                                {ao[0], wd, ad}, 1, lin_attrs, {}, dn); !st) return st;
+                    if (Status st = gb.add_node("core", "dory2_adapter_up",
+                                                {dn[0], wu, ao[0]}, 1, lin_attrs, {}, fo); !st) return st;
+                    hn = fo[0];
+                } else {
+                    std::vector<uint32_t> mg;
+                    uint32_t dn = 0, up = 0;
+                    if (Status st = linear(ao[0], pfx + "loop_conditioning.down_proj.weight", dn); !st) return st;
+                    if (Status st = gb.add_node("core", "dory2_mul_vec", {dn, ad}, 1, AttrMap{}, {}, mg); !st) return st;
+                    if (Status st = linear(mg[0], pfx + "loop_conditioning.up_proj.weight", up); !st) return st;
+                    if (Status st = add(ao[0], up, hn); !st) return st;
+                }
             }
         }
 

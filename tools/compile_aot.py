@@ -123,6 +123,27 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "linear_2d_epilogue":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[1];
+    if (!ctx.attrs->get_bool("trans_b", true)) {{
+        return Status::error(StatusCode::Unsupported, "{kid} requires trans_b=true");
+    }}
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    size_t x_numel = 0;
+    if (Status st = xd.numel(x_numel); !st) return st;
+    const int32_t M = static_cast<int32_t>(x_numel / static_cast<size_t>(K));
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    if (M == 0 || N == 0 || K == 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[ctx.num_inputs], M, N, K, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "rope_3d":
         body = f"""
 static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
@@ -7507,19 +7528,22 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             return (*q.outputs)[0].dtype == {dt};
         }};
 """
-        if e.get("factory") == "linear_wmma":
+        if e.get("factory") in ("linear_wmma", "dory2_adapter_linear_wmma"):
             p = e["_active_params"]
             bm = 16 * int(p.get("reg_m", 2)) * int(p.get("waves_m", 2))
             bn = 16 * int(p.get("reg_n", 2)) * int(p.get("waves_n", 2))
             bk2 = 32 * int(p.get("reg_k", 2))
             min_n = int(e.get("min_n", bn))
             max_n_cond = f" && N <= {int(e['max_n'])}" if "max_n" in e else ""
+            min_k = int(e.get("min_k", bk2))
+            max_k_cond = f" && K <= {int(e['max_k'])}" if "max_k" in e else ""
             if "m_small_or_not_multiple_of" in e:
                 cut = int(e["m_small_or_not_multiple_of"])
                 m_cond = f"M >= {bm} && ((M <= {cut}) || ((M % {cut}) != 0))"
             else:
+                min_m = max(bm, int(e.get("min_m", bm)))
                 max_m_cond = f" && M <= {int(e['max_m'])}" if "max_m" in e else ""
-                m_cond = f"M >= {bm}{max_m_cond}"
+                m_cond = f"M >= {min_m}{max_m_cond}"
             pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
             if (!q.inputs || q.inputs->size() < 2) return false;
             if (q.attrs && !q.attrs->get_bool("trans_b", true)) return false;
@@ -7530,7 +7554,7 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             if (!x.numel(x_numel) || K == 0) return false;
             const int64_t M = static_cast<int64_t>(x_numel / static_cast<size_t>(K));
             const int64_t N = w.dims[0];
-            return {m_cond} && (M % {bm}) == 0 && N >= {min_n}{max_n_cond} && (N % {bn}) == 0 && K >= {bk2} && (K % {bk2}) == 0;
+            return {m_cond} && (M % {bm}) == 0 && N >= {min_n}{max_n_cond} && (N % {bn}) == 0 && K >= {min_k}{max_k_cond} && (K % {bk2}) == 0;
         }};
 """
         elif e.get("factory") == "linear_fp32_tiled":
@@ -8290,6 +8314,7 @@ def main() -> int:
             "dory2_mul_vec",
             "dory2_state_exit",
             "dory2_adaln_adapter",
+            "dory2_adapter_linear_wmma",
             "relu2_rwht_quant_a8",
         ):
             extra_deps.append(dory2_ops_file)

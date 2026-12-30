@@ -5209,6 +5209,68 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    //   core.dory2_adapter_down@v2: y[m,n] = bf16(bf16(x @ w^T)[m,n] * gate[n]).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_adapter_down"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"w", dtype_bit(DType::BF16), false, false},
+            {"gate", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"trans_b", AttrKind::Bool, false, true, true}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& g = c.inputs[2];
+            if (x.dtype != DType::BF16 || w.dtype != DType::BF16 || g.dtype != DType::BF16 ||
+                x.rank != 2 || w.rank != 2 || g.rank != 1 ||
+                x.dims[1] != w.dims[1] || g.dims[0] != w.dims[0] || x.dims[0] <= 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_adapter_down@v2: shape/dtype mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[1].dims[0]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    //   core.dory2_adapter_up@v2: y[m,n] = bf16(res[m,n] + bf16(x @ w^T)[m,n]).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "dory2_adapter_up"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"w", dtype_bit(DType::BF16), false, false},
+            {"res", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"trans_b", AttrKind::Bool, false, true, true}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& r = c.inputs[2];
+            if (x.dtype != DType::BF16 || w.dtype != DType::BF16 || r.dtype != DType::BF16 ||
+                x.rank != 2 || w.rank != 2 || r.rank != 2 ||
+                x.dims[1] != w.dims[1] || x.dims[0] != r.dims[0] || w.dims[0] != r.dims[1] || x.dims[0] <= 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.dory2_adapter_up@v2: shape/dtype mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[1].dims[0]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
     //   core.relu2_rwht_quant_a8@v2: fused 1-pass relu(x)^2 -> RWHT-128 -> INT8x4 + FP32 scale (K=12288).
     {
         OpSchema s;

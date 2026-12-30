@@ -1890,6 +1890,7 @@ from dory2_ops import (
     make_dory2_mul_vec_launcher,
     make_dory2_state_exit_launcher,
     make_dory2_adaln_adapter_launcher,
+    make_dory2_adapter_linear_wmma_launcher,
     make_relu2_rwht_quant_a8_launcher,
 )
 from dflash2 import (
@@ -2023,6 +2024,7 @@ FACTORIES = {
     "dory2_mul_vec": make_dory2_mul_vec_launcher,
     "dory2_state_exit": make_dory2_state_exit_launcher,
     "dory2_adaln_adapter": make_dory2_adaln_adapter_launcher,
+    "dory2_adapter_linear_wmma": make_dory2_adapter_linear_wmma_launcher,
     "relu2_rwht_quant_a8": make_relu2_rwht_quant_a8_launcher,
     "dflash2_dconv": make_dflash2_dconv_launcher,
     "dflash2_topk": make_dflash2_topk_launcher,
