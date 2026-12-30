@@ -47,6 +47,7 @@ void print_usage() {
         "  --conf-threshold <f>    Draft confidence threshold\n"
         "  --no-draft              Disable speculative drafting (force AR)\n"
         "  --kv-dtype <bf16|int8>  KV cache dtype (default: bf16)\n"
+        "  --last-loop             Dory2: share 1 KV slot across loops (last-loop KV, 2.5x smaller at K=4)\n"
         "  --expert-cache-gb <f>   Offload routed MoE experts to pinned RAM with VRAM LRU cache budget (GB); omit for resident\n"
         "  --les-k <auto|0|n>      Look-ahead expert prefetch top-K (default: auto; 0=off, max 32)\n"
         "  --les-max-copy <n>      Cap speculative LES H2D copies per layer (default: 0=auto-tuned)\n"
@@ -113,6 +114,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefix-cache" && i + 1 < argc) prefix_cache_path = argv[++i];
         else if (a == "--vision" && i + 1 < argc) ecfg.vision_path = argv[++i];
         else if (a == "--kv-dtype" && i + 1 < argc) ecfg.kv_dtype = argv[++i];
+        else if (a == "--last-loop") ecfg.last_loop = true;
         else if (a == "--expert-cache-gb" && i + 1 < argc) ecfg.expert_cache_gb = std::strtod(argv[++i], nullptr);
         else if (a == "--les-k" && i + 1 < argc) {
             const std::string v = argv[++i];

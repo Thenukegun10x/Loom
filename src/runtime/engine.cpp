@@ -6824,7 +6824,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 const int lv = std::atoi(el);
                 if (lv >= 1 && lv <= 8) d2_loops = static_cast<uint32_t>(lv);
             }
-            bool d2_last_kv = (s.cfg.recurrent_kv_cache_mode == "last_loop");
+            bool d2_last_kv = s.eng_cfg.last_loop || (s.cfg.recurrent_kv_cache_mode == "last_loop");
             if (const char* ek = std::getenv("LOOM_DORY2_KV_MODE"); ek && ek[0]) {
                 if (std::string(ek) == "last_loop") d2_last_kv = true;
                 else if (std::string(ek) == "per_loop") d2_last_kv = false;
