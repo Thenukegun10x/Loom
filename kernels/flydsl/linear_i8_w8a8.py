@@ -1523,7 +1523,7 @@ def _emit_wmma_i8_tile(
                 xsv = XS[mr_g]
                 row_off = mr_g * N
                 for rn in range_constexpr(reg_n):
-                    Y[row_off + nr_gs[rn]] = (_i32_to_f32(acc_final[rm][rn][e]) * (xsv * wsvs[rn])).to(fx.BFloat16)
+                    Y[row_off + nr_gs[rn]] = ((_i32_to_f32(acc_final[rm][rn][e]) * xsv) * wsvs[rn]).to(fx.BFloat16)
         scf.yield_([])
     with ir.InsertionPoint(if_ep.else_block):
         for rn in range_constexpr(reg_n):
