@@ -69,6 +69,24 @@ const char* plane_suffix(MoETensorKind k) {
     }
 }
 
+const char* lfm2_plane_suffix(MoETensorKind k) {
+    switch (k) {
+        case MoETensorKind::GateW:      return "feed_forward.experts.w1.weight";
+        case MoETensorKind::GateS:      return "feed_forward.experts.w1.weight.scales";
+        case MoETensorKind::UpW:        return "feed_forward.experts.w3.weight";
+        case MoETensorKind::UpS:        return "feed_forward.experts.w3.weight.scales";
+        case MoETensorKind::DownW:      return "feed_forward.experts.w2.weight";
+        case MoETensorKind::DownS:      return "feed_forward.experts.w2.weight.scales";
+        case MoETensorKind::GateCB:     return "feed_forward.experts.w1.weight.codebook";
+        case MoETensorKind::UpCB:       return "feed_forward.experts.w3.weight.codebook";
+        case MoETensorKind::DownCB:     return "feed_forward.experts.w2.weight.codebook";
+        case MoETensorKind::GateSmooth: return "feed_forward.experts.w1.weight.smooth";
+        case MoETensorKind::UpSmooth:   return "feed_forward.experts.w3.weight.smooth";
+        case MoETensorKind::DownSmooth: return "feed_forward.experts.w2.weight.smooth";
+        default: return "";
+    }
+}
+
 const char* inkling_plane_suffix(MoETensorKind k) {
     switch (k) {
         case MoETensorKind::GateW: return "mlp.experts.w13_weight";
@@ -97,20 +115,37 @@ bool read_exact_at(std::ifstream& in, uint64_t offset, void* dst, size_t bytes) 
 bool ExpertTier::is_routed_expert_tensor(std::string_view name) {
     constexpr std::string_view kPrefix = "model.layers.";
     if (name.rfind(kPrefix, 0) != 0) return false;
-    constexpr std::string_view kNeedle = ".mlp.experts.";
-    if (name.find(kNeedle, kPrefix.size()) == std::string_view::npos) return false;
-    return name.ends_with(".gate_proj.weight") ||
-           name.ends_with(".gate_proj.weight.scales") ||
-           name.ends_with(".gate_proj.weight.codebook") ||
-           name.ends_with(".gate_proj.weight.smooth") ||
-           name.ends_with(".up_proj.weight") ||
-           name.ends_with(".up_proj.weight.scales") ||
-           name.ends_with(".up_proj.weight.codebook") ||
-           name.ends_with(".up_proj.weight.smooth") ||
-           name.ends_with(".down_proj.weight") ||
-           name.ends_with(".down_proj.weight.scales") ||
-           name.ends_with(".down_proj.weight.codebook") ||
-           name.ends_with(".down_proj.weight.smooth");
+    constexpr std::string_view kMlpNeedle = ".mlp.experts.";
+    if (name.find(kMlpNeedle, kPrefix.size()) != std::string_view::npos) {
+        return name.ends_with(".gate_proj.weight") ||
+               name.ends_with(".gate_proj.weight.scales") ||
+               name.ends_with(".gate_proj.weight.codebook") ||
+               name.ends_with(".gate_proj.weight.smooth") ||
+               name.ends_with(".up_proj.weight") ||
+               name.ends_with(".up_proj.weight.scales") ||
+               name.ends_with(".up_proj.weight.codebook") ||
+               name.ends_with(".up_proj.weight.smooth") ||
+               name.ends_with(".down_proj.weight") ||
+               name.ends_with(".down_proj.weight.scales") ||
+               name.ends_with(".down_proj.weight.codebook") ||
+               name.ends_with(".down_proj.weight.smooth");
+    }
+    constexpr std::string_view kLfmNeedle = ".feed_forward.experts.";
+    if (name.find(kLfmNeedle, kPrefix.size()) != std::string_view::npos) {
+        return name.ends_with(".w1.weight") ||
+               name.ends_with(".w1.weight.scales") ||
+               name.ends_with(".w1.weight.codebook") ||
+               name.ends_with(".w1.weight.smooth") ||
+               name.ends_with(".w2.weight") ||
+               name.ends_with(".w2.weight.scales") ||
+               name.ends_with(".w2.weight.codebook") ||
+               name.ends_with(".w2.weight.smooth") ||
+               name.ends_with(".w3.weight") ||
+               name.ends_with(".w3.weight.scales") ||
+               name.ends_with(".w3.weight.codebook") ||
+               name.ends_with(".w3.weight.smooth");
+    }
+    return false;
 }
 
 bool ExpertTier::is_inkling_offload_tensor(std::string_view name, uint32_t nvfp4_layer_end) {
@@ -640,13 +675,18 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     top_k_ = cfg.num_experts_per_tok;
     first_moe_layer_ = cfg.num_hidden_layers;
     const bool inkling_i8 = cfg.is_inkling2_loop();
+    const bool lfm2_moe = cfg.is_lfm2_moe();
+    auto suf_fn = [&](MoETensorKind k) -> const char* {
+        if (inkling_i8) return inkling_plane_suffix(k);
+        return lfm2_moe ? lfm2_plane_suffix(k) : plane_suffix(k);
+    };
     n_planes_ = inkling_i8 ? 4u : 6u;
     bool planes_detected = inkling_i8;
 
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
         if (inkling_i8 && l < cfg.nvfp4_layer_end) continue;
         const std::string prefix = (inkling_i8 ? "model.llm.layers." : "model.layers.") + std::to_string(l) + ".";
-        const char* p0 = inkling_i8 ? inkling_plane_suffix(MoETensorKind::GateW) : plane_suffix(MoETensorKind::GateW);
+        const char* p0 = suf_fn(MoETensorKind::GateW);
         const LoomTensorEntry* g = find_tndx(container, prefix + p0);
         if (!g) continue;
         const bool ok_dt = inkling_i8 ? (g->dtype == DType::INT8)
@@ -661,9 +701,9 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                 bool any_per_exp_sm = false;
                 for (uint32_t l2 = l; l2 < cfg.num_hidden_layers; ++l2) {
                     const std::string p2 = "model.layers." + std::to_string(l2) + ".";
-                    const LoomTensorEntry* gs = find_tndx(container, p2 + plane_suffix(MoETensorKind::GateSmooth));
-                    const LoomTensorEntry* us = find_tndx(container, p2 + plane_suffix(MoETensorKind::UpSmooth));
-                    const LoomTensorEntry* ds = find_tndx(container, p2 + plane_suffix(MoETensorKind::DownSmooth));
+                    const LoomTensorEntry* gs = find_tndx(container, p2 + suf_fn(MoETensorKind::GateSmooth));
+                    const LoomTensorEntry* us = find_tndx(container, p2 + suf_fn(MoETensorKind::UpSmooth));
+                    const LoomTensorEntry* ds = find_tndx(container, p2 + suf_fn(MoETensorKind::DownSmooth));
                     if ((gs && gs->rank == 2 && gs->dims[0] == static_cast<int64_t>(n_experts_)) ||
                         (us && us->rank == 2 && us->dims[0] == static_cast<int64_t>(n_experts_)) ||
                         (ds && ds->rank == 2 && ds->dims[0] == static_cast<int64_t>(n_experts_))) {
@@ -682,7 +722,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
         size_t exact = 0;
         for (size_t k = 0; k < n_planes_; ++k) {
             const MoETensorKind tk = static_cast<MoETensorKind>(k);
-            const char* suf = inkling_i8 ? inkling_plane_suffix(tk) : plane_suffix(tk);
+            const char* suf = suf_fn(tk);
             const LoomTensorEntry* te = find_tndx(container, prefix + suf);
             const bool is_opt_smooth = (!inkling_i8 && n_planes_ == 12u && k >= 9u);
             if (!te) {
@@ -983,12 +1023,16 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                                      "--gpu-paging on requires mapped pinned host slab, 16B-aligned planes, and scratch_slots=0");
             }
         } else {
-            const bool copy_ok =
-                (loom_aot_flydsl_expert_copy_batch_i32_gfx1201__module_init() == FLYDSL_AOT_SUCCESS) &&
-                (loom_aot_flydsl_expert_copy_batch_i32_gfx1201__module_load(-1) == FLYDSL_AOT_SUCCESS);
-            const bool plan_ok =
-                (loom_aot_flydsl_expert_page_plan_i32_gfx1201__module_init() == FLYDSL_AOT_SUCCESS) &&
-                (loom_aot_flydsl_expert_page_plan_i32_gfx1201__module_load(-1) == FLYDSL_AOT_SUCCESS);
+            const int32_t copy_init_rc = loom_aot_flydsl_expert_copy_batch_i32_gfx1201__module_init();
+            const int32_t copy_load_rc = (copy_init_rc == FLYDSL_AOT_SUCCESS)
+                                             ? loom_aot_flydsl_expert_copy_batch_i32_gfx1201__module_load(-1)
+                                             : copy_init_rc;
+            const int32_t plan_init_rc = loom_aot_flydsl_expert_page_plan_i32_gfx1201__module_init();
+            const int32_t plan_load_rc = (plan_init_rc == FLYDSL_AOT_SUCCESS)
+                                             ? loom_aot_flydsl_expert_page_plan_i32_gfx1201__module_load(-1)
+                                             : plan_init_rc;
+            const bool copy_ok = (copy_init_rc == FLYDSL_AOT_SUCCESS) && (copy_load_rc == FLYDSL_AOT_SUCCESS);
+            const bool plan_ok = (plan_init_rc == FLYDSL_AOT_SUCCESS) && (plan_load_rc == FLYDSL_AOT_SUCCESS);
             if (copy_ok && plan_ok) {
                 constexpr size_t kPlanes = static_cast<size_t>(MoETensorKind::Count);
                 const size_t h2p_ints = static_cast<size_t>(n_moe_layers_) * kPlanes * 7u;
@@ -1094,8 +1138,18 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                     }
                 }
             } else if (tier_cfg.gpu_paging == 1) {
+                int cur_dev = -1;
+                (void)hipGetDevice(&cur_dev);
+                const hipError_t le = hipGetLastError();
+                const std::string msg =
+                    "ExpertTier failed loading GPU paging kernels (dev=" + std::to_string(cur_dev) +
+                    " copy_init=" + std::to_string(copy_init_rc) +
+                    " copy_load=" + std::to_string(copy_load_rc) +
+                    " plan_init=" + std::to_string(plan_init_rc) +
+                    " plan_load=" + std::to_string(plan_load_rc) +
+                    " hip=" + hipGetErrorString(le) + ")";
                 release();
-                return Status::error(StatusCode::BackendError, "ExpertTier failed loading GPU paging kernels");
+                return Status::error(StatusCode::BackendError, msg);
             }
         }
     }
@@ -1236,6 +1290,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
                 const uint8_t* src_e = layer_host + static_cast<size_t>(s) * lm.expert_blob_bytes;
                 for (size_t k = 0; k < n_planes_; ++k) {
                     const PlaneInfo& pi = lm.planes[k];
+                    if (pi.expert_bytes == 0u) continue;
                     uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(s) * pi.expert_bytes;
                     he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
                     if (he != hipSuccess) {
@@ -1482,6 +1537,7 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
             const uint8_t* src_e = layer_host + static_cast<size_t>(op.expert) * lm.expert_blob_bytes;
             for (size_t k = 0; k < n_planes_; ++k) {
                 const PlaneInfo& pi = lm.planes[k];
+                if (pi.expert_bytes == 0u) continue;
                 uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(op.slot) * pi.expert_bytes;
                 he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
                 if (he != hipSuccess) {
@@ -1548,6 +1604,7 @@ Status ExpertTier::prepare_and_remap(uint32_t moe_idx, void* topk_ids_dev,
                 const uint8_t* src_e = n_host + static_cast<size_t>(op.expert) * nlm.expert_blob_bytes;
                 for (size_t k = 0; k < n_planes_; ++k) {
                     const PlaneInfo& pi = nlm.planes[k];
+                    if (pi.expert_bytes == 0u) continue;
                     uint8_t* dst = n_vram + pi.vram_offset + static_cast<size_t>(op.slot) * pi.expert_bytes;
                     he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
                     if (he != hipSuccess) {
