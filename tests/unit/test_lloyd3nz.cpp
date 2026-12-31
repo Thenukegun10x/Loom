@@ -687,6 +687,51 @@ void run_moe_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hip
                     g, rb2, smooth2_mode, static_cast<long long>(M), static_cast<long long>(E), static_cast<long long>(TK),
                     eg_mp, eg_part);
         CHECK(eg_mp < 1e-2 && eg_part < 1e-2);
+
+        // Grouped w2 with shared input (per_slot=false): X[M,H] -> [M,TK,I].
+        std::vector<float> g_ref(static_cast<size_t>(M * TK * I));
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t s = 0; s < TK; ++s) {
+                const int64_t slot = m * TK + s;
+                const int64_t e = ids[static_cast<size_t>(slot)];
+                std::vector<float> xm(x_f.begin() + m * H, x_f.begin() + (m + 1) * H);
+                const auto gv = matmul_nt(xm, w1.wd[static_cast<size_t>(e)], 1, I, H);
+                std::copy(gv.begin(), gv.end(), g_ref.begin() + slot * I);
+            }
+        }
+        uint16_t* d_g_g = nullptr;
+        CHECK(hipMalloc(&d_g_g, static_cast<size_t>(M * TK * I) * 2u) == hipSuccess);
+        {
+            const OpSchema* sc = opset.resolve("core", "lloyd3nz_moe_w2_grouped", 2);
+            CHECK(sc != nullptr);
+            AttrMap a;
+            a.set("group_size", static_cast<int64_t>(g));
+            a.set("per_slot", false);
+            std::vector<TensorDesc> ins = {
+                TensorDesc::make_dense(DType::BF16, {M, H}), TensorDesc::make_dense(DType::INT32, {M, TK}),
+                TensorDesc::make_dense(DType::INT32, {M * TK}), TensorDesc::make_dense(DType::INT32, {E + 1}),
+                TensorDesc::make_packed_lloyd3nz({E, I, H}), TensorDesc::make_dense(DType::FP8_E4M3, {E, I, H / g}), TensorDesc::make_dense(DType::FP32, {E, 4}),
+            };
+            std::vector<TensorDesc> outs = {TensorDesc::make_dense(DType::BF16, {M, TK, I})};
+            KernelMatchQuery q; q.op_id = sc->id; q.arch = "gfx1201"; q.device = DeviceType::Hip; q.inputs = &ins; q.outputs = &outs; q.attrs = &a;
+            const KernelEntry* ke = kernels.select(q, sc->qualified_name());
+            CHECK(ke != nullptr);
+            if (ke) {
+                void* bufs[8] = {d_x, d_ids, d_sorted, d_offs, d_w1, d_ws1, d_cb1, d_g_g};
+                LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = 7u; ctx.outputs = outs.data(); ctx.num_outputs = 1u; ctx.attrs = &a;
+                CHECK(ke->launch(bufs, ctx).is_ok());
+            }
+        }
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        const auto gg = download(d_g_g, static_cast<size_t>(M * TK * I));
+        std::vector<float> fg(gg.size());
+        for (size_t i = 0; i < fg.size(); ++i) fg[i] = bf16_to_f32(gg[i]);
+        const double eg_shared = rel_l2(g_ref, fg);
+        std::printf("[%s] moe_grouped_shared g=%u M=%lld E=%lld TK=%lld rel=%.5f\n",
+                    eg_shared < 1e-2 ? "PASS" : "FAIL",
+                    g, static_cast<long long>(M), static_cast<long long>(E), static_cast<long long>(TK), eg_shared);
+        CHECK(eg_shared < 1e-2);
+        (void)hipFree(d_g_g);
         (void)hipFree(d_sorted); (void)hipFree(d_offs);
         (void)hipFree(d_mp_g); (void)hipFree(d_part_g);
     }

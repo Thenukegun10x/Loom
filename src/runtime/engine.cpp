@@ -439,7 +439,12 @@ Status emit_mixed_moe_projection(
         a.set("group_size", g);
         a.set("per_slot", x_is_slots);
         std::vector<uint32_t> o;
-        if (Status st = gb.add_node("core", "lloyd3nz_moe_w2", {xp, topk_ids, w_tid, ws_tid, cb_tid}, 1, a, {}, o); !st) return st;
+        if (grouped && (N % 128) == 0 && (K % 128) == 0) {
+            if (Status st = gb.add_node("core", "lloyd3nz_moe_w2_grouped",
+                    {xp, topk_ids, sorted_slot, expert_offsets, w_tid, ws_tid, cb_tid}, 1, a, {}, o); !st) return st;
+        } else if (Status st = gb.add_node("core", "lloyd3nz_moe_w2", {xp, topk_ids, w_tid, ws_tid, cb_tid}, 1, a, {}, o); !st) {
+            return st;
+        }
         out_tid = o[0];
         return Status::ok();
     }
@@ -1356,20 +1361,46 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 std::vector<uint32_t> xp13;
                 if (Status st = gb.add_node("core", "lloyd3nz_act_prep", p13_ins, 1, p13a, {}, xp13); !st) return st;
 
+                const WeightTensor* l3_wg_wt = weights.find(eg_n);
+                const int64_t l3_I = (l3_wg_wt && l3_wg_wt->desc.rank == 3) ? l3_wg_wt->desc.dims[1] : 0;
+                const int64_t l3_H = (l3_wg_wt && l3_wg_wt->desc.rank == 3) ? l3_wg_wt->desc.dims[2] : 0;
+                const bool l3_grouped = (!use_tier || full_stage_experts) && M >= 16u &&
+                    (l3_I % 128) == 0 && (l3_H % 128) == 0 &&
+                    (l3g.g == 32 || l3g.g == 64) && (l3d.g == 32 || l3d.g == 64);
+                uint32_t l3_sorted = kInvalidId, l3_offsets = kInvalidId;
+                if (l3_grouped) {
+                    AttrMap aa;
+                    aa.set("num_experts", num_e);
+                    std::vector<uint32_t> eo_pair;
+                    if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
+                    l3_sorted = eo_pair[0];
+                    l3_offsets = eo_pair[1];
+                }
+
                 AttrMap w13a;
                 w13a.set("group_size", l3g.g);
                 w13a.set("per_slot", false);
                 w13a.set("rot_block", l3d.rb);
                 w13a.set("rot_seed", l3d.seed);
-                std::vector<uint32_t> w13_ins = {xp13[0], topk_ids, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu};
-                if (sm_ed != kInvalidId) w13_ins.push_back(sm_ed);
+                std::vector<uint32_t> w13_ins;
                 std::vector<uint32_t> xp2;
-                if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu_prep", w13_ins, 1, w13a, {}, xp2); !st) return st;
+                if (l3_grouped) {
+                    w13_ins = {xp13[0], topk_ids, l3_sorted, l3_offsets, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu};
+                    if (sm_ed != kInvalidId) w13_ins.push_back(sm_ed);
+                    if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu_prep_grouped", w13_ins, 1, w13a, {}, xp2); !st) return st;
+                } else {
+                    w13_ins = {xp13[0], topk_ids, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu};
+                    if (sm_ed != kInvalidId) w13_ins.push_back(sm_ed);
+                    if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu_prep", w13_ins, 1, w13a, {}, xp2); !st) return st;
+                }
 
                 AttrMap w2a;
                 w2a.set("group_size", l3d.g);
                 std::vector<uint32_t> part_o;
-                if (Status st = gb.add_node("core", "lloyd3nz_moe_w2",
+                if (l3_grouped) {
+                    if (Status st = gb.add_node("core", "lloyd3nz_moe_w2_grouped",
+                            {xp2[0], topk_ids, l3_sorted, l3_offsets, w_ed, ws_ed, cb_ed}, 1, w2a, {}, part_o); !st) return st;
+                } else if (Status st = gb.add_node("core", "lloyd3nz_moe_w2",
                         {xp2[0], topk_ids, w_ed, ws_ed, cb_ed}, 1, w2a, {}, part_o); !st) return st;
                 if (Status st = gb.add_node("core", "moe_weighted_reduce", {part_o[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
                 mlp_out = tmp[0];
@@ -1442,7 +1473,20 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 // independent quant configs): run each routed projection through its own kernel.
                 uint32_t mg_t = 0, mu_t = 0, md_t = 0;
                 uint32_t moe_sorted = kInvalidId, moe_offsets = kInvalidId;
-                if (M >= 64u) {  // grouped (sorted) tiles amortize weight loads; too coarse for tiny M
+                bool l3_mixed_grouped = false;
+                if (M >= 16u) {
+                    for (const std::string* wn : {&eg_n, &eu_n, &ed_n}) {
+                        const WeightTensor* wt = weights.find(*wn);
+                        if (!wt || wt->desc.rank != 3 || wt->desc.dtype != DType::LLOYD3NZ || !loom_c) continue;
+                        const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(*wn);
+                        if (qe && (qe->group_size == 32 || qe->group_size == 64) &&
+                            (wt->desc.dims[1] % 128) == 0 && (wt->desc.dims[2] % 128) == 0) {
+                            l3_mixed_grouped = true;
+                            break;
+                        }
+                    }
+                }
+                if (M >= 64u || l3_mixed_grouped) {  // grouped (sorted) tiles amortize weight loads; too coarse for tiny M
                     AttrMap aa;
                     aa.set("num_experts", num_e);
                     std::vector<uint32_t> eo_pair;
@@ -3795,7 +3839,7 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                 const WeightTensor* l3_wg_wt = weights.find(eg_n);
                 const int64_t l3_I = (l3_wg_wt && l3_wg_wt->desc.rank == 3) ? l3_wg_wt->desc.dims[1] : 0;
                 const int64_t l3_H = (l3_wg_wt && l3_wg_wt->desc.rank == 3) ? l3_wg_wt->desc.dims[2] : 0;
-                const bool l3_grouped = !use_tier && M >= 16u &&
+                const bool l3_grouped = (!use_tier || full_stage_experts) && M >= 16u &&
                     (l3_I % 128) == 0 && (l3_H % 128) == 0 &&
                     (l3g_g == 32 || l3g_g == 64) && (l3d_g == 32 || l3d_g == 64);
                 uint32_t l3_sorted = kInvalidId, l3_offsets = kInvalidId;
@@ -3906,7 +3950,20 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                 uint32_t mg_t = 0, mu_t = 0, md_t = 0;
                 std::vector<uint32_t> mid_v, red_v;
                 uint32_t moe_sorted = kInvalidId, moe_offsets = kInvalidId;
-                if (M >= 64u) {  // grouped (sorted) tiles amortize weight loads; too coarse for tiny M
+                bool l3_mixed_grouped = false;
+                if (M >= 16u) {
+                    for (const std::string* wn : {&eg_n, &eu_n, &ed_n}) {
+                        const WeightTensor* wt = weights.find(*wn);
+                        if (!wt || wt->desc.rank != 3 || wt->desc.dtype != DType::LLOYD3NZ || !loom_c) continue;
+                        const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(*wn);
+                        if (qe && (qe->group_size == 32 || qe->group_size == 64) &&
+                            (wt->desc.dims[1] % 128) == 0 && (wt->desc.dims[2] % 128) == 0) {
+                            l3_mixed_grouped = true;
+                            break;
+                        }
+                    }
+                }
+                if (M >= 64u || l3_mixed_grouped) {  // grouped (sorted) tiles amortize weight loads; too coarse for tiny M
                     AttrMap aa;
                     aa.set("num_experts", num_e);
                     std::vector<uint32_t> eo_pair;
