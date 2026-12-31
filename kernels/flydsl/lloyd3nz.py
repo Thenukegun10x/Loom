@@ -625,6 +625,162 @@ def _dot_row_lloyd3nz_f32(
     return _warp_sum_f32(res[0])
 
 
+def _dot_row_lloyd3nz_v_f32(
+    x_d, a_atom, x_vec_base: fx.Int32,
+    W: fx.Pointer, WS: fx.Pointer, w_row_base: fx.Int32, ws_row_base: fx.Int32,
+    n_chunks: fx.Int32, lane: fx.Int32, shift_g: int,
+    c0: fx.Float32, c1: fx.Float32, c2: fx.Float32, c3: fx.Float32,
+):
+    """Wave32 LLOYD3NZ row dot with vectorized Int32x4 X loads."""
+    m3 = fx.Int32(0x03030303)
+    m1 = fx.Int32(0x01010101)
+    mask_lo2 = fx.Int32(3)
+    mask_lo1 = fx.Int32(1)
+
+    def _chunk_body(c, accs):
+        acc = accs[0]
+        wb = w_row_base + c * fx.Int32(3)
+        w0 = W[wb]
+        w1 = W[wb + fx.Int32(1)]
+        w2 = W[wb + fx.Int32(2)]
+        sc = _load_e4m3_f32(WS, ws_row_base + _shrui_i32(c, shift_g))
+        xv_base = x_vec_base + c * fx.Int32(4)
+        xvecs = [
+            _load_vec(a_atom, 4, fx.Int32, x_d, xv_base + fx.Int32(v))
+            for v in range_constexpr(4)
+        ]
+        dot32 = fx.Float32(0.0)
+        for q in range_constexpr(8):
+            mw = w0 if q < 4 else w1
+            q_sh = (q & 3) * 2
+            m4 = (_shrui_i32(mw, q_sh) if q_sh > 0 else mw) & m3
+            s4 = _shrui_i32(w2, q) & m1
+            xvw = xvecs[q >> 1]
+            xv0 = xvw[(q & 1) * 2]
+            xv1 = xvw[(q & 1) * 2 + 1]
+            x0, x1 = _decode_bf16x2_to_f32x2(xv0)
+            x2, x3 = _decode_bf16x2_to_f32x2(xv1)
+            x_tup = (x0, x1, x2, x3)
+            for bi in range_constexpr(4):
+                mi = (_shrui_i32(m4, bi * 8) if bi > 0 else m4) & mask_lo2
+                si = (_shrui_i32(s4, bi * 8) if bi > 0 else s4) & mask_lo1
+                wv = _lut4_signed_f32(mi, si, c0, c1, c2, c3)
+                dot32 = dot32 + wv * x_tup[bi]
+        return [acc + dot32 * sc]
+
+    res = _scf_for(lane, n_chunks, fx.Int32(32), [fx.Float32(0.0)], _chunk_body)
+    return _warp_sum_f32(res[0])
+
+
+def _dot_row_lloyd3nz_lut_v_f32(
+    x_d, a_atom, x_vec_base: fx.Int32, lut_ptr,
+    W: fx.Pointer, WS: fx.Pointer, w_row_base: fx.Int32, ws_row_base: fx.Int32,
+    n_chunks: fx.Int32, lane: fx.Int32, shift_g: int,
+):
+    """Wave32 LLOYD3NZ row dot using an 8-entry signed codebook LUT in shared memory."""
+    m3 = fx.Int32(0x03030303)
+    m1 = fx.Int32(0x01010101)
+    mask_lo2 = fx.Int32(3)
+    mask_lo1 = fx.Int32(1)
+
+    def _chunk_body(c, accs):
+        acc = accs[0]
+        wb = w_row_base + c * fx.Int32(3)
+        w0 = W[wb]
+        w1 = W[wb + fx.Int32(1)]
+        w2 = W[wb + fx.Int32(2)]
+        sc = _load_e4m3_f32(WS, ws_row_base + _shrui_i32(c, shift_g))
+        xv_base = x_vec_base + c * fx.Int32(4)
+        xvecs = [
+            _load_vec(a_atom, 4, fx.Int32, x_d, xv_base + fx.Int32(v))
+            for v in range_constexpr(4)
+        ]
+        dot32 = fx.Float32(0.0)
+        for q in range_constexpr(8):
+            mw = w0 if q < 4 else w1
+            q_sh = (q & 3) * 2
+            m4 = (_shrui_i32(mw, q_sh) if q_sh > 0 else mw) & m3
+            s4 = _shrui_i32(w2, q) & m1
+            xvw = xvecs[q >> 1]
+            xv0 = xvw[(q & 1) * 2]
+            xv1 = xvw[(q & 1) * 2 + 1]
+            x0, x1 = _decode_bf16x2_to_f32x2(xv0)
+            x2, x3 = _decode_bf16x2_to_f32x2(xv1)
+            x_tup = (x0, x1, x2, x3)
+            for bi in range_constexpr(4):
+                mi = (_shrui_i32(m4, bi * 8) if bi > 0 else m4) & mask_lo2
+                si = (_shrui_i32(s4, bi * 8) if bi > 0 else s4) & mask_lo1
+                wv = (lut_ptr + (mi | (si << fx.Int32(2)))).load(fx.Float32)
+                dot32 = dot32 + wv * x_tup[bi]
+        return [acc + dot32 * sc]
+
+    res = _scf_for(lane, n_chunks, fx.Int32(32), [fx.Float32(0.0)], _chunk_body)
+    return _warp_sum_f32(res[0])
+
+
+def _dot_row_lloyd3nz_pair_lut_v_f32(
+    x_d, a_atom, x_vec_base: fx.Int32, lut_ptr,
+    W1: fx.Pointer, WS1: fx.Pointer, w1_row_base: fx.Int32, ws1_row_base: fx.Int32,
+    W3: fx.Pointer, WS3: fx.Pointer, w3_row_base: fx.Int32, ws3_row_base: fx.Int32,
+    n_chunks: fx.Int32, lane: fx.Int32, shift_g: int,
+):
+    """Pair (gate + up) wave32 dot using a 16-entry signed codebook LUT in shared memory."""
+    m3 = fx.Int32(0x03030303)
+    m1 = fx.Int32(0x01010101)
+    mask_lo2 = fx.Int32(3)
+    mask_lo1 = fx.Int32(1)
+
+    def _chunk_body(c, accs):
+        ag = accs[0]
+        au = accs[1]
+        wb1 = w1_row_base + c * fx.Int32(3)
+        wb3 = w3_row_base + c * fx.Int32(3)
+        w10 = W1[wb1]
+        w11 = W1[wb1 + fx.Int32(1)]
+        w12 = W1[wb1 + fx.Int32(2)]
+        w30 = W3[wb3]
+        w31 = W3[wb3 + fx.Int32(1)]
+        w32 = W3[wb3 + fx.Int32(2)]
+        ws_i = _shrui_i32(c, shift_g)
+        sc1 = _load_e4m3_f32(WS1, ws1_row_base + ws_i)
+        sc3 = _load_e4m3_f32(WS3, ws3_row_base + ws_i)
+        xv_base = x_vec_base + c * fx.Int32(4)
+        xvecs = [
+            _load_vec(a_atom, 4, fx.Int32, x_d, xv_base + fx.Int32(v))
+            for v in range_constexpr(4)
+        ]
+        dg = fx.Float32(0.0)
+        du = fx.Float32(0.0)
+        for q in range_constexpr(8):
+            mw1 = w10 if q < 4 else w11
+            mw3 = w30 if q < 4 else w31
+            q_sh = (q & 3) * 2
+            m41 = (_shrui_i32(mw1, q_sh) if q_sh > 0 else mw1) & m3
+            m43 = (_shrui_i32(mw3, q_sh) if q_sh > 0 else mw3) & m3
+            s41 = _shrui_i32(w12, q) & m1
+            s43 = _shrui_i32(w32, q) & m1
+            xvw = xvecs[q >> 1]
+            xv0 = xvw[(q & 1) * 2]
+            xv1 = xvw[(q & 1) * 2 + 1]
+            x0, x1 = _decode_bf16x2_to_f32x2(xv0)
+            x2, x3 = _decode_bf16x2_to_f32x2(xv1)
+            x_tup = (x0, x1, x2, x3)
+            for bi in range_constexpr(4):
+                mi1 = (_shrui_i32(m41, bi * 8) if bi > 0 else m41) & mask_lo2
+                si1 = (_shrui_i32(s41, bi * 8) if bi > 0 else s41) & mask_lo1
+                wv1 = (lut_ptr + (mi1 | (si1 << fx.Int32(2)))).load(fx.Float32)
+                mi3 = (_shrui_i32(m43, bi * 8) if bi > 0 else m43) & mask_lo2
+                si3 = (_shrui_i32(s43, bi * 8) if bi > 0 else s43) & mask_lo1
+                wv3 = (lut_ptr + fx.Int32(8) + (mi3 | (si3 << fx.Int32(2)))).load(fx.Float32)
+                xv = x_tup[bi]
+                dg = dg + wv1 * xv
+                du = du + wv3 * xv
+        return [ag + dg * sc1, au + du * sc3]
+
+    res = _scf_for(lane, n_chunks, fx.Int32(32), [fx.Float32(0.0), fx.Float32(0.0)], _chunk_body)
+    return _warp_sum_f32(res[0]), _warp_sum_f32(res[1])
+
+
 def make_lloyd3nz_rmsnorm_act_prep_launcher(dtype_str: str = "bf16", rot_block: int = 128):
     """Fused RMSNorm(x, w_norm, eps) -> optional / fp16(D[k]) -> optional RWHT-128 -> BF16 [M, K]."""
     assert dtype_str == "bf16"
@@ -845,32 +1001,35 @@ def make_lloyd3nz_qkv_launcher(dtype_str: str = "bf16", group_size: int = 32):
         row_m = fx.block_idx.y
         z = fx.Int32(0)
         n_tot = NQ + NK + NV
+        x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * _shrui_i32(K, 1), 1)))
+        x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
 
         if (g_row < n_tot) & (row_m < M):
             n_chunks = _shrui_i32(K, 5)
             w_row_words = n_chunks * fx.Int32(3)
             ws_row_bytes = _shrui_i32(K, shift_k_g)
-            x_row_base = row_m * _shrui_i32(K, 1)
+            x_vec_base = row_m * _shrui_i32(K, 3)
 
             if g_row < NQ:
-                tot = _dot_row_lloyd3nz_f32(
-                    X, WQ, WSQ, x_row_base, g_row * w_row_words, g_row * ws_row_bytes,
+                tot = _dot_row_lloyd3nz_v_f32(
+                    x_d, a_atom, x_vec_base, WQ, WSQ, g_row * w_row_words, g_row * ws_row_bytes,
                     n_chunks, lane, shift_g, CBQ[0], CBQ[1], CBQ[2], CBQ[3],
                 )
                 if lane == z:
                     YQ[row_m * NQ + g_row] = tot.to(fx.BFloat16)
             elif g_row < (NQ + NK):
                 rn = g_row - NQ
-                tot = _dot_row_lloyd3nz_f32(
-                    X, WK, WSK, x_row_base, rn * w_row_words, rn * ws_row_bytes,
+                tot = _dot_row_lloyd3nz_v_f32(
+                    x_d, a_atom, x_vec_base, WK, WSK, rn * w_row_words, rn * ws_row_bytes,
                     n_chunks, lane, shift_g, CBK[0], CBK[1], CBK[2], CBK[3],
                 )
                 if lane == z:
                     YK[row_m * NK + rn] = tot.to(fx.BFloat16)
             else:
                 rn = g_row - (NQ + NK)
-                tot = _dot_row_lloyd3nz_f32(
-                    X, WV, WSV, x_row_base, rn * w_row_words, rn * ws_row_bytes,
+                tot = _dot_row_lloyd3nz_v_f32(
+                    x_d, a_atom, x_vec_base, WV, WSV, rn * w_row_words, rn * ws_row_bytes,
                     n_chunks, lane, shift_g, CBV[0], CBV[1], CBV[2], CBV[3],
                 )
                 if lane == z:
@@ -1162,12 +1321,13 @@ def make_lloyd3nz_moe_w13_silu_prep_launcher(
     shift_k_g = 5 if group_size == 32 else 6
 
     if rot_block == 128:
-        warps_per_cta = 8
-        block_size = warps_per_cta * 32  # 256
+        warps_per_cta = 32
+        block_size = warps_per_cta * 32  # 1024
 
         @fx.struct
         class MidShared:
             mid: fx.Array[fx.Float32, 128, 16]
+            lut: fx.Array[fx.Float32, 16, 16]
 
         @flyc.kernel(known_block_size=[block_size, 1, 1])
         def _moe_w13_prep_r128_kernel(
@@ -1199,6 +1359,11 @@ def make_lloyd3nz_moe_w13_silu_prep_launcher(
             z = fx.Int32(0)
             smem = fx.SharedAllocator().allocate(MidShared).peek()
             mid_lds = smem.mid
+            lut_lds = smem.lut
+            x_rows = (x_per_slot != z).select(M * top_k, M)
+            x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(x_rows * _shrui_i32(H, 1), 1)))
+            x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+            a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
 
             if (c_idx < c_per_row) & (slot < slots):
                 e = TOPK_IDS[slot]
@@ -1207,29 +1372,25 @@ def make_lloyd3nz_moe_w13_silu_prep_launcher(
                 w_row_words = n_chunks * fx.Int32(3)
                 ws_row_bytes = _shrui_i32(H, shift_k_g)
                 x_row_idx = (x_per_slot != z).select(slot, slot // top_k)
-                x_row_base = x_row_idx * _shrui_i32(H, 1)
+                x_vec_base = x_row_idx * _shrui_i32(H, 3)
                 cb_base = e * fx.Int32(4)
-                c10 = CB1[cb_base]
-                c11 = CB1[cb_base + fx.Int32(1)]
-                c12 = CB1[cb_base + fx.Int32(2)]
-                c13 = CB1[cb_base + fx.Int32(3)]
-                c30 = CB3[cb_base]
-                c31 = CB3[cb_base + fx.Int32(1)]
-                c32 = CB3[cb_base + fx.Int32(2)]
-                c33 = CB3[cb_base + fx.Int32(3)]
+                if tid < fx.Int32(8):
+                    mi4 = tid & fx.Int32(3)
+                    sgn = (tid >= fx.Int32(4)).select(fx.Float32(-1.0), fx.Float32(1.0))
+                    (lut_lds.ptr + tid).store((CB1[cb_base + mi4] * sgn).ir_value())
+                    (lut_lds.ptr + fx.Int32(8) + tid).store((CB3[cb_base + mi4] * sgn).ir_value())
+                _wg_barrier()
                 log2e = fx.Float32(1.4426950408889634)
 
                 def _row_body(ri, st):
                     row_i = c_base + ri
                     w_base = (e * I + row_i) * w_row_words
                     ws_base = (e * I + row_i) * ws_row_bytes
-                    g_val = _dot_row_lloyd3nz_f32(
-                        X, W1, WS1, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
-                        c10, c11, c12, c13,
-                    )
-                    u_val = _dot_row_lloyd3nz_f32(
-                        X, W3, WS3, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
-                        c30, c31, c32, c33,
+                    g_val, u_val = _dot_row_lloyd3nz_pair_lut_v_f32(
+                        x_d, a_atom, x_vec_base, lut_lds.ptr,
+                        W1, WS1, w_base, ws_base,
+                        W3, WS3, w_base, ws_base,
+                        n_chunks, lane, shift_g,
                     )
                     if lane == z:
                         sig = fx.Float32(1.0) / (fx.Float32(1.0) + fmath.exp2((-g_val) * log2e))
@@ -1301,6 +1462,10 @@ def make_lloyd3nz_moe_w13_silu_prep_launcher(
     warps_per_cta = 4
     block_size = warps_per_cta * 32
 
+    @fx.struct
+    class W13R0DecodeShared:
+        lut: fx.Array[fx.Float32, 16, 16]
+
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _moe_w13_prep_r0_kernel(
         X: fx.Pointer,         # BF16 [M, H] or [M*TK, H] (int32)
@@ -1329,25 +1494,35 @@ def make_lloyd3nz_moe_w13_silu_prep_launcher(
         slot = fx.block_idx.y
         slots = M * top_k
         z = fx.Int32(0)
+        x_rows = (x_per_slot != z).select(M * top_k, M)
+        x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(x_rows * _shrui_i32(H, 1), 1)))
+        x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+        smem = fx.SharedAllocator().allocate(W13R0DecodeShared).peek()
+        lut_lds = smem.lut
+        e = TOPK_IDS[slot]
+        cb_base = e * fx.Int32(4)
+        if tid < fx.Int32(8):
+            mi4 = tid & fx.Int32(3)
+            sgn = (tid >= fx.Int32(4)).select(fx.Float32(-1.0), fx.Float32(1.0))
+            (lut_lds.ptr + tid).store((CB1[cb_base + mi4] * sgn).ir_value())
+            (lut_lds.ptr + fx.Int32(8) + tid).store((CB3[cb_base + mi4] * sgn).ir_value())
+        _wg_barrier()
 
         if (row_i < I) & (slot < slots):
-            e = TOPK_IDS[slot]
             n_chunks = _shrui_i32(H, 5)
             w_row_words = n_chunks * fx.Int32(3)
             ws_row_bytes = _shrui_i32(H, shift_k_g)
             x_row_idx = (x_per_slot != z).select(slot, slot // top_k)
-            x_row_base = x_row_idx * _shrui_i32(H, 1)
+            x_vec_base = x_row_idx * _shrui_i32(H, 3)
             w_base = (e * I + row_i) * w_row_words
             ws_base = (e * I + row_i) * ws_row_bytes
-            cb_base = e * fx.Int32(4)
 
-            g_val = _dot_row_lloyd3nz_f32(
-                X, W1, WS1, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
-                CB1[cb_base], CB1[cb_base + fx.Int32(1)], CB1[cb_base + fx.Int32(2)], CB1[cb_base + fx.Int32(3)],
-            )
-            u_val = _dot_row_lloyd3nz_f32(
-                X, W3, WS3, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
-                CB3[cb_base], CB3[cb_base + fx.Int32(1)], CB3[cb_base + fx.Int32(2)], CB3[cb_base + fx.Int32(3)],
+            g_val, u_val = _dot_row_lloyd3nz_pair_lut_v_f32(
+                x_d, a_atom, x_vec_base, lut_lds.ptr,
+                W1, WS1, w_base, ws_base,
+                W3, WS3, w_base, ws_base,
+                n_chunks, lane, shift_g,
             )
             if lane == z:
                 log2e = fx.Float32(1.4426950408889634)
@@ -1408,6 +1583,10 @@ def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32)
     shift_g = 0 if group_size == 32 else 1
     shift_k_g = 5 if group_size == 32 else 6
 
+    @fx.struct
+    class W2DecodeShared:
+        lut: fx.Array[fx.Float32, 8, 16]
+
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _moe_w2_kernel(
         X: fx.Pointer,        # BF16 [M, I] or [M*TK, I] (int32)
@@ -1428,21 +1607,31 @@ def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32)
         row_h = fx.block_idx.x * fx.Int32(warps_per_cta) + warp
         slot = fx.block_idx.y
         z = fx.Int32(0)
+        smem = fx.SharedAllocator().allocate(W2DecodeShared).peek()
+        lut_lds = smem.lut
+        e = TOPK_IDS[slot]
+        cb_base = e * fx.Int32(4)
+        if tid < fx.Int32(8):
+            mi4 = tid & fx.Int32(3)
+            sgn = (tid >= fx.Int32(4)).select(fx.Float32(-1.0), fx.Float32(1.0))
+            (lut_lds.ptr + tid).store((CB2[cb_base + mi4] * sgn).ir_value())
+        _wg_barrier()
+        x_rows = (x_per_slot != z).select(SLOTS, SLOTS // TK)
+        x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(x_rows * _shrui_i32(I, 1), 1)))
+        x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
 
         if (row_h < H) & (slot < SLOTS):
-            e = TOPK_IDS[slot]
             n_chunks = _shrui_i32(I, 5)
             w_row_words = n_chunks * fx.Int32(3)
             ws_row_bytes = _shrui_i32(I, shift_k_g)
             x_row_idx = (x_per_slot != z).select(slot, slot // TK)
-            x_row_base = x_row_idx * _shrui_i32(I, 1)
+            x_vec_base = x_row_idx * _shrui_i32(I, 3)
             w_base = (e * H + row_h) * w_row_words
             ws_base = (e * H + row_h) * ws_row_bytes
-            cb_base = e * fx.Int32(4)
 
-            tot = _dot_row_lloyd3nz_f32(
-                X, W2, WS2, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
-                CB2[cb_base], CB2[cb_base + fx.Int32(1)], CB2[cb_base + fx.Int32(2)], CB2[cb_base + fx.Int32(3)],
+            tot = _dot_row_lloyd3nz_lut_v_f32(
+                x_d, a_atom, x_vec_base, lut_lds.ptr, W2, WS2, w_base, ws_base, n_chunks, lane, shift_g,
             )
             if lane == z:
                 PART[slot * H + row_h] = tot.to(fx.BFloat16)
