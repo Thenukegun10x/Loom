@@ -19,6 +19,12 @@ struct KvCacheConfig {
     uint32_t head_dim = 0;
     DType dtype = DType::BF16;
     uint32_t max_batch_tokens = 512;
+    // Optional per-layer capacity (e.g. sliding-window layers allocate a fixed ring).
+    // Empty => every layer uses max_seq_len. Capacity must be in [1, max_seq_len].
+    std::vector<uint32_t> layer_max_seq;
+    // Optional per-layer ring flag (logical positions wrap modulo capacity).
+    // Empty => every layer is non-ring (absolute positions).
+    std::vector<uint8_t> layer_ring;
 };
 
 class KvCache {
@@ -53,6 +59,11 @@ public:
     void* seq_len_ptr() const { return seq_len_ptr_; }
     void* pos_ids_ptr() const { return pos_ids_ptr_; }
 
+    uint32_t layer_capacity(uint32_t layer) const;
+    bool layer_is_ring(uint32_t layer) const;
+    TensorDesc layer_kv_desc(uint32_t layer) const;
+    TensorDesc layer_kv_scale_desc(uint32_t layer) const;
+
     TensorDesc kv_desc() const;
     TensorDesc kv_scale_desc() const;
     bool is_int8() const { return cfg_.dtype == DType::INT8; }
@@ -74,6 +85,11 @@ private:
     size_t kv_scale_half_bytes_ = 0;
     size_t total_bytes_ = 0;
     int32_t cursor_ = 0;
+    std::vector<uint32_t> layer_caps_;
+    std::vector<uint8_t> layer_ring_;
+    std::vector<size_t> layer_offsets_;
+    std::vector<size_t> layer_half_bytes_;
+    std::vector<size_t> layer_scale_half_bytes_;
 };
 
 // Host-side physical VRAM page allocator (NO host RAM offloading).

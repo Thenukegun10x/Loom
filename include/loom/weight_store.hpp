@@ -57,6 +57,12 @@ struct ModelConfig {
     double mlp_gate_softcap = 4.0;
     double mlp_up_softcap = 25.0;
     double final_logit_softcapping = 30.0;
+    // Muse Glimmer (muse_glimmer) text extensions.
+    double post_norm_eps = 1e-8;
+    double qk_scale_factor = 1.0;
+    double output_multiplier = 1.0;
+    bool centered_rmsnorm = false;
+    std::vector<double> layer_rope_theta; // per-layer RoPE theta; 0 => NoPE; empty => cfg.rope_theta
     uint32_t loop_core_start = 0;
     uint32_t loop_core_end = 0;
     uint32_t loop_num_passes = 1;
@@ -94,7 +100,16 @@ struct ModelConfig {
     bool is_lfm3() const { return model_type == "lfm3"; }
     bool is_lfm2_moe() const { return model_type == "lfm2_moe"; }
     bool is_dory2() const { return model_type == "dory2"; }
+    bool is_muse_glimmer() const { return model_type == "muse_glimmer"; }
     bool is_lfm_hybrid() const { return is_lfm3() || is_lfm2_moe(); }
+    double rope_theta_for_layer(uint32_t l) const {
+        if (l < layer_rope_theta.size()) return layer_rope_theta[l];
+        return rope_theta;
+    }
+    bool layer_is_nope(uint32_t l) const {
+        if (l < layer_rope_theta.size()) return layer_rope_theta[l] == 0.0;
+        return no_rope;
+    }
     // layer_kinds value 3 is Dory2's GDP linear_attention sublayer.
     uint8_t dory2_layer_kind(uint32_t l) const {
         return l < layer_kinds.size() ? layer_kinds[l] : static_cast<uint8_t>(0);

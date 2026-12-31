@@ -1153,22 +1153,22 @@ def make_inkling_softcap_launcher(dtype_str: str = "bf16"):
     block_size = 256
 
     @flyc.kernel
-    def _softcap_kernel(X: fx.Pointer, Y: fx.Pointer, N: fx.Int32, cap: fx.Float32):
+    def _softcap_kernel(X: fx.Pointer, Y: fx.Pointer, N: fx.Int32, cap: fx.Float32, scale: fx.Float32):
         i = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
         if i < N:
-            v = X[i].to(fx.Float32)
+            v = X[i].to(fx.Float32) * scale
             Y[i] = (cap * _tanh_f32(v / cap)).to(fx.BFloat16)
 
     @flyc.jit
-    def launch(X: fx.Pointer, Y: fx.Pointer, N: fx.Int32, cap: fx.Float32,
+    def launch(X: fx.Pointer, Y: fx.Pointer, N: fx.Int32, cap: fx.Float32, scale: fx.Float32,
                stream: fx.Stream = fx.Stream(None)):
         gx = (N + fx.Int32(block_size - 1)) // fx.Int32(block_size)
-        _softcap_kernel(X, Y, N, cap).launch(
+        _softcap_kernel(X, Y, N, cap, scale).launch(
             grid=(fx.max(gx, fx.Int32(1)), 1, 1), block=(block_size, 1, 1), stream=stream)
 
     def sample_args():
         pb = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
-        return (pb, pb, fx.Int32(200058), fx.Float32(30.0), fx.Stream(None))
+        return (pb, pb, fx.Int32(200058), fx.Float32(30.0), fx.Float32(1.0), fx.Stream(None))
 
     return launch, sample_args
 

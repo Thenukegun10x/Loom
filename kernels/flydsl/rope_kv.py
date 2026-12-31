@@ -70,8 +70,10 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         HKV: fx.Int32,
         D: fx.Int32,
         KV_CAP: fx.Int32,
+        ROPE_CAP: fx.Int32,
         interleaved: fx.Int32,
         tree_mode: fx.Int32,
+        ring: fx.Int32,
     ):
         m = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -79,8 +81,9 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         total_h = HQ + HKV
         pos = POS[m]
         rot_pos = (tree_mode != 0).select(pos - m + TREE_DEPTH[m], pos)
-        valid_pos = (pos >= 0) & (pos < KV_CAP)
-        valid_rot = (rot_pos >= 0) & (rot_pos < KV_CAP)
+        slot = (ring != 0).select(pos % KV_CAP, pos)
+        valid_pos = (pos >= 0) & ((ring != 0) | (pos < KV_CAP))
+        valid_rot = (rot_pos >= 0) & (rot_pos < ROPE_CAP)
 
         if interleaved == 0 and half_d == 64:
             # Fast D=128 non-interleaved wave32 path (100% 128-bit BufferCopy128b, zero LDS, zero barriers).
@@ -91,8 +94,8 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
 
             if m < M and h_idx < total_h:
                 atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
-                cos_t = fx.rocdl.make_buffer_tensor(fx.make_view(COS, fx.make_layout(KV_CAP * 64, 1)))
-                sin_t = fx.rocdl.make_buffer_tensor(fx.make_view(SIN, fx.make_layout(KV_CAP * 64, 1)))
+                cos_t = fx.rocdl.make_buffer_tensor(fx.make_view(COS, fx.make_layout(ROPE_CAP * 64, 1)))
+                sin_t = fx.rocdl.make_buffer_tensor(fx.make_view(SIN, fx.make_layout(ROPE_CAP * 64, 1)))
                 cos_d = fx.logical_divide(cos_t, fx.make_layout(vec_w, 1))
                 sin_d = fx.logical_divide(sin_t, fx.make_layout(vec_w, 1))
                 cs_vidx = rot_pos * vecs_per_half + vd
@@ -125,7 +128,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
                     kc_d = fx.logical_divide(kc_t, fx.make_layout(vec_w, 1))
                     vc_d = fx.logical_divide(vc_t, fx.make_layout(vec_w, 1))
                     src_v = (m * HKV + hk) * (2 * vecs_per_half) + vd
-                    dst_v = (pos * HKV + hk) * (2 * vecs_per_half) + vd
+                    dst_v = (slot * HKV + hk) * (2 * vecs_per_half) + vd
 
                     kx0 = _load_vec(atom, vec_w, elem_ty, k_d, src_v)
                     kx1 = _load_vec(atom, vec_w, elem_ty, k_d, src_v + vecs_per_half)
@@ -147,8 +150,8 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
 
             if m < M and h_idx < total_h:
                 atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), ebits)
-                cos_t = fx.rocdl.make_buffer_tensor(fx.make_view(COS, fx.make_layout(KV_CAP * 32, 1)))
-                sin_t = fx.rocdl.make_buffer_tensor(fx.make_view(SIN, fx.make_layout(KV_CAP * 32, 1)))
+                cos_t = fx.rocdl.make_buffer_tensor(fx.make_view(COS, fx.make_layout(ROPE_CAP * 32, 1)))
+                sin_t = fx.rocdl.make_buffer_tensor(fx.make_view(SIN, fx.make_layout(ROPE_CAP * 32, 1)))
                 cos_d = fx.logical_divide(cos_t, fx.make_layout(vec_w, 1))
                 sin_d = fx.logical_divide(sin_t, fx.make_layout(vec_w, 1))
                 cs_vidx = rot_pos * vecs_per_half + vd
@@ -181,7 +184,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
                     kc_d = fx.logical_divide(kc_t, fx.make_layout(vec_w, 1))
                     vc_d = fx.logical_divide(vc_t, fx.make_layout(vec_w, 1))
                     src_v = (m * HKV + hk) * (2 * vecs_per_half) + vd
-                    dst_v = (pos * HKV + hk) * (2 * vecs_per_half) + vd
+                    dst_v = (slot * HKV + hk) * (2 * vecs_per_half) + vd
 
                     kx0 = _load_vec(atom, vec_w, elem_ty, k_d, src_v)
                     kx1 = _load_vec(atom, vec_w, elem_ty, k_d, src_v + vecs_per_half)
@@ -224,7 +227,7 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
                 elif valid_pos:
                     hk = h_idx - HQ
                     src_base = (m * HKV + hk) * D
-                    dst_base = (pos * HKV + hk) * D
+                    dst_base = (slot * HKV + hk) * D
                     for d in fx.range(tid, half_d, 32):
                         o0 = d
                         o1 = d + half_d
@@ -259,8 +262,10 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
         HKV: fx.Int32,
         D: fx.Int32,
         KV_CAP: fx.Int32,
+        ROPE_CAP: fx.Int32,
         interleaved: fx.Int32,
         tree_mode: fx.Int32,
+        ring: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         total_h = HQ + HKV
@@ -275,7 +280,8 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
             ((interleaved == 0) & (D == 64)).select(fast_grid_y_64, total_h),
         )
         _rope_kv_append_kernel(
-            Q, K, V, COS, SIN, POS, TREE_DEPTH, KC, VC, QO, M, HQ, HKV, D, KV_CAP, interleaved, tree_mode
+            Q, K, V, COS, SIN, POS, TREE_DEPTH, KC, VC, QO, M, HQ, HKV, D,
+            KV_CAP, ROPE_CAP, interleaved, tree_mode, ring
         ).launch(
             grid=(M, grid_y, 1),
             block=(32, 1, 1),
@@ -299,6 +305,8 @@ def make_rope_kv_append_launcher(dtype_str: str = "bf16"):
             fx.Int32(2),
             fx.Int32(128),
             fx.Int32(4096),
+            fx.Int32(4096),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Int32(0),
             fx.Stream(None),

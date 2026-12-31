@@ -7,9 +7,13 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -143,6 +147,221 @@ Status build_decode_step_graph(const OpsetRegistry& opset,
     return gb.finalize(out_graph);
 }
 
+uint16_t f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float bf16_to_f32(uint16_t h) {
+    const uint32_t u = static_cast<uint32_t>(h) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+Status build_hybrid_attn_graph(const OpsetRegistry& opset,
+                               int64_t m,
+                               int64_t hq,
+                               int64_t hkv,
+                               int64_t d,
+                               int64_t kv_cap,
+                               int64_t rope_cap,
+                               int64_t sliding_window,
+                               bool ring,
+                               Graph& out_graph) {
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t q = 0, kn = 0, vn = 0, cs = 0, sn = 0, kc = 0, vc = 0, pos = 0, seq = 0;
+    if (Status st = gb.add_input("q", TensorDesc::make_dense(DType::BF16, {m, hq, d}), q); !st) return st;
+    if (Status st = gb.add_input("k_new", TensorDesc::make_dense(DType::BF16, {m, hkv, d}), kn); !st) return st;
+    if (Status st = gb.add_input("v_new", TensorDesc::make_dense(DType::BF16, {m, hkv, d}), vn); !st) return st;
+    if (Status st = gb.add_input("cos", TensorDesc::make_dense(DType::BF16, {rope_cap, d / 2}), cs); !st) return st;
+    if (Status st = gb.add_input("sin", TensorDesc::make_dense(DType::BF16, {rope_cap, d / 2}), sn); !st) return st;
+    if (Status st = gb.add_input("k_cache", TensorDesc::make_dense(DType::BF16, {kv_cap, hkv, d}), kc); !st) return st;
+    if (Status st = gb.add_input("v_cache", TensorDesc::make_dense(DType::BF16, {kv_cap, hkv, d}), vc); !st) return st;
+    if (Status st = gb.add_input("pos_ids", TensorDesc::make_dense(DType::INT32, {m}), pos); !st) return st;
+    if (Status st = gb.add_input("seq_len", TensorDesc::make_dense(DType::INT32, {1}), seq); !st) return st;
+
+    AttrMap ra;
+    ra.set("head_dim", d);
+    ra.set("interleaved", false);
+    ra.set("ring", ring);
+    std::vector<uint32_t> qrot;
+    if (Status st = gb.add_node("core", "rope_kv_append", {q, kn, vn, cs, sn, pos, kc, vc}, 1, ra, {}, qrot); !st) return st;
+
+    AttrMap sa;
+    sa.set("scale", 0.0);
+    sa.set("causal", true);
+    sa.set("sliding_window", sliding_window);
+    sa.set("ring", ring);
+    std::vector<uint32_t> y;
+    if (Status st = gb.add_node("core", "sdpa_kv", {qrot[0], kc, vc, seq}, 1, sa, {}, y); !st) return st;
+    if (Status st = gb.mark_output(y[0], "y"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+int test_ring_kv_parity(const OpsetRegistry& opset, const KernelRegistry& kernels) {
+    constexpr int64_t HQ = 8, HKV = 2, D = 128, ROPE_CAP = 96;
+    constexpr int64_t SW = 16;
+    constexpr int64_t RING_CAP = 48; // >= SW + max_step (16)
+    constexpr int64_t FULL_CAP = 96;
+
+    KvCacheConfig rcfg;
+    rcfg.num_layers = 1;
+    rcfg.max_seq_len = static_cast<uint32_t>(FULL_CAP);
+    rcfg.num_kv_heads = static_cast<uint32_t>(HKV);
+    rcfg.head_dim = static_cast<uint32_t>(D);
+    rcfg.dtype = DType::BF16;
+    rcfg.max_batch_tokens = 16;
+    rcfg.layer_max_seq = {static_cast<uint32_t>(RING_CAP)};
+    rcfg.layer_ring = {1u};
+
+    KvCacheConfig fcfg = rcfg;
+    fcfg.layer_max_seq = {static_cast<uint32_t>(FULL_CAP)};
+    fcfg.layer_ring = {0u};
+
+    KvCache ring_kv, full_kv;
+    CHECK(KvCache::create(rcfg, ring_kv).is_ok());
+    CHECK(KvCache::create(fcfg, full_kv).is_ok());
+    CHECK(ring_kv.layer_capacity(0) == RING_CAP && ring_kv.layer_is_ring(0));
+    CHECK(full_kv.layer_capacity(0) == FULL_CAP && !full_kv.layer_is_ring(0));
+    CHECK(ring_kv.layer_kv_desc(0).dims[0] == RING_CAP);
+    CHECK(ring_kv.memory_bytes() < full_kv.memory_bytes());
+
+    hipStream_t stream = nullptr;
+    CHECK(hip_ok(hipStreamCreate(&stream), "ring hipStreamCreate"));
+
+    // Build cos/sin table [ROPE_CAP, D/2] on host.
+    std::vector<uint16_t> h_cos(static_cast<size_t>(ROPE_CAP * (D / 2)));
+    std::vector<uint16_t> h_sin(h_cos.size());
+    for (int64_t p = 0; p < ROPE_CAP; ++p) {
+        for (int64_t i = 0; i < D / 2; ++i) {
+            const double inv = std::pow(500000.0, -2.0 * static_cast<double>(i) / static_cast<double>(D));
+            const double ang = static_cast<double>(p) * inv;
+            h_cos[static_cast<size_t>(p * (D / 2) + i)] = f32_to_bf16(static_cast<float>(std::cos(ang)));
+            h_sin[static_cast<size_t>(p * (D / 2) + i)] = f32_to_bf16(static_cast<float>(std::sin(ang)));
+        }
+    }
+    void *d_cos = nullptr, *d_sin = nullptr;
+    CHECK(hip_ok(hipMalloc(&d_cos, h_cos.size() * 2u), "d_cos"));
+    CHECK(hip_ok(hipMalloc(&d_sin, h_sin.size() * 2u), "d_sin"));
+    CHECK(hip_ok(hipMemcpy(d_cos, h_cos.data(), h_cos.size() * 2u, hipMemcpyHostToDevice), "H2D cos"));
+    CHECK(hip_ok(hipMemcpy(d_sin, h_sin.data(), h_sin.size() * 2u, hipMemcpyHostToDevice), "H2D sin"));
+
+    const size_t max_q_bytes = static_cast<size_t>(16 * HQ * D) * 2u;
+    const size_t max_kv_bytes = static_cast<size_t>(16 * HKV * D) * 2u;
+    void *d_q = nullptr, *d_kn = nullptr, *d_vn = nullptr, *d_yf = nullptr, *d_yr = nullptr;
+    CHECK(hip_ok(hipMalloc(&d_q, max_q_bytes), "d_q"));
+    CHECK(hip_ok(hipMalloc(&d_kn, max_kv_bytes), "d_kn"));
+    CHECK(hip_ok(hipMalloc(&d_vn, max_kv_bytes), "d_vn"));
+    CHECK(hip_ok(hipMalloc(&d_yf, max_q_bytes), "d_yf"));
+    CHECK(hip_ok(hipMalloc(&d_yr, max_q_bytes), "d_yr"));
+
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    opts.enable_hip_graph = true;
+
+    auto compile_pair = [&](int64_t m, Executable& ef, std::unique_ptr<Bindings>& bf,
+                            Executable& er, std::unique_ptr<Bindings>& br) -> bool {
+        Graph gf, gr;
+        if (!build_hybrid_attn_graph(opset, m, HQ, HKV, D, FULL_CAP, ROPE_CAP, SW, false, gf).is_ok()) return false;
+        if (!build_hybrid_attn_graph(opset, m, HQ, HKV, D, RING_CAP, ROPE_CAP, SW, true, gr).is_ok()) return false;
+        if (!Executable::compile(gf, opset, kernels, opts, ef).is_ok()) return false;
+        if (!Executable::compile(gr, opset, kernels, opts, er).is_ok()) return false;
+        bf = std::make_unique<Bindings>(ef);
+        br = std::make_unique<Bindings>(er);
+        const bool ok =
+            bf->set_input(0, d_q).is_ok() && bf->set_input(1, d_kn).is_ok() && bf->set_input(2, d_vn).is_ok() &&
+            bf->set_input(3, d_cos).is_ok() && bf->set_input(4, d_sin).is_ok() &&
+            bf->set_input(5, full_kv.layer_k(0)).is_ok() && bf->set_input(6, full_kv.layer_v(0)).is_ok() &&
+            bf->set_input(7, full_kv.pos_ids_ptr()).is_ok() && bf->set_input(8, full_kv.seq_len_ptr()).is_ok() &&
+            bf->set_output(0, d_yf).is_ok() &&
+            br->set_input(0, d_q).is_ok() && br->set_input(1, d_kn).is_ok() && br->set_input(2, d_vn).is_ok() &&
+            br->set_input(3, d_cos).is_ok() && br->set_input(4, d_sin).is_ok() &&
+            br->set_input(5, ring_kv.layer_k(0)).is_ok() && br->set_input(6, ring_kv.layer_v(0)).is_ok() &&
+            br->set_input(7, ring_kv.pos_ids_ptr()).is_ok() && br->set_input(8, ring_kv.seq_len_ptr()).is_ok() &&
+            br->set_output(0, d_yr).is_ok();
+        if (!ok) return false;
+        if (!ef.capture(*bf, stream).is_ok()) return false;
+        if (!er.capture(*br, stream).is_ok()) return false;
+        return true;
+    };
+
+    Executable ef16, er16, ef1, er1;
+    std::unique_ptr<Bindings> bf16, br16, bf1, br1;
+    CHECK(compile_pair(16, ef16, bf16, er16, br16));
+    CHECK(compile_pair(1, ef1, bf1, er1, br1));
+
+    uint32_t rng = 1234567u;
+    auto next_f = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>((rng >> 8) & 0xffffu) / 32768.0f) - 1.0f;
+    };
+    std::vector<uint16_t> hq(max_q_bytes / 2u), hk(max_kv_bytes / 2u), hv(max_kv_bytes / 2u);
+    std::vector<uint16_t> yf(max_q_bytes / 2u), yr(max_q_bytes / 2u);
+
+    float max_rel = 0.0f;
+    int32_t pos = 0;
+    auto run_step = [&](int64_t m) -> bool {
+        for (int64_t i = 0; i < m; ++i) {
+            for (int64_t h = 0; h < HQ; ++h)
+                for (int64_t d = 0; d < D; ++d) hq[static_cast<size_t>((i * HQ + h) * D + d)] = f32_to_bf16(next_f() * 0.25f);
+            for (int64_t h = 0; h < HKV; ++h)
+                for (int64_t d = 0; d < D; ++d) {
+                    hk[static_cast<size_t>((i * HKV + h) * D + d)] = f32_to_bf16(next_f() * 0.25f);
+                    hv[static_cast<size_t>((i * HKV + h) * D + d)] = f32_to_bf16(next_f() * 0.25f);
+                }
+        }
+        const size_t qb = static_cast<size_t>(m * HQ * D) * 2u;
+        const size_t kvb = static_cast<size_t>(m * HKV * D) * 2u;
+        if (hipMemcpyAsync(d_q, hq.data(), qb, hipMemcpyHostToDevice, stream) != hipSuccess) return false;
+        if (hipMemcpyAsync(d_kn, hk.data(), kvb, hipMemcpyHostToDevice, stream) != hipSuccess) return false;
+        if (hipMemcpyAsync(d_vn, hv.data(), kvb, hipMemcpyHostToDevice, stream) != hipSuccess) return false;
+        if (!full_kv.prepare_step(pos, static_cast<int32_t>(m), static_cast<int32_t>(m), stream).is_ok()) return false;
+        if (!ring_kv.prepare_step(pos, static_cast<int32_t>(m), static_cast<int32_t>(m), stream).is_ok()) return false;
+        Executable& ef = (m == 1) ? ef1 : ef16;
+        Executable& er = (m == 1) ? er1 : er16;
+        Bindings& bf = *((m == 1) ? bf1 : bf16);
+        Bindings& br = *((m == 1) ? br1 : br16);
+        if (!ef.run(bf, stream).is_ok()) return false;
+        if (!er.run(br, stream).is_ok()) return false;
+        if (hipMemcpy(yf.data(), d_yf, qb, hipMemcpyDeviceToHost) != hipSuccess) return false;
+        if (hipMemcpy(yr.data(), d_yr, qb, hipMemcpyDeviceToHost) != hipSuccess) return false;
+        for (size_t i = 0; i < qb / 2u; ++i) {
+            const float a = bf16_to_f32(yf[i]);
+            const float b = bf16_to_f32(yr[i]);
+            const float den = std::max(1e-3f, std::fabs(a));
+            const float rel = std::fabs(a - b) / den;
+            if (rel > max_rel) max_rel = rel;
+        }
+        pos += static_cast<int32_t>(m);
+        return true;
+    };
+
+    // Chunked prefill (M=16: tiled kernel) across the ring boundary, then decode (M=1: base kernel).
+    CHECK(run_step(16)); // pos 0..15
+    CHECK(run_step(16)); // pos 16..31
+    CHECK(run_step(16)); // pos 32..47
+    CHECK(run_step(16)); // pos 48..63 (wraps ring cap 48)
+    for (int i = 0; i < 8; ++i) CHECK(run_step(1));
+    std::printf("[ring_kv] max rel err vs full cache = %.6g\n", max_rel);
+    CHECK(max_rel < 0.02f);
+
+    (void)hipFree(d_cos);
+    (void)hipFree(d_sin);
+    (void)hipFree(d_q);
+    (void)hipFree(d_kn);
+    (void)hipFree(d_vn);
+    (void)hipFree(d_yf);
+    (void)hipFree(d_yr);
+    (void)hipStreamDestroy(stream);
+    std::printf("[PASS] KvCache ring-capacity hybrid SWA append + attention parity\n");
+    return 0;
+}
+
 int test_kv_smoke(const OpsetRegistry& opset, const KernelRegistry& kernels) {
     constexpr uint32_t HKV = 2, D = 128, HQ = 16, KV_CAP = 512;
     KvCacheConfig cfg;
@@ -216,7 +435,7 @@ int test_kv_smoke(const OpsetRegistry& opset, const KernelRegistry& kernels) {
     (void)hipFree(d_vn);
     (void)hipStreamDestroy(stream);
     std::printf("[PASS] KvCache smoke, -1 padding mask, and RAW scheduler ordering checks\n");
-    TEST_MAIN_END();
+    return 0;
 }
 
 int run_parity_mode(const std::string& dir, const OpsetRegistry& opset, const KernelRegistry& kernels) {
@@ -356,5 +575,7 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::string(argv[1]) == "--parity-dir") {
         return run_parity_mode(argv[2], opset, kernels);
     }
-    return test_kv_smoke(opset, kernels);
+    if (test_kv_smoke(opset, kernels) != 0) return 1;
+    if (test_ring_kv_parity(opset, kernels) != 0) return 1;
+    TEST_MAIN_END();
 }

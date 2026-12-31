@@ -40,6 +40,11 @@ KvCache& KvCache::operator=(KvCache&& other) noexcept {
         kv_scale_half_bytes_ = other.kv_scale_half_bytes_;
         total_bytes_ = other.total_bytes_;
         cursor_ = other.cursor_;
+        layer_caps_ = std::move(other.layer_caps_);
+        layer_ring_ = std::move(other.layer_ring_);
+        layer_offsets_ = std::move(other.layer_offsets_);
+        layer_half_bytes_ = std::move(other.layer_half_bytes_);
+        layer_scale_half_bytes_ = std::move(other.layer_scale_half_bytes_);
 
         other.slab_ptr_ = nullptr;
         other.seq_len_ptr_ = nullptr;
@@ -50,6 +55,11 @@ KvCache& KvCache::operator=(KvCache&& other) noexcept {
         other.kv_scale_half_bytes_ = 0;
         other.total_bytes_ = 0;
         other.cursor_ = 0;
+        other.layer_caps_.clear();
+        other.layer_ring_.clear();
+        other.layer_offsets_.clear();
+        other.layer_half_bytes_.clear();
+        other.layer_scale_half_bytes_.clear();
     }
     return *this;
 }
@@ -86,16 +96,54 @@ Status KvCache::create(const KvCacheConfig& cfg, KvCache& out) {
         return Status::error(StatusCode::Unsupported, "INT8 KvCache currently requires head_dim == 128");
     }
 
-    const size_t elems_per_half = static_cast<size_t>(cfg.max_seq_len) *
-                                  static_cast<size_t>(cfg.num_kv_heads) *
-                                  static_cast<size_t>(cfg.head_dim);
-    const size_t half_bytes = align_up(elems_per_half * elem_bytes, kKvAlign);
+    if (!cfg.layer_max_seq.empty() && cfg.layer_max_seq.size() != cfg.num_layers) {
+        return Status::error(StatusCode::InvalidArg, "KvCacheConfig.layer_max_seq size must match num_layers");
+    }
+    if (!cfg.layer_ring.empty() && cfg.layer_ring.size() != cfg.num_layers) {
+        return Status::error(StatusCode::InvalidArg, "KvCacheConfig.layer_ring size must match num_layers");
+    }
+
+    std::vector<uint32_t> layer_caps(static_cast<size_t>(cfg.num_layers), cfg.max_seq_len);
+    std::vector<uint8_t> layer_ring(static_cast<size_t>(cfg.num_layers), 0u);
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+        if (!cfg.layer_max_seq.empty()) {
+            const uint32_t cap = cfg.layer_max_seq[l];
+            if (cap == 0 || cap > cfg.max_seq_len) {
+                return Status::error(StatusCode::InvalidArg, "KvCacheConfig.layer_max_seq out of range");
+            }
+            layer_caps[l] = cap;
+        }
+        if (!cfg.layer_ring.empty()) layer_ring[l] = cfg.layer_ring[l] ? 1u : 0u;
+    }
+
     // Persistent INT8 g32_fp16 layout: 4 FP16 scales (8 B) per [pos, hkv, 128] row.
-    const size_t scale_half_bytes = (cfg.dtype == DType::INT8)
-        ? align_up(static_cast<size_t>(cfg.max_seq_len) * static_cast<size_t>(cfg.num_kv_heads) * 4u * sizeof(uint16_t), kKvAlign)
-        : 0u;
-    const size_t layer_stride = (half_bytes + scale_half_bytes) * 2u;
-    const size_t kv_total = layer_stride * static_cast<size_t>(cfg.num_layers);
+    std::vector<size_t> layer_offsets(static_cast<size_t>(cfg.num_layers), 0u);
+    std::vector<size_t> layer_half_bytes(static_cast<size_t>(cfg.num_layers), 0u);
+    std::vector<size_t> layer_scale_half_bytes(static_cast<size_t>(cfg.num_layers), 0u);
+    size_t kv_total = 0;
+    size_t layer_stride = 0;
+    size_t half_bytes = 0;
+    size_t scale_half_bytes = 0;
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const size_t elems_per_half = static_cast<size_t>(layer_caps[l]) *
+                                      static_cast<size_t>(cfg.num_kv_heads) *
+                                      static_cast<size_t>(cfg.head_dim);
+        const size_t hb = align_up(elems_per_half * elem_bytes, kKvAlign);
+        const size_t shb = (cfg.dtype == DType::INT8)
+            ? align_up(static_cast<size_t>(layer_caps[l]) * static_cast<size_t>(cfg.num_kv_heads) *
+                           4u * sizeof(uint16_t), kKvAlign)
+            : 0u;
+        const size_t ls = (hb + shb) * 2u;
+        layer_offsets[l] = kv_total;
+        layer_half_bytes[l] = hb;
+        layer_scale_half_bytes[l] = shb;
+        kv_total += ls;
+        if (l == 0) {
+            layer_stride = ls;
+            half_bytes = hb;
+            scale_half_bytes = shb;
+        }
+    }
     const size_t pos_bytes = align_up(static_cast<size_t>(cfg.max_batch_tokens) * sizeof(int32_t), kKvAlign);
     const size_t ctrl_bytes = kKvAlign + pos_bytes;
     const size_t total = kv_total + ctrl_bytes;
@@ -123,6 +171,11 @@ Status KvCache::create(const KvCacheConfig& cfg, KvCache& out) {
     cache.layer_stride_bytes_ = layer_stride;
     cache.total_bytes_ = total;
     cache.cursor_ = 0;
+    cache.layer_caps_ = std::move(layer_caps);
+    cache.layer_ring_ = std::move(layer_ring);
+    cache.layer_offsets_ = std::move(layer_offsets);
+    cache.layer_half_bytes_ = std::move(layer_half_bytes);
+    cache.layer_scale_half_bytes_ = std::move(layer_scale_half_bytes);
 
     if (Status st = hip_status(hipMemset(cache.seq_len_ptr_, 0, sizeof(int32_t)), "KvCache init seq_len"); !st) {
         return st;
@@ -133,23 +186,51 @@ Status KvCache::create(const KvCacheConfig& cfg, KvCache& out) {
 
 void* KvCache::layer_k(uint32_t layer) const {
     if (!slab_ptr_ || layer >= cfg_.num_layers) return nullptr;
-    return static_cast<uint8_t*>(slab_ptr_) + static_cast<size_t>(layer) * layer_stride_bytes_;
+    return static_cast<uint8_t*>(slab_ptr_) + layer_offsets_[layer];
 }
 
 void* KvCache::layer_v(uint32_t layer) const {
     if (!slab_ptr_ || layer >= cfg_.num_layers) return nullptr;
-    return static_cast<uint8_t*>(slab_ptr_) + static_cast<size_t>(layer) * layer_stride_bytes_ + kv_half_bytes_;
+    return static_cast<uint8_t*>(slab_ptr_) + layer_offsets_[layer] + layer_half_bytes_[layer];
 }
 
 void* KvCache::layer_k_scale(uint32_t layer) const {
     if (!slab_ptr_ || !is_int8() || layer >= cfg_.num_layers) return nullptr;
-    return static_cast<uint8_t*>(slab_ptr_) + static_cast<size_t>(layer) * layer_stride_bytes_ + kv_half_bytes_ * 2u;
+    return static_cast<uint8_t*>(slab_ptr_) + layer_offsets_[layer] + layer_half_bytes_[layer] * 2u;
 }
 
 void* KvCache::layer_v_scale(uint32_t layer) const {
     if (!slab_ptr_ || !is_int8() || layer >= cfg_.num_layers) return nullptr;
-    return static_cast<uint8_t*>(slab_ptr_) + static_cast<size_t>(layer) * layer_stride_bytes_ +
-           kv_half_bytes_ * 2u + kv_scale_half_bytes_;
+    return static_cast<uint8_t*>(slab_ptr_) + layer_offsets_[layer] + layer_half_bytes_[layer] * 2u +
+           layer_scale_half_bytes_[layer];
+}
+
+uint32_t KvCache::layer_capacity(uint32_t layer) const {
+    if (layer >= layer_caps_.size()) return 0u;
+    return layer_caps_[layer];
+}
+
+bool KvCache::layer_is_ring(uint32_t layer) const {
+    if (layer >= layer_ring_.size()) return false;
+    return layer_ring_[layer] != 0u;
+}
+
+TensorDesc KvCache::layer_kv_desc(uint32_t layer) const {
+    const uint32_t cap = (layer < layer_caps_.size()) ? layer_caps_[layer] : cfg_.max_seq_len;
+    return TensorDesc::make_dense(
+        cfg_.dtype,
+        {static_cast<int64_t>(cap),
+         static_cast<int64_t>(cfg_.num_kv_heads),
+         static_cast<int64_t>(cfg_.head_dim)});
+}
+
+TensorDesc KvCache::layer_kv_scale_desc(uint32_t layer) const {
+    const uint32_t cap = (layer < layer_caps_.size()) ? layer_caps_[layer] : cfg_.max_seq_len;
+    return TensorDesc::make_dense(
+        DType::FP16,
+        {static_cast<int64_t>(cap),
+         static_cast<int64_t>(cfg_.num_kv_heads),
+         4});
 }
 
 TensorDesc KvCache::kv_desc() const {

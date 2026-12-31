@@ -590,7 +590,7 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
         Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
         HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
-        sliding_w: fx.Int32,
+        sliding_w: fx.Int32, ring: fx.Int32,
     ):
         m = fx.block_idx.x
         hq = fx.block_idx.y
@@ -598,7 +598,8 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         group = HQ // HKV
         hkv = hq // group
         S_k = SEQ_LEN[0]
-        s_clamped = fx.min(fx.max(S_k, fx.Int32(0)), KV_CAP)
+        s_raw = fx.max(S_k, fx.Int32(0))
+        s_clamped = (ring != 0).select(s_raw, fx.min(s_raw, KV_CAP))
         kv_start = fx.max(s_clamped - M, fx.Int32(0)) if causal != 0 else fx.Int32(0)
         q_abs = kv_start + m
         valid_kv = fx.min(q_abs + fx.Int32(1), s_clamped) if causal != 0 else s_clamped
@@ -631,8 +632,9 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         l_prev = fx.Float32(0.0)
         scale_l2 = scale * fx.Float32(_LOG2E)
 
+        slot = (ring != 0).select(lo_kv % KV_CAP, lo_kv)
         for j in fx.range(lo_kv, valid_kv, 1):
-            kv_vidx = (j * HKV + hkv) * 32 + lane
+            kv_vidx = (slot * HKV + hkv) * 32 + lane
             kv = fx.make_rmem_tensor(4, fx.BFloat16)
             fx.copy(atom_kv, fx.slice(k_div, (None, kv_vidx)), kv)
             kfv = fx.memref_load_vec(kv).to(fx.Float32)
@@ -651,6 +653,7 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
             o1 = o1 * alpha + p * vfv[1]
             o2 = o2 * alpha + p * vfv[2]
             o3 = o3 * alpha + p * vfv[3]
+            slot = (ring != 0).select((slot + fx.Int32(1) == KV_CAP).select(fx.Int32(0), slot + fx.Int32(1)), slot + fx.Int32(1))
 
         inv_l = fx.Float32(1.0) / l_prev
         out_f = fx.Vector.from_elements([o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l], fx.Float32)
@@ -663,11 +666,11 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
         Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
         Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
         HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
-        sliding_w: fx.Int32,
+        sliding_w: fx.Int32, ring: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         _sdpa_kv_kernel(
-            Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal, sliding_w
+            Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal, sliding_w, ring
         ).launch(grid=(fx.max(M, fx.Int32(1)), HQ, 1), block=(32, 1, 1), stream=stream)
 
     def sample_args():
@@ -678,7 +681,7 @@ def make_sdpa_kv_launcher(dtype_str: str = "bf16"):
             flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
             flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16),
             fx.Int32(1), fx.Int32(4096), fx.Int32(8), fx.Int32(2),
-            fx.Float32(0.0883883476), fx.Int32(1), fx.Int32(0), fx.Stream(None),
+            fx.Float32(0.0883883476), fx.Int32(1), fx.Int32(0), fx.Int32(0), fx.Stream(None),
         )
 
     return launch, sample_args
@@ -1677,7 +1680,7 @@ def make_sdpa_kv_tiled_launcher(dtype_str: str = "bf16", tile_k: int = 16):
         Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
         Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
         HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
-        sliding_w: fx.Int32,
+        sliding_w: fx.Int32, ring: fx.Int32,
     ):
         m = fx.block_idx.x
         kv_grp_blk = fx.block_idx.y
@@ -1692,7 +1695,8 @@ def make_sdpa_kv_tiled_launcher(dtype_str: str = "bf16", tile_k: int = 16):
         hq = hkv * group + g_off + warp
 
         S_k = SEQ_LEN[0]
-        s_clamped = fx.min(fx.max(S_k, fx.Int32(0)), KV_CAP)
+        s_raw = fx.max(S_k, fx.Int32(0))
+        s_clamped = (ring != 0).select(s_raw, fx.min(s_raw, KV_CAP))
         kv_start = fx.max(s_clamped - M, fx.Int32(0)) if causal != 0 else fx.Int32(0)
         q_abs = kv_start + m
         valid_kv = fx.min(q_abs + fx.Int32(1), s_clamped) if causal != 0 else s_clamped
@@ -1743,7 +1747,8 @@ def make_sdpa_kv_tiled_launcher(dtype_str: str = "bf16", tile_k: int = 16):
                 row = t_base + tk_idx
                 dst_vidx = tk_idx * 16 + load_c8
                 if row < valid_kv:
-                    src_vidx = (row * HKV + hkv) * 16 + load_c8
+                    row_slot = (ring != 0).select(row % KV_CAP, row)
+                    src_vidx = (row_slot * HKV + hkv) * 16 + load_c8
                     kv_vec = _load_vec(g_atom128, 8, elem_ty, k_div, src_vidx)
                     vv_vec = _load_vec(g_atom128, 8, elem_ty, v_div, src_vidx)
                     _store_vec(uni128, 8, elem_ty, kv_vec, sk_div, dst_vidx)
@@ -1793,11 +1798,11 @@ def make_sdpa_kv_tiled_launcher(dtype_str: str = "bf16", tile_k: int = 16):
         Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
         Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
         HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
-        sliding_w: fx.Int32,
+        sliding_w: fx.Int32, ring: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         grid_y = HQ // 4
-        _kernel(Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal, sliding_w).launch(
+        _kernel(Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal, sliding_w, ring).launch(
             grid=(fx.max(M, fx.Int32(1)), grid_y, 1),
             block=(128, 1, 1),
             stream=stream,
@@ -1809,7 +1814,7 @@ def make_sdpa_kv_tiled_launcher(dtype_str: str = "bf16", tile_k: int = 16):
         return (
             pb, pb, pb, pi, pb,
             fx.Int32(64), fx.Int32(4096), fx.Int32(16), fx.Int32(4),
-            fx.Float32(0.0883883476), fx.Int32(1), fx.Int32(0), fx.Stream(None),
+            fx.Float32(0.0883883476), fx.Int32(1), fx.Int32(0), fx.Int32(0), fx.Stream(None),
         )
 
     return launch, sample_args

@@ -1652,6 +1652,10 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
     cfg.mlp_gate_softcap = meta_f64("model.mlp_gate_softcap", 4.0);
     cfg.mlp_up_softcap = meta_f64("model.mlp_up_softcap", 25.0);
     cfg.final_logit_softcapping = meta_f64("model.final_logit_softcapping", 30.0);
+    cfg.post_norm_eps = meta_f64("model.post_norm_eps", cfg.rms_norm_eps);
+    cfg.qk_scale_factor = meta_f64("model.qk_scale_factor", 1.0);
+    cfg.output_multiplier = meta_f64("model.output_multiplier", 1.0);
+    cfg.centered_rmsnorm = meta_bool("model.centered_rmsnorm", cfg.is_muse_glimmer());
     cfg.loop_core_start = static_cast<uint32_t>(meta_u64("model.loop_core_start", 0));
     cfg.loop_core_end = static_cast<uint32_t>(meta_u64("model.loop_core_end", 0));
     cfg.loop_num_passes = static_cast<uint32_t>(meta_u64("model.loop_num_passes", 1));
@@ -1689,6 +1693,13 @@ Status LoomContainer::to_model_config(ModelConfig& out) const {
             else if (s == "sliding_attention") cfg.layer_kinds.push_back(2u);
             else if (s == "linear_attention") cfg.layer_kinds.push_back(3u); // Dory2 GDP
             else cfg.layer_kinds.push_back(0u);
+        }
+    }
+    if (cfg.is_muse_glimmer() && cfg.layer_kinds.size() == cfg.num_hidden_layers) {
+        // Muse Glimmer stores per-layer RoPE theta; full-attention layers are NoPE.
+        cfg.layer_rope_theta.assign(cfg.num_hidden_layers, 0.0);
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            cfg.layer_rope_theta[l] = (cfg.layer_kinds[l] == 2u) ? cfg.rope_theta : 0.0;
         }
     }
     if (meta_u64("model.rotary_dim", 0) > 0) {

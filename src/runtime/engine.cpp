@@ -5782,6 +5782,314 @@ Status build_inkling_lm_head_graph(const OpsetRegistry& opset,
     return gb.finalize(out_graph);
 }
 
+// Muse Glimmer (muse_glimmer) text decoder: nested weight prefix, centered
+// RMSNorm layers (4 norms/layer), weightless Q/K RMSNorm (Q scaled by
+// qk_scale_factor), separate per-element sigmoid attention gate, per-layer
+// sliding-window RoPE / full-attention NoPE, and hybrid SWA ring KV cache.
+Status build_muse_decoder_graph(const OpsetRegistry& opset,
+                                const ModelConfig& cfg,
+                                const WeightStore& weights,
+                                const LoomContainer* loom_c,
+                                KvCache& kv,
+                                uint32_t max_seq,
+                                uint32_t M,
+                                bool emit_lm_head,
+                                void* d_tok_ids,
+                                void* d_cos,
+                                void* d_sin,
+                                void* d_ones_h,
+                                void* d_ones_d,
+                                void* d_qscale_d,
+                                Graph& out_graph,
+                                std::vector<InputBind>& out_binds,
+                                void* d_greedy_tok = nullptr,
+                                void* d_emb_in = nullptr) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    uint32_t next_in = 0;
+    auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
+        if (Status st = gb.add_input(name, desc, tid); !st) return st;
+        out_binds.push_back(InputBind{next_in++, ptr});
+        return Status::ok();
+    };
+    auto bind_w = [&](const std::string& wname, uint32_t& tid) -> Status {
+        const WeightTensor* wt = weights.find(wname);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing weight tensor: " + wname);
+        return bind_in(wname, wt->desc, wt->device_ptr, tid);
+    };
+    const DType dt = cfg.dtype;
+    const int64_t Mi = static_cast<int64_t>(M);
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    const int64_t HQ = static_cast<int64_t>(cfg.num_attention_heads);
+    const int64_t HKV = static_cast<int64_t>(cfg.num_key_value_heads);
+    const int64_t D = static_cast<int64_t>(cfg.head_dim);
+    const int64_t QDIM = HQ * D;
+    const int64_t half_d = D / 2;
+    const std::string wp = "model.language_model.";
+
+    uint32_t tok_id = 0, pos_ids = 0, seq_len = 0, cos_t = 0, sin_t = 0;
+    if (!d_emb_in) {
+        if (Status st = bind_in("token_ids", TensorDesc::make_dense(DType::INT32, {Mi}), d_tok_ids, tok_id); !st) return st;
+    }
+    if (Status st = bind_in("pos_ids", TensorDesc::make_dense(DType::INT32, {Mi}), kv.pos_ids_ptr(), pos_ids); !st) return st;
+    if (Status st = bind_in("seq_len", TensorDesc::make_dense(DType::INT32, {1}), kv.seq_len_ptr(), seq_len); !st) return st;
+    if (Status st = bind_in("cos", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), half_d}), d_cos, cos_t); !st) return st;
+    if (Status st = bind_in("sin", TensorDesc::make_dense(dt, {static_cast<int64_t>(max_seq), half_d}), d_sin, sin_t); !st) return st;
+    if (!d_ones_h || !d_ones_d || !d_qscale_d) {
+        return Status::error(StatusCode::Internal, "Muse Glimmer decoder requires norm/scale constant buffers");
+    }
+    uint32_t ones_h_t = 0, ones_d_t = 0, qscale_d_t = 0;
+    if (Status st = bind_in("muse.ones_h", TensorDesc::make_dense(dt, {H}), d_ones_h, ones_h_t); !st) return st;
+    if (Status st = bind_in("muse.ones_d", TensorDesc::make_dense(dt, {D}), d_ones_d, ones_d_t); !st) return st;
+    if (Status st = bind_in("muse.qscale_d", TensorDesc::make_dense(dt, {D}), d_qscale_d, qscale_d_t); !st) return st;
+
+    uint32_t h = 0;
+    std::vector<uint32_t> tmp;
+    if (d_emb_in) {
+        if (Status st = bind_in("emb_in", TensorDesc::make_dense(dt, {Mi, H}), d_emb_in, h); !st) return st;
+    } else {
+        uint32_t w_emb = 0;
+        if (Status st = bind_w(wp + "embed_tokens.weight", w_emb); !st) return st;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_id}, 1, AttrMap{}, {}, tmp); !st) return st;
+        h = tmp[0];
+    }
+
+    AttrMap rms_attrs;
+    rms_attrs.set("eps", cfg.rms_norm_eps);
+    rms_attrs.set("centered", false);
+    AttrMap centered_rms_attrs = rms_attrs;
+    centered_rms_attrs.set("centered", true);
+    AttrMap centered_post_attrs = centered_rms_attrs;
+    centered_post_attrs.set("eps", cfg.post_norm_eps);
+
+    // Normed input embeddings (weightless RMSNorm).
+    if (Status st = gb.add_node("core", "rmsnorm", {h, ones_h_t}, 1, rms_attrs, {}, tmp); !st) return st;
+    h = tmp[0];
+
+    auto emit_linear = [&](uint32_t x_tid, const std::string& wname, uint32_t& out_tid) -> Status {
+        const WeightTensor* wt = weights.find(wname);
+        if (!wt) return Status::error(StatusCode::NotFound, "missing weight tensor: " + wname);
+        uint32_t w_tid = 0;
+        if (Status st = bind_w(wname, w_tid); !st) return st;
+        std::vector<uint32_t> o;
+        AttrMap lin_attrs;
+        lin_attrs.set("trans_b", true);
+        if (wt->desc.dtype == DType::LLOYD3NZ) {
+            if (!loom_c) return Status::error(StatusCode::VerifyFailed, "LLOYD3NZ weight requires .loom QMET metadata: " + wname);
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wname);
+            if (!qe || qe->scale_tensor.empty() || qe->codebook_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET entry for LLOYD3NZ weight: " + wname);
+            }
+            const int64_t g = static_cast<int64_t>(qe->group_size);
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            uint32_t ws_tid = 0, cb_tid = 0;
+            if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+            if (Status st = bind_w(qe->codebook_tensor, cb_tid); !st) return st;
+            AttrMap pa;
+            pa.set("rot_block", rb);
+            pa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            std::vector<uint32_t> ap_ins = {x_tid};
+            if (!qe->smooth_tensor.empty()) {
+                uint32_t sm_tid = 0;
+                if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
+                ap_ins.push_back(sm_tid);
+            }
+            std::vector<uint32_t> xp;
+            if (Status st = gb.add_node("core", "lloyd3nz_act_prep", ap_ins, 1, pa, {}, xp); !st) return st;
+            AttrMap qa;
+            qa.set("group_size", g);
+            if (Status st = gb.add_node("core", "linear_lloyd3nz", {xp[0], w_tid, ws_tid, cb_tid}, 1, qa, {}, o); !st) return st;
+            out_tid = o[0];
+            return Status::ok();
+        }
+        if (wt->desc.dtype == DType::INT4_SYM_G) {
+            if (!loom_c) return Status::error(StatusCode::VerifyFailed, "INT4 weight requires .loom QMET metadata: " + wname);
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wname);
+            if (!qe || qe->scale_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET entry for INT4 weight: " + wname);
+            }
+            uint32_t ws_tid = 0;
+            if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+            const int64_t wg = static_cast<int64_t>(qe->group_size);
+            const int64_t k_dim = wt->desc.dims[wt->desc.rank - 1];
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            int64_t ag = (rb == 128 && wg == k_dim) ? 0 : (rb == 128 ? 128 : 32);
+            AttrMap qa;
+            qa.set("trans_b", true);
+            qa.set("group_size", wg);
+            qa.set("act_group_size", ag);
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i4_w4a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, o); !st) return st;
+            out_tid = o[0];
+            return Status::ok();
+        }
+        if (wt->desc.dtype == DType::INT8) {
+            if (!loom_c) return Status::error(StatusCode::VerifyFailed, "INT8 weight requires .loom QMET metadata: " + wname);
+            const LoomQuantEntry* qe = loom_c->find_quant_for_tensor(wname);
+            if (!qe || qe->scale_tensor.empty()) {
+                return Status::error(StatusCode::VerifyFailed, "missing QMET entry for INT8 weight: " + wname);
+            }
+            uint32_t ws_tid = 0;
+            if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+            const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+            if (rb != 0 && rb != 128) {
+                return Status::error(StatusCode::Unsupported, "INT8 linear requires rot_block 0 or 128: " + wname);
+            }
+            AttrMap qa;
+            qa.set("trans_b", true);
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+            if (Status st = gb.add_node("core", "linear_i8_w8a8", {x_tid, w_tid, ws_tid}, 1, qa, {}, o); !st) return st;
+            out_tid = o[0];
+            return Status::ok();
+        }
+        if (wt->desc.dtype != DType::BF16) {
+            return Status::error(StatusCode::Unsupported, "unsupported Muse Glimmer linear dtype: " + wname);
+        }
+        if (Status st = gb.add_node("core", "linear", {x_tid, w_tid}, 1, lin_attrs, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    };
+
+    AttrMap r_q_attrs;
+    r_q_attrs.set("shape", std::vector<int64_t>{Mi, HQ, D});
+    AttrMap r_kv_attrs;
+    r_kv_attrs.set("shape", std::vector<int64_t>{Mi, HKV, D});
+    AttrMap r_flat_attrs;
+    r_flat_attrs.set("shape", std::vector<int64_t>{Mi, QDIM});
+
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        const std::string p = wp + "layers." + std::to_string(l) + ".";
+        const bool is_sliding = (cfg.lfm3_layer_kind(l) == 2u);
+        const bool use_rope = (cfg.layer_rope_theta.size() == cfg.num_hidden_layers)
+                                  ? !cfg.layer_is_nope(l)
+                                  : is_sliding;
+        const bool ring = kv.layer_is_ring(l);
+
+        uint32_t w_in = 0, w_pa = 0, w_pf = 0, w_pff = 0;
+        if (Status st = bind_w(p + "input_layernorm.weight", w_in); !st) return st;
+        if (Status st = bind_w(p + "post_attention_layernorm.weight", w_pa); !st) return st;
+        if (Status st = bind_w(p + "pre_feedforward_layernorm.weight", w_pf); !st) return st;
+        if (Status st = bind_w(p + "post_feedforward_layernorm.weight", w_pff); !st) return st;
+
+        uint32_t n1 = 0;
+        if (Status st = gb.add_node("core", "rmsnorm", {h, w_in}, 1, centered_rms_attrs, {}, tmp); !st) return st;
+        n1 = tmp[0];
+
+        uint32_t q_lin = 0, k_lin = 0, v_lin = 0, gate_lin = 0;
+        if (Status st = emit_linear(n1, p + "self_attn.q_proj.weight", q_lin); !st) return st;
+        if (Status st = emit_linear(n1, p + "self_attn.k_proj.weight", k_lin); !st) return st;
+        if (Status st = emit_linear(n1, p + "self_attn.v_proj.weight", v_lin); !st) return st;
+        if (Status st = emit_linear(n1, p + "self_attn.gate_proj.weight", gate_lin); !st) return st;
+
+        uint32_t q3 = 0, k3 = 0, v3 = 0;
+        if (Status st = gb.add_node("core", "reshape", {q_lin}, 1, r_q_attrs, {}, tmp); !st) return st;
+        q3 = tmp[0];
+        if (Status st = gb.add_node("core", "reshape", {k_lin}, 1, r_kv_attrs, {}, tmp); !st) return st;
+        k3 = tmp[0];
+        if (Status st = gb.add_node("core", "reshape", {v_lin}, 1, r_kv_attrs, {}, tmp); !st) return st;
+        v3 = tmp[0];
+
+        // Weightless per-head Q/K RMSNorm; Q is scaled by qk_scale_factor via the
+        // constant weight (rmsnorm multiplies by w, with w = 1 * qk_scale_factor).
+        uint32_t q_n = 0, k_n = 0;
+        if (Status st = gb.add_node("core", "rmsnorm", {q3, qscale_d_t}, 1, rms_attrs, {}, tmp); !st) return st;
+        q_n = tmp[0];
+        if (Status st = gb.add_node("core", "rmsnorm", {k3, ones_d_t}, 1, rms_attrs, {}, tmp); !st) return st;
+        k_n = tmp[0];
+
+        const TensorDesc kv_desc = kv.layer_kv_desc(l);
+        uint32_t kc = 0, vc = 0;
+        if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, kv.layer_k(l), kc); !st) return st;
+        if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, kv.layer_v(l), vc); !st) return st;
+
+        uint32_t q_attn = q_n;
+        if (use_rope) {
+            AttrMap ra;
+            ra.set("head_dim", D);
+            ra.set("interleaved", false);
+            ra.set("ring", ring);
+            std::vector<uint32_t> qro;
+            if (Status st = gb.add_node("core", "rope_kv_append",
+                                        {q_n, k_n, v3, cos_t, sin_t, pos_ids, kc, vc}, 1, ra, {}, qro); !st) return st;
+            q_attn = qro[0];
+        } else {
+            std::vector<uint32_t> no_out;
+            if (Status st = gb.add_node("core", "kv_append", {k_n, v3, kc, vc, pos_ids}, 0, AttrMap{}, {}, no_out); !st) return st;
+        }
+
+        AttrMap sa;
+        sa.set("scale", 0.0);
+        sa.set("causal", true);
+        sa.set("sliding_window", is_sliding ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
+        sa.set("ring", ring);
+        uint32_t attn3 = 0;
+        if (Status st = gb.add_node("core", "sdpa_kv", {q_attn, kc, vc, seq_len}, 1, sa, {}, tmp); !st) return st;
+        attn3 = tmp[0];
+
+        uint32_t attn_flat = 0;
+        if (Status st = gb.add_node("core", "reshape", {attn3}, 1, r_flat_attrs, {}, tmp); !st) return st;
+        attn_flat = tmp[0];
+        uint32_t gated = 0;
+        if (Status st = gb.add_node("core", "sigmoid_mul", {attn_flat, gate_lin}, 1, AttrMap{}, {}, tmp); !st) return st;
+        gated = tmp[0];
+
+        uint32_t o_lin = 0;
+        if (Status st = emit_linear(gated, p + "self_attn.o_proj.weight", o_lin); !st) return st;
+
+        uint32_t o_post = 0;
+        if (Status st = gb.add_node("core", "rmsnorm", {o_lin, w_pa}, 1, centered_post_attrs, {}, tmp); !st) return st;
+        o_post = tmp[0];
+        if (Status st = gb.add_node("core", "add", {h, o_post}, 1, AttrMap{}, {}, tmp); !st) return st;
+        h = tmp[0];
+
+        uint32_t pf = 0;
+        if (Status st = gb.add_node("core", "rmsnorm", {h, w_pf}, 1, centered_rms_attrs, {}, tmp); !st) return st;
+        pf = tmp[0];
+        uint32_t g_lin = 0, u_lin = 0;
+        if (Status st = emit_linear(pf, p + "mlp.gate_proj.weight", g_lin); !st) return st;
+        if (Status st = emit_linear(pf, p + "mlp.up_proj.weight", u_lin); !st) return st;
+        uint32_t mid = 0;
+        if (Status st = gb.add_node("core", "silu_mul", {g_lin, u_lin}, 1, AttrMap{}, {}, tmp); !st) return st;
+        mid = tmp[0];
+        uint32_t d_lin = 0;
+        if (Status st = emit_linear(mid, p + "mlp.down_proj.weight", d_lin); !st) return st;
+        uint32_t ffn_post = 0;
+        if (Status st = gb.add_node("core", "rmsnorm", {d_lin, w_pff}, 1, centered_post_attrs, {}, tmp); !st) return st;
+        ffn_post = tmp[0];
+        if (Status st = gb.add_node("core", "add", {h, ffn_post}, 1, AttrMap{}, {}, tmp); !st) return st;
+        h = tmp[0];
+    }
+
+    if (!emit_lm_head) {
+        if (Status st = gb.mark_output(h, "hidden"); !st) return st;
+        return gb.finalize(out_graph);
+    }
+
+    uint32_t w_fn = 0;
+    if (Status st = bind_w(wp + "norm.weight", w_fn); !st) return st;
+    if (Status st = gb.add_node("core", "rmsnorm", {h, w_fn}, 1, rms_attrs, {}, tmp); !st) return st;
+    uint32_t normed = tmp[0];
+    const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
+    uint32_t logits_tid = 0;
+    if (Status st = emit_linear(normed, lm_name, logits_tid); !st) return st;
+    if (cfg.final_logit_softcapping > 0.0) {
+        AttrMap sc;
+        sc.set("cap", cfg.final_logit_softcapping);
+        sc.set("scale", cfg.output_multiplier > 0.0 ? cfg.output_multiplier : 1.0);
+        if (Status st = gb.add_node("core", "softcap", {logits_tid}, 1, sc, {}, tmp); !st) return st;
+        logits_tid = tmp[0];
+    }
+    if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
+    if (d_greedy_tok != nullptr) {
+        std::vector<uint32_t> amax_out;
+        if (Status st = gb.add_node("core", "argmax", {logits_tid}, 1, AttrMap{}, {}, amax_out); !st) return st;
+        if (Status st = gb.mark_output(amax_out[0], "greedy_tok"); !st) return st;
+    }
+    return gb.finalize(out_graph);
+}
+
 Status build_lm_head_graph(const OpsetRegistry& opset,
                            const ModelConfig& cfg,
                            const WeightStore& weights,
@@ -5798,13 +6106,15 @@ Status build_lm_head_graph(const OpsetRegistry& opset,
         out_binds.push_back(InputBind{next_in++, ptr});
         return Status::ok();
     };
+    const bool muse = cfg.is_muse_glimmer();
     const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
-    const WeightTensor* w_fn = weights.find("model.norm.weight");
+    const std::string norm_name = muse ? "model.language_model.norm.weight" : "model.norm.weight";
+    const WeightTensor* w_fn = weights.find(norm_name);
     const WeightTensor* w_lm = weights.find(lm_name);
     if (!w_fn || !w_lm) return Status::error(StatusCode::NotFound, "missing norm/lm_head weight");
     uint32_t h = 0, n = 0, lm = 0;
     if (Status st = bind_in("h_last", TensorDesc::make_dense(cfg.dtype, {1, static_cast<int64_t>(cfg.hidden_size)}), d_h_last, h); !st) return st;
-    if (Status st = bind_in("model.norm.weight", w_fn->desc, w_fn->device_ptr, n); !st) return st;
+    if (Status st = bind_in(norm_name, w_fn->desc, w_fn->device_ptr, n); !st) return st;
     if (Status st = bind_in("lm_head.weight", w_lm->desc, w_lm->device_ptr, lm); !st) return st;
     AttrMap norm_attrs;
     norm_attrs.set("eps", cfg.rms_norm_eps);
@@ -5849,6 +6159,13 @@ Status build_lm_head_graph(const OpsetRegistry& opset,
         AttrMap lin_attrs;
         lin_attrs.set("trans_b", true);
         if (Status st = gb.add_node("core", "linear", {tmp[0], lm}, 1, lin_attrs, {}, tmp); !st) return st;
+        logits_tid = tmp[0];
+    }
+    if (muse && cfg.final_logit_softcapping > 0.0) {
+        AttrMap sc;
+        sc.set("cap", cfg.final_logit_softcapping);
+        sc.set("scale", cfg.output_multiplier > 0.0 ? cfg.output_multiplier : 1.0);
+        if (Status st = gb.add_node("core", "softcap", {logits_tid}, 1, sc, {}, tmp); !st) return st;
         logits_tid = tmp[0];
     }
     if (Status st = gb.mark_output(logits_tid, "logits"); !st) return st;
@@ -7726,6 +8043,7 @@ struct LoomEngine::Impl {
     bool use_lfm3 = false;
     bool use_lfm2_moe = false;
     bool use_dory2 = false;
+    bool use_muse = false;
     Dory2RuntimeState dory2_rt;
     bool use_dory2_loop_draft = false;
     uint32_t d2_draft_loops = 0u;
@@ -7881,6 +8199,9 @@ struct LoomEngine::Impl {
     void* h_emb_block_pin = nullptr;
     void* d_emb_1 = nullptr;
     void* d_emb_chunk = nullptr;
+    void* d_muse_ones_h = nullptr;
+    void* d_muse_ones_d = nullptr;
+    void* d_muse_qscale_d = nullptr;
     void* d_emb_sf = nullptr;
     void* d_emb_verify = nullptr;
     void* d_emb_block = nullptr;
@@ -7984,6 +8305,9 @@ struct LoomEngine::Impl {
         if (h_emb_block_pin) (void)hipHostFree(h_emb_block_pin);
         if (d_emb_1) (void)hipFree(d_emb_1);
         if (d_emb_chunk) (void)hipFree(d_emb_chunk);
+        if (d_muse_ones_h) (void)hipFree(d_muse_ones_h);
+        if (d_muse_ones_d) (void)hipFree(d_muse_ones_d);
+        if (d_muse_qscale_d) (void)hipFree(d_muse_qscale_d);
         if (d_emb_sf) (void)hipFree(d_emb_sf);
         if (d_emb_verify) (void)hipFree(d_emb_verify);
         if (d_emb_block) (void)hipFree(d_emb_block);
@@ -8564,6 +8888,7 @@ struct LoomEngine::Impl {
     }
 
     bool park_live_conversation(bool run_d2_draft, bool run_dflash2, bool run_companion) {
+        if (use_muse) return false;
         if (parked_budget_bytes == 0 || cached_kv_tokens.size() < 32u) return false;
         const bool is_hyb = is_hybrid_model();
         size_t park_len = cached_kv_tokens.size();
@@ -8777,10 +9102,13 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             LoomContainer peek;
             if (Status st = LoomContainer::open_file(s.eng_cfg.model_path, peek); !st) return st;
             const bool is_ink = (peek.meta_string("model.arch", "") == "inkling2_loop");
+            const bool is_muse = (peek.meta_string("model.arch", "") == "muse_glimmer");
             const bool use_tier_load = (s.eng_cfg.expert_cache_gb > 0.0);
             const uint32_t nvfp4_end = static_cast<uint32_t>(peek.meta_u64("model.nvfp4_layer_end", 0));
             const bool want_pin_embed = s.eng_cfg.offload_embeddings || (is_ink && use_tier_load);
-            const std::string emb_name = is_ink ? "model.llm.embed.weight" : "model.embed_tokens.weight";
+            const std::string emb_name = is_ink ? "model.llm.embed.weight"
+                                                : (is_muse ? "model.language_model.embed_tokens.weight"
+                                                           : "model.embed_tokens.weight");
             const LoomTensorEntry* emb_te = nullptr;
             bool has_sep_lm_head = is_ink;
             if (want_pin_embed) {
@@ -8946,6 +9274,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     s.use_lfm3 = s.cfg.is_lfm3();
     s.use_lfm2_moe = s.cfg.is_lfm2_moe();
     s.use_dory2 = s.cfg.is_dory2();
+    s.use_muse = s.cfg.is_muse_glimmer();
     const auto t_load1 = std::chrono::steady_clock::now();
     s.load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
@@ -9163,6 +9492,20 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.use_lfm2_moe && s.cfg.head_dim != 64 && s.cfg.head_dim != 128) {
         return Status::error(StatusCode::Unsupported, "LFM2 MoE currently requires head_dim in {64, 128}");
     }
+    if (s.use_muse) {
+        if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
+            return Status::error(StatusCode::Unsupported, "Muse Glimmer currently requires --kv-dtype bf16");
+        }
+        if (!s.eng_cfg.draft_model_path.empty()) {
+            return Status::error(StatusCode::Unsupported, "Muse Glimmer draft companions are not supported yet");
+        }
+        if (s.cfg.head_dim != 128) {
+            return Status::error(StatusCode::Unsupported, "Muse Glimmer currently requires head_dim=128");
+        }
+        if (s.cfg.layer_kinds.size() != s.cfg.num_hidden_layers) {
+            return Status::error(StatusCode::VerifyFailed, "Muse Glimmer requires model.layer_types metadata");
+        }
+    }
     if (s.use_inkling) {
         if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
             s.use_inkling_kv_i8 = true;
@@ -9229,6 +9572,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 if (s.cfg.lfm3_layer_kind(l) != 0u) ++kv_layers;
             }
             kv_cfg.num_layers = kv_layers > 0u ? kv_layers : 1u;
+        } else if (s.use_muse) {
+            kv_cfg.num_layers = s.cfg.num_hidden_layers;
         } else {
             kv_cfg.num_layers = s.cfg.num_hidden_layers;
         }
@@ -9250,8 +9595,29 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             kv_cfg.max_batch_tokens = std::max<uint32_t>(
                 kv_cfg.max_batch_tokens, static_cast<uint32_t>(s.sfcfg.block_size + s.sfcfg.draft_steps + 2));
         }
+        if (s.use_muse) {
+            const uint32_t sw = s.cfg.sliding_window_size;
+            const uint32_t max_step = std::max<uint32_t>(16u, s.chunk_size);
+            kv_cfg.layer_max_seq.assign(kv_cfg.num_layers, s.kv_seq_cap);
+            kv_cfg.layer_ring.assign(kv_cfg.num_layers, 0u);
+            uint32_t n_ring = 0u;
+            for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+                if (sw > 0u && s.cfg.lfm3_layer_kind(l) == 2u) {
+                    kv_cfg.layer_max_seq[l] = std::min<uint32_t>(s.kv_seq_cap, sw + max_step);
+                    kv_cfg.layer_ring[l] = 1u;
+                    ++n_ring;
+                }
+            }
+            std::fprintf(stderr, "[muse] hybrid SWA KV: layers=%u ring_layers=%u ring_cap=%u global_cap=%u\n",
+                         kv_cfg.num_layers, n_ring,
+                         n_ring > 0u ? kv_cfg.layer_max_seq[0] : 0u, s.kv_seq_cap);
+        }
     }
     if (Status st = KvCache::create(kv_cfg, s.kv); !st) return st;
+    if (s.use_muse) {
+        std::fprintf(stderr, "[muse] KV cache allocated: %.1f MiB (hybrid SWA)\n",
+                     static_cast<double>(s.kv.memory_bytes()) / (1024.0 * 1024.0));
+    }
 
     std::vector<uint16_t> h_cos, h_sin;
     if (s.use_zaya) {
@@ -9301,6 +9667,22 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         hipMemcpy(s.d_cos, h_cos.data(), cs_bytes, hipMemcpyHostToDevice) != hipSuccess ||
         hipMemcpy(s.d_sin, h_sin.data(), cs_bytes, hipMemcpyHostToDevice) != hipSuccess) {
         return Status::error(StatusCode::OutOfMemory, "failed allocating core target buffers");
+    }
+    if (s.use_muse) {
+        const size_t H = static_cast<size_t>(s.cfg.hidden_size);
+        const size_t D = static_cast<size_t>(s.cfg.head_dim);
+        std::vector<uint16_t> ones_h(H, f32_to_bf16_rn(1.0f));
+        std::vector<uint16_t> ones_d(D, f32_to_bf16_rn(1.0f));
+        std::vector<uint16_t> qsc_d(D, f32_to_bf16_rn(static_cast<float>(s.cfg.qk_scale_factor)));
+        const size_t hb = H * sizeof(uint16_t), db = D * sizeof(uint16_t);
+        if (hipMalloc(&s.d_muse_ones_h, hb) != hipSuccess ||
+            hipMalloc(&s.d_muse_ones_d, db) != hipSuccess ||
+            hipMalloc(&s.d_muse_qscale_d, db) != hipSuccess ||
+            hipMemcpy(s.d_muse_ones_h, ones_h.data(), hb, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(s.d_muse_ones_d, ones_d.data(), db, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(s.d_muse_qscale_d, qsc_d.data(), db, hipMemcpyHostToDevice) != hipSuccess) {
+            return Status::error(StatusCode::OutOfMemory, "failed allocating Muse norm/scale constants");
+        }
     }
     if (s.use_lfm3 || s.use_lfm2_moe) {
         std::vector<uint16_t> cf, sf, cs, ss;
@@ -9953,6 +10335,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                s.lfm3_conv, g, binds, greedy_out, s.d_emb_1,
                                                tap_layers_ptr, false,
                                                has_tier ? s.expert_tier.get() : nullptr, false);
+        } else if (s.use_muse) {
+            bst = build_muse_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
+                                           s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
+                                           s.d_muse_ones_h, s.d_muse_ones_d, s.d_muse_qscale_d,
+                                           g, binds, greedy_out, s.d_emb_1);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
@@ -10373,6 +10760,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                     s.lfm3_conv, pg, pbinds, nullptr, s.d_emb_chunk,
                                                     tap_layers_ptr, false,
                                                     has_tier ? s.expert_tier.get() : nullptr, true);
+            } else if (s.use_muse) {
+                pbst = build_muse_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
+                                                s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok,
+                                                s.d_cos, s.d_sin, s.d_muse_ones_h, s.d_muse_ones_d,
+                                                s.d_muse_qscale_d, pg, pbinds, nullptr, s.d_emb_chunk);
             } else {
                 pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                            s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
@@ -10403,15 +10795,16 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             // Zaya/Inkling/LFM hybrid: keep smaller padded-tail prefill graphs so a large default
             // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
             const bool lfm_hybrid = s.use_lfm3 || s.use_lfm2_moe || s.use_dory2;
-            if ((s.use_zaya || s.use_inkling || lfm_hybrid) &&
+            if ((s.use_zaya || s.use_inkling || lfm_hybrid || s.use_muse) &&
                 (!s.use_draft || (s.use_lfm3 && s.dcfg.dflash2))) {
                 const uint32_t zaya_ms[] = {64u, 256u, 512u};
                 const uint32_t lfm3_ms[] = {16u, 32u, 64u, 256u, 512u};
                 const uint32_t dory2_ms[] = {2u, 4u, 8u, 16u, 32u, 64u, 256u, 512u};
-                const uint32_t* tier_ms = s.use_dory2 ? dory2_ms : (lfm_hybrid ? lfm3_ms : zaya_ms);
+                const bool use_lfm_tiers = lfm_hybrid || s.use_muse;
+                const uint32_t* tier_ms = s.use_dory2 ? dory2_ms : (use_lfm_tiers ? lfm3_ms : zaya_ms);
                 const size_t n_tier_ms = s.use_dory2 ? (sizeof(dory2_ms) / sizeof(dory2_ms[0]))
-                                                     : (lfm_hybrid ? (sizeof(lfm3_ms) / sizeof(lfm3_ms[0]))
-                                                                   : (sizeof(zaya_ms) / sizeof(zaya_ms[0])));
+                                                     : (use_lfm_tiers ? (sizeof(lfm3_ms) / sizeof(lfm3_ms[0]))
+                                                                      : (sizeof(zaya_ms) / sizeof(zaya_ms[0])));
                 for (size_t ti = 0; ti < n_tier_ms; ++ti) {
                     const uint32_t tm = tier_ms[ti];
                     if (tm >= s.chunk_size) continue;
@@ -10444,6 +10837,11 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                                                             s.lfm3_conv, tg, tbinds, nullptr, s.d_emb_chunk,
                                                             nullptr, false,
                                                             has_tier ? s.expert_tier.get() : nullptr, true);
+                    } else if (s.use_muse) {
+                        tbst = build_muse_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
+                                                        s.kv_seq_cap, tm, false, s.d_chunk_tok, s.d_cos, s.d_sin,
+                                                        s.d_muse_ones_h, s.d_muse_ones_d, s.d_muse_qscale_d,
+                                                        tg, tbinds, nullptr, s.d_emb_chunk);
                     } else {
                         tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                         s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
@@ -11410,6 +11808,10 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                              "prompt_tokens + max_new_tokens exceeds max_seq (" +
                              std::to_string(impl_->eng_cfg.max_seq) + ")");
     }
+    if (impl_->use_muse && !req.prefix_cache_path.empty()) {
+        return Status::error(StatusCode::Unsupported,
+                             "prefix cache is not supported yet for Muse Glimmer hybrid SWA KV");
+    }
     Sampler sampler(req.sampler);
     if (Status st = sampler.validate_config(); !st) return st;
 
@@ -11745,7 +12147,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         : 0;
 
     // 2. In-VRAM live LCP reuse + host-RAM multi-slot LRU swap-in (when disk cache didn't hit).
-    if (!prefix_hit && req.reuse_prefix) {
+    if (!prefix_hit && req.reuse_prefix && !s.use_muse) {
         const bool need_d2 = run_dory2_loop_draft;
         const bool need_df_ctx = run_companion && s.dcfg.dflare && (s.d_dflare_ctx_row != nullptr);
         const bool is_hyb = s.is_hybrid_model();
@@ -12799,7 +13201,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 const size_t tail_tokens = seg_end - pf_pos;
                 size_t tail_tier = s.pf_tails.size();
                 if ((s.use_zaya || (s.use_inkling && tail_tokens >= 16u) ||
-                     ((s.use_lfm3 || s.use_lfm2_moe) && tail_tokens > 0u)) && (!s.use_draft || s.use_dflash2) && tail_tokens > 0) {
+                     ((s.use_lfm3 || s.use_lfm2_moe || s.use_muse) && tail_tokens > 0u)) && (!s.use_draft || s.use_dflash2) && tail_tokens > 0) {
                     for (size_t ti = 0; ti < s.pf_tails.size(); ++ti) {
                         if (static_cast<size_t>(s.pf_tails[ti].m) >= tail_tokens) {
                             tail_tier = ti;
@@ -13152,7 +13554,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     const auto t_pf1 = std::chrono::steady_clock::now();
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-    if (!req.prefix_cache_path.empty() &&
+    if (!req.prefix_cache_path.empty() && !s.use_muse &&
         !(out.prefix_cache_disk_hit && prefix_hit_len == static_cast<int64_t>(req.prompt_ids.size()))) {
         out.prefix_cache_disk_saved = prefix_cache_save(
             req.prefix_cache_path, s.kv, s.cfg,

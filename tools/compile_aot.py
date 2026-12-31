@@ -97,7 +97,8 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t cols = static_cast<int32_t>(xd.dims[xd.rank - 1]);
     const int32_t rows = static_cast<int32_t>(total / static_cast<size_t>(cols));
     const float eps = static_cast<float>(ctx.attrs->get_f64("eps", 1e-6));
-    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], rows, cols, eps, ctx.stream);
+    const int32_t centered = ctx.attrs->get_bool("centered", false) ? 1 : 0;
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], rows, cols, eps, centered, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -234,14 +235,16 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
     const int32_t D = static_cast<int32_t>(qd.dims[2]);
     const int32_t KV_CAP = static_cast<int32_t>(kc.dims[0]);
+    const int32_t ROPE_CAP = static_cast<int32_t>(ctx.inputs[3].dims[0]);
     const int32_t HKV = static_cast<int32_t>(kc.dims[1]);
     const int32_t interleaved = ctx.attrs->get_bool("interleaved", false) ? 1 : 0;
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     if (M == 0) return Status::ok();
     const int32_t tree_mode = (ctx.num_inputs > 8) ? 1 : 0;
     void* tree_depth = tree_mode ? bufs[8] : bufs[5];
     const int32_t rc = {sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], tree_depth, bufs[6], bufs[7], bufs[ctx.num_inputs],
-        M, HQ, HKV, D, KV_CAP, interleaved, tree_mode, ctx.stream);
+        M, HQ, HKV, D, KV_CAP, ROPE_CAP, interleaved, tree_mode, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -3136,7 +3139,8 @@ static Status launch_inkling_softcap(void* const* bufs, const LaunchContext& ctx
     int64_t n = 1;
     for (uint32_t i = 0; i < ctx.inputs[0].rank; ++i) n *= ctx.inputs[0].dims[i];
     const float cap = static_cast<float>(ctx.attrs->get_f64("cap", 30.0));
-    int32_t rc = {sym}_call(bufs[0], bufs[1], static_cast<int32_t>(n), cap, ctx.stream);
+    const float scale = static_cast<float>(ctx.attrs->get_f64("scale", 1.0));
+    int32_t rc = {sym}_call(bufs[0], bufs[1], static_cast<int32_t>(n), cap, scale, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "softcap failed (rc=" + std::to_string(rc) + ")");
     return Status::ok();
 }}""")
@@ -4974,10 +4978,11 @@ static Status launch_flydsl_sdpa_kv_bf16(void* const* bufs, const LaunchContext&
                                          : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
     const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
     const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
     const int32_t rc = {sym("flydsl_sdpa_kv_bf16")}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi],
-        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ctx.stream);
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "sdpa_kv failed");
     return Status::ok();
 }}
@@ -4997,10 +5002,11 @@ static Status launch_flydsl_sdpa_kv_tiled_bf16(void* const* bufs, const LaunchCo
                                          : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
     const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
     const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
     const int32_t rc = {sym("flydsl_sdpa_kv_tiled_bf16")}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi],
-        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ctx.stream);
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "sdpa_kv tiled failed");
     return Status::ok();
 }}
@@ -5717,6 +5723,7 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
             if (qd.dims[0] < 16 || qd.dims[0] >= 64 || kd.dims[0] <= 4096) return false;
             if (qd.dims[2] != 128 || !kd.same_shape(vd) || kd.dims[2] != 128) return false;
             if (q.attrs && !q.attrs->get_bool("tiled", true)) return false;
+            if (q.attrs && q.attrs->get_bool("ring", false)) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 4) == 0;
@@ -5758,6 +5765,7 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
             if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
             if (qd.dims[0] < 64 || qd.dims[2] != 128 || !kd.same_shape(vd) || kd.dims[2] != 128) return false;
             if (q.attrs && !q.attrs->get_bool("tiled", true)) return false;
+            if (q.attrs && q.attrs->get_bool("ring", false)) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             return hkv > 0 && (hq % hkv) == 0;
@@ -8453,6 +8461,7 @@ static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContex
             if (!q.attrs || !q.attrs->get_bool("causal", false)) return false;
             if (!q.attrs->get_bool("tiled", true)) return false;
             if (q.attrs->get_i64("sliding_window", 0) != 0) return false;
+            if (q.attrs->get_bool("ring", false)) return false;
             const TensorDesc& qd = (*q.inputs)[0];
             const TensorDesc& kd = (*q.inputs)[1];
             const TensorDesc& vd = (*q.inputs)[2];

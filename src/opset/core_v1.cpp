@@ -165,7 +165,8 @@ Status register_core_opset_v1(OpsetRegistry& registry) {
         s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {{"x", kFloatDTypes, false}, {"weight", kFloatDTypes, false}};
         s.outputs = {{"y", kFloatDTypes, false}};
-        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6}};
+        s.attrs = {{"eps", AttrKind::F64, false, true, 1e-6},
+                   {"centered", AttrKind::Bool, false, true, false}};
         s.verify = [](const OpCallView& c) {
             const TensorDesc& x = c.inputs[0];
             const TensorDesc& w = c.inputs[1];

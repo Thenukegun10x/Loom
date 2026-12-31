@@ -325,6 +325,10 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     } else if (const JsonValue* vr = root.get("model_type"); vr && vr->is_string()) {
         cfg.model_type = std::get<std::string>(vr->v);
     }
+    if (const JsonValue* vr = root.get("model_type");
+        vr && vr->is_string() && std::get<std::string>(vr->v) == "muse_glimmer") {
+        cfg.model_type = "muse_glimmer";
+    }
     if (!get_u32(obj, "hidden_size", cfg.hidden_size) ||
         !get_u32(obj, "num_hidden_layers", cfg.num_hidden_layers) ||
         !get_u32(obj, "num_attention_heads", cfg.num_attention_heads) ||
@@ -503,6 +507,25 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     }
     if (const JsonValue* v = root.get("recurrent_kv_cache_mode"); v && v->is_string()) {
         cfg.recurrent_kv_cache_mode = std::get<std::string>(v->v);
+    }
+    // Muse Glimmer text extensions.
+    cfg.centered_rmsnorm = cfg.is_muse_glimmer();
+    if (const JsonValue* v = text_root->get("post_norm_eps"); v && v->is_number()) {
+        cfg.post_norm_eps = std::get<double>(v->v);
+    }
+    if (const JsonValue* v = text_root->get("qk_scale_factor"); v && v->is_number()) {
+        cfg.qk_scale_factor = std::get<double>(v->v);
+    }
+    if (const JsonValue* v = text_root->get("output_multiplier"); v && v->is_number()) {
+        cfg.output_multiplier = std::get<double>(v->v);
+    }
+    if (const JsonValue* lrt = text_root->get("layer_rope_theta"); lrt && lrt->is_array()) {
+        for (const JsonValue& lv : std::get<JsonArray>(lrt->v)) {
+            cfg.layer_rope_theta.push_back(lv.is_number() ? std::get<double>(lv.v) : 0.0);
+        }
+    }
+    if (const JsonValue* v = text_root->get("final_logit_softcapping"); v && v->is_number()) {
+        cfg.final_logit_softcapping = std::get<double>(v->v);
     }
     out = std::move(cfg);
     return Status::ok();

@@ -254,6 +254,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     rkva.attrs = {
         {"head_dim", AttrKind::I64, false, true, static_cast<int64_t>(0)},
         {"interleaved", AttrKind::Bool, false, true, false},
+        {"ring", AttrKind::Bool, false, true, false},
     };
     rkva.flags = OpFlags::HipGraphSafe; // Not Pure: mutates k_cache/v_cache in-place.
     rkva.verify = [](const OpCallView& c) {
@@ -2837,7 +2838,8 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {{"x", dtype_bit(DType::BF16), false, false}};
         s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
-        s.attrs = {{"cap", AttrKind::F64, false, true, 30.0}};
+        s.attrs = {{"cap", AttrKind::F64, false, true, 30.0},
+                   {"scale", AttrKind::F64, false, true, 1.0}};
         s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
         s.verify = [](const OpCallView& c) {
             return c.inputs[0].is_valid() ? Status::ok() : Status::error(StatusCode::VerifyFailed, "core.softcap@v2: invalid input");
@@ -3786,7 +3788,8 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         s.attrs = {{"scale", AttrKind::F64, false, true, 0.0},
                    {"causal", AttrKind::Bool, false, true, true},
                    {"sliding_window", AttrKind::I64, false, true, static_cast<int64_t>(0)},
-                   {"tiled", AttrKind::Bool, false, true, true}};
+                   {"tiled", AttrKind::Bool, false, true, true},
+                   {"ring", AttrKind::Bool, false, true, false}};
         s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
         s.verify = [](const OpCallView& c) {
             const TensorDesc& q = c.inputs[0];

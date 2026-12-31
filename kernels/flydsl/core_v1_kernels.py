@@ -288,6 +288,7 @@ def make_rmsnorm_launcher(
             Y: fx.Pointer,
             cols: fx.Int32,
             eps: fx.Float32,
+            centered: fx.Int32,
         ):
             row = fx.block_idx.x
             tid = fx.thread_idx.x
@@ -323,6 +324,7 @@ def make_rmsnorm_launcher(
                     wv = _load_vec(w_atom, vec_w, elem_ty, w_div, vi)
                     xf = xv if fx.const_expr(is_f32) else xv.to(fx.Float32)
                     wf = wv if fx.const_expr(is_f32) else wv.to(fx.Float32)
+                    wf = (centered != 0).select(wf + fx.Float32(1.0), wf)
                     yf = (xf * inv_rms) * wf
                     _store_vec(out_atom, vec_w, elem_ty, _to_vec_elem(dtype_str, elem_ty, yf), y_div, row_vbase + vi)
             else:
@@ -337,6 +339,7 @@ def make_rmsnorm_launcher(
                     wv = W[col]
                     xf = xv if fx.const_expr(is_f32) else xv.to(fx.Float32)
                     wf = wv if fx.const_expr(is_f32) else wv.to(fx.Float32)
+                    wf = (centered != 0).select(wf + fx.Float32(1.0), wf)
                     yf = (xf * inv_rms) * wf
                     Y[row_base + col] = yf if fx.const_expr(is_f32) else yf.to(elem_ty)
 
@@ -348,9 +351,10 @@ def make_rmsnorm_launcher(
             rows: fx.Int32,
             cols: fx.Int32,
             eps: fx.Float32,
+            centered: fx.Int32,
             stream: fx.Stream = fx.Stream(None),
         ):
-            _rmsnorm_vec_kernel(X, W, Y, cols, eps).launch(
+            _rmsnorm_vec_kernel(X, W, Y, cols, eps, centered).launch(
                 grid=(rows, 1, 1),
                 block=(block_size, 1, 1),
                 stream=stream,
@@ -364,6 +368,7 @@ def make_rmsnorm_launcher(
                 fx.Int32(4),
                 fx.Int32(256),
                 fx.Float32(1e-6),
+                fx.Int32(0),
                 fx.Stream(None),
             )
 
@@ -376,6 +381,7 @@ def make_rmsnorm_launcher(
         Y: fx.Pointer,
         cols: fx.Int32,
         eps: fx.Float32,
+        centered: fx.Int32,
     ):
         row = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -411,6 +417,7 @@ def make_rmsnorm_launcher(
                 wv = W[col]
                 xf = xv if fx.const_expr(is_f32) else xv.to(fx.Float32)
                 wf = wv if fx.const_expr(is_f32) else wv.to(fx.Float32)
+                wf = (centered != 0).select(wf + fx.Float32(1.0), wf)
                 yf = (xf * inv_rms) * wf
                 Y[row_base + col] = yf if fx.const_expr(is_f32) else yf.to(elem_ty)
         else:
@@ -423,6 +430,7 @@ def make_rmsnorm_launcher(
                     wv = W[c]
                     xf = xv if fx.const_expr(is_f32) else xv.to(fx.Float32)
                     wf = wv if fx.const_expr(is_f32) else wv.to(fx.Float32)
+                    wf = (centered != 0).select(wf + fx.Float32(1.0), wf)
                     yf = (xf * inv_rms) * wf
                     Y[row_base + c] = yf if fx.const_expr(is_f32) else yf.to(elem_ty)
             for col in fx.range(full_end + tid, cols, block_size):
@@ -430,6 +438,7 @@ def make_rmsnorm_launcher(
                 wv = W[col]
                 xf = xv if fx.const_expr(is_f32) else xv.to(fx.Float32)
                 wf = wv if fx.const_expr(is_f32) else wv.to(fx.Float32)
+                wf = (centered != 0).select(wf + fx.Float32(1.0), wf)
                 yf = (xf * inv_rms) * wf
                 Y[row_base + col] = yf if fx.const_expr(is_f32) else yf.to(elem_ty)
 
@@ -441,9 +450,10 @@ def make_rmsnorm_launcher(
         rows: fx.Int32,
         cols: fx.Int32,
         eps: fx.Float32,
+        centered: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        _rmsnorm_kernel(X, W, Y, cols, eps).launch(
+        _rmsnorm_kernel(X, W, Y, cols, eps, centered).launch(
             grid=(rows, 1, 1),
             block=(block_size, 1, 1),
             stream=stream,
@@ -457,6 +467,7 @@ def make_rmsnorm_launcher(
             fx.Int32(4),
             fx.Int32(256),
             fx.Float32(1e-6),
+            fx.Int32(0),
             fx.Stream(None),
         )
 
