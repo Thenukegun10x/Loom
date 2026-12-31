@@ -667,13 +667,16 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
 static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const TensorDesc& ids = ctx.inputs[1];
     const TensorDesc& w2 = ctx.inputs[2];
-    const int32_t SLOTS = static_cast<int32_t>(ids.dims[0] * ids.dims[1]);
+    const int32_t M = static_cast<int32_t>(ids.dims[0]);
+    const int32_t TK = static_cast<int32_t>(ids.dims[1]);
+    const int32_t SLOTS = M * TK;
     const int32_t H = static_cast<int32_t>(w2.dims[1]);
     const int32_t I = static_cast<int32_t>(w2.dims[2]);
-    if (SLOTS <= 0 || H <= 0 || I <= 0) return Status::ok();
+    const int32_t per_slot = (ctx.attrs && ctx.attrs->get_bool("per_slot", true)) ? 1 : 0;
+    if (SLOTS <= 0 || TK <= 0 || H <= 0 || I <= 0) return Status::ok();
     const int32_t rc = {sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
-        SLOTS, H, I, ctx.stream);
+        SLOTS, TK, H, I, per_slot, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
     }}

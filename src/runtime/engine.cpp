@@ -204,7 +204,7 @@ struct MixedMoeCtx {
     const WeightStore& weights;
     const LoomContainer* loom_c;
     int32_t act_group_override;
-    std::map<std::tuple<uint32_t, int, int64_t, int64_t, int64_t, int64_t>, std::vector<uint32_t>> shared_quant;
+    std::map<std::tuple<uint32_t, int, int64_t, int64_t, int64_t, int64_t, std::string>, std::vector<uint32_t>> shared_quant;
 
     MixedMoeCtx(GraphBuilder& g, const WeightStore& w, const LoomContainer* c, int32_t ag)
         : gb(g), weights(w), loom_c(c), act_group_override(ag) {}
@@ -219,9 +219,10 @@ struct MixedMoePreQuant {
 };
 
 // Emits one top-k routed expert projection ([M, top_k, N] BF16 output) whose
-// stacked 3D weight tensor may be dense BF16, per-channel INT8, or groupwise
-// INT4, independent of the sibling projections. `x_is_slots` selects between a
-// shared [M, K] activation (gate/up) and a per-slot [M, top_k, K] activation (down).
+// stacked 3D weight tensor may be dense BF16, per-channel INT8, groupwise
+// INT4, or LLOYD3NZ, independent of the sibling projections. `x_is_slots`
+// selects between a shared [M, K] activation (gate/up) and a per-slot
+// [M, top_k, K] activation (down).
 Status emit_mixed_moe_projection(
     MixedMoeCtx& ctx,
     bool x_is_slots,
@@ -263,9 +264,9 @@ Status emit_mixed_moe_projection(
         return Status::ok();
     }
 
-    if (dt != DType::INT8 && dt != DType::INT4_SYM_G) {
+    if (dt != DType::INT8 && dt != DType::INT4_SYM_G && dt != DType::LLOYD3NZ) {
         return Status::error(StatusCode::Unsupported,
-                             "mixed-precision MoE expert weight dtype must be BF16, INT8, or INT4: " + wname);
+                             "mixed-precision MoE expert weight dtype must be BF16, INT8, INT4, or LLOYD3NZ: " + wname);
     }
     if (!ctx.loom_c) {
         return Status::error(StatusCode::VerifyFailed, "quantized MoE expert weight requires .loom QMET metadata: " + wname);
@@ -295,7 +296,7 @@ Status emit_mixed_moe_projection(
                                  "INT8 MoE expert scales must be FP16 [E, N]: " + qe->scale_tensor);
         }
         uint32_t xq = 0, xs = 0;
-        const auto key = std::make_tuple(x_tid, 8, rb, seed, int64_t{0}, int64_t{0});
+        const auto key = std::make_tuple(x_tid, 8, rb, seed, int64_t{0}, int64_t{0}, std::string{});
         if (pre && pre->kind == 8 && pre->rb == rb && pre->seed == seed &&
             pre->xq != kInvalidId && pre->xs != kInvalidId) {
             xq = pre->xq;
@@ -340,6 +341,109 @@ Status emit_mixed_moe_projection(
         return Status::ok();
     }
 
+    if (dt == DType::LLOYD3NZ) {
+        if (wt->desc.layout != LayoutKind::PackedLloyd3NZK) {
+            return Status::error(StatusCode::Unsupported, "LLOYD3NZ MoE expert weight must use PackedLloyd3NZK layout: " + wname);
+        }
+        if (qe->codebook_tensor.empty()) {
+            return Status::error(StatusCode::VerifyFailed, "missing LLOYD3NZ codebook_tensor in QMET for: " + wname);
+        }
+        const WeightTensor* cb_wt = ctx.weights.find(qe->codebook_tensor);
+        if (!cb_wt) {
+            return Status::error(StatusCode::NotFound, "missing LLOYD3NZ MoE expert codebook tensor: " + qe->codebook_tensor);
+        }
+        const int64_t g = static_cast<int64_t>(qe->group_size);
+        if (g != 32 && g != 64) {
+            return Status::error(StatusCode::Unsupported, "LLOYD3NZ MoE expert group_size must be 32 or 64: " + wname);
+        }
+        if ((K % g) != 0) {
+            return Status::error(StatusCode::Unsupported, "LLOYD3NZ MoE expert requires K % group_size == 0: " + wname);
+        }
+        if (rb != 0 && rb != 128) {
+            return Status::error(StatusCode::Unsupported, "LLOYD3NZ MoE expert rot_block must be 0 or 128: " + wname);
+        }
+        if (rb == 128 && (K % 128) != 0) {
+            return Status::error(StatusCode::Unsupported, "LLOYD3NZ MoE expert rot_block=128 requires K % 128 == 0: " + wname);
+        }
+        if (ws_wt->desc.dtype != DType::FP8_E4M3 || ws_wt->desc.rank != 3 ||
+            ws_wt->desc.dims[0] != E || ws_wt->desc.dims[1] != N || ws_wt->desc.dims[2] != K / g) {
+            return Status::error(StatusCode::VerifyFailed,
+                                 "LLOYD3NZ MoE expert scales must be FP8_E4M3 [E, N, K/group_size]: " + qe->scale_tensor);
+        }
+        if (cb_wt->desc.dtype != DType::FP32 || cb_wt->desc.rank != 2 ||
+            cb_wt->desc.dims[0] != E || cb_wt->desc.dims[1] != 4) {
+            return Status::error(StatusCode::VerifyFailed,
+                                 "LLOYD3NZ MoE expert codebook must be FP32 [E, 4]: " + qe->codebook_tensor);
+        }
+        int sm_rank = 0;
+        if (!qe->smooth_tensor.empty()) {
+            const WeightTensor* sm_wt = ctx.weights.find(qe->smooth_tensor);
+            if (!sm_wt) {
+                return Status::error(StatusCode::NotFound, "missing LLOYD3NZ MoE expert smooth tensor: " + qe->smooth_tensor);
+            }
+            if (sm_wt->desc.dtype != DType::FP16 ||
+                !((sm_wt->desc.rank == 1 && sm_wt->desc.dims[0] == K) ||
+                  (sm_wt->desc.rank == 2 && sm_wt->desc.dims[0] == E && sm_wt->desc.dims[1] == K))) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "LLOYD3NZ MoE expert smooth must be FP16 [K] or [E, K]: " + qe->smooth_tensor);
+            }
+            sm_rank = static_cast<int>(sm_wt->desc.rank);
+            if (!x_is_slots && sm_rank == 2) {
+                return Status::error(StatusCode::Unsupported,
+                                     "LLOYD3NZ MoE gate/up smooth must be shared rank-1 FP16 [K]: " + qe->smooth_tensor);
+            }
+        }
+        uint32_t xp = x_tid;
+        if (rb != 0 || sm_rank != 0) {
+            if (!x_is_slots) {
+                const auto key = std::make_tuple(x_tid, 3, rb, seed, int64_t{0}, int64_t{0}, qe->smooth_tensor);
+                auto it = ctx.shared_quant.find(key);
+                if (it != ctx.shared_quant.end()) {
+                    xp = it->second[0];
+                } else {
+                    std::vector<uint32_t> p_ins = {x_tid};
+                    if (sm_rank == 1) {
+                        uint32_t sm_tid = 0;
+                        if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
+                        p_ins.push_back(sm_tid);
+                    }
+                    AttrMap pa;
+                    pa.set("rot_block", rb);
+                    pa.set("rot_seed", seed);
+                    std::vector<uint32_t> po;
+                    if (Status st = gb.add_node("core", "lloyd3nz_act_prep", p_ins, 1, pa, {}, po); !st) return st;
+                    xp = po[0];
+                    ctx.shared_quant.emplace(key, po);
+                }
+            } else {
+                std::vector<uint32_t> p_ins = {x_tid};
+                if (sm_rank > 0) {
+                    uint32_t sm_tid = 0;
+                    if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
+                    p_ins.push_back(sm_tid);
+                    if (sm_rank == 2) p_ins.push_back(topk_ids);
+                }
+                AttrMap pa;
+                pa.set("rot_block", rb);
+                pa.set("rot_seed", seed);
+                std::vector<uint32_t> po;
+                if (Status st = gb.add_node("core", "lloyd3nz_moe_act_prep", p_ins, 1, pa, {}, po); !st) return st;
+                xp = po[0];
+            }
+        }
+        uint32_t w_tid = 0, ws_tid = 0, cb_tid = 0;
+        if (Status st = bind_w(wname, w_tid); !st) return st;
+        if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+        if (Status st = bind_w(qe->codebook_tensor, cb_tid); !st) return st;
+        AttrMap a;
+        a.set("group_size", g);
+        a.set("per_slot", x_is_slots);
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "lloyd3nz_moe_w2", {xp, topk_ids, w_tid, ws_tid, cb_tid}, 1, a, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    }
+
     // INT4_SYM_G
     if (wt->desc.layout != LayoutKind::PackedI4NibbleK) {
         return Status::error(StatusCode::Unsupported, "INT4 MoE expert weight must be packed nibble-K: " + wname);
@@ -370,7 +474,7 @@ Status emit_mixed_moe_projection(
                              "INT4 MoE expert scales must be FP16 [E, N, K/group_size]: " + qe->scale_tensor);
     }
     uint32_t xq = 0, xs = 0, xsum = 0;
-    const auto key = std::make_tuple(x_tid, 4, rb, seed, wg, eff_ag);
+    const auto key = std::make_tuple(x_tid, 4, rb, seed, wg, eff_ag, std::string{});
     if (pre && pre->kind == 4 && pre->wg == wg && pre->ag == eff_ag &&
         pre->rb == rb && pre->seed == seed &&
         pre->xq != kInvalidId && pre->xs != kInvalidId && pre->xsum != kInvalidId) {
@@ -1334,8 +1438,8 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                     mlp_out = tmp[0];
                 }
             } else {
-                // Mixed per-projection expert dtypes (BF16 / INT8 / INT4, independent
-                // quant configs): run each routed projection through its own kernel.
+                // Mixed per-projection expert dtypes (BF16 / INT8 / INT4 / LLOYD3NZ,
+                // independent quant configs): run each routed projection through its own kernel.
                 uint32_t mg_t = 0, mu_t = 0, md_t = 0;
                 uint32_t moe_sorted = kInvalidId, moe_offsets = kInvalidId;
                 if (M >= 64u) {  // grouped (sorted) tiles amortize weight loads; too coarse for tiny M
@@ -3771,8 +3875,8 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                     ffn_out = tmp[0];
                 }
             } else {
-                // Mixed per-projection expert dtypes (BF16 / INT8 / INT4, independent
-                // quant configs): run each routed projection through its own kernel.
+                // Mixed per-projection expert dtypes (BF16 / INT8 / INT4 / LLOYD3NZ,
+                // independent quant configs): run each routed projection through its own kernel.
                 uint32_t mg_t = 0, mu_t = 0, md_t = 0;
                 std::vector<uint32_t> mid_v, red_v;
                 uint32_t moe_sorted = kInvalidId, moe_offsets = kInvalidId;

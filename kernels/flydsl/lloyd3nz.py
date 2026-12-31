@@ -1398,7 +1398,9 @@ def make_lloyd3nz_moe_w13_silu_prep_launcher(
 
 
 def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32):
-    """Stacked 3D MoE LLOYD3NZ down projection: MID_PREP[M*TK, I] @ W2[e, H, I]^T -> PART[M*TK, H] BF16."""
+    """Stacked 3D MoE LLOYD3NZ routed projection: X[M, I] or X[M*TK, I] @ W[e, H, I]^T -> PART[M*TK, H] BF16.
+    x_per_slot=0 reads X[slot // TK, I]; x_per_slot=1 reads X[slot, I].
+    """
     assert dtype_str == "bf16"
     assert group_size in (32, 64)
     warps_per_cta = 4
@@ -1408,15 +1410,17 @@ def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32)
 
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _moe_w2_kernel(
-        X: fx.Pointer,        # BF16 [M*TK, I] (int32)
+        X: fx.Pointer,        # BF16 [M, I] or [M*TK, I] (int32)
         TOPK_IDS: fx.Pointer, # INT32 [M*TK]
         W2: fx.Pointer,       # uint32 [E, H, (I/32)*3]
         WS2: fx.Pointer,      # uint8  [E, H, I/G]
         CB2: fx.Pointer,      # fp32   [E, 4]
         PART: fx.Pointer,     # BF16   [M*TK, H]
         SLOTS: fx.Int32,
+        TK: fx.Int32,
         H: fx.Int32,
         I: fx.Int32,
+        x_per_slot: fx.Int32,
     ):
         tid = fx.thread_idx.x
         warp = _shrui_i32(tid, 5)
@@ -1430,7 +1434,8 @@ def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32)
             n_chunks = _shrui_i32(I, 5)
             w_row_words = n_chunks * fx.Int32(3)
             ws_row_bytes = _shrui_i32(I, shift_k_g)
-            x_row_base = slot * _shrui_i32(I, 1)
+            x_row_idx = (x_per_slot != z).select(slot, slot // TK)
+            x_row_base = x_row_idx * _shrui_i32(I, 1)
             w_base = (e * H + row_h) * w_row_words
             ws_base = (e * H + row_h) * ws_row_bytes
             cb_base = e * fx.Int32(4)
@@ -1448,11 +1453,11 @@ def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32)
         TOPK_IDS: fx.Pointer,
         W2: fx.Pointer, WS2: fx.Pointer, CB2: fx.Pointer,
         PART: fx.Pointer,
-        SLOTS: fx.Int32, H: fx.Int32, I: fx.Int32,
+        SLOTS: fx.Int32, TK: fx.Int32, H: fx.Int32, I: fx.Int32, x_per_slot: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         gx = (H + fx.Int32(warps_per_cta - 1)) // fx.Int32(warps_per_cta)
-        _moe_w2_kernel(X, TOPK_IDS, W2, WS2, CB2, PART, SLOTS, H, I).launch(
+        _moe_w2_kernel(X, TOPK_IDS, W2, WS2, CB2, PART, SLOTS, TK, H, I, x_per_slot).launch(
             grid=(fx.max(gx, fx.Int32(1)), fx.max(SLOTS, fx.Int32(1)), 1),
             block=(block_size, 1, 1),
             stream=stream,
@@ -1465,7 +1470,7 @@ def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32)
         pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
         return (
             pi32, pi32, pi32, pi8, pf32, pbf,
-            fx.Int32(4), fx.Int32(2048), fx.Int32(1024),
+            fx.Int32(4), fx.Int32(2), fx.Int32(2048), fx.Int32(1024), fx.Int32(1),
             fx.Stream(None),
         )
 

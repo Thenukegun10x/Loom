@@ -6049,23 +6049,35 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             {"cb2", dtype_bit(DType::FP32), false, false},
         };
         s.outputs = {{"part", dtype_bit(DType::BF16), false, false}};
-        s.attrs = {{"group_size", AttrKind::I64, false, true, int64_t{32}}};
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, int64_t{32}},
+            {"per_slot", AttrKind::Bool, false, true, true},
+        };
         s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
         s.verify = [](const OpCallView& c) -> Status {
             const int64_t g = c.attrs.get_i64("group_size", 32);
             if (g != 32 && g != 64) {
                 return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2@v2: group_size must be 32 or 64");
             }
+            const bool per_slot = c.attrs.get_bool("per_slot", true);
             const TensorDesc& x = c.inputs[0];
             const TensorDesc& ids = c.inputs[1];
             const TensorDesc& w2 = c.inputs[2];
             const TensorDesc& ws2 = c.inputs[3];
             const TensorDesc& cb2 = c.inputs[4];
-            if (x.dtype != DType::BF16 || x.rank != 3 || ids.dtype != DType::INT32 || ids.rank != 2 ||
-                x.dims[0] != ids.dims[0] || x.dims[1] != ids.dims[1]) {
+            if (x.dtype != DType::BF16 || ids.dtype != DType::INT32 || ids.rank != 2) {
                 return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2@v2: invalid x/topk_ids");
             }
-            const int64_t I = x.dims[2];
+            if (per_slot) {
+                if (x.rank != 3 || x.dims[0] != ids.dims[0] || x.dims[1] != ids.dims[1]) {
+                    return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2@v2: per_slot x must be [M, top_k, K]");
+                }
+            } else {
+                if (x.rank != 2 || x.dims[0] != ids.dims[0]) {
+                    return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2@v2: shared x must be [M, K]");
+                }
+            }
+            const int64_t I = x.dims[x.rank - 1];
             if (w2.rank != 3 || w2.dims[2] != I || (I % g) != 0 ||
                 ws2.rank != 3 || ws2.dims[0] != w2.dims[0] || ws2.dims[1] != w2.dims[1] || ws2.dims[2] != I / g ||
                 cb2.rank != 2 || cb2.dims[0] != w2.dims[0] || cb2.dims[1] != 4) {
