@@ -6024,9 +6024,97 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
         n1 = tmp[0];
 
         uint32_t q_lin = 0, k_lin = 0, v_lin = 0, gate_lin = 0;
-        if (Status st = emit_linear(n1, p + "self_attn.q_proj.weight", q_lin); !st) return st;
-        if (Status st = emit_linear(n1, p + "self_attn.k_proj.weight", k_lin); !st) return st;
-        if (Status st = emit_linear(n1, p + "self_attn.v_proj.weight", v_lin); !st) return st;
+        bool fused_qkv = false;
+        if (M < 128u && loom_c) {
+            const std::string qn = p + "self_attn.q_proj.weight";
+            const std::string kn = p + "self_attn.k_proj.weight";
+            const std::string vn = p + "self_attn.v_proj.weight";
+            const WeightTensor* qw = weights.find(qn);
+            const WeightTensor* kw = weights.find(kn);
+            const WeightTensor* vw = weights.find(vn);
+            if (qw && kw && vw && qw->desc.dtype == DType::LLOYD3NZ &&
+                kw->desc.dtype == DType::LLOYD3NZ && vw->desc.dtype == DType::LLOYD3NZ &&
+                qw->desc.rank == 2 && kw->desc.rank == 2 && vw->desc.rank == 2 &&
+                qw->desc.dims[1] == kw->desc.dims[1] && qw->desc.dims[1] == vw->desc.dims[1]) {
+                const LoomQuantEntry* qe_q = loom_c->find_quant_for_tensor(qn);
+                const LoomQuantEntry* qe_k = loom_c->find_quant_for_tensor(kn);
+                const LoomQuantEntry* qe_v = loom_c->find_quant_for_tensor(vn);
+                auto rb_of = [](const LoomQuantEntry* qe) -> int64_t {
+                    return (qe && qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+                };
+                if (qe_q && qe_k && qe_v &&
+                    !qe_q->scale_tensor.empty() && !qe_k->scale_tensor.empty() && !qe_v->scale_tensor.empty() &&
+                    !qe_q->codebook_tensor.empty() && !qe_k->codebook_tensor.empty() && !qe_v->codebook_tensor.empty() &&
+                    qe_q->group_size == qe_k->group_size && qe_q->group_size == qe_v->group_size &&
+                    (qe_q->group_size == 32 || qe_q->group_size == 64) &&
+                    (rb_of(qe_q) == 0 || rb_of(qe_q) == 128) &&
+                    (rb_of(qe_k) == 0 || rb_of(qe_k) == 128) &&
+                    (rb_of(qe_v) == 0 || rb_of(qe_v) == 128)) {
+                    uint32_t wq_t = 0, wsq_t = 0, cbq_t = 0;
+                    uint32_t wk_t = 0, wsk_t = 0, cbk_t = 0;
+                    uint32_t wv_t = 0, wsv_t = 0, cbv_t = 0;
+                    if (Status st = bind_w(qn, wq_t); !st) return st;
+                    if (Status st = bind_w(qe_q->scale_tensor, wsq_t); !st) return st;
+                    if (Status st = bind_w(qe_q->codebook_tensor, cbq_t); !st) return st;
+                    if (Status st = bind_w(kn, wk_t); !st) return st;
+                    if (Status st = bind_w(qe_k->scale_tensor, wsk_t); !st) return st;
+                    if (Status st = bind_w(qe_k->codebook_tensor, cbk_t); !st) return st;
+                    if (Status st = bind_w(vn, wv_t); !st) return st;
+                    if (Status st = bind_w(qe_v->scale_tensor, wsv_t); !st) return st;
+                    if (Status st = bind_w(qe_v->codebook_tensor, cbv_t); !st) return st;
+                    auto emit_prep = [&](const LoomQuantEntry* qe, uint32_t& out_tid) -> Status {
+                        AttrMap pa;
+                        pa.set("rot_block", (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : int64_t{0});
+                        pa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+                        std::vector<uint32_t> ap_ins = {n1};
+                        if (!qe->smooth_tensor.empty()) {
+                            uint32_t sm_tid = 0;
+                            if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
+                            ap_ins.push_back(sm_tid);
+                        }
+                        std::vector<uint32_t> xp;
+                        if (Status st = gb.add_node("core", "lloyd3nz_act_prep", ap_ins, 1, pa, {}, xp); !st) return st;
+                        out_tid = xp[0];
+                        return Status::ok();
+                    };
+                    const bool shared_prep =
+                        qe_q->smooth_tensor == qe_k->smooth_tensor &&
+                        qe_q->smooth_tensor == qe_v->smooth_tensor &&
+                        rb_of(qe_q) == rb_of(qe_k) && rb_of(qe_q) == rb_of(qe_v) &&
+                        qe_q->rot_seed == qe_k->rot_seed && qe_q->rot_seed == qe_v->rot_seed;
+                    uint32_t xpq = 0, xpk = 0, xpv = 0;
+                    if (shared_prep) {
+                        if (Status st = emit_prep(qe_q, xpq); !st) return st;
+                        xpk = xpq;
+                        xpv = xpq;
+                    } else {
+                        if (Status st = emit_prep(qe_q, xpq); !st) return st;
+                        if (Status st = emit_prep(qe_k, xpk); !st) return st;
+                        if (Status st = emit_prep(qe_v, xpv); !st) return st;
+                    }
+                    AttrMap qa;
+                    qa.set("group_size", static_cast<int64_t>(qe_q->group_size));
+                    std::vector<uint32_t> qkv_ins = {xpq, wq_t, wsq_t, cbq_t,
+                                                     wk_t, wsk_t, cbk_t,
+                                                     wv_t, wsv_t, cbv_t};
+                    if (!shared_prep) {
+                        qkv_ins.push_back(xpk);
+                        qkv_ins.push_back(xpv);
+                    }
+                    std::vector<uint32_t> qkvo;
+                    if (Status st = gb.add_node("core", "lloyd3nz_qkv", qkv_ins, 3, qa, {}, qkvo); !st) return st;
+                    q_lin = qkvo[0];
+                    k_lin = qkvo[1];
+                    v_lin = qkvo[2];
+                    fused_qkv = true;
+                }
+            }
+        }
+        if (!fused_qkv) {
+            if (Status st = emit_linear(n1, p + "self_attn.q_proj.weight", q_lin); !st) return st;
+            if (Status st = emit_linear(n1, p + "self_attn.k_proj.weight", k_lin); !st) return st;
+            if (Status st = emit_linear(n1, p + "self_attn.v_proj.weight", v_lin); !st) return st;
+        }
         if (Status st = emit_linear(n1, p + "self_attn.gate_proj.weight", gate_lin); !st) return st;
 
         uint32_t q3 = 0, k3 = 0, v3 = 0;
