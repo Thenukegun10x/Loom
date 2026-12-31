@@ -518,6 +518,7 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
         sm_scale_log2: fx.Float32,
         has_seq_len: fx.Int32,
         sliding_w: fx.Int32,
+        ring: fx.Int32,
     ):
         tid = fx.thread_idx.x
         wave_id = tid // 32
@@ -529,7 +530,9 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
         if has_seq_len != 0:
             cur = SEQ_LEN[0]
             cur_pos = (cur > 0).select(cur, fx.Int32(0))
-            S_k = (cur_pos < S_k_cap).select(cur_pos, S_k_cap)
+            ring_win = (sliding_w > 0).select(S_q + sliding_w - fx.Int32(1), S_k_cap)
+            ring_k = fx.min(fx.min(cur_pos, ring_win), S_k_cap)
+            S_k = (ring != 0).select(ring_k, (cur_pos < S_k_cap).select(cur_pos, S_k_cap))
         kv_start = (causal != 0).select(fx.max(S_k - S_q, fx.Int32(0)), fx.Int32(0))
 
         # L3 head-swizzle + reverse-Q LPT scheduling when causal != 0.
@@ -876,11 +879,13 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
         sm_scale_log2: fx.Float32,
         has_seq_len: fx.Int32,
         sliding_w: fx.Int32,
+        ring: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         _loom_prefill_i8_kernel(
             Q, K_PACKED, K_SCALE, K_CH_SCALE, V_PACKED, V_SCALE, OUT, SEQ_LEN,
-            S_q, S_k_cap, S_k_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w,
+            S_q, S_k_cap, S_k_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2,
+            has_seq_len, sliding_w, ring,
         ).launch(
             grid=(HKV * n_q_tiles, 1, 1),
             block=(N_THR, 1, 1),
@@ -906,6 +911,7 @@ def make_loom_prefill_i8_launcher(dtype_str: str = "bf16", gqa_ratio: int = 8, n
             fx.Int32(64),
             fx.Int32(2),
             fx.Float32(0.0883883476 * _LOG2E),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Int32(0),
             fx.Stream(None),

@@ -781,7 +781,10 @@ def make_loom_prefill_kv_stats_i8_launcher(dtype_str: str = "bf16", kv_splits: i
         SEQ_LEN: fx.Pointer,
         KV_CAP: fx.Int32,
         HKV: fx.Int32,
+        M_q: fx.Int32,
+        sliding_w: fx.Int32,
         has_seq_len: fx.Int32,
+        ring: fx.Int32,
     ):
         hkv = fx.block_idx.x
         sp = fx.block_idx.y
@@ -790,11 +793,14 @@ def make_loom_prefill_kv_stats_i8_launcher(dtype_str: str = "bf16", kv_splits: i
         c8 = tid % 16
         g_id = c8 // 4
 
-        KV = KV_CAP
+        S_total = KV_CAP
         if has_seq_len != 0:
             cur = SEQ_LEN[0]
-            cur_pos = (cur > 0).select(cur, fx.Int32(0))
-            KV = (cur_pos < KV_CAP).select(cur_pos, KV_CAP)
+            S_total = (cur > 0).select(cur, fx.Int32(0))
+        win = (sliding_w > 0).select(M_q + sliding_w - fx.Int32(1), S_total)
+        ring_active = fx.min(fx.min(S_total, win), KV_CAP)
+        S_active = (ring != 0).select(ring_active, fx.min(S_total, KV_CAP))
+        kv_base = (ring != 0).select(S_total - S_active, fx.Int32(0))
 
         smem = fx.SharedAllocator().allocate(StatsI8Shared).peek()
         sk = smem.sk
@@ -806,11 +812,11 @@ def make_loom_prefill_kv_stats_i8_launcher(dtype_str: str = "bf16", kv_splits: i
         v_div = fx.logical_divide(v_t, fx.make_layout(2, 1))
         kv_atom = fx.make_copy_atom(fx.rocdl.BufferCopy64b(2), 32)
 
-        rows_raw = (KV + (kv_splits - 1)) // kv_splits
+        rows_raw = (S_active + (kv_splits - 1)) // kv_splits
         rows_per_sp = ((rows_raw + 7) // 8) * 8
         r_start = sp * rows_per_sp
         r_end_cand = r_start + rows_per_sp
-        r_end = (r_end_cand < KV).select(r_end_cand, KV)
+        r_end = (r_end_cand < S_active).select(r_end_cand, S_active)
 
         zero = fx.Float32(0.0)
         km0 = zero; km1 = zero; km2 = zero; km3 = zero
@@ -821,8 +827,9 @@ def make_loom_prefill_kv_stats_i8_launcher(dtype_str: str = "bf16", kv_splits: i
         for r_base in fx.range(r_start, r_end, 8):
             row = r_base + row_in
             if row < r_end:
-                vidx = (row * HKV + hkv) * 16 + c8
-                sidx = (row * HKV + hkv) * 4 + g_id
+                slot = (kv_base + row) % KV_CAP
+                vidx = (slot * HKV + hkv) * 16 + c8
+                sidx = (slot * HKV + hkv) * 4 + g_id
                 kw = _load_vec(kv_atom, 2, fx.Int32, k_div, vidx)
                 vw = _load_vec(kv_atom, 2, fx.Int32, v_div, vidx)
                 ks_f = KS[sidx].to(fx.Float32)
@@ -878,10 +885,16 @@ def make_loom_prefill_kv_stats_i8_launcher(dtype_str: str = "bf16", kv_splits: i
         SEQ_LEN: fx.Pointer,
         KV_CAP: fx.Int32,
         HKV: fx.Int32,
+        M_q: fx.Int32,
+        sliding_w: fx.Int32,
         has_seq_len: fx.Int32,
+        ring: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        _kv_stats_i8_kernel(K, V, KS, VS, K_AMAX_PART, V_AMAX_PART, SEQ_LEN, KV_CAP, HKV, has_seq_len).launch(
+        _kv_stats_i8_kernel(
+            K, V, KS, VS, K_AMAX_PART, V_AMAX_PART, SEQ_LEN,
+            KV_CAP, HKV, M_q, sliding_w, has_seq_len, ring,
+        ).launch(
             grid=(HKV, kv_splits, 1),
             block=(block_size, 1, 1),
             stream=stream,
@@ -898,6 +911,9 @@ def make_loom_prefill_kv_stats_i8_launcher(dtype_str: str = "bf16", kv_splits: i
             flyc.from_c_void_p(fx.Int32, None, assumed_align=16),
             fx.Int32(1024),
             fx.Int32(2),
+            fx.Int32(16),
+            fx.Int32(0),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Stream(None),
         )
@@ -933,7 +949,10 @@ def make_loom_prefill_kv_pack_i8_launcher(dtype_str: str = "bf16", kv_splits: in
         KV_CAP: fx.Int32,
         HKV: fx.Int32,
         S_pad: fx.Int32,
+        M_q: fx.Int32,
+        sliding_w: fx.Int32,
         has_seq_len: fx.Int32,
+        ring: fx.Int32,
     ):
         blk = fx.block_idx.x
         hkv = fx.block_idx.y
@@ -941,14 +960,17 @@ def make_loom_prefill_kv_pack_i8_launcher(dtype_str: str = "bf16", kv_splits: in
         warp = tid // 32
         lane = tid % 32
 
-        KV = KV_CAP
+        S_total = KV_CAP
         if has_seq_len != 0:
             cur = SEQ_LEN[0]
-            cur_pos = (cur > 0).select(cur, fx.Int32(0))
-            KV = (cur_pos < KV_CAP).select(cur_pos, KV_CAP)
+            S_total = (cur > 0).select(cur, fx.Int32(0))
+        win = (sliding_w > 0).select(M_q + sliding_w - fx.Int32(1), S_total)
+        ring_active = fx.min(fx.min(S_total, win), KV_CAP)
+        S_active = (ring != 0).select(ring_active, fx.min(S_total, KV_CAP))
+        kv_base = (ring != 0).select(S_total - S_active, fx.Int32(0))
 
         nb = S_pad // _BLK
-        if blk == 0 or blk * _BLK < KV:
+        if blk == 0 or blk * _BLK < S_active:
             smem = fx.SharedAllocator().allocate(PackI8Shared).peek()
             k_inv = smem.k_inv
             v_inv = smem.v_inv
@@ -976,7 +998,7 @@ def make_loom_prefill_kv_pack_i8_launcher(dtype_str: str = "bf16", kv_splits: in
             v_inv[tid] = inv_vs
             _wg_barrier()
 
-            if blk * _BLK < KV:
+            if blk * _BLK < S_active:
                 # ---- K smoothing & per-16-token-block signed INT8 quantization ----
                 skn_v = fx.make_view(s_kn.ptr, fx.make_layout(64 * 128, 1))
                 skn_d4 = fx.logical_divide(skn_v, fx.make_layout(4, 1))
@@ -995,9 +1017,10 @@ def make_loom_prefill_kv_pack_i8_launcher(dtype_str: str = "bf16", kv_splits: in
                 for r in fx.range(0, 16, 1):
                     tok = sub_tok0 + r
                     kn_v = z4_f
-                    if tok < KV:
-                        kw = K[(tok * HKV + hkv) * 32 + lane]
-                        ks_f = KS[(tok * HKV + hkv) * 4 + k_gid].to(fx.Float32)
+                    if tok < S_active:
+                        slot = (kv_base + tok) % KV_CAP
+                        kw = K[(slot * HKV + hkv) * 32 + lane]
+                        ks_f = KS[(slot * HKV + hkv) * 4 + k_gid].to(fx.Float32)
                         n0 = _unpack_i8_f32(kw, 0) * ks_f * ik0
                         n1 = _unpack_i8_f32(kw, 1) * ks_f * ik1
                         n2 = _unpack_i8_f32(kw, 2) * ks_f * ik2
@@ -1042,9 +1065,10 @@ def make_loom_prefill_kv_pack_i8_launcher(dtype_str: str = "bf16", kv_splits: in
                     for e in range_constexpr(8):
                         tok_e = tok_base + e
                         qe = zero_i
-                        if tok_e < KV:
-                            vw = V[(tok_e * HKV + hkv) * 32 + v_word]
-                            vs_f = VS[(tok_e * HKV + hkv) * 4 + v_gid].to(fx.Float32)
+                        if tok_e < S_active:
+                            slot = (kv_base + tok_e) % KV_CAP
+                            vw = V[(slot * HKV + hkv) * 32 + v_word]
+                            vs_f = VS[(slot * HKV + hkv) * 4 + v_gid].to(fx.Float32)
                             vf = _unpack_i8_f32_dyn(vw, v_byte) * vs_f
                             qe = _quant_i8(vf, v_ch_inv)
                         if const_expr(e == 0): qb0 = qe
@@ -1076,14 +1100,17 @@ def make_loom_prefill_kv_pack_i8_launcher(dtype_str: str = "bf16", kv_splits: in
         KV_CAP: fx.Int32,
         HKV: fx.Int32,
         S_pad: fx.Int32,
+        M_q: fx.Int32,
+        sliding_w: fx.Int32,
         has_seq_len: fx.Int32,
+        ring: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         nb = S_pad // _BLK
         _kv_pack_i8_kernel(
             K, V, KS, VS, K_AMAX_PART, V_AMAX_PART,
             K_CH_SCALE, V_SCALE, K_SCALE, K_PACKED, V_PACKED,
-            SEQ_LEN, KV_CAP, HKV, S_pad, has_seq_len,
+            SEQ_LEN, KV_CAP, HKV, S_pad, M_q, sliding_w, has_seq_len, ring,
         ).launch(
             grid=(nb, HKV, 1),
             block=(block_size, 1, 1),
@@ -1107,6 +1134,9 @@ def make_loom_prefill_kv_pack_i8_launcher(dtype_str: str = "bf16", kv_splits: in
             fx.Int32(1024),
             fx.Int32(2),
             fx.Int32(1024),
+            fx.Int32(16),
+            fx.Int32(0),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Stream(None),
         )

@@ -1041,21 +1041,24 @@ static Status launch_loom_prefill_i8_kv_i8_pair_bf16(void* const* bufs, const La
         seq_len_ptr = bufs[5];
     }}
 
-    int32_t rc = {st_sym}_call(bufs[1], bufs[2], bufs[3], bufs[4], k_amax_part, v_amax_part, seq_len_ptr, KV, HKV, has_seq_len, ctx.stream);
+    const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
+    int32_t rc = {st_sym}_call(
+        bufs[1], bufs[2], bufs[3], bufs[4], k_amax_part, v_amax_part,
+        seq_len_ptr, KV, HKV, M, sliding_w, has_seq_len, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 kv_stats_i8 failed (rc=" + std::to_string(rc) + ")");
     }}
     rc = {pk_sym}_call(
         bufs[1], bufs[2], bufs[3], bufs[4], k_amax_part, v_amax_part,
         k_ch_scale, v_scale, k_scale, k_packed, v_packed,
-        seq_len_ptr, KV, HKV, s_pad, has_seq_len, ctx.stream);
+        seq_len_ptr, KV, HKV, s_pad, M, sliding_w, has_seq_len, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 kv_pack_i8 failed (rc=" + std::to_string(rc) + ")");
     }}
-    const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
     rc = {at_sym}_call(
         bufs[0], k_packed, k_scale, k_ch_scale, v_packed, v_scale, bufs[ctx.num_inputs], seq_len_ptr,
-        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w, ctx.stream);
+        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 attn (kv_i8) failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -1234,7 +1237,6 @@ def _emit_kv_i8_reg(entry_ids: set, arch: str) -> str:
             if (qd.dtype != DType::BF16 || kd.dtype != DType::INT8) return false;
             if (qd.rank != 3 || kd.rank != 3 || qd.dims[2] != 128 || qd.dims[0] < 1) return false;
             if (kd.dims[0] < 1 || qd.dims[0] > kd.dims[0]) return false;
-            if (q.attrs && q.attrs->get_bool("ring", false)) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             return hkv > 0 && (hq % hkv) == 0;
@@ -8688,7 +8690,7 @@ static Status launch_loom_prefill_i8_pair_bf16(void* const* bufs, const LaunchCo
     const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
     rc = {pf_at_sym}_call(
         bufs[0], k_packed, k_scale, k_ch_scale, v_packed, v_scale, bufs[ctx.num_inputs], seq_len_ptr,
-        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w, ctx.stream);
+        M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w, 0, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 attn failed (rc=" + std::to_string(rc) + ")");
     }}
