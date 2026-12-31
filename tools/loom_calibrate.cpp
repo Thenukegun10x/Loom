@@ -1013,16 +1013,23 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
 
     std::unordered_map<std::string, const CalibTensorRef*> by_name;
     by_name.reserve(tensors.size() * 2u);
-    for (const auto& t : tensors) by_name.emplace(t.name, &t);
+    static const std::string kLmPrefix = "model.language_model.";
+    for (const auto& t : tensors) {
+        by_name.emplace(t.name, &t);
+        if (t.name.compare(0, kLmPrefix.size(), kLmPrefix) == 0) {
+            by_name.emplace("model." + t.name.substr(kLmPrefix.size()), &t);
+        }
+    }
     auto find_t = [&](const std::string& n) -> const CalibTensorRef* {
         auto it = by_name.find(n);
         return it == by_name.end() ? nullptr : it->second;
     };
 
-    const bool is_lfm2 = mcfg.is_lfm2_moe() || (find_t("model.layers.0.operator_norm.weight") != nullptr);
+    const bool is_lfm2 = mcfg.is_lfm2_moe() || mcfg.is_lfm3() ||
+                         (find_t("model.layers.0.operator_norm.weight") != nullptr);
     if (mcfg.is_zaya() || mcfg.is_inkling2_loop() || mcfg.is_dory2()) {
         return Status::error(StatusCode::Unsupported,
-                             "calibrate: streaming calibrator currently supports Llama/Qwen/Mixtral and LFM2/LFM2.5 MoE");
+                             "calibrate: streaming calibrator currently supports Llama/Qwen/Mixtral and LFM2/LFM2.5/LFM3");
     }
 
     std::vector<int32_t> tokens;
@@ -1159,6 +1166,8 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
             if (!q_ref || !k_ref || !v_ref || !o_ref) {
                 return Status::error(StatusCode::NotFound, "calibrate: missing attention weights at layer " + std::to_string(l));
             }
+            const std::string gate_n = p + "self_attn.gate_proj.weight";
+            const CalibTensorRef* gate_ref = find_t(gate_n);
             MeanSqAccum acc_qkv;
             acc_qkv.init(static_cast<size_t>(H));
             acc_qkv.add_bf16(h_norm.data(), static_cast<size_t>(M), static_cast<size_t>(H));
@@ -1166,6 +1175,7 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
             out.smooth_by_tensor[q_n] = sd_qkv;
             out.smooth_by_tensor[k_n] = sd_qkv;
             out.smooth_by_tensor[v_n] = sd_qkv;
+            if (gate_ref) out.smooth_by_tensor[gate_n] = sd_qkv;
 
             if (Status st = lin.upload_x(h_norm.data(), M, H); !st) return st;
             q_bf16.resize(static_cast<size_t>(M) * static_cast<size_t>(QDIM));
@@ -1199,15 +1209,38 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
             }
             const bool is_slide = (is_lfm2 && lkind == 2u);
             const double theta = (is_slide && mcfg.rope_theta_sliding > 0.0) ? mcfg.rope_theta_sliding : mcfg.rope_theta;
+            const int64_t layer_rot_d = (is_slide && mcfg.is_lfm3()) ? D : rot_d;
             if (!mcfg.no_rope) {
-                apply_rope_neox_f32(q_f32.data(), M, HQ, D, rot_d, seq_len, theta);
-                apply_rope_neox_f32(k_f32.data(), M, HKV, D, rot_d, seq_len, theta);
+                apply_rope_neox_f32(q_f32.data(), M, HQ, D, layer_rot_d, seq_len, theta);
+                apply_rope_neox_f32(k_f32.data(), M, HKV, D, layer_rot_d, seq_len, theta);
             }
             attn_out.resize(static_cast<size_t>(M) * static_cast<size_t>(QDIM));
             causal_gqa_sdpa_bf16_out(q_f32.data(), k_f32.data(), v_f32.data(),
                                      M, HQ, HKV, D, seq_len,
                                      is_slide ? static_cast<int64_t>(mcfg.sliding_window_size) : 0,
                                      attn_out.data());
+
+            if (gate_ref) {
+                if (gate_ref->shape.size() != 2u || gate_ref->shape[0] != HQ || gate_ref->shape[1] != H) {
+                    return Status::error(StatusCode::VerifyFailed,
+                                         "calibrate: self_attn.gate_proj.weight must be [HQ, H] at layer " + std::to_string(l));
+                }
+                if (Status st = reader.load_bf16(*gate_ref, w_buf); !st) return st;
+                g_bf16.resize(static_cast<size_t>(M) * static_cast<size_t>(HQ));
+                if (Status st = lin.linear_bf16(h_norm.data(), w_buf.data(), M, HQ, H, g_bf16.data(), true); !st) return st;
+                for (int64_t m = 0; m < M; ++m) {
+                    const uint16_t* gm = g_bf16.data() + static_cast<size_t>(m) * static_cast<size_t>(HQ);
+                    uint16_t* om = attn_out.data() + static_cast<size_t>(m) * static_cast<size_t>(QDIM);
+                    for (int64_t h = 0; h < HQ; ++h) {
+                        const float gv = bf16_to_f32(gm[h]);
+                        const float sig = 1.0f / (1.0f + std::exp(-gv));
+                        uint16_t* oh = om + static_cast<size_t>(h) * static_cast<size_t>(D);
+                        for (int64_t d = 0; d < D; ++d) {
+                            oh[d] = f32_to_bf16_rn(bf16_to_f32(oh[d]) * sig);
+                        }
+                    }
+                }
+            }
 
             MeanSqAccum acc_o;
             acc_o.init(static_cast<size_t>(QDIM));

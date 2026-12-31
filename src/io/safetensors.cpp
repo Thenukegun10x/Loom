@@ -311,11 +311,19 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     JsonValue root;
     if (Status st = JsonParser(text).parse(root); !st) return st;
     if (!root.is_object()) return Status::error(StatusCode::VerifyFailed, "config.json must be object");
-    const auto& obj = std::get<JsonObject>(root.v);
+    const JsonValue* text_root = &root;
+    if (!root.get("hidden_size")) {
+        if (const JsonValue* tc = root.get("text_config"); tc && tc->is_object()) {
+            text_root = tc;
+        }
+    }
+    const auto& obj = std::get<JsonObject>(text_root->v);
 
     ModelConfig cfg;
-    if (const JsonValue* v = root.get("model_type"); v && v->is_string()) {
+    if (const JsonValue* v = text_root->get("model_type"); v && v->is_string()) {
         cfg.model_type = std::get<std::string>(v->v);
+    } else if (const JsonValue* vr = root.get("model_type"); vr && vr->is_string()) {
+        cfg.model_type = std::get<std::string>(vr->v);
     }
     if (!get_u32(obj, "hidden_size", cfg.hidden_size) ||
         !get_u32(obj, "num_hidden_layers", cfg.num_hidden_layers) ||
@@ -357,10 +365,11 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     if (const JsonValue* v = root.get("conv_bias"); v && v->is_bool()) {
         cfg.conv_bias = std::get<bool>(v->v);
     }
-    if (const JsonValue* v = root.get("use_sandwich_norm"); v && v->is_bool()) {
+    if (const JsonValue* v = text_root->get("use_sandwich_norm"); v && v->is_bool()) {
         cfg.use_sandwich_norm = std::get<bool>(v->v);
     }
-    if (const JsonValue* lt = root.get("layer_types"); lt && lt->is_array()) {
+    (void)get_u32(obj, "sliding_window", cfg.sliding_window_size);
+    if (const JsonValue* lt = text_root->get("layer_types"); lt && lt->is_array()) {
         for (const JsonValue& lv : std::get<JsonArray>(lt->v)) {
             if (!lv.is_string()) continue;
             const auto& s = std::get<std::string>(lv.v);
@@ -379,17 +388,24 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     if (const JsonValue* v = root.get("router_hidden_size"); v && v->is_number()) {
         cfg.router_hidden_size = static_cast<uint32_t>(std::get<double>(v->v));
     }
-    if (const JsonValue* v = root.get("partial_rotary_factor"); v && v->is_number()) {
+    if (const JsonValue* v = text_root->get("partial_rotary_factor"); v && v->is_number()) {
         cfg.partial_rotary_factor = std::get<double>(v->v);
-    } else if (const JsonValue* rp = root.get("rope_parameters"); rp && rp->is_object()) {
+    } else if (const JsonValue* rp = text_root->get("rope_parameters"); rp && rp->is_object()) {
         const auto& ro = std::get<JsonObject>(rp->v);
-        for (const auto& kv : ro) {
-            if (kv.second.is_object()) {
-                const auto& sub = std::get<JsonObject>(kv.second.v);
-                auto it = sub.find("partial_rotary_factor");
-                if (it != sub.end() && it->second.is_number()) {
-                    cfg.partial_rotary_factor = std::get<double>(it->second.v);
-                    break;
+        if (auto fit = ro.find("full_attention"); fit != ro.end() && fit->second.is_object()) {
+            const auto& fo = std::get<JsonObject>(fit->second.v);
+            if (auto pit = fo.find("partial_rotary_factor"); pit != fo.end() && pit->second.is_number()) {
+                cfg.partial_rotary_factor = std::get<double>(pit->second.v);
+            }
+        } else {
+            for (const auto& kv : ro) {
+                if (kv.second.is_object()) {
+                    const auto& sub = std::get<JsonObject>(kv.second.v);
+                    auto it = sub.find("partial_rotary_factor");
+                    if (it != sub.end() && it->second.is_number()) {
+                        cfg.partial_rotary_factor = std::get<double>(it->second.v);
+                        break;
+                    }
                 }
             }
         }
@@ -412,18 +428,29 @@ Status ModelConfig::load_json(const std::string& path, ModelConfig& out) {
     } else {
         cfg.rotary_dim = cfg.head_dim;
     }
-    if (const JsonValue* v = root.get("rms_norm_eps"); v && v->is_number()) {
+    if (const JsonValue* v = text_root->get("rms_norm_eps"); v && v->is_number()) {
         cfg.rms_norm_eps = std::get<double>(v->v);
-    } else if (const JsonValue* v = root.get("norm_eps"); v && v->is_number()) {
+    } else if (const JsonValue* v = text_root->get("norm_eps"); v && v->is_number()) {
         cfg.rms_norm_eps = std::get<double>(v->v);
     }
-    if (const JsonValue* v = root.get("rope_theta"); v && v->is_number()) {
+    if (const JsonValue* v = text_root->get("rope_theta"); v && v->is_number()) {
         cfg.rope_theta = std::get<double>(v->v);
-    } else if (const JsonValue* rp = root.get("rope_parameters"); rp && rp->is_object()) {
+    } else if (const JsonValue* rp = text_root->get("rope_parameters"); rp && rp->is_object()) {
         const auto& ro = std::get<JsonObject>(rp->v);
-        auto it = ro.find("rope_theta");
-        if (it != ro.end() && it->second.is_number()) {
+        if (auto it = ro.find("rope_theta"); it != ro.end() && it->second.is_number()) {
             cfg.rope_theta = std::get<double>(it->second.v);
+        }
+        if (auto fit = ro.find("full_attention"); fit != ro.end() && fit->second.is_object()) {
+            const auto& fo = std::get<JsonObject>(fit->second.v);
+            if (auto tit = fo.find("rope_theta"); tit != fo.end() && tit->second.is_number()) {
+                cfg.rope_theta = std::get<double>(tit->second.v);
+            }
+        }
+        if (auto sit = ro.find("sliding_attention"); sit != ro.end() && sit->second.is_object()) {
+            const auto& so = std::get<JsonObject>(sit->second.v);
+            if (auto tit = so.find("rope_theta"); tit != so.end() && tit->second.is_number()) {
+                cfg.rope_theta_sliding = std::get<double>(tit->second.v);
+            }
         }
     }
     if (const JsonValue* v = root.get("tie_word_embeddings"); v && v->is_bool()) {
