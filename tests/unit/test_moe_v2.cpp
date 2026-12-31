@@ -818,6 +818,7 @@ int main() {
             {"g32_a128", 32, 128, 128, 1337u},
             {"g32_a32",  32,  32,   0, 1337u},
             {"pc_a128",  256, 128, 128, 777u},
+            {"pc_pt",    256, 256, 128, 1234u},
         };
         for (const auto& mc : i4cfgs) {
             std::vector<float> wd; std::vector<uint32_t> wpk; std::vector<uint16_t> ws_h;

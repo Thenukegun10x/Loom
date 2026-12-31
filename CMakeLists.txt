@@ -241,7 +241,10 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_lin_i4_preq_bf16
     flydsl_moe_lin_bf16_wmma_bf16
     flydsl_moe_lin_i8_wmma_bf16
-    flydsl_moe_lin_i4_wmma_bf16
+    flydsl_moe_lin_i4_wmma_pc_pt_bf16
+    flydsl_moe_lin_i4_wmma_pc_a128_bf16
+    flydsl_moe_lin_i4_wmma_g32_a128_bf16
+    flydsl_moe_lin_i4_wmma_g32_a32_bf16
     flydsl_moe_i4_gu_q8_g32_a128_bf16
     flydsl_moe_i4_gu_q8_g32_a32_bf16
     flydsl_moe_i4_gu_q8_pc_a128_bf16

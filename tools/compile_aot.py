@@ -7705,13 +7705,29 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
                     "moe_lin_i8_wmma": "in[2].rank == 3 && (in[2].dims[2] % 128) == 0 && (in[2].dims[1] % 64) == 0",
                     "moe_lin_i4_wmma": "in[3].rank == 3 && (in[3].dims[2] % 128) == 0 && (in[3].dims[1] % 128) == 0",
                 }.get(factory, "true")
+                extra = ""
+                if factory == "moe_lin_i4_wmma":
+                    mode = str(e.get("_active_params", e.get("params", {})).get("mode", "g32_a128"))
+                    mode_cond = {
+                        "pc_pt": "(wg == K && ag == K)",
+                        "pc_a128": "(wg == K && ag == 128)",
+                        "g32_a128": "(wg == 32 && ag == 128)",
+                        "g32_a32": "(wg == 32 && ag == 32)",
+                    }.get(mode, "true")
+                    extra = (
+                        "            const int64_t K = in[3].dims[2];\n"
+                        "            const int64_t wg = q.attrs ? q.attrs->get_i64(\"group_size\", 32) : 32;\n"
+                        "            const int64_t raw_ag = q.attrs ? q.attrs->get_i64(\"act_group_size\", 32) : 32;\n"
+                        "            const int64_t ag = (raw_ag <= 0) ? K : raw_ag;\n"
+                        f"            if (!{mode_cond}) return false;\n"
+                    )
                 pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
             if (!q.inputs || !q.outputs || q.outputs->size() != 1) return false;
             const auto& in = *q.inputs;
             if (in.size() != {base_n}) return false;
             if (!({checks})) return false;
             if (!({shape})) return false;
-            return (*q.outputs)[0].dtype == {out0};
+{extra}            return (*q.outputs)[0].dtype == {out0};
         }};
 """
             else:
