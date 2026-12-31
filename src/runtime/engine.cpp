@@ -913,7 +913,9 @@ Status build_decoder_graph(const OpsetRegistry& opset,
         I8Meta mq8, mk8, mv8;
         L3nzMeta mq3, mk3, mv3;
         if (get_l3nz_meta(qn, mq3) && get_l3nz_meta(kn, mk3) && get_l3nz_meta(vn, mv3) &&
-            same_l3nz_cfg(mq3, mk3) && same_l3nz_cfg(mq3, mv3)) {
+            mq3.g == mk3.g && mq3.g == mv3.g &&
+            mq3.wt->desc.dims[1] == mk3.wt->desc.dims[1] &&
+            mq3.wt->desc.dims[1] == mv3.wt->desc.dims[1]) {
             if (has_pending_res) {
                 if (Status st = gb.add_node("core", "add", {h, pending_res}, 1, AttrMap{}, {}, tmp); !st) return st;
                 h = tmp[0];
@@ -926,33 +928,47 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             if (Status st = bind_w(mq3.qe->codebook_tensor, cbq); !st) return st;
             if (Status st = bind_w(mk3.qe->codebook_tensor, cbk); !st) return st;
             if (Status st = bind_w(mv3.qe->codebook_tensor, cbv); !st) return st;
-            AttrMap npa;
-            npa.set("eps", cfg.rms_norm_eps);
-            npa.set("rot_block", mq3.rb);
-            npa.set("rot_seed", mq3.seed);
-            std::vector<uint32_t> np_ins = {h, w_n1};
-            if (!mq3.qe->smooth_tensor.empty()) {
-                uint32_t sm_tid = 0;
-                if (Status st = bind_w(mq3.qe->smooth_tensor, sm_tid); !st) return st;
-                np_ins.push_back(sm_tid);
+            const bool shared_prep =
+                mq3.qe->smooth_tensor == mk3.qe->smooth_tensor &&
+                mq3.qe->smooth_tensor == mv3.qe->smooth_tensor &&
+                mq3.rb == mk3.rb && mq3.rb == mv3.rb &&
+                mq3.seed == mk3.seed && mq3.seed == mv3.seed;
+            auto emit_prep = [&](const L3nzMeta& m, uint32_t& out_tid) -> Status {
+                AttrMap npa;
+                npa.set("eps", cfg.rms_norm_eps);
+                npa.set("rot_block", m.rb);
+                npa.set("rot_seed", m.seed);
+                std::vector<uint32_t> np_ins = {h, w_n1};
+                if (!m.qe->smooth_tensor.empty()) {
+                    uint32_t sm_tid = 0;
+                    if (Status st = bind_w(m.qe->smooth_tensor, sm_tid); !st) return st;
+                    np_ins.push_back(sm_tid);
+                }
+                std::vector<uint32_t> xp;
+                if (Status st = gb.add_node("core", "lloyd3nz_rmsnorm_act_prep", np_ins, 1, npa, {}, xp); !st) return st;
+                out_tid = xp[0];
+                return Status::ok();
+            };
+            uint32_t xpq = 0, xpk = 0, xpv = 0;
+            if (shared_prep) {
+                if (Status st = emit_prep(mq3, xpq); !st) return st;
+                xpk = xpq;
+                xpv = xpq;
+            } else {
+                if (Status st = emit_prep(mq3, xpq); !st) return st;
+                if (Status st = emit_prep(mk3, xpk); !st) return st;
+                if (Status st = emit_prep(mv3, xpv); !st) return st;
             }
-            std::vector<uint32_t> xp;
-            if (Status st = gb.add_node("core", "lloyd3nz_rmsnorm_act_prep", np_ins, 1, npa, {}, xp); !st) return st;
             AttrMap qa;
             qa.set("group_size", mq3.g);
-            if (M == 1u) {
-                std::vector<uint32_t> qkvo;
-                if (Status st = gb.add_node("core", "lloyd3nz_qkv",
-                        {xp[0], w_q, wsq, cbq, w_k, wsk, cbk, w_v, wsv, cbv}, 3, qa, {}, qkvo); !st) return st;
-                q_lin = qkvo[0]; k_lin = qkvo[1]; v_lin = qkvo[2];
-            } else {
-                if (Status st = gb.add_node("core", "linear_lloyd3nz", {xp[0], w_q, wsq, cbq}, 1, qa, {}, tmp); !st) return st;
-                q_lin = tmp[0];
-                if (Status st = gb.add_node("core", "linear_lloyd3nz", {xp[0], w_k, wsk, cbk}, 1, qa, {}, tmp); !st) return st;
-                k_lin = tmp[0];
-                if (Status st = gb.add_node("core", "linear_lloyd3nz", {xp[0], w_v, wsv, cbv}, 1, qa, {}, tmp); !st) return st;
-                v_lin = tmp[0];
+            std::vector<uint32_t> qkv_ins = {xpq, w_q, wsq, cbq, w_k, wsk, cbk, w_v, wsv, cbv};
+            if (!shared_prep) {
+                qkv_ins.push_back(xpk);
+                qkv_ins.push_back(xpv);
             }
+            std::vector<uint32_t> qkvo;
+            if (Status st = gb.add_node("core", "lloyd3nz_qkv", qkv_ins, 3, qa, {}, qkvo); !st) return st;
+            q_lin = qkvo[0]; k_lin = qkvo[1]; v_lin = qkvo[2];
         } else if (get_i4_meta(qn, mq) && get_i4_meta(kn, mk) && get_i4_meta(vn, mv) &&
             same_i4_cfg(mq, mk) && same_i4_cfg(mq, mv) && (mq.wt->desc.dims[1] % 128) == 0) {
             uint32_t wsq = 0, wsk = 0, wsv = 0;
@@ -3340,6 +3356,18 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
         return Status::ok();
     };
 
+    auto get_l3_dense = [&](const std::string& wn, const LoomQuantEntry*& qe_out,
+                            int64_t& g_out, int64_t& rb_out, int64_t& seed_out) -> bool {
+        const WeightTensor* w = weights.find(wn);
+        if (!w || w->desc.dtype != DType::LLOYD3NZ || w->desc.rank != 2 || !loom_c) return false;
+        qe_out = loom_c->find_quant_for_tensor(wn);
+        if (!qe_out || qe_out->scale_tensor.empty() || qe_out->codebook_tensor.empty()) return false;
+        g_out = static_cast<int64_t>(qe_out->group_size);
+        rb_out = (qe_out->rot_kind == "rwht") ? static_cast<int64_t>(qe_out->rot_block) : 0;
+        seed_out = static_cast<int64_t>(qe_out->rot_seed);
+        return (g_out == 32 || g_out == 64) && (rb_out == 0 || rb_out == 128);
+    };
+
     const TensorDesc kv_desc = kv.kv_desc();
     std::vector<int32_t> tap_list;
     std::vector<int32_t> tap_slot_by_layer;
@@ -3456,13 +3484,73 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                                             {op_xq, op_xs, wq, wsq, wk, wsk, wv, wsv}, 3, AttrMap{}, {}, qo); !st) return st;
                 q_lin = qo[0]; k_lin = qo[1]; v_lin = qo[2];
                 fused_qkv = true;
-            } else if (M <= 16u) {
+            } else {
                 const std::string qn = p + "self_attn.q_proj.weight";
                 const std::string kn = p + "self_attn.k_proj.weight";
                 const std::string vn = p + "self_attn.v_proj.weight";
-                LfmI8Meta mq2, mk2, mv2;
-                if (get_i8_meta(qn, mq2) && get_i8_meta(kn, mk2) && get_i8_meta(vn, mv2) &&
-                    same_i8(mq2, mk2) && same_i8(mq2, mv2)) {
+                const LoomQuantEntry *qeq = nullptr, *qek = nullptr, *qev = nullptr;
+                int64_t qg = 0, qrb = 0, qsd = 0, kg = 0, krb = 0, ksd = 0, vg = 0, vrb = 0, vsd = 0;
+                if (get_l3_dense(qn, qeq, qg, qrb, qsd) &&
+                    get_l3_dense(kn, qek, kg, krb, ksd) &&
+                    get_l3_dense(vn, qev, vg, vrb, vsd) &&
+                    qg == kg && qg == vg) {
+                    uint32_t wq_t = 0, wsq_t = 0, cbq_t = 0;
+                    uint32_t wk_t = 0, wsk_t = 0, cbk_t = 0;
+                    uint32_t wv_t = 0, wsv_t = 0, cbv_t = 0;
+                    if (Status st = bind_w(qn, wq_t); !st) return st;
+                    if (Status st = bind_w(qeq->scale_tensor, wsq_t); !st) return st;
+                    if (Status st = bind_w(qeq->codebook_tensor, cbq_t); !st) return st;
+                    if (Status st = bind_w(kn, wk_t); !st) return st;
+                    if (Status st = bind_w(qek->scale_tensor, wsk_t); !st) return st;
+                    if (Status st = bind_w(qek->codebook_tensor, cbk_t); !st) return st;
+                    if (Status st = bind_w(vn, wv_t); !st) return st;
+                    if (Status st = bind_w(qev->scale_tensor, wsv_t); !st) return st;
+                    if (Status st = bind_w(qev->codebook_tensor, cbv_t); !st) return st;
+                    auto emit_prep = [&](const LoomQuantEntry* qe, int64_t rb, int64_t sd, uint32_t& out_tid) -> Status {
+                        AttrMap pa;
+                        pa.set("rot_block", rb);
+                        pa.set("rot_seed", sd);
+                        std::vector<uint32_t> ap_ins = {op_norm};
+                        if (!qe->smooth_tensor.empty()) {
+                            uint32_t sm_tid = 0;
+                            if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
+                            ap_ins.push_back(sm_tid);
+                        }
+                        std::vector<uint32_t> xp;
+                        if (Status st = gb.add_node("core", "lloyd3nz_act_prep", ap_ins, 1, pa, {}, xp); !st) return st;
+                        out_tid = xp[0];
+                        return Status::ok();
+                    };
+                    const bool shared_prep = qeq->smooth_tensor == qek->smooth_tensor &&
+                        qeq->smooth_tensor == qev->smooth_tensor &&
+                        qrb == krb && qrb == vrb && qsd == ksd && qsd == vsd;
+                    uint32_t xpq = 0, xpk = 0, xpv = 0;
+                    if (shared_prep) {
+                        if (Status st = emit_prep(qeq, qrb, qsd, xpq); !st) return st;
+                        xpk = xpq;
+                        xpv = xpq;
+                    } else {
+                        if (Status st = emit_prep(qeq, qrb, qsd, xpq); !st) return st;
+                        if (Status st = emit_prep(qek, krb, ksd, xpk); !st) return st;
+                        if (Status st = emit_prep(qev, vrb, vsd, xpv); !st) return st;
+                    }
+                    AttrMap qa;
+                    qa.set("group_size", qg);
+                    std::vector<uint32_t> qkv_ins = {xpq, wq_t, wsq_t, cbq_t,
+                                                     wk_t, wsk_t, cbk_t,
+                                                     wv_t, wsv_t, cbv_t};
+                    if (!shared_prep) {
+                        qkv_ins.push_back(xpk);
+                        qkv_ins.push_back(xpv);
+                    }
+                    std::vector<uint32_t> qo;
+                    if (Status st = gb.add_node("core", "lloyd3nz_qkv", qkv_ins, 3, qa, {}, qo); !st) return st;
+                    q_lin = qo[0]; k_lin = qo[1]; v_lin = qo[2];
+                    fused_qkv = true;
+                } else if (M <= 16u) {
+                    LfmI8Meta mq2, mk2, mv2;
+                    if (get_i8_meta(qn, mq2) && get_i8_meta(kn, mk2) && get_i8_meta(vn, mv2) &&
+                        same_i8(mq2, mk2) && same_i8(mq2, mv2)) {
                     uint32_t wq = 0, wsq = 0, wk = 0, wsk = 0, wv = 0, wsv = 0;
                     if (Status st = bind_w(qn, wq); !st) return st;
                     if (Status st = bind_scale(mq2.qe->scale_tensor, wsq); !st) return st;
@@ -3478,6 +3566,7 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                                                 {op_norm, wq, wsq, wk, wsk, wv, wsv}, 3, qa, {}, qo); !st) return st;
                     q_lin = qo[0]; k_lin = qo[1]; v_lin = qo[2];
                     fused_qkv = true;
+                    }
                 }
             }
             if (!fused_qkv) {

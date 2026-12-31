@@ -577,9 +577,14 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t NK = static_cast<int32_t>(ctx.inputs[4].dims[0]);
     const int32_t NV = static_cast<int32_t>(ctx.inputs[7].dims[0]);
     if (M <= 0 || K <= 0) return Status::ok();
+    const bool split_prep = (ctx.num_inputs == 12);
+    void* xk = split_prep ? bufs[10] : bufs[0];
+    void* xv = split_prep ? bufs[11] : bufs[0];
+    const size_t ob = split_prep ? 12u : 10u;
     const int32_t rc = {sym}_call(
-        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
-        bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], bufs[12],
+        bufs[0], xk, xv,
+        bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        bufs[7], bufs[8], bufs[9], bufs[ob], bufs[ob + 1], bufs[ob + 2],
         M, NQ, NK, NV, K, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
@@ -8060,7 +8065,28 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             return rb == {rb_val};
         }};
 """
-        if e.get("factory") in ("lloyd3nz_qkv", "lloyd3nz_moe_w13_silu", "lloyd3nz_moe_w2"):
+        if e.get("factory") in ("lloyd3nz_qkv", "lloyd3nz_qkv_wmma"):
+            g_val = int(e.get("_active_params", e.get("params", {})).get("group_size", 32))
+            m_cond = "M >= 16" if e.get("factory") == "lloyd3nz_qkv_wmma" else "true"
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 10 && q.inputs->size() != 12) ||
+                !q.outputs || q.outputs->size() != 3) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::BF16 || in[0].rank != 2) return false;
+            if (in.size() == 12 && (in[10].dtype != DType::BF16 || in[10].rank != 2 ||
+                                    in[11].dtype != DType::BF16 || in[11].rank != 2)) return false;
+            if (in[1].dtype != DType::LLOYD3NZ || in[2].dtype != DType::FP8_E4M3 || in[3].dtype != DType::FP32 ||
+                in[4].dtype != DType::LLOYD3NZ || in[5].dtype != DType::FP8_E4M3 || in[6].dtype != DType::FP32 ||
+                in[7].dtype != DType::LLOYD3NZ || in[8].dtype != DType::FP8_E4M3 || in[9].dtype != DType::FP32) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16 || (*q.outputs)[1].dtype != DType::BF16 ||
+                (*q.outputs)[2].dtype != DType::BF16) return false;
+            const int64_t M = in[0].dims[0];
+            const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
+            return g == {g_val} && {m_cond};
+        }};
+"""
+        if e.get("factory") in ("lloyd3nz_moe_w13_silu", "lloyd3nz_moe_w2"):
             g_val = int(e.get("_active_params", e.get("params", {})).get("group_size", 32))
             pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
             const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;

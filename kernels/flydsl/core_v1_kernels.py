@@ -1931,6 +1931,7 @@ from lloyd3nz import (
     make_lloyd3nz_moe_w2_launcher,
     make_lloyd3nz_moe_w2_wmma_launcher,
     make_lloyd3nz_qkv_launcher,
+    make_lloyd3nz_qkv_wmma_launcher,
     make_lloyd3nz_rmsnorm_act_prep_launcher,
 )
 from moe_v2 import (
@@ -2134,6 +2135,7 @@ FACTORIES = {
     "lloyd3nz_linear_wmma": make_lloyd3nz_linear_wmma_launcher,
     "lloyd3nz_rmsnorm_act_prep": make_lloyd3nz_rmsnorm_act_prep_launcher,
     "lloyd3nz_qkv": make_lloyd3nz_qkv_launcher,
+    "lloyd3nz_qkv_wmma": make_lloyd3nz_qkv_wmma_launcher,
     "lloyd3nz_moe_act_prep": make_lloyd3nz_moe_act_prep_launcher,
     "lloyd3nz_moe_w13_silu": make_lloyd3nz_moe_w13_silu_launcher,
     "lloyd3nz_moe_w13_silu_prep": make_lloyd3nz_moe_w13_silu_prep_launcher,

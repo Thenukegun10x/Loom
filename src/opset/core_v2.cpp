@@ -5815,7 +5815,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     {
         OpSchema s;
         s.domain = "core"; s.name = "lloyd3nz_qkv"; s.since_version = 2;
-        s.min_inputs = 10; s.max_inputs = 10; s.min_outputs = 3; s.max_outputs = 3;
+        s.min_inputs = 10; s.max_inputs = 12; s.min_outputs = 3; s.max_outputs = 3;
         s.inputs = {
             {"x_prep", dtype_bit(DType::BF16), false, false},
             {"wq", dtype_bit(DType::LLOYD3NZ), false, false},
@@ -5827,6 +5827,8 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             {"wv", dtype_bit(DType::LLOYD3NZ), false, false},
             {"wsv", dtype_bit(DType::FP8_E4M3), false, false},
             {"cbv", dtype_bit(DType::FP32), false, false},
+            {"xk_prep", dtype_bit(DType::BF16), true, false},
+            {"xv_prep", dtype_bit(DType::BF16), true, false},
         };
         s.outputs = {
             {"yq", dtype_bit(DType::BF16), false, false},
@@ -5843,6 +5845,17 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
             const TensorDesc& x = c.inputs[0];
             if (x.rank != 2 || x.dtype != DType::BF16 || x.dims[0] <= 0 || x.dims[1] <= 0 || (x.dims[1] % g) != 0) {
                 return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_qkv@v2: invalid x_prep");
+            }
+            if (c.inputs.size() != 10 && c.inputs.size() != 12) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_qkv@v2: expected 10 or 12 inputs");
+            }
+            if (c.inputs.size() == 12) {
+                for (size_t xi = 10; xi < 12; ++xi) {
+                    const TensorDesc& xe = c.inputs[xi];
+                    if (xe.rank != 2 || xe.dtype != DType::BF16 || xe.dims[0] != x.dims[0] || xe.dims[1] != x.dims[1]) {
+                        return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_qkv@v2: extra x_prep must match x_prep shape");
+                    }
+                }
             }
             const int64_t K = x.dims[1];
             for (size_t t = 0; t < 3; ++t) {

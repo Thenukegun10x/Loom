@@ -312,7 +312,8 @@ void run_rmsnorm_prep_case(const OpsetRegistry& opset, const KernelRegistry& ker
 }
 
 void run_qkv_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream,
-                  int64_t M, int64_t NQ, int64_t NK, int64_t NV, int64_t K, uint32_t group_size) {
+                  int64_t M, int64_t NQ, int64_t NK, int64_t NV, int64_t K, uint32_t group_size,
+                  bool split_prep = false) {
     std::mt19937 rng(static_cast<uint32_t>(3000 + group_size + M * 5 + K));
     std::normal_distribution<float> dist(0.0f, 1.0f);
     std::vector<float> x_f(static_cast<size_t>(M * K));
@@ -320,11 +321,21 @@ void run_qkv_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hip
     for (size_t i = 0; i < x_f.size(); ++i) {
         const uint16_t b = f32_to_bf16_rn(dist(rng)); x_b[i] = b; x_f[i] = bf16_to_f32(b);
     }
+    std::vector<float> x_kf = x_f, x_vf = x_f;
+    std::vector<uint16_t> x_kb = x_b, x_vb = x_b;
+    if (split_prep) {
+        for (size_t i = 0; i < x_f.size(); ++i) {
+            x_kb[i] = f32_to_bf16_rn(-x_f[i]);
+            x_kf[i] = bf16_to_f32(x_kb[i]);
+            x_vb[i] = f32_to_bf16_rn(0.5f * x_f[i]);
+            x_vf[i] = bf16_to_f32(x_vb[i]);
+        }
+    }
     struct WB {
         std::vector<uint32_t> w; std::vector<uint8_t> ws; std::vector<float> cb; std::vector<float> ref;
         uint32_t* dw = nullptr; uint8_t* dws = nullptr; float* dcb = nullptr; uint16_t* dy = nullptr;
     };
-    auto make_wb = [&](int64_t N) -> WB {
+    auto make_wb = [&](int64_t N, const std::vector<float>& xref) -> WB {
         WB b;
         std::vector<float> wf(static_cast<size_t>(N * K));
         for (float& v : wf) v = dist(rng);
@@ -334,13 +345,15 @@ void run_qkv_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hip
         b.cb.assign(cba.begin(), cba.end());
         std::vector<float> wd;
         CHECK(lloyd3nz_dequantize_chunk(b.w.data(), b.ws.data(), cba.data(), N, K, group_size, wd).is_ok());
-        b.ref = matmul_nt(x_f, wd, M, N, K);
+        b.ref = matmul_nt(xref, wd, M, N, K);
         b.dw = upload(b.w); b.dws = upload(b.ws); b.dcb = upload(b.cb);
         CHECK(hipMalloc(&b.dy, static_cast<size_t>(M * N) * 2u) == hipSuccess);
         return b;
     };
-    WB q = make_wb(NQ), k = make_wb(NK), v = make_wb(NV);
+    WB q = make_wb(NQ, x_f), k = make_wb(NK, split_prep ? x_kf : x_f), v = make_wb(NV, split_prep ? x_vf : x_f);
     uint16_t* d_x = upload(x_b);
+    uint16_t* d_xk = split_prep ? upload(x_kb) : nullptr;
+    uint16_t* d_xv = split_prep ? upload(x_vb) : nullptr;
     const OpSchema* sc = opset.resolve("core", "lloyd3nz_qkv", 2);
     CHECK(sc != nullptr);
     AttrMap attrs; attrs.set("group_size", static_cast<int64_t>(group_size));
@@ -350,6 +363,10 @@ void run_qkv_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hip
         TensorDesc::make_packed_lloyd3nz({NK, K}), TensorDesc::make_dense(DType::FP8_E4M3, {NK, K / group_size}), TensorDesc::make_dense(DType::FP32, {4}),
         TensorDesc::make_packed_lloyd3nz({NV, K}), TensorDesc::make_dense(DType::FP8_E4M3, {NV, K / group_size}), TensorDesc::make_dense(DType::FP32, {4}),
     };
+    if (split_prep) {
+        ins.push_back(TensorDesc::make_dense(DType::BF16, {M, K}));
+        ins.push_back(TensorDesc::make_dense(DType::BF16, {M, K}));
+    }
     std::vector<TensorDesc> outs = {
         TensorDesc::make_dense(DType::BF16, {M, NQ}), TensorDesc::make_dense(DType::BF16, {M, NK}), TensorDesc::make_dense(DType::BF16, {M, NV}),
     };
@@ -358,10 +375,13 @@ void run_qkv_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hip
     const KernelEntry* ke = kernels.select(mq, sc->qualified_name());
     CHECK(ke != nullptr);
     if (ke) {
-        void* bufs[13] = {d_x, q.dw, q.dws, q.dcb, k.dw, k.dws, k.dcb, v.dw, v.dws, v.dcb, q.dy, k.dy, v.dy};
-        LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = 10u;
+        std::vector<void*> bufs = {d_x, q.dw, q.dws, q.dcb, k.dw, k.dws, k.dcb, v.dw, v.dws, v.dcb};
+        if (split_prep) { bufs.push_back(d_xk); bufs.push_back(d_xv); }
+        bufs.push_back(q.dy); bufs.push_back(k.dy); bufs.push_back(v.dy);
+        LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data();
+        ctx.num_inputs = split_prep ? 12u : 10u;
         ctx.outputs = outs.data(); ctx.num_outputs = 3u; ctx.attrs = &attrs;
-        CHECK(ke->launch(bufs, ctx).is_ok());
+        CHECK(ke->launch(bufs.data(), ctx).is_ok());
     }
     CHECK(hipStreamSynchronize(stream) == hipSuccess);
     auto chk = [&](const char* nm, const WB& wb, int64_t N) {
@@ -369,13 +389,16 @@ void run_qkv_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hip
         std::vector<float> gf(gb.size());
         for (size_t i = 0; i < gb.size(); ++i) gf[i] = bf16_to_f32(gb[i]);
         const double err = rel_l2(wb.ref, gf);
-        std::printf("[%s] qkv.%s g=%u M=%lld N=%lld K=%lld rel=%.5f\n",
+        std::printf("[%s] qkv.%s g=%u M=%lld N=%lld K=%lld split=%d rel=%.5f\n",
                     err < 5e-3 ? "PASS" : "FAIL", nm, group_size,
-                    static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K), err);
+                    static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
+                    split_prep ? 1 : 0, err);
         CHECK(err < 5e-3);
     };
     chk("q", q, NQ); chk("k", k, NK); chk("v", v, NV);
     (void)hipFree(d_x);
+    if (d_xk) (void)hipFree(d_xk);
+    if (d_xv) (void)hipFree(d_xv);
     for (WB* b : {&q, &k, &v}) { (void)hipFree(b->dw); (void)hipFree(b->dws); (void)hipFree(b->dcb); (void)hipFree(b->dy); }
 }
 
@@ -836,9 +859,13 @@ int main() {
     run_rmsnorm_prep_case(opset, kernels, stream, 1, 512, 128, false);
     run_rmsnorm_prep_case(opset, kernels, stream, 7, 512, 128, true);
 
-    // Fused QKV (g32/g64, M=1 and M=3).
+    // Fused QKV (g32/g64, M=1 and M=3 gemv; M>=16 wmma with tails).
     run_qkv_case(opset, kernels, stream, 1, 128, 64, 64, 256, 32);
     run_qkv_case(opset, kernels, stream, 3, 100, 50, 50, 192, 64);
+    run_qkv_case(opset, kernels, stream, 17, 128, 64, 64, 256, 32);
+    run_qkv_case(opset, kernels, stream, 33, 100, 50, 50, 192, 64);
+    run_qkv_case(opset, kernels, stream, 1, 128, 64, 64, 256, 32, true);
+    run_qkv_case(opset, kernels, stream, 17, 128, 64, 64, 256, 32, true);
 
     // Stacked 3D MoE (w13_silu -> moe_act_prep -> w2 across g32/g64, rot2=0/128, smooth2_mode=0/1/2).
     run_moe_case(opset, kernels, stream, 1, 4, 2, 128, 256, 32, 0, 0);
