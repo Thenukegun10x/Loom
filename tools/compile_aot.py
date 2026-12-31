@@ -683,6 +683,54 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "lloyd3nz_moe_w13_silu_prep_grouped":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[1];
+    const TensorDesc& w1 = ctx.inputs[4];
+    const int32_t M = static_cast<int32_t>(ids.dims[0]);
+    const int32_t TK = static_cast<int32_t>(ids.dims[1]);
+    const int32_t E = static_cast<int32_t>(w1.dims[0]);
+    const int32_t I = static_cast<int32_t>(w1.dims[1]);
+    const int32_t H = static_cast<int32_t>(w1.dims[2]);
+    const int32_t per_slot = (ctx.attrs && ctx.attrs->get_bool("per_slot", false)) ? 1 : 0;
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    const int32_t smooth_mode = (ctx.num_inputs == 11) ? ((ctx.inputs[10].rank == 2) ? 2 : 1) : 0;
+    void* d_ptr = (ctx.num_inputs == 11) ? bufs[10] : bufs[0];
+    void* out_ptr = bufs[ctx.num_inputs];
+    if (M <= 0 || TK <= 0 || E <= 0 || I <= 0 || H <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[2], bufs[3],
+        bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9], d_ptr, out_ptr,
+        M, E, H, I, TK, per_slot, smooth_mode, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "lloyd3nz_moe_w2_grouped":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[1];
+    const TensorDesc& w2 = ctx.inputs[4];
+    const int32_t M = static_cast<int32_t>(ids.dims[0]);
+    const int32_t TK = static_cast<int32_t>(ids.dims[1]);
+    const int32_t E = static_cast<int32_t>(w2.dims[0]);
+    const int32_t H = static_cast<int32_t>(w2.dims[1]);
+    const int32_t I = static_cast<int32_t>(w2.dims[2]);
+    const int32_t per_slot = (ctx.attrs && ctx.attrs->get_bool("per_slot", true)) ? 1 : 0;
+    if (M <= 0 || TK <= 0 || E <= 0 || H <= 0 || I <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[2], bufs[3],
+        bufs[4], bufs[5], bufs[6], bufs[7],
+        M, E, H, I, TK, per_slot, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "internal_only":
         return f"""
 static void init_{kid}() {{
@@ -8035,6 +8083,50 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
             const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 128) : 128;
             return g == {g_val} && rb == {rb_val};
+        }};
+"""
+        if e.get("factory") == "lloyd3nz_moe_w13_silu_prep_wmma":
+            params = e.get("_active_params", e.get("params", {}))
+            g_val = int(params.get("group_size", 32))
+            rb_val = int(params.get("rot_block", 128))
+            bm_val = int(params.get("bm", 16))
+            m_cond = "M >= 256" if bm_val >= 32 else "M < 256"
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 10 && q.inputs->size() != 11) || !q.outputs || q.outputs->size() != 1) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::BF16 || in[1].dtype != DType::INT32 ||
+                in[2].dtype != DType::INT32 || in[3].dtype != DType::INT32 ||
+                in[4].dtype != DType::LLOYD3NZ || in[5].dtype != DType::FP8_E4M3 || in[6].dtype != DType::FP32 ||
+                in[7].dtype != DType::LLOYD3NZ || in[8].dtype != DType::FP8_E4M3 || in[9].dtype != DType::FP32 ||
+                (*q.outputs)[0].dtype != DType::BF16) return false;
+            if (in.size() == 11 && in[10].dtype != DType::FP16) return false;
+            if (in[4].rank != 3 || (in[4].dims[1] % 128) != 0 || (in[4].dims[2] % 32) != 0) return false;
+            if (in[2].dims[0] != in[1].dims[0] * in[1].dims[1] || in[3].dims[0] != in[4].dims[0] + 1) return false;
+            const int64_t M = in[0].dims[0];
+            const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
+            const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 128) : 128;
+            return g == {g_val} && rb == {rb_val} && {m_cond};
+        }};
+"""
+        if e.get("factory") == "lloyd3nz_moe_w2_wmma":
+            params = e.get("_active_params", e.get("params", {}))
+            g_val = int(params.get("group_size", 32))
+            bm_val = int(params.get("bm", 16))
+            m_cond = "M >= 256" if bm_val >= 32 else "M < 256"
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 7 || !q.outputs || q.outputs->size() != 1) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::BF16 || in[1].dtype != DType::INT32 ||
+                in[2].dtype != DType::INT32 || in[3].dtype != DType::INT32 ||
+                in[4].dtype != DType::LLOYD3NZ || in[5].dtype != DType::FP8_E4M3 || in[6].dtype != DType::FP32 ||
+                (*q.outputs)[0].dtype != DType::BF16) return false;
+            if (in[4].rank != 3 || (in[4].dims[1] % 128) != 0 || (in[4].dims[2] % 32) != 0) return false;
+            if (in[2].dims[0] != in[1].dims[0] * in[1].dims[1] || in[3].dims[0] != in[4].dims[0] + 1) return false;
+            const int64_t M = in[0].dims[0];
+            const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
+            return g == {g_val} && {m_cond};
         }};
 """
         if e.get("factory") == "rope_kv_append":

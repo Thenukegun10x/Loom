@@ -3792,20 +3792,46 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                 std::vector<uint32_t> xp13;
                 if (Status st = gb.add_node("core", "lloyd3nz_act_prep", p13_ins, 1, p13a, {}, xp13); !st) return st;
 
+                const WeightTensor* l3_wg_wt = weights.find(eg_n);
+                const int64_t l3_I = (l3_wg_wt && l3_wg_wt->desc.rank == 3) ? l3_wg_wt->desc.dims[1] : 0;
+                const int64_t l3_H = (l3_wg_wt && l3_wg_wt->desc.rank == 3) ? l3_wg_wt->desc.dims[2] : 0;
+                const bool l3_grouped = !use_tier && M >= 16u &&
+                    (l3_I % 128) == 0 && (l3_H % 128) == 0 &&
+                    (l3g_g == 32 || l3g_g == 64) && (l3d_g == 32 || l3d_g == 64);
+                uint32_t l3_sorted = kInvalidId, l3_offsets = kInvalidId;
+                if (l3_grouped) {
+                    AttrMap aa;
+                    aa.set("num_experts", num_e);
+                    std::vector<uint32_t> eo_pair;
+                    if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
+                    l3_sorted = eo_pair[0];
+                    l3_offsets = eo_pair[1];
+                }
+
                 AttrMap w13a;
                 w13a.set("group_size", l3g_g);
                 w13a.set("per_slot", false);
                 w13a.set("rot_block", l3d_rb);
                 w13a.set("rot_seed", l3d_seed);
-                std::vector<uint32_t> w13_ins = {xp13[0], topk_ids, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu};
-                if (sm_ed != kInvalidId) w13_ins.push_back(sm_ed);
+                std::vector<uint32_t> w13_ins;
                 std::vector<uint32_t> xp2;
-                if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu_prep", w13_ins, 1, w13a, {}, xp2); !st) return st;
+                if (l3_grouped) {
+                    w13_ins = {xp13[0], topk_ids, l3_sorted, l3_offsets, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu};
+                    if (sm_ed != kInvalidId) w13_ins.push_back(sm_ed);
+                    if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu_prep_grouped", w13_ins, 1, w13a, {}, xp2); !st) return st;
+                } else {
+                    w13_ins = {xp13[0], topk_ids, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu};
+                    if (sm_ed != kInvalidId) w13_ins.push_back(sm_ed);
+                    if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu_prep", w13_ins, 1, w13a, {}, xp2); !st) return st;
+                }
 
                 AttrMap w2a;
                 w2a.set("group_size", l3d_g);
                 std::vector<uint32_t> part_o, red_o;
-                if (Status st = gb.add_node("core", "lloyd3nz_moe_w2",
+                if (l3_grouped) {
+                    if (Status st = gb.add_node("core", "lloyd3nz_moe_w2_grouped",
+                            {xp2[0], topk_ids, l3_sorted, l3_offsets, w_ed, ws_ed, cb_ed}, 1, w2a, {}, part_o); !st) return st;
+                } else if (Status st = gb.add_node("core", "lloyd3nz_moe_w2",
                         {xp2[0], topk_ids, w_ed, ws_ed, cb_ed}, 1, w2a, {}, part_o); !st) return st;
                 if (Status st = gb.add_node("core", "moe_weighted_reduce", {part_o[0], topk_w}, 1, AttrMap{}, {}, red_o); !st) return st;
                 ffn_out = red_o[0];

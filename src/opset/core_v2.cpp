@@ -6092,6 +6092,147 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         };
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "lloyd3nz_moe_w13_silu_prep_grouped"; s.since_version = 2;
+        s.min_inputs = 10; s.max_inputs = 11; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x_prep", dtype_bit(DType::BF16), false, false},
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"sorted_slot", dtype_bit(DType::INT32), false, false},
+            {"expert_offsets", dtype_bit(DType::INT32), false, false},
+            {"w1", dtype_bit(DType::LLOYD3NZ), false, false},
+            {"ws1", dtype_bit(DType::FP8_E4M3), false, false},
+            {"cb1", dtype_bit(DType::FP32), false, false},
+            {"w3", dtype_bit(DType::LLOYD3NZ), false, false},
+            {"ws3", dtype_bit(DType::FP8_E4M3), false, false},
+            {"cb3", dtype_bit(DType::FP32), false, false},
+            {"d2", dtype_bit(DType::FP16), true, false},
+        };
+        s.outputs = {{"mid_prep", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, int64_t{32}},
+            {"per_slot", AttrKind::Bool, false, true, false},
+            {"rot_block", AttrKind::I64, false, true, int64_t{128}},
+            {"rot_seed", AttrKind::I64, false, true, int64_t{1337}},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const int64_t g = c.attrs.get_i64("group_size", 32);
+            const int64_t rb = c.attrs.get_i64("rot_block", 128);
+            if (g != 32 && g != 64) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep_grouped@v2: group_size must be 32 or 64");
+            }
+            if (rb != 0 && rb != 128) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep_grouped@v2: rot_block must be 0 or 128");
+            }
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& ids = c.inputs[1];
+            const TensorDesc& srt = c.inputs[2];
+            const TensorDesc& off = c.inputs[3];
+            const TensorDesc& w1 = c.inputs[4];
+            const TensorDesc& ws1 = c.inputs[5];
+            const TensorDesc& cb1 = c.inputs[6];
+            const TensorDesc& w3 = c.inputs[7];
+            const TensorDesc& ws3 = c.inputs[8];
+            const TensorDesc& cb3 = c.inputs[9];
+            if (x.dtype != DType::BF16 || (x.rank != 2 && x.rank != 3) || ids.dtype != DType::INT32 || ids.rank != 2 ||
+                ids.dims[0] <= 0 || ids.dims[1] <= 0 ||
+                srt.dtype != DType::INT32 || srt.rank != 1 || srt.dims[0] != ids.dims[0] * ids.dims[1] ||
+                off.dtype != DType::INT32 || off.rank != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep_grouped@v2: invalid x/topk_ids/sorted_slot/expert_offsets");
+            }
+            const int64_t H = x.dims[x.rank - 1];
+            const int64_t I = w1.dims[1];
+            if (w1.rank != 3 || w3.rank != 3 || !w1.same_shape(w3) || w1.dims[2] != H || (H % g) != 0 ||
+                w1.dims[1] <= 0 || (I % 128) != 0 || (H % 32) != 0 ||
+                (rb == 128 && (I % 128) != 0) ||
+                off.dims[0] != w1.dims[0] + 1 ||
+                ws1.rank != 3 || ws3.rank != 3 || ws1.dims[0] != w1.dims[0] || ws1.dims[1] != I ||
+                ws1.dims[2] != H / g || !ws1.same_shape(ws3) ||
+                cb1.rank != 2 || cb3.rank != 2 || cb1.dims[0] != w1.dims[0] || cb1.dims[1] != 4 || !cb1.same_shape(cb3)) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep_grouped@v2: invalid W1/W3 bundle");
+            }
+            if (c.inputs.size() == 11) {
+                const TensorDesc& d2 = c.inputs[10];
+                if (d2.dtype != DType::FP16 ||
+                    !((d2.rank == 1 && d2.dims[0] == I) ||
+                      (d2.rank == 2 && d2.dims[0] == w1.dims[0] && d2.dims[1] == I))) {
+                    return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep_grouped@v2: d2 must be FP16[I] or FP16[E,I]");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[1].dims[0], c.inputs[1].dims[1], c.inputs[4].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "lloyd3nz_moe_w2_grouped"; s.since_version = 2;
+        s.min_inputs = 7; s.max_inputs = 7; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x_prep", dtype_bit(DType::BF16), false, false},
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"sorted_slot", dtype_bit(DType::INT32), false, false},
+            {"expert_offsets", dtype_bit(DType::INT32), false, false},
+            {"w2", dtype_bit(DType::LLOYD3NZ), false, false},
+            {"ws2", dtype_bit(DType::FP8_E4M3), false, false},
+            {"cb2", dtype_bit(DType::FP32), false, false},
+        };
+        s.outputs = {{"part", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, int64_t{32}},
+            {"per_slot", AttrKind::Bool, false, true, true},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const int64_t g = c.attrs.get_i64("group_size", 32);
+            if (g != 32 && g != 64) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2_grouped@v2: group_size must be 32 or 64");
+            }
+            const bool per_slot = c.attrs.get_bool("per_slot", true);
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& ids = c.inputs[1];
+            const TensorDesc& srt = c.inputs[2];
+            const TensorDesc& off = c.inputs[3];
+            const TensorDesc& w2 = c.inputs[4];
+            const TensorDesc& ws2 = c.inputs[5];
+            const TensorDesc& cb2 = c.inputs[6];
+            if (x.dtype != DType::BF16 || ids.dtype != DType::INT32 || ids.rank != 2 ||
+                ids.dims[0] <= 0 || ids.dims[1] <= 0 ||
+                srt.dtype != DType::INT32 || srt.rank != 1 || srt.dims[0] != ids.dims[0] * ids.dims[1] ||
+                off.dtype != DType::INT32 || off.rank != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2_grouped@v2: invalid x/topk_ids/sorted_slot/expert_offsets");
+            }
+            if (per_slot) {
+                if (x.rank != 3 || x.dims[0] != ids.dims[0] || x.dims[1] != ids.dims[1]) {
+                    return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2_grouped@v2: per_slot x must be [M, top_k, K]");
+                }
+            } else {
+                if (x.rank != 2 || x.dims[0] != ids.dims[0]) {
+                    return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2_grouped@v2: shared x must be [M, K]");
+                }
+            }
+            const int64_t I = x.dims[x.rank - 1];
+            if (w2.rank != 3 || w2.dims[2] != I || (I % g) != 0 || (I % 128) != 0 || w2.dims[1] <= 0 ||
+                (w2.dims[1] % 128) != 0 || off.dims[0] != w2.dims[0] + 1 ||
+                ws2.rank != 3 || ws2.dims[0] != w2.dims[0] || ws2.dims[1] != w2.dims[1] || ws2.dims[2] != I / g ||
+                cb2.rank != 2 || cb2.dims[0] != w2.dims[0] || cb2.dims[1] != 4) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w2_grouped@v2: invalid W2 bundle");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[1].dims[0], c.inputs[1].dims[1], c.inputs[4].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
 
     return registry.register_op(std::move(mred));
 }

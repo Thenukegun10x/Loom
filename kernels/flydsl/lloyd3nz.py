@@ -1475,3 +1475,437 @@ def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32)
         )
 
     return launch, sample_args
+
+
+def _decode_lloyd3nz_half_words(W, WS, wb, ws_idx, b_half, c0, c1, c2, c3):
+    """Decode one 16-weight half of a 32-elem chunk -> 8 packed BF16x2 int32 words."""
+    m3 = fx.Int32(0x03030303)
+    m1 = fx.Int32(0x01010101)
+    mask_lo2 = fx.Int32(3)
+    mask_lo1 = fx.Int32(1)
+    mw = W[wb + b_half]
+    w2 = W[wb + fx.Int32(2)]
+    sc = _load_e4m3_f32(WS, ws_idx)
+    out_words = []
+    for q_loc in range_constexpr(4):
+        q_sh = q_loc * 2
+        m4 = (_shrui_i32(mw, q_sh) if q_sh > 0 else mw) & m3
+        q_s = b_half * fx.Int32(4) + fx.Int32(q_loc)
+        s4 = _shrui_i32(w2, q_s) & m1
+        f_vals = []
+        for bi in range_constexpr(4):
+            mi = (_shrui_i32(m4, bi * 8) if bi > 0 else m4) & mask_lo2
+            si = (_shrui_i32(s4, bi * 8) if bi > 0 else s4) & mask_lo1
+            f_vals.append(_lut4_signed_f32(mi, si, c0, c1, c2, c3) * sc)
+        out_words.append(_pack_bf16x2_rne(f_vals[0], f_vals[1]))
+        out_words.append(_pack_bf16x2_rne(f_vals[2], f_vals[3]))
+    return out_words
+
+
+def make_lloyd3nz_moe_w13_silu_prep_wmma_launcher(
+    dtype_str: str = "bf16", group_size: int = 32, rot_block: int = 128, bm: int = 16
+):
+    """Grouped BF16 WMMA MoE LLOYD3NZ Gate+Up+SiLU*Mul -> prep (optional D2 + RWHT-128).
+
+    Uses CSR (sorted_slot, expert_offsets) from moe_align_sort. Tile BM=16/32, BN=128,
+    BK=32; 8 waves (256 threads), one 16x16 WMMA tile per wave along N.
+    Requires N % 128 == 0 and K % 32 == 0.
+    """
+    assert dtype_str == "bf16"
+    assert group_size in (32, 64)
+    assert rot_block in (0, 128)
+    assert bm in (16, 32)
+    BM = bm
+    REG_M = BM // 16
+    BN = 128
+    BK = 32
+    BK_W2 = BK // 2
+    PAD = 4
+    A_STRIDE = BK_W2 + PAD   # 20 int32
+    B_STRIDE = BK_W2 + PAD   # 20 int32
+    NTHR = 256
+    shift_g = 0 if group_size == 32 else 1
+    shift_k_g = 5 if group_size == 32 else 6
+
+    @fx.struct
+    class MoeW13WmmaShared:
+        a_lds: fx.Array[fx.Int32, BM * A_STRIDE, 16]
+        bg_lds: fx.Array[fx.Int32, BN * B_STRIDE, 16]
+        bu_lds: fx.Array[fx.Int32, BN * B_STRIDE, 16]
+        vals_lds: fx.Array[fx.Float32, BM * BN, 16]
+        pair_lds: fx.Array[fx.Int32, BM, 16]
+        tok_lds: fx.Array[fx.Int32, BM, 16]
+
+    @flyc.kernel(known_block_size=[NTHR, 1, 1])
+    def _moe_w13_prep_wmma_kernel(
+        X: fx.Pointer,
+        SORTED_SLOT: fx.Pointer,
+        EXPERT_OFFSETS: fx.Pointer,
+        W1: fx.Pointer, WS1: fx.Pointer, CB1: fx.Pointer,
+        W3: fx.Pointer, WS3: fx.Pointer, CB3: fx.Pointer,
+        D2: fx.Pointer,
+        OUT: fx.Pointer,
+        M: fx.Int32, H: fx.Int32, I: fx.Int32, TK: fx.Int32,
+        per_slot: fx.Int32, smooth_mode: fx.Int32, rot_seed: fx.Int32,
+    ):
+        blk = fx.block_idx.x
+        e = fx.block_idx.y
+        tid = fx.thread_idx.x
+        wave = _shrui_i32(tid, 5)
+        lane = tid & fx.Int32(31)
+        lg = _shrui_i32(lane, 4)
+        lw = lane & fx.Int32(15)
+        local_n = wave * fx.Int32(16) + lw
+        row_base = blk * fx.Int32(BN)
+        smem = fx.SharedAllocator().allocate(MoeW13WmmaShared).peek()
+        a_lds = smem.a_lds
+        bg_lds = smem.bg_lds
+        bu_lds = smem.bu_lds
+        vals_lds = smem.vals_lds
+        pair_lds = smem.pair_lds
+        tok_lds = smem.tok_lds
+
+        z = fx.Int32(0)
+        zf = fx.Float32(0.0)
+        zero_i4 = fx.Vector.from_elements([z, z, z, z], fx.Int32)
+        zero_f8 = fx.Vector.from_elements([zf] * 8, fx.Float32)
+
+        n_chunks = _shrui_i32(H, 5)
+        w_row_words = n_chunks * fx.Int32(3)
+        ws_row_bytes = _shrui_i32(H, shift_k_g)
+        k_w2 = _shrui_i32(H, 1)
+        k_v4 = _shrui_i32(H, 3)
+        x_rows = (per_slot != z).select(M * TK, M)
+        x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(x_rows * k_w2, 1)))
+        x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+
+        cb_base = e * fx.Int32(4)
+        c10 = CB1[cb_base]
+        c11 = CB1[cb_base + fx.Int32(1)]
+        c12 = CB1[cb_base + fx.Int32(2)]
+        c13 = CB1[cb_base + fx.Int32(3)]
+        c30 = CB3[cb_base]
+        c31 = CB3[cb_base + fx.Int32(1)]
+        c32 = CB3[cb_base + fx.Int32(2)]
+        c33 = CB3[cb_base + fx.Int32(3)]
+        w1_e = e * I * w_row_words
+        ws1_e = e * I * ws_row_bytes
+        w3_e = e * I * w_row_words
+        ws3_e = e * I * ws_row_bytes
+
+        b_r = _shrui_i32(tid, 1)
+        b_half = tid & fx.Int32(1)
+        b_col_i32 = b_half * fx.Int32(8)
+        nr_b = row_base + b_r
+        is_a_load = tid < fx.Int32(64 * REG_M)
+        is_a_row = _shrui_i32(tid, 2)
+        a_cv = tid & fx.Int32(3)
+        log2e = fx.Float32(1.4426950408889634)
+
+        p_beg = EXPERT_OFFSETS[e]
+        p_end = EXPERT_OFFSETS[e + fx.Int32(1)]
+        idx_ty = ir.IndexType.get()
+        i32_ty = ir.IntegerType.get_signless(32)
+        for_op = scf.ForOp(
+            arith.index_cast(idx_ty, p_beg.ir_value()),
+            arith.index_cast(idx_ty, p_end.ir_value()),
+            arith.index_cast(idx_ty, fx.Int32(BM).ir_value()),
+            [],
+        )
+        with ir.InsertionPoint(for_op.body):
+            base = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
+            rem = p_end - base
+            t_cnt = (rem < fx.Int32(BM)).select(rem, fx.Int32(BM))
+
+            def _init_ids():
+                idx_s = (tid < t_cnt).select(base + tid, base)
+                pid = SORTED_SLOT[idx_s]
+                (pair_lds.ptr + tid).store(pid.ir_value())
+                tokv = (per_slot != z).select(pid, pid // TK)
+                (tok_lds.ptr + tid).store(tokv.ir_value())
+
+            _scf_if_do(tid < fx.Int32(BM), _init_ids)
+            _wg_barrier()
+
+            def _tile_body(kt, st):
+                cur = list(st)
+                if_a = scf.IfOp(is_a_load.ir_value(), [], has_else=False)
+                with ir.InsertionPoint(if_a.then_block):
+                    tk = (tok_lds.ptr + is_a_row).load(fx.Int32)
+                    av = _load_vec(a_atom, 4, fx.Int32, x_d, tk * k_v4 + kt * fx.Int32(4) + a_cv)
+                    (a_lds.ptr + is_a_row * fx.Int32(A_STRIDE) + a_cv * fx.Int32(4)).store(av.ir_value())
+                    scf.yield_([])
+
+                wb1 = w1_e + nr_b * w_row_words + kt * fx.Int32(3)
+                ws_i1 = ws1_e + nr_b * ws_row_bytes + _shrui_i32(kt, shift_g)
+                words1 = _decode_lloyd3nz_half_words(W1, WS1, wb1, ws_i1, b_half, c10, c11, c12, c13)
+                bp1 = bg_lds.ptr + b_r * fx.Int32(B_STRIDE) + b_col_i32
+                bp1.store(fx.Vector.from_elements(words1[:4], fx.Int32).ir_value())
+                (bp1 + fx.Int32(4)).store(fx.Vector.from_elements(words1[4:], fx.Int32).ir_value())
+                wb3 = w3_e + nr_b * w_row_words + kt * fx.Int32(3)
+                ws_i3 = ws3_e + nr_b * ws_row_bytes + _shrui_i32(kt, shift_g)
+                words3 = _decode_lloyd3nz_half_words(W3, WS3, wb3, ws_i3, b_half, c30, c31, c32, c33)
+                bp3 = bu_lds.ptr + b_r * fx.Int32(B_STRIDE) + b_col_i32
+                bp3.store(fx.Vector.from_elements(words3[:4], fx.Int32).ir_value())
+                (bp3 + fx.Int32(4)).store(fx.Vector.from_elements(words3[4:], fx.Int32).ir_value())
+
+                _wg_barrier()
+                for ki in range_constexpr(2):
+                    col = lg * fx.Int32(4) + fx.Int32(ki * 8)
+                    bfg = (bg_lds.ptr + local_n * fx.Int32(B_STRIDE) + col).load(fx.Int32x4)
+                    bfu = (bu_lds.ptr + local_n * fx.Int32(B_STRIDE) + col).load(fx.Int32x4)
+                    for rm in range_constexpr(REG_M):
+                        af = (a_lds.ptr + (lw + fx.Int32(rm * 16)) * fx.Int32(A_STRIDE) + col).load(fx.Int32x4)
+                        cur[rm] = _wmma_bf16(af, bfg, cur[rm])
+                        cur[REG_M + rm] = _wmma_bf16(af, bfu, cur[REG_M + rm])
+                _wg_barrier()
+                return cur
+
+            acc = _scf_for_vecs(z, n_chunks, fx.Int32(1), [zero_f8 for _ in range_constexpr(2 * REG_M)], _tile_body)
+            for rm in range_constexpr(REG_M):
+                acc_g = acc[rm]
+                acc_u = acc[REG_M + rm]
+                for ev in range_constexpr(8):
+                    mr = fx.Int32(rm * 16) + lg * fx.Int32(8) + fx.Int32(ev)
+                    gv = acc_g[ev]
+                    uv = acc_u[ev]
+                    sig = fx.Float32(1.0) / (fx.Float32(1.0) + fmath.exp2((-gv) * log2e))
+                    (vals_lds.ptr + mr * fx.Int32(BN) + local_n).store((gv * sig * uv).ir_value())
+            _wg_barrier()
+
+            for ti in range_constexpr(BM // 8):
+                t_i = wave + fx.Int32(ti * 8)
+
+                def _epi(t_v=t_i):
+                    slot = (pair_lds.ptr + t_v).load(fx.Int32)
+                    k_base = row_base + lane * fx.Int32(4)
+                    vv = (vals_lds.ptr + t_v * fx.Int32(BN) + lane * fx.Int32(4)).load(fx.Float32x4)
+                    v0, v1, v2, v3 = vv[0], vv[1], vv[2], vv[3]
+                    if smooth_mode != z:
+                        d_off = (smooth_mode == fx.Int32(2)).select(e * I, z) + k_base
+                        v0 = v0 / D2[d_off].to(fx.Float32)
+                        v1 = v1 / D2[d_off + fx.Int32(1)].to(fx.Float32)
+                        v2 = v2 / D2[d_off + fx.Int32(2)].to(fx.Float32)
+                        v3 = v3 / D2[d_off + fx.Int32(3)].to(fx.Float32)
+                    if const_expr(rot_block == 128):
+                        v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
+                        v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
+                        v2 = _fmix32_sign_flip(v2, k_base + fx.Int32(2), rot_seed)
+                        v3 = _fmix32_sign_flip(v3, k_base + fx.Int32(3), rot_seed)
+                        v0, v1, v2, v3 = _fwht128_wave32(v0, v1, v2, v3, lane)
+                    out_w2 = slot * _shrui_i32(I, 1) + _shrui_i32(row_base, 1) + lane * fx.Int32(2)
+                    OUT[out_w2] = _pack_bf16x2_rne(v0, v1)
+                    OUT[out_w2 + fx.Int32(1)] = _pack_bf16x2_rne(v2, v3)
+
+                _scf_if_do(t_i < t_cnt, _epi)
+            _wg_barrier()
+            scf.yield_([])
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer,
+        W1: fx.Pointer, WS1: fx.Pointer, CB1: fx.Pointer,
+        W3: fx.Pointer, WS3: fx.Pointer, CB3: fx.Pointer,
+        D2: fx.Pointer, OUT: fx.Pointer,
+        M: fx.Int32, E: fx.Int32, H: fx.Int32, I: fx.Int32, TK: fx.Int32,
+        per_slot: fx.Int32, smooth_mode: fx.Int32, rot_seed: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _moe_w13_prep_wmma_kernel(
+            X, SORTED_SLOT, EXPERT_OFFSETS,
+            W1, WS1, CB1, W3, WS3, CB3, D2, OUT,
+            M, H, I, TK, per_slot, smooth_mode, rot_seed,
+        ).launch(
+            grid=(fx.max(I // fx.Int32(BN), fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
+            block=(NTHR, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        pf16 = flyc.from_c_void_p(fx.Float16, None, assumed_align=16)
+        pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (
+            pi32, pi32, pi32, pi32, pi8, pf32, pi32, pi8, pf32, pf16, pi32,
+            fx.Int32(128), fx.Int32(64), fx.Int32(2048), fx.Int32(1536), fx.Int32(4),
+            fx.Int32(0), fx.Int32(1), fx.Int32(1337), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_lloyd3nz_moe_w2_wmma_launcher(dtype_str: str = "bf16", group_size: int = 32, bm: int = 16):
+    """Grouped BF16 WMMA MoE LLOYD3NZ routed down projection.
+
+    Reads X_slot (per_slot=1: [M*TK, I], per_slot=0: [M, I]) by sorted slot id;
+    W2 [E, H, I] -> PART [M*TK, H] scattered to original slot rows.
+    Tile BM=16/32, BN=128, BK=32; requires H % 128 == 0 and I % 32 == 0.
+    """
+    assert dtype_str == "bf16"
+    assert group_size in (32, 64)
+    assert bm in (16, 32)
+    BM = bm
+    REG_M = BM // 16
+    BN = 128
+    BK = 32
+    BK_W2 = BK // 2
+    PAD = 4
+    A_STRIDE = BK_W2 + PAD
+    B_STRIDE = BK_W2 + PAD
+    NTHR = 256
+    shift_g = 0 if group_size == 32 else 1
+    shift_k_g = 5 if group_size == 32 else 6
+
+    @fx.struct
+    class MoeW2WmmaShared:
+        a_lds: fx.Array[fx.Int32, BM * A_STRIDE, 16]
+        b_lds: fx.Array[fx.Int32, BN * B_STRIDE, 16]
+        pair_lds: fx.Array[fx.Int32, BM, 16]
+
+    @flyc.kernel(known_block_size=[NTHR, 1, 1])
+    def _moe_w2_wmma_kernel(
+        X: fx.Pointer,
+        SORTED_SLOT: fx.Pointer,
+        EXPERT_OFFSETS: fx.Pointer,
+        W2: fx.Pointer, WS2: fx.Pointer, CB2: fx.Pointer,
+        PART: fx.Pointer,
+        M: fx.Int32, H: fx.Int32, I: fx.Int32, TK: fx.Int32, per_slot: fx.Int32,
+    ):
+        blk = fx.block_idx.x
+        e = fx.block_idx.y
+        tid = fx.thread_idx.x
+        wave = _shrui_i32(tid, 5)
+        lane = tid & fx.Int32(31)
+        lg = _shrui_i32(lane, 4)
+        lw = lane & fx.Int32(15)
+        local_n = wave * fx.Int32(16) + lw
+        col_base = blk * fx.Int32(BN)
+        smem = fx.SharedAllocator().allocate(MoeW2WmmaShared).peek()
+        a_lds = smem.a_lds
+        b_lds = smem.b_lds
+        pair_lds = smem.pair_lds
+
+        z = fx.Int32(0)
+        zf = fx.Float32(0.0)
+        zero_f8 = fx.Vector.from_elements([zf] * 8, fx.Float32)
+
+        n_chunks = _shrui_i32(I, 5)
+        w_row_words = n_chunks * fx.Int32(3)
+        ws_row_bytes = _shrui_i32(I, shift_k_g)
+        k_w2 = _shrui_i32(I, 1)
+        k_v4 = _shrui_i32(I, 3)
+        x_rows = (per_slot != z).select(M * TK, M)
+        x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(x_rows * k_w2, 1)))
+        x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+
+        cb_base = e * fx.Int32(4)
+        c0 = CB2[cb_base]
+        c1 = CB2[cb_base + fx.Int32(1)]
+        c2 = CB2[cb_base + fx.Int32(2)]
+        c3 = CB2[cb_base + fx.Int32(3)]
+        w2_e = e * H * w_row_words
+        ws2_e = e * H * ws_row_bytes
+
+        b_r = _shrui_i32(tid, 1)
+        b_half = tid & fx.Int32(1)
+        b_col_i32 = b_half * fx.Int32(8)
+        nr_b = col_base + b_r
+        is_a_load = tid < fx.Int32(64 * REG_M)
+        is_a_row = _shrui_i32(tid, 2)
+        a_cv = tid & fx.Int32(3)
+
+        p_beg = EXPERT_OFFSETS[e]
+        p_end = EXPERT_OFFSETS[e + fx.Int32(1)]
+        idx_ty = ir.IndexType.get()
+        i32_ty = ir.IntegerType.get_signless(32)
+        for_op = scf.ForOp(
+            arith.index_cast(idx_ty, p_beg.ir_value()),
+            arith.index_cast(idx_ty, p_end.ir_value()),
+            arith.index_cast(idx_ty, fx.Int32(BM).ir_value()),
+            [],
+        )
+        with ir.InsertionPoint(for_op.body):
+            base = fx.Int32(arith.index_cast(i32_ty, for_op.induction_variable))
+            rem = p_end - base
+            t_cnt = (rem < fx.Int32(BM)).select(rem, fx.Int32(BM))
+
+            def _init_ids():
+                idx_s = (tid < t_cnt).select(base + tid, base)
+                (pair_lds.ptr + tid).store(SORTED_SLOT[idx_s].ir_value())
+
+            _scf_if_do(tid < fx.Int32(BM), _init_ids)
+            _wg_barrier()
+
+            def _tile_body(kt, st):
+                cur = list(st)
+                if_a = scf.IfOp(is_a_load.ir_value(), [], has_else=False)
+                with ir.InsertionPoint(if_a.then_block):
+                    pid = (pair_lds.ptr + is_a_row).load(fx.Int32)
+                    tok = (per_slot != z).select(pid, pid // TK)
+                    av = _load_vec(a_atom, 4, fx.Int32, x_d, tok * k_v4 + kt * fx.Int32(4) + a_cv)
+                    (a_lds.ptr + is_a_row * fx.Int32(A_STRIDE) + a_cv * fx.Int32(4)).store(av.ir_value())
+                    scf.yield_([])
+
+                wb = w2_e + nr_b * w_row_words + kt * fx.Int32(3)
+                ws_i = ws2_e + nr_b * ws_row_bytes + _shrui_i32(kt, shift_g)
+                words = _decode_lloyd3nz_half_words(W2, WS2, wb, ws_i, b_half, c0, c1, c2, c3)
+                bp = b_lds.ptr + b_r * fx.Int32(B_STRIDE) + b_col_i32
+                bp.store(fx.Vector.from_elements(words[:4], fx.Int32).ir_value())
+                (bp + fx.Int32(4)).store(fx.Vector.from_elements(words[4:], fx.Int32).ir_value())
+
+                _wg_barrier()
+                for ki in range_constexpr(2):
+                    col = lg * fx.Int32(4) + fx.Int32(ki * 8)
+                    bf = (b_lds.ptr + local_n * fx.Int32(B_STRIDE) + col).load(fx.Int32x4)
+                    for rm in range_constexpr(REG_M):
+                        af = (a_lds.ptr + (lw + fx.Int32(rm * 16)) * fx.Int32(A_STRIDE) + col).load(fx.Int32x4)
+                        cur[rm] = _wmma_bf16(af, bf, cur[rm])
+                _wg_barrier()
+                return cur
+
+            acc = _scf_for_vecs(z, n_chunks, fx.Int32(1), [zero_f8 for _ in range_constexpr(REG_M)], _tile_body)
+            out_col = col_base + local_n
+            for rm in range_constexpr(REG_M):
+                for ev in range_constexpr(8):
+                    mr = fx.Int32(rm * 16) + lg * fx.Int32(8) + fx.Int32(ev)
+
+                    def _st(m_v=mr, v_v=acc[rm][ev]):
+                        slot = (pair_lds.ptr + m_v).load(fx.Int32)
+                        PART[slot * H + out_col] = v_v.to(fx.BFloat16)
+
+                    _scf_if_do(mr < t_cnt, _st)
+            _wg_barrier()
+            scf.yield_([])
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer,
+        W2: fx.Pointer, WS2: fx.Pointer, CB2: fx.Pointer, PART: fx.Pointer,
+        M: fx.Int32, E: fx.Int32, H: fx.Int32, I: fx.Int32, TK: fx.Int32, per_slot: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _moe_w2_wmma_kernel(
+            X, SORTED_SLOT, EXPERT_OFFSETS, W2, WS2, CB2, PART,
+            M, H, I, TK, per_slot,
+        ).launch(
+            grid=(fx.max(H // fx.Int32(BN), fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
+            block=(NTHR, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (
+            pi32, pi32, pi32, pi32, pi8, pf32, pbf,
+            fx.Int32(128), fx.Int32(64), fx.Int32(2048), fx.Int32(1536),
+            fx.Int32(4), fx.Int32(1), fx.Stream(None),
+        )
+
+    return launch, sample_args

@@ -1927,7 +1927,9 @@ from lloyd3nz import (
     make_lloyd3nz_moe_act_prep_launcher,
     make_lloyd3nz_moe_w13_silu_launcher,
     make_lloyd3nz_moe_w13_silu_prep_launcher,
+    make_lloyd3nz_moe_w13_silu_prep_wmma_launcher,
     make_lloyd3nz_moe_w2_launcher,
+    make_lloyd3nz_moe_w2_wmma_launcher,
     make_lloyd3nz_qkv_launcher,
     make_lloyd3nz_rmsnorm_act_prep_launcher,
 )
@@ -2135,5 +2137,7 @@ FACTORIES = {
     "lloyd3nz_moe_act_prep": make_lloyd3nz_moe_act_prep_launcher,
     "lloyd3nz_moe_w13_silu": make_lloyd3nz_moe_w13_silu_launcher,
     "lloyd3nz_moe_w13_silu_prep": make_lloyd3nz_moe_w13_silu_prep_launcher,
+    "lloyd3nz_moe_w13_silu_prep_wmma": make_lloyd3nz_moe_w13_silu_prep_wmma_launcher,
     "lloyd3nz_moe_w2": make_lloyd3nz_moe_w2_launcher,
+    "lloyd3nz_moe_w2_wmma": make_lloyd3nz_moe_w2_wmma_launcher,
 }
