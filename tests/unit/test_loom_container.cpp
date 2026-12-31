@@ -434,6 +434,87 @@ void test_dory2_meta_roundtrip() {
     CHECK(!cfg2.no_rope);
 }
 
+void test_filtered_load_pipeline() {
+#if LOOM_HAS_HIP
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count <= 0) return;
+    int pick = 0;
+    for (int i = 0; i < dev_count; ++i) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) == hipSuccess &&
+            std::string(prop.gcnArchName).rfind("gfx1201", 0) == 0) {
+            pick = i;
+            break;
+        }
+    }
+    if (hipSetDevice(pick) != hipSuccess) return;
+
+    const auto dir = temp_dir();
+    const auto p = dir / "filtered_pipeline.loom";
+    const auto uuid = loom_generate_uuid_v4();
+    std::vector<std::pair<std::string, LoomMetaValue>> meta = {
+        {"split.role", LoomMetaValue::make_string("all")},
+    };
+
+    const size_t b0 = 5u * 1024u * 1024u; // spans multiple 4 MiB load chunks
+    const size_t b1 = 6u * 1024u * 1024u; // large skipped segment
+    const size_t b2 = 3u * 1024u * 1024u;
+    const size_t b3 = 32u;                // tiny tensor sharing the last chunk
+    const size_t o0 = 0;
+    const size_t o1 = align_up(o0 + b0, 256u);
+    const size_t o2 = align_up(o1 + b1, 256u);
+    const size_t o3 = align_up(o2 + b2, 256u);
+    std::vector<uint8_t> data(o3 + b3, 0u);
+    auto fill = [&](size_t off, size_t n, uint32_t seed) {
+        for (size_t i = 0; i < n; ++i) {
+            data[off + i] = static_cast<uint8_t>((i * 31u + seed * 17u) & 0xFFu);
+        }
+    };
+    fill(o0, b0, 1u);
+    fill(o1, b1, 2u);
+    fill(o2, b2, 3u);
+    fill(o3, b3, 4u);
+
+    auto make_entry = [](std::string name, size_t off, size_t bytes) {
+        LoomTensorEntry te{};
+        te.name = std::move(name);
+        te.raw_dtype = 3; // BF16
+        te.rank = 2;
+        te.dims = {static_cast<int64_t>(bytes / 2u), 1};
+        te.data_offset = off;
+        te.byte_size = static_cast<uint64_t>(bytes);
+        return te;
+    };
+    const std::vector<LoomTensorEntry> entries = {
+        make_entry("keep0", o0, b0),
+        make_entry("skip1", o1, b1),
+        make_entry("keep2", o2, b2),
+        make_entry("keep3", o3, b3),
+    };
+    write_bytes(p, build_synthetic_loom(0u, 256u, uuid, meta, entries, data));
+
+    LoomContainer filtered;
+    CHECK(LoomContainer::open_and_load_file_if(
+              p.string(), filtered,
+              [](std::string_view n) { return n == "skip1"; }).is_ok());
+    CHECK(filtered.find("skip1") == nullptr);
+    const std::pair<const char*, size_t> kept[] = {
+        {"keep0", b0}, {"keep2", b2}, {"keep3", b3},
+    };
+    for (const auto& [name, bytes] : kept) {
+        const WeightTensor* wt = filtered.find(name);
+        CHECK(wt != nullptr);
+        if (!wt) continue;
+        CHECK(wt->byte_size == bytes);
+        CHECK((reinterpret_cast<uintptr_t>(wt->device_ptr) % 256u) == 0u);
+        std::vector<uint8_t> got(bytes, 0u);
+        CHECK(hipMemcpy(got.data(), wt->device_ptr, bytes, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(std::memcmp(got.data(), data.data() + (name[4] == '0' ? o0 : (name[4] == '2' ? o2 : o3)),
+                          bytes) == 0);
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -442,6 +523,7 @@ int main() {
     test_malformed_and_security_rejections();
     test_nvfp4_and_fp8_roundtrip();
     test_dory2_meta_roundtrip();
+    test_filtered_load_pipeline();
     std::filesystem::remove_all(temp_dir());
     TEST_MAIN_END();
 }

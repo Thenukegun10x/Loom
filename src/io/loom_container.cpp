@@ -175,6 +175,18 @@ public:
 #endif
     }
 
+    bool seek(uint64_t offset) {
+#if defined(_WIN32)
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(offset);
+        return SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN) != 0;
+#else
+        in_.clear();
+        in_.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        return static_cast<bool>(in_);
+#endif
+    }
+
     bool read_exact(void* dst, size_t n) {
         auto* p = static_cast<uint8_t*>(dst);
         size_t rem = n;
@@ -1210,54 +1222,247 @@ Status LoomContainer::load_weights_if(const std::function<bool(std::string_view)
     const uintptr_t aligned_addr = (base_addr + align - 1u) & ~static_cast<uintptr_t>(align - 1u);
     uint8_t* dst_base = reinterpret_cast<uint8_t*>(aligned_addr);
 
-    std::ifstream in(path_, std::ios::binary);
-    if (!in) {
-        (void)hipFree(slab);
-        return Status::error(StatusCode::NotFound, "failed opening loom file for filtered load: " + path_);
+    // Sorted source->destination slices for kept tensors. Use the same
+    // triple-buffered pinned staging pipeline as load_weights(), but read only
+    // coalesced kept ranges and skip large excluded gaps (embeddings/experts).
+    struct FilterSlice {
+        uint64_t src_start = 0;
+        uint64_t src_end = 0;
+        size_t dst_start = 0;
+    };
+    std::vector<FilterSlice> slices;
+    slices.reserve(keep.size());
+    for (size_t i = 0; i < keep.size(); ++i) {
+        const LoomTensorEntry& te = *keep[i];
+        slices.push_back(FilterSlice{te.data_offset,
+                                     te.data_offset + static_cast<uint64_t>(te.byte_size),
+                                     dst_offsets[i]});
     }
+    std::sort(slices.begin(), slices.end(),
+              [](const FilterSlice& a, const FilterSlice& b) { return a.src_start < b.src_start; });
 
     const size_t chunk_cap = kLoadChunkBytes;
-    void* h_pin = nullptr;
-    hipStream_t cs = nullptr;
-    const bool use_pin = (hipStreamCreateWithFlags(&cs, hipStreamNonBlocking) == hipSuccess) &&
-                         (hipHostMalloc(&h_pin, chunk_cap, hipHostMallocDefault) == hipSuccess);
-    std::vector<uint8_t> bounce;
-    if (!use_pin) bounce.resize(chunk_cap);
-
-    Status err = Status::ok();
-    for (size_t i = 0; i < keep.size() && err; ++i) {
-        const LoomTensorEntry& te = *keep[i];
-        in.seekg(static_cast<std::streamoff>(sec_data->offset + te.data_offset), std::ios::beg);
-        if (!in) {
-            err = Status::error(StatusCode::VerifyFailed, "seek failed for tensor: " + te.name);
-            break;
-        }
-        size_t rem = static_cast<size_t>(te.byte_size);
-        size_t off = 0;
-        while (rem > 0) {
-            const size_t n = std::min(rem, chunk_cap);
-            void* buf = use_pin ? h_pin : bounce.data();
-            if (!in.read(static_cast<char*>(buf), static_cast<std::streamsize>(n))) {
-                err = Status::error(StatusCode::VerifyFailed, "short read for tensor: " + te.name);
+    const int n_bufs = (packed_bytes > 2u * chunk_cap) ? 3 : ((packed_bytes > chunk_cap) ? 2 : 1);
+    void* pinned[3] = {nullptr, nullptr, nullptr};
+    hipEvent_t ev[3] = {nullptr, nullptr, nullptr};
+    hipStream_t copy_stream = nullptr;
+    bool use_pinned = (hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking) == hipSuccess);
+    if (use_pinned) {
+        for (int i = 0; i < n_bufs; ++i) {
+            if (hipHostMalloc(&pinned[i], chunk_cap, hipHostMallocDefault) != hipSuccess ||
+                hipEventCreateWithFlags(&ev[i], hipEventDisableTiming) != hipSuccess) {
+                use_pinned = false;
                 break;
             }
-            if (use_pin) {
-                he = hipMemcpyAsync(dst_base + dst_offsets[i] + off, h_pin, n, hipMemcpyHostToDevice, cs);
-                if (he == hipSuccess) he = hipStreamSynchronize(cs);
-            } else {
-                he = hipMemcpy(dst_base + dst_offsets[i] + off, buf, n, hipMemcpyHostToDevice);
-            }
-            if (he != hipSuccess) {
-                err = Status::error(StatusCode::BackendError,
-                                    std::string("filtered H2D copy failed: ") + hipGetErrorString(he));
-                break;
-            }
-            off += n;
-            rem -= n;
         }
     }
-    if (h_pin) (void)hipHostFree(h_pin);
-    if (cs) (void)hipStreamDestroy(cs);
+    auto cleanup_staging = [&]() {
+        for (int i = 0; i < 3; ++i) {
+            if (ev[i]) { (void)hipEventDestroy(ev[i]); ev[i] = nullptr; }
+            if (pinned[i]) { (void)hipHostFree(pinned[i]); pinned[i] = nullptr; }
+        }
+        if (copy_stream) { (void)hipStreamDestroy(copy_stream); copy_stream = nullptr; }
+    };
+
+    Status err = Status::ok();
+    if (use_pinned && n_bufs >= 2) {
+        struct SrcSegment {
+            uint64_t start = 0;
+            uint64_t end = 0;
+        };
+        std::vector<SrcSegment> segs;
+        const uint64_t max_gap = static_cast<uint64_t>(align) + 4096u;
+        for (const FilterSlice& sl : slices) {
+            if (segs.empty() || sl.src_start > segs.back().end + max_gap) {
+                segs.push_back(SrcSegment{sl.src_start, sl.src_end});
+            } else if (sl.src_end > segs.back().end) {
+                segs.back().end = sl.src_end;
+            }
+        }
+        SeqFileReader reader;
+        const bool reader_ok = !segs.empty() && reader.open(path_, sec_data->offset + segs[0].start);
+
+        enum SlotState { kFree = 0, kReady = 1 };
+        SlotState slot_state[3] = {kFree, kFree, kFree};
+        size_t slot_bytes[3] = {0, 0, 0};
+        uint64_t slot_off[3] = {0, 0, 0};
+        bool ev_live[3] = {false, false, false};
+        bool prod_eof = false;
+        bool prod_err = !reader_ok;
+        bool abort_flag = false;
+        std::mutex mu;
+        std::condition_variable cv_prod;
+        std::condition_variable cv_cons;
+
+        std::thread prod_thread([&]() {
+            if (!reader_ok) {
+                std::lock_guard<std::mutex> lk(mu);
+                prod_err = true;
+                cv_cons.notify_one();
+                return;
+            }
+            int ps = 0;
+            for (size_t si = 0; si < segs.size(); ++si) {
+                const uint64_t seg_start = segs[si].start;
+                const uint64_t seg_end = segs[si].end;
+                if (si > 0 && !reader.seek(sec_data->offset + seg_start)) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    prod_err = true;
+                    cv_cons.notify_one();
+                    return;
+                }
+                uint64_t pos = seg_start;
+                while (pos < seg_end) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_prod.wait(lk, [&]() { return slot_state[ps] == kFree || abort_flag; });
+                        if (abort_flag) return;
+                    }
+                    const size_t n = static_cast<size_t>(std::min<uint64_t>(seg_end - pos, chunk_cap));
+                    if (!reader.read_exact(pinned[ps], n)) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        prod_err = true;
+                        cv_cons.notify_one();
+                        return;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        slot_off[ps] = pos;
+                        slot_bytes[ps] = n;
+                        slot_state[ps] = kReady;
+                        cv_cons.notify_one();
+                    }
+                    pos += n;
+                    ps = (ps + 1) % n_bufs;
+                }
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            prod_eof = true;
+            cv_cons.notify_one();
+        });
+
+        int cs = 0;
+        size_t slice_cursor = 0;
+        while (true) {
+            size_t n = 0;
+            uint64_t chunk_off = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_cons.wait(lk, [&]() { return slot_state[cs] == kReady || prod_err || prod_eof; });
+                if (prod_err) {
+                    err = Status::error(StatusCode::VerifyFailed,
+                                        "short read while streaming filtered loom DATA");
+                    abort_flag = true;
+                    cv_prod.notify_all();
+                    break;
+                }
+                if (slot_state[cs] != kReady) break;
+                n = slot_bytes[cs];
+                chunk_off = slot_off[cs];
+            }
+            const uint64_t chunk_end = chunk_off + static_cast<uint64_t>(n);
+            while (slice_cursor < slices.size() && slices[slice_cursor].src_end <= chunk_off) {
+                ++slice_cursor;
+            }
+            bool copy_ok = true;
+            for (size_t li = slice_cursor;
+                 li < slices.size() && slices[li].src_start < chunk_end; ++li) {
+                const FilterSlice& sl = slices[li];
+                const uint64_t cp0 = std::max(chunk_off, sl.src_start);
+                const uint64_t cp1 = std::min(chunk_end, sl.src_end);
+                if (cp1 <= cp0) continue;
+                const size_t len = static_cast<size_t>(cp1 - cp0);
+                const uint8_t* src = static_cast<const uint8_t*>(pinned[cs]) +
+                                     static_cast<size_t>(cp0 - chunk_off);
+                uint8_t* dst = dst_base + sl.dst_start + static_cast<size_t>(cp0 - sl.src_start);
+                he = hipMemcpyAsync(dst, src, len, hipMemcpyHostToDevice, copy_stream);
+                if (he != hipSuccess) {
+                    err = Status::error(StatusCode::BackendError,
+                                        std::string("async H2D copy failed while loading filtered loom DATA: ") +
+                                            hipGetErrorString(he));
+                    copy_ok = false;
+                    break;
+                }
+            }
+            if (!copy_ok) {
+                std::lock_guard<std::mutex> lk(mu);
+                abort_flag = true;
+                cv_prod.notify_all();
+                break;
+            }
+            he = hipEventRecord(ev[cs], copy_stream);
+            if (he != hipSuccess) {
+                err = Status::error(StatusCode::BackendError,
+                                    std::string("hipEventRecord failed while loading filtered loom DATA: ") +
+                                        hipGetErrorString(he));
+                std::lock_guard<std::mutex> lk(mu);
+                abort_flag = true;
+                cv_prod.notify_all();
+                break;
+            }
+            ev_live[cs] = true;
+
+            const int rel = (n_bufs >= 3) ? ((cs + n_bufs - 1) % n_bufs) : cs;
+            if (ev_live[rel]) {
+                he = hipEventSynchronize(ev[rel]);
+                if (he != hipSuccess) {
+                    err = Status::error(StatusCode::BackendError,
+                                        std::string("pinned DMA wait failed while loading filtered loom DATA: ") +
+                                            hipGetErrorString(he));
+                    std::lock_guard<std::mutex> lk(mu);
+                    abort_flag = true;
+                    cv_prod.notify_all();
+                    break;
+                }
+                ev_live[rel] = false;
+                std::lock_guard<std::mutex> lk(mu);
+                slot_state[rel] = kFree;
+                cv_prod.notify_one();
+            }
+            cs = (cs + 1) % n_bufs;
+        }
+        prod_thread.join();
+        const hipError_t sync_e = hipStreamSynchronize(copy_stream);
+        if (err && sync_e != hipSuccess) {
+            err = Status::error(StatusCode::BackendError,
+                                std::string("DMA stream sync failed while loading filtered loom DATA: ") +
+                                    hipGetErrorString(sync_e));
+        }
+        cleanup_staging();
+    } else {
+        cleanup_staging();
+        std::ifstream in(path_, std::ios::binary);
+        if (!in) {
+            (void)hipFree(slab);
+            return Status::error(StatusCode::NotFound, "failed opening loom file for filtered load: " + path_);
+        }
+        std::vector<uint8_t> bounce(chunk_cap);
+        for (size_t i = 0; i < keep.size() && err; ++i) {
+            const LoomTensorEntry& te = *keep[i];
+            in.seekg(static_cast<std::streamoff>(sec_data->offset + te.data_offset), std::ios::beg);
+            if (!in) {
+                err = Status::error(StatusCode::VerifyFailed, "seek failed for tensor: " + te.name);
+                break;
+            }
+            size_t rem = static_cast<size_t>(te.byte_size);
+            size_t off = 0;
+            while (rem > 0) {
+                const size_t n = std::min(rem, chunk_cap);
+                if (!in.read(reinterpret_cast<char*>(bounce.data()), static_cast<std::streamsize>(n))) {
+                    err = Status::error(StatusCode::VerifyFailed, "short read for tensor: " + te.name);
+                    break;
+                }
+                he = hipMemcpy(dst_base + dst_offsets[i] + off, bounce.data(), n, hipMemcpyHostToDevice);
+                if (he != hipSuccess) {
+                    err = Status::error(StatusCode::BackendError,
+                                        std::string("filtered H2D copy failed: ") + hipGetErrorString(he));
+                    break;
+                }
+                off += n;
+                rem -= n;
+            }
+        }
+    }
     if (!err) {
         (void)hipFree(slab);
         return err;
@@ -1309,19 +1514,12 @@ Status LoomContainer::read_tensor_bytes(std::string_view name, void* dst, size_t
     if (!dst || dst_bytes < static_cast<size_t>(found->byte_size)) {
         return Status::error(StatusCode::InvalidArg, "host buffer too small for tensor: " + std::string(name));
     }
-    std::ifstream in(path_, std::ios::binary);
-    if (!in) return Status::error(StatusCode::NotFound, "failed opening loom file: " + path_);
-    in.seekg(static_cast<std::streamoff>(sec_data->offset + found->data_offset), std::ios::beg);
-    if (!in) return Status::error(StatusCode::VerifyFailed, "seek failed for tensor: " + std::string(name));
-    uint8_t* out = static_cast<uint8_t*>(dst);
-    size_t rem = static_cast<size_t>(found->byte_size);
-    while (rem > 0) {
-        const size_t n = std::min<size_t>(rem, kLoadChunkBytes);
-        if (!in.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n))) {
-            return Status::error(StatusCode::VerifyFailed, "short read for tensor: " + std::string(name));
-        }
-        out += n;
-        rem -= n;
+    SeqFileReader reader;
+    if (!reader.open(path_, sec_data->offset + found->data_offset)) {
+        return Status::error(StatusCode::NotFound, "failed opening loom file: " + path_);
+    }
+    if (!reader.read_exact(dst, static_cast<size_t>(found->byte_size))) {
+        return Status::error(StatusCode::VerifyFailed, "short read for tensor: " + std::string(name));
     }
     return Status::ok();
 }
