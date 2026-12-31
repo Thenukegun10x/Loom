@@ -199,6 +199,14 @@ struct MixedMoeCtx {
         : gb(g), weights(w), loom_c(c), act_group_override(ag) {}
 };
 
+// Pre-quantized activation produced by a fused neighbor kernel (rmsnorm_quant_out /
+// silu_mul_quant_out) for a specific expert weight quantization config.
+struct MixedMoePreQuant {
+    int kind = 0;  // 8 = INT8 (rot only), 4 = INT4 (wg/ag/rot)
+    int64_t wg = 0, ag = 0, rb = 0, seed = 1337;
+    uint32_t xq = kInvalidId, xs = kInvalidId, xsum = kInvalidId;
+};
+
 // Emits one top-k routed expert projection ([M, top_k, N] BF16 output) whose
 // stacked 3D weight tensor may be dense BF16, per-channel INT8, or groupwise
 // INT4, independent of the sibling projections. `x_is_slots` selects between a
@@ -214,7 +222,8 @@ Status emit_mixed_moe_projection(
     const std::function<Status(const std::string&, uint32_t&)>& bind_w,
     uint32_t& out_tid,
     uint32_t sorted_slot = kInvalidId,
-    uint32_t expert_offsets = kInvalidId) {
+    uint32_t expert_offsets = kInvalidId,
+    const MixedMoePreQuant* pre = nullptr) {
     GraphBuilder& gb = ctx.gb;
     const bool grouped = (sorted_slot != kInvalidId && expert_offsets != kInvalidId);
     const WeightTensor* wt = ctx.weights.find(wname);
@@ -276,6 +285,12 @@ Status emit_mixed_moe_projection(
         }
         uint32_t xq = 0, xs = 0;
         const auto key = std::make_tuple(x_tid, 8, rb, seed, int64_t{0}, int64_t{0});
+        if (pre && pre->kind == 8 && pre->rb == rb && pre->seed == seed &&
+            pre->xq != kInvalidId && pre->xs != kInvalidId) {
+            xq = pre->xq;
+            xs = pre->xs;
+            if (!x_is_slots) ctx.shared_quant.emplace(key, std::vector<uint32_t>{xq, xs});
+        }
         if (!x_is_slots) {
             auto it = ctx.shared_quant.find(key);
             if (it != ctx.shared_quant.end()) {
@@ -345,6 +360,14 @@ Status emit_mixed_moe_projection(
     }
     uint32_t xq = 0, xs = 0, xsum = 0;
     const auto key = std::make_tuple(x_tid, 4, rb, seed, wg, eff_ag);
+    if (pre && pre->kind == 4 && pre->wg == wg && pre->ag == eff_ag &&
+        pre->rb == rb && pre->seed == seed &&
+        pre->xq != kInvalidId && pre->xs != kInvalidId && pre->xsum != kInvalidId) {
+        xq = pre->xq;
+        xs = pre->xs;
+        xsum = pre->xsum;
+        if (!x_is_slots) ctx.shared_quant.emplace(key, std::vector<uint32_t>{xq, xs, xsum});
+    }
     if (!x_is_slots) {
         auto it = ctx.shared_quant.find(key);
         if (it != ctx.shared_quant.end()) {
@@ -3036,8 +3059,88 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
         uint32_t ffn_out = 0;
         if (weights.find(gate_n) != nullptr) {
             if (Status st = add(h, op_out, h); !st) return st;
+            const std::string eg_n = p + "feed_forward.experts.w1.weight";
+            const std::string eu_n = p + "feed_forward.experts.w3.weight";
+            const std::string ed_n = p + "feed_forward.experts.w2.weight";
+            const WeightTensor* wt_eg = weights.find(eg_n);
+            if (!wt_eg || wt_eg->desc.rank != 3) {
+                return Status::error(StatusCode::NotFound, "LFM2 MoE layer requires stacked 3D expert tensor: " + eg_n);
+            }
+            const int64_t num_e = wt_eg->desc.dims[0];
+            const int64_t top_k = cfg.num_experts_per_tok > 0 ? static_cast<int64_t>(cfg.num_experts_per_tok) : 1;
+            LfmI4Meta meg, meu, med;
+            const bool fast_i4 = get_i4_meta(eg_n, meg, true) && get_i4_meta(eu_n, meu, true) &&
+                                 get_i4_meta(ed_n, med, true) && same_i4(meg, meu) &&
+                                 meg.wt && meg.wt->desc.rank == 3;
+
+            // Fused RMSNorm + gate activation quant when the gate expert weight is quantized.
             uint32_t ffn_in = 0;
-            if (Status st = rmsnorm(h, p + "ffn_norm.weight", ffn_in); !st) return st;
+            MixedMoePreQuant gate_pre;
+            bool have_gate_pre = false;
+            {
+                const int64_t gK = wt_eg->desc.dims[2];
+                bool fuse_ok = false;
+                int64_t g_rb = 0, g_seed = 1337, g_wg = 0, g_ag_raw = 0, g_eff_ag = gK;
+                int g_kind = 0;
+                if ((wt_eg->desc.dtype == DType::INT8 || wt_eg->desc.dtype == DType::INT4_SYM_G) &&
+                    loom_c && (gK % 128) == 0) {
+                    const LoomQuantEntry* gqe = loom_c->find_quant_for_tensor(eg_n);
+                    if (gqe && !gqe->scale_tensor.empty()) {
+                        g_rb = (gqe->rot_kind == "rwht") ? static_cast<int64_t>(gqe->rot_block) : 0;
+                        g_seed = static_cast<int64_t>(gqe->rot_seed);
+                        if (wt_eg->desc.dtype == DType::INT8) {
+                            if (g_rb == 0 || g_rb == 128) {
+                                g_kind = 8;
+                                g_wg = gK;
+                                g_ag_raw = 0;
+                                g_eff_ag = gK;
+                                fuse_ok = !fast_i4;
+                            }
+                        } else if (g_rb == 0 || g_rb == 128) {
+                            g_kind = 4;
+                            g_wg = static_cast<int64_t>(gqe->group_size);
+                            if (g_wg > 0 && (gK % g_wg) == 0 && (g_wg == 32 || g_wg == 128 || g_wg == gK)) {
+                                g_ag_raw = act_group_override;
+                                if (g_ag_raw < 0) {
+                                    if (g_rb == 128 && g_wg == gK) g_ag_raw = 0;
+                                    else if (g_rb == 128) g_ag_raw = 128;
+                                    else g_ag_raw = 32;
+                                }
+                                g_eff_ag = (g_ag_raw <= 0) ? gK : g_ag_raw;
+                                if ((gK % g_eff_ag) == 0 && (g_eff_ag == 32 || g_eff_ag == 128 || g_eff_ag == gK)) {
+                                    fuse_ok = !fast_i4 ||
+                                              (meg.wg == g_wg && meg.ag == g_eff_ag &&
+                                               meg.rb == g_rb && meg.seed == g_seed);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (fuse_ok) {
+                    uint32_t w_fn = 0;
+                    if (Status st = bind_w(p + "ffn_norm.weight", w_fn); !st) return st;
+                    AttrMap fq;
+                    fq.set("eps", cfg.rms_norm_eps);
+                    fq.set("group_size", g_wg);
+                    fq.set("act_group_size", g_ag_raw);
+                    fq.set("rot_block", g_rb);
+                    fq.set("rot_seed", g_seed);
+                    std::vector<uint32_t> fo;
+                    if (Status st = gb.add_node("core", "rmsnorm_quant_out", {h, w_fn}, 4, fq, {}, fo); !st) return st;
+                    ffn_in = fo[0];
+                    gate_pre.kind = g_kind;
+                    gate_pre.wg = g_wg;
+                    gate_pre.ag = g_eff_ag;
+                    gate_pre.rb = g_rb;
+                    gate_pre.seed = g_seed;
+                    gate_pre.xq = fo[1];
+                    gate_pre.xs = fo[2];
+                    gate_pre.xsum = fo[3];
+                    have_gate_pre = true;
+                } else if (Status st = rmsnorm(h, p + "ffn_norm.weight", ffn_in); !st) {
+                    return st;
+                }
+            }
 
             uint32_t r_logits = 0;
             if (Status st = linear(ffn_in, gate_n, r_logits); !st) return st;
@@ -3048,15 +3151,6 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                 if (Status st = bind_w(bias_n, w_rb); !st) return st;
                 route_ins.push_back(w_rb);
             }
-            const std::string eg_n = p + "feed_forward.experts.w1.weight";
-            const std::string eu_n = p + "feed_forward.experts.w3.weight";
-            const std::string ed_n = p + "feed_forward.experts.w2.weight";
-            const WeightTensor* wt_eg = weights.find(eg_n);
-            if (!wt_eg || wt_eg->desc.rank != 3) {
-                return Status::error(StatusCode::NotFound, "LFM2 MoE layer requires stacked 3D expert tensor: " + eg_n);
-            }
-            const int64_t num_e = wt_eg->desc.dims[0];
-            const int64_t top_k = cfg.num_experts_per_tok > 0 ? static_cast<int64_t>(cfg.num_experts_per_tok) : 1;
             const std::string score_fn = cfg.router_score_fn.empty()
                                              ? ((has_bias || cfg.use_expert_bias) ? "sigmoid" : "softmax")
                                              : cfg.router_score_fn;
@@ -3070,11 +3164,6 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
             if (Status st = gb.add_node("core", "moe_topk_route", route_ins, 2, ra, {}, route_out); !st) return st;
             const uint32_t topk_ids = route_out[0];
             const uint32_t topk_w = route_out[1];
-
-            LfmI4Meta meg, meu, med;
-            const bool fast_i4 = get_i4_meta(eg_n, meg, true) && get_i4_meta(eu_n, meu, true) &&
-                                 get_i4_meta(ed_n, med, true) && same_i4(meg, meu) &&
-                                 meg.wt && meg.wt->desc.rank == 3;
             if (fast_i4) {
                 uint32_t w_eg = 0, w_eu = 0, w_ed = 0, ws_eg = 0, ws_eu = 0, ws_ed = 0;
                 if (Status st = bind_w(eg_n, w_eg); !st) return st;
@@ -3090,7 +3179,12 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                 aq_attrs.set("rot_block", meg.rb);
                 aq_attrs.set("rot_seed", meg.seed);
                 std::vector<uint32_t> xq3;
-                if (Status st = gb.add_node("core", "act_rwht_quant_a8", {ffn_in}, 3, aq_attrs, {}, xq3); !st) return st;
+                if (have_gate_pre && gate_pre.kind == 4 && meg.wg == gate_pre.wg &&
+                    meg.ag == gate_pre.ag && meg.rb == gate_pre.rb && meg.seed == gate_pre.seed) {
+                    xq3 = {gate_pre.xq, gate_pre.xs, gate_pre.xsum};
+                } else if (Status st = gb.add_node("core", "act_rwht_quant_a8", {ffn_in}, 3, aq_attrs, {}, xq3); !st) {
+                    return st;
+                }
 
                 std::vector<uint32_t> gu_ins = {xq3[0], xq3[1], xq3[2], topk_ids, w_eg, ws_eg, w_eu, ws_eu};
                 std::vector<uint32_t> eo_pair;
@@ -3148,10 +3242,78 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                     moe_sorted = eo_pair[0];
                     moe_offsets = eo_pair[1];
                 }
-                if (Status st = emit_mixed_moe_projection(mixed_ctx, false, Mi, top_k, ffn_in, topk_ids, eg_n, bind_w, mg_t, moe_sorted, moe_offsets); !st) return st;
+                const MixedMoePreQuant* gpre = have_gate_pre ? &gate_pre : nullptr;
+                if (Status st = emit_mixed_moe_projection(mixed_ctx, false, Mi, top_k, ffn_in, topk_ids, eg_n, bind_w, mg_t, moe_sorted, moe_offsets, gpre); !st) return st;
                 if (Status st = emit_mixed_moe_projection(mixed_ctx, false, Mi, top_k, ffn_in, topk_ids, eu_n, bind_w, mu_t, moe_sorted, moe_offsets); !st) return st;
-                if (Status st = gb.add_node("core", "silu_mul", {mg_t, mu_t}, 1, AttrMap{}, {}, mid_v); !st) return st;
-                if (Status st = emit_mixed_moe_projection(mixed_ctx, true, Mi, top_k, mid_v[0], topk_ids, ed_n, bind_w, md_t, moe_sorted, moe_offsets); !st) return st;
+                // Fuse silu_mul with the down activation quant when the down weight is quantized.
+                MixedMoePreQuant down_pre;
+                bool have_down_pre = false;
+                const WeightTensor* wt_ed = weights.find(ed_n);
+                if (wt_ed && wt_ed->desc.rank == 3 &&
+                    (wt_ed->desc.dtype == DType::INT8 || wt_ed->desc.dtype == DType::INT4_SYM_G) &&
+                    loom_c) {
+                    const int64_t dK = wt_ed->desc.dims[2];
+                    if ((dK % 128) == 0) {
+                        const LoomQuantEntry* dqe = loom_c->find_quant_for_tensor(ed_n);
+                        if (dqe && !dqe->scale_tensor.empty()) {
+                            const int64_t drb = (dqe->rot_kind == "rwht") ? static_cast<int64_t>(dqe->rot_block) : 0;
+                            const int64_t dseed = static_cast<int64_t>(dqe->rot_seed);
+                            if (wt_ed->desc.dtype == DType::INT8 && (drb == 0 || drb == 128)) {
+                                AttrMap sq;
+                                sq.set("group_size", dK);
+                                sq.set("act_group_size", static_cast<int64_t>(0));
+                                sq.set("rot_block", drb);
+                                sq.set("rot_seed", dseed);
+                                std::vector<uint32_t> so;
+                                if (Status st = gb.add_node("core", "silu_mul_quant_out", {mg_t, mu_t}, 4, sq, {}, so); !st) return st;
+                                down_pre.kind = 8;
+                                down_pre.wg = dK;
+                                down_pre.ag = dK;
+                                down_pre.rb = drb;
+                                down_pre.seed = dseed;
+                                down_pre.xq = so[1];
+                                down_pre.xs = so[2];
+                                down_pre.xsum = so[3];
+                                have_down_pre = true;
+                                mid_v = {so[0]};
+                            } else if (wt_ed->desc.dtype == DType::INT4_SYM_G && (drb == 0 || drb == 128)) {
+                                const int64_t dwg = static_cast<int64_t>(dqe->group_size);
+                                if (dwg > 0 && (dK % dwg) == 0 && (dwg == 32 || dwg == 128 || dwg == dK)) {
+                                    int64_t drag = act_group_override;
+                                    if (drag < 0) {
+                                        if (drb == 128 && dwg == dK) drag = 0;
+                                        else if (drb == 128) drag = 128;
+                                        else drag = 32;
+                                    }
+                                    const int64_t deff = (drag <= 0) ? dK : drag;
+                                    if ((dK % deff) == 0 && (deff == 32 || deff == 128 || deff == dK)) {
+                                        AttrMap sq;
+                                        sq.set("group_size", dwg);
+                                        sq.set("act_group_size", drag);
+                                        sq.set("rot_block", drb);
+                                        sq.set("rot_seed", dseed);
+                                        std::vector<uint32_t> so;
+                                        if (Status st = gb.add_node("core", "silu_mul_quant_out", {mg_t, mu_t}, 4, sq, {}, so); !st) return st;
+                                        down_pre.kind = 4;
+                                        down_pre.wg = dwg;
+                                        down_pre.ag = deff;
+                                        down_pre.rb = drb;
+                                        down_pre.seed = dseed;
+                                        down_pre.xq = so[1];
+                                        down_pre.xs = so[2];
+                                        down_pre.xsum = so[3];
+                                        have_down_pre = true;
+                                        mid_v = {so[0]};
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!have_down_pre) {
+                    if (Status st = gb.add_node("core", "silu_mul", {mg_t, mu_t}, 1, AttrMap{}, {}, mid_v); !st) return st;
+                }
+                if (Status st = emit_mixed_moe_projection(mixed_ctx, true, Mi, top_k, mid_v[0], topk_ids, ed_n, bind_w, md_t, moe_sorted, moe_offsets, have_down_pre ? &down_pre : nullptr); !st) return st;
                 if (Status st = gb.add_node("core", "moe_weighted_reduce", {md_t, topk_w}, 1, AttrMap{}, {}, red_v); !st) return st;
                 ffn_out = red_v[0];
             }

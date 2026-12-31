@@ -236,6 +236,8 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_align_sort_int32
     flydsl_moe_weighted_reduce_bf16
     flydsl_moe_weighted_reduce_fp32
+    flydsl_rmsnorm_quant_out_bf16
+    flydsl_silu_mul_quant_out_bf16
     flydsl_moe_lin_bf16
     flydsl_moe_lin_i8_preq_bf16
     flydsl_moe_lin_i4_preq_bf16

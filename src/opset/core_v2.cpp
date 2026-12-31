@@ -1365,6 +1365,140 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     };
     if (Status st = registry.register_op(std::move(rq8)); !st) return st;
 
+    // Additive v2 op: core.rmsnorm_quant_out@v2 fuses RMSNorm (BF16 output) + optional
+    // RWHT-128 + A8 quant so the mixed-expert gate path does not need a separate quant pass.
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "rmsnorm_quant_out"; s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 4; s.max_outputs = 4;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"w_norm", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {
+            {"y", dtype_bit(DType::BF16), false, false},
+            {"x_q", dtype_bit(DType::INT32), false, false},
+            {"x_scale", dtype_bit(DType::FP32), false, false},
+            {"x_sum", dtype_bit(DType::INT32), false, false},
+        };
+        s.attrs = {
+            {"eps", AttrKind::F64, false, true, 1e-6},
+            {"group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+            {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+            {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+            {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [validate_q_attrs](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& wn = c.inputs[1];
+            if (x.rank != 2 || wn.rank != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_quant_out@v2: x rank 2 and w_norm rank 1 required");
+            }
+            const int64_t m = x.dims[0], k = x.dims[1];
+            if (wn.dims[0] != k) {
+                return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_quant_out@v2: w_norm length mismatch");
+            }
+            int64_t w_g = 0, eff_ag = 0, sum_g = 0, rb = 0;
+            if (Status st = validate_q_attrs(k, c.attrs, w_g, eff_ag, sum_g, rb, true, "core.rmsnorm_quant_out@v2"); !st) return st;
+            if (!c.explicit_outputs.empty()) {
+                if (c.explicit_outputs.size() != 4 ||
+                    !TensorDesc::make_dense(DType::BF16, {m, k}).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::INT32, {m, k / 4}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::FP32, {m, k / eff_ag}).same_shape_and_dtype(c.explicit_outputs[2]) ||
+                    !TensorDesc::make_dense(DType::INT32, {m, k / sum_g}).same_shape_and_dtype(c.explicit_outputs[3])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.rmsnorm_quant_out@v2: output mismatch");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& x = c.inputs[0];
+            const int64_t m = x.dims[0], k = x.dims[1];
+            const int64_t w_g = c.attrs.get_i64("group_size", 32);
+            const int64_t raw_ag = c.attrs.get_i64("act_group_size", 32);
+            const int64_t eff_ag = (raw_ag <= 0) ? k : raw_ag;
+            const int64_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {m, k}));
+            out.push_back(TensorDesc::make_dense(DType::INT32, {m, k / 4}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {m, k / eff_ag}));
+            out.push_back(TensorDesc::make_dense(DType::INT32, {m, k / sum_g}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
+    // Additive v2 op: core.silu_mul_quant_out@v2 fuses silu(gate)*up (BF16 output) +
+    // optional RWHT-128 + A8 quant for the mixed-expert down projection.
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "silu_mul_quant_out"; s.since_version = 2;
+        s.min_inputs = 2; s.max_inputs = 2; s.min_outputs = 4; s.max_outputs = 4;
+        s.inputs = {
+            {"g", dtype_bit(DType::BF16), false, false},
+            {"u", dtype_bit(DType::BF16), false, false},
+        };
+        s.outputs = {
+            {"y", dtype_bit(DType::BF16), false, false},
+            {"x_q", dtype_bit(DType::INT32), false, false},
+            {"x_scale", dtype_bit(DType::FP32), false, false},
+            {"x_sum", dtype_bit(DType::INT32), false, false},
+        };
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+            {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+            {"rot_block", AttrKind::I64, false, true, static_cast<int64_t>(0)},
+            {"rot_seed", AttrKind::I64, false, true, static_cast<int64_t>(1337)},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [validate_q_attrs](const OpCallView& c) {
+            const TensorDesc& g = c.inputs[0];
+            const TensorDesc& u = c.inputs[1];
+            if ((g.rank != 2 && g.rank != 3) || !g.same_shape(u)) {
+                return Status::error(StatusCode::VerifyFailed, "core.silu_mul_quant_out@v2: g/u must have identical rank 2/3 shapes");
+            }
+            const int64_t k = g.dims[g.rank - 1];
+            size_t numel = 0;
+            if (Status st = g.numel(numel); !st) return st;
+            const int64_t rows = static_cast<int64_t>(numel / static_cast<size_t>(k));
+            int64_t w_g = 0, eff_ag = 0, sum_g = 0, rb = 0;
+            if (Status st = validate_q_attrs(k, c.attrs, w_g, eff_ag, sum_g, rb, true, "core.silu_mul_quant_out@v2"); !st) return st;
+            if (!c.explicit_outputs.empty()) {
+                std::vector<int64_t> yshape;
+                for (uint32_t di = 0; di < g.rank; ++di) yshape.push_back(g.dims[di]);
+                if (c.explicit_outputs.size() != 4 ||
+                    !TensorDesc::make_dense_vec(DType::BF16, yshape).same_shape_and_dtype(c.explicit_outputs[0]) ||
+                    !TensorDesc::make_dense(DType::INT32, {rows, k / 4}).same_shape_and_dtype(c.explicit_outputs[1]) ||
+                    !TensorDesc::make_dense(DType::FP32, {rows, k / eff_ag}).same_shape_and_dtype(c.explicit_outputs[2]) ||
+                    !TensorDesc::make_dense(DType::INT32, {rows, k / sum_g}).same_shape_and_dtype(c.explicit_outputs[3])) {
+                    return Status::error(StatusCode::VerifyFailed, "core.silu_mul_quant_out@v2: output mismatch");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            const TensorDesc& g = c.inputs[0];
+            const int64_t k = g.dims[g.rank - 1];
+            size_t numel = 0;
+            (void)g.numel(numel);
+            const int64_t rows = static_cast<int64_t>(numel / static_cast<size_t>(k));
+            const int64_t w_g = c.attrs.get_i64("group_size", 32);
+            const int64_t raw_ag = c.attrs.get_i64("act_group_size", 32);
+            const int64_t eff_ag = (raw_ag <= 0) ? k : raw_ag;
+            const int64_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+            std::vector<int64_t> yshape;
+            for (uint32_t di = 0; di < g.rank; ++di) yshape.push_back(g.dims[di]);
+            out.clear();
+            out.push_back(TensorDesc::make_dense_vec(DType::BF16, yshape));
+            out.push_back(TensorDesc::make_dense(DType::INT32, {rows, k / 4}));
+            out.push_back(TensorDesc::make_dense(DType::FP32, {rows, k / eff_ag}));
+            out.push_back(TensorDesc::make_dense(DType::INT32, {rows, k / sum_g}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
     auto verify_preq_inputs = [](const TensorDesc& xq, const TensorDesc& xs, const TensorDesc& xsum,
                                  const TensorDesc& w, const TensorDesc& ws, const AttrMap& attrs,
                                  int64_t& m_dim, int64_t& k_dim, int64_t& w_g, int64_t& eff_ag, int64_t& sum_g,

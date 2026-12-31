@@ -1776,6 +1776,8 @@ from moe_mix import (
     make_moe_lin_i4_wmma_launcher,
     make_moe_lin_i8_preq_launcher,
     make_moe_lin_i8_wmma_launcher,
+    make_rmsnorm_quant_out_launcher,
+    make_silu_mul_quant_out_launcher,
 )
 from zaya import (
     make_affine_scale_launcher,
@@ -2068,6 +2070,8 @@ FACTORIES = {
     "moe_lin_bf16_wmma": make_moe_lin_bf16_wmma_launcher,
     "moe_lin_i8_wmma": make_moe_lin_i8_wmma_launcher,
     "moe_lin_i4_wmma": make_moe_lin_i4_wmma_launcher,
+    "rmsnorm_quant_out": make_rmsnorm_quant_out_launcher,
+    "silu_mul_quant_out": make_silu_mul_quant_out_launcher,
     "argmax": make_argmax_launcher,
     "expert_copy_batch": make_expert_copy_batch_launcher,
     "expert_page_plan": make_expert_page_plan_launcher,

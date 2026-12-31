@@ -459,6 +459,54 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "rmsnorm_quant_out":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    if (xd.rank != 2) return Status::error(StatusCode::InvalidArg, "{kid}: x must be rank 2");
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xd.dims[1]);
+    const float eps = static_cast<float>(ctx.attrs ? ctx.attrs->get_f64("eps", 1e-6) : 1e-6);
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("group_size", 32) : 32);
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("act_group_size", 32) : 32);
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_block", 0) : 0);
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    if (M == 0 || K == 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+        M, K, eps, eff_ag, sum_g, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "silu_mul_quant_out":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& gd = ctx.inputs[0];
+    const int32_t K = static_cast<int32_t>(gd.dims[gd.rank - 1]);
+    size_t numel = 0;
+    if (Status st = gd.numel(numel); !st) return st;
+    const int32_t ROWS = static_cast<int32_t>(numel / static_cast<size_t>(K));
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("group_size", 32) : 32);
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("act_group_size", 32) : 32);
+    const int32_t eff_ag = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t sum_g = (w_g < eff_ag) ? w_g : eff_ag;
+    const int32_t rot_block = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_block", 0) : 0);
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    if (ROWS == 0 || K == 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+        ROWS, K, eff_ag, sum_g, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "internal_only":
         return f"""
 static void init_{kid}() {{
@@ -8458,7 +8506,8 @@ def main() -> int:
 
         sig = json.dumps({"entry": e, "params": params, "arch": args.arch, "flydsl": flydsl.__version__}, sort_keys=True)
         extra_deps = []
-        if moe_mix_file and str(e.get("factory", "")).startswith("moe_lin_"):
+        if moe_mix_file and (str(e.get("factory", "")).startswith("moe_lin_") or
+                             e.get("factory") in ("rmsnorm_quant_out", "silu_mul_quant_out")):
             extra_deps.append(moe_mix_file)
         if expert_copy_file and e.get("factory") == "expert_copy_batch":
             extra_deps.append(expert_copy_file)
