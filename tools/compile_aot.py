@@ -1097,6 +1097,38 @@ static Status launch_flydsl_sdpa_kv_i8_tiled_bf16(void* const* bufs, const Launc
     return Status::ok();
 }}
 """)
+    if "flydsl_sdpa_kv_i8_wmma_bf16" in entry_ids:
+        w_sym = f"loom_aot_flydsl_sdpa_kv_i8_wmma_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_sdpa_kv_i8_wmma_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
+    const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
+    int32_t has_seq_len = 0;
+    void* seq_len_ptr = bufs[0];
+    if (ctx.num_inputs == 6 && ctx.inputs[5].dtype == DType::INT32) {{
+        has_seq_len = 1;
+        seq_len_ptr = bufs[5];
+    }}
+    const int32_t rc = {w_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], seq_len_ptr, bufs[ctx.num_inputs],
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ring, has_seq_len, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "sdpa_kv_i8 wmma failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
     return "\n".join(parts)
 
 
@@ -1281,6 +1313,36 @@ def _emit_kv_i8_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_flydsl_sdpa_kv_i8_tiled_bf16;
         ke.init_module = init_flydsl_sdpa_kv_i8_tiled_bf16;
         ke.unload_module = unload_flydsl_sdpa_kv_i8_tiled_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_sdpa_kv_i8_wmma_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv_i8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_i8_wmma_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::INT8, DType::INT8, DType::FP16, DType::FP16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 260;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 5 && q.inputs->size() != 6) || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::INT8) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || qd.dims[2] != 128 || kd.dims[2] != 128) return false;
+            if (kd.dims[0] < 1 || qd.dims[0] < 2) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0;
+        }};
+        ke.launch = launch_flydsl_sdpa_kv_i8_wmma_bf16;
+        ke.init_module = init_flydsl_sdpa_kv_i8_wmma_bf16;
+        ke.unload_module = unload_flydsl_sdpa_kv_i8_wmma_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
     return "\n".join(parts)
