@@ -696,7 +696,8 @@ CalibSmoothData finalize_per_expert(const std::vector<MeanSqAccum>& accs, size_t
     return sd;
 }
 
-void rmsnorm_bf16(const uint16_t* x, const float* w, int64_t M, int64_t K, double eps, uint16_t* out) {
+void rmsnorm_bf16(const uint16_t* x, const float* w, int64_t M, int64_t K, double eps, uint16_t* out,
+                  bool centered = false) {
     for (int64_t m = 0; m < M; ++m) {
         const uint16_t* xr = x + static_cast<size_t>(m) * static_cast<size_t>(K);
         uint16_t* yr = out + static_cast<size_t>(m) * static_cast<size_t>(K);
@@ -707,7 +708,8 @@ void rmsnorm_bf16(const uint16_t* x, const float* w, int64_t M, int64_t K, doubl
         }
         const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(K) + eps));
         for (int64_t k = 0; k < K; ++k) {
-            yr[k] = f32_to_bf16_rn(bf16_to_f32(xr[k]) * inv * w[k]);
+            const float scale = centered ? (1.0f + w[k]) : w[k];
+            yr[k] = f32_to_bf16_rn(bf16_to_f32(xr[k]) * inv * scale);
         }
     }
 }
@@ -1029,8 +1031,11 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
                          (find_t("model.layers.0.operator_norm.weight") != nullptr);
     if (mcfg.is_zaya() || mcfg.is_inkling2_loop() || mcfg.is_dory2()) {
         return Status::error(StatusCode::Unsupported,
-                             "calibrate: streaming calibrator currently supports Llama/Qwen/Mixtral and LFM2/LFM2.5/LFM3");
+                             "calibrate: streaming calibrator currently supports Llama/Qwen/Mixtral, "
+                             "LFM2/LFM2.5/LFM3, and Muse Glimmer");
     }
+    const bool is_muse = mcfg.is_muse_glimmer();
+    const std::string mp = is_muse ? "model.language_model." : "model.";
 
     std::vector<int32_t> tokens;
     if (Status st = load_calib_tokens(cfg, mcfg, tokens); !st) return st;
@@ -1060,9 +1065,10 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
                  cfg.alpha, cfg.min_hits);
 
     // 1. Embedding lookup (read only the rows we actually reference, or whole table if small).
-    const CalibTensorRef* emb_ref = find_t("model.embed_tokens.weight");
+    const std::string emb_name = mp + "embed_tokens.weight";
+    const CalibTensorRef* emb_ref = find_t(emb_name);
     if (!emb_ref || emb_ref->shape.size() != 2u || emb_ref->shape[1] != H) {
-        return Status::error(StatusCode::NotFound, "calibrate: missing or invalid model.embed_tokens.weight");
+        return Status::error(StatusCode::NotFound, "calibrate: missing or invalid " + emb_name);
     }
     std::vector<uint16_t> h_cur(static_cast<size_t>(M) * static_cast<size_t>(H));
     {
@@ -1077,11 +1083,17 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
                         emb_row.data(), static_cast<size_t>(H) * sizeof(uint16_t));
         }
     }
+    // Muse Glimmer applies a weightless RMSNorm to looked-up embeddings.
+    if (is_muse) {
+        std::vector<float> ones_h(static_cast<size_t>(H), 1.0f);
+        rmsnorm_bf16(h_cur.data(), ones_h.data(), M, H, mcfg.rms_norm_eps, h_cur.data());
+    }
 
     // Reusable host scratch buffers (peak = 1 layer / 1 expert).
     std::vector<uint16_t> h_norm(static_cast<size_t>(M) * static_cast<size_t>(H));
     std::vector<uint16_t> w_buf, w_buf2;
     std::vector<float> norm_w, bias_w, q_f32, k_f32, v_f32, q_norm_w, k_norm_w;
+    const std::vector<float> ones_d(static_cast<size_t>(D), 1.0f);
     std::vector<uint16_t> q_bf16, k_bf16, v_bf16, attn_out, op_out, ffn_out;
     std::vector<uint16_t> g_bf16, u_bf16, z_bf16, y_bf16, r_logits;
     std::vector<uint16_t> xe_bf16;
@@ -1090,18 +1102,18 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
 
     // 2. Stream layer by layer.
     for (uint32_t l = 0; l < mcfg.num_hidden_layers; ++l) {
-        const std::string p = "model.layers." + std::to_string(l) + ".";
+        const std::string p = mp + "layers." + std::to_string(l) + ".";
         const std::string op_norm_name = is_lfm2 ? (p + "operator_norm.weight") : (p + "input_layernorm.weight");
         const CalibTensorRef* op_norm_ref = find_t(op_norm_name);
         if (!op_norm_ref) {
             return Status::error(StatusCode::NotFound, "calibrate: missing " + op_norm_name);
         }
         if (Status st = reader.load_f32(*op_norm_ref, norm_w); !st) return st;
-        rmsnorm_bf16(h_cur.data(), norm_w.data(), M, H, mcfg.rms_norm_eps, h_norm.data());
+        rmsnorm_bf16(h_cur.data(), norm_w.data(), M, H, mcfg.rms_norm_eps, h_norm.data(), is_muse);
 
         // --- Attention or LFM2 shortconv ---
         op_out.assign(static_cast<size_t>(M) * static_cast<size_t>(H), 0u);
-        const uint8_t lkind = is_lfm2 ? mcfg.lfm3_layer_kind(l) : static_cast<uint8_t>(1u);
+        const uint8_t lkind = (is_lfm2 || is_muse) ? mcfg.lfm3_layer_kind(l) : static_cast<uint8_t>(1u);
         if (is_lfm2 && lkind == 0u) {
             const std::string in_n = p + "conv.in_proj.weight";
             const std::string cv_n = p + "conv.conv.weight";
@@ -1207,10 +1219,23 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
                 if (Status st = reader.load_f32(*kn_ref, k_norm_w); !st) return st;
                 rmsnorm_heads_inplace_f32(k_f32.data(), k_norm_w.data(), M, HKV, D, mcfg.rms_norm_eps);
             }
-            const bool is_slide = (is_lfm2 && lkind == 2u);
-            const double theta = (is_slide && mcfg.rope_theta_sliding > 0.0) ? mcfg.rope_theta_sliding : mcfg.rope_theta;
+            const bool muse_use_rope =
+                (mcfg.layer_rope_theta.size() == mcfg.num_hidden_layers) ? !mcfg.layer_is_nope(l) : (lkind == 2u);
+            const bool is_slide = is_muse ? (lkind == 2u) : (is_lfm2 && lkind == 2u);
+            const double theta = is_muse
+                                     ? mcfg.rope_theta_for_layer(l)
+                                     : ((is_slide && mcfg.rope_theta_sliding > 0.0) ? mcfg.rope_theta_sliding : mcfg.rope_theta);
             const int64_t layer_rot_d = (is_slide && mcfg.is_lfm3()) ? D : rot_d;
-            if (!mcfg.no_rope) {
+            if (is_muse) {
+                // Weightless Q/K RMSNorm; query heads are scaled by qk_scale_factor.
+                rmsnorm_heads_inplace_f32(q_f32.data(), ones_d.data(), M, HQ, D, mcfg.rms_norm_eps);
+                rmsnorm_heads_inplace_f32(k_f32.data(), ones_d.data(), M, HKV, D, mcfg.rms_norm_eps);
+                if (mcfg.qk_scale_factor != 1.0) {
+                    const float qs = static_cast<float>(mcfg.qk_scale_factor);
+                    for (float& qv : q_f32) qv *= qs;
+                }
+            }
+            if (is_muse ? muse_use_rope : !mcfg.no_rope) {
                 apply_rope_neox_f32(q_f32.data(), M, HQ, D, layer_rot_d, seq_len, theta);
                 apply_rope_neox_f32(k_f32.data(), M, HKV, D, layer_rot_d, seq_len, theta);
             }
@@ -1221,22 +1246,39 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
                                      attn_out.data());
 
             if (gate_ref) {
-                if (gate_ref->shape.size() != 2u || gate_ref->shape[0] != HQ || gate_ref->shape[1] != H) {
-                    return Status::error(StatusCode::VerifyFailed,
-                                         "calibrate: self_attn.gate_proj.weight must be [HQ, H] at layer " + std::to_string(l));
-                }
-                if (Status st = reader.load_bf16(*gate_ref, w_buf); !st) return st;
-                g_bf16.resize(static_cast<size_t>(M) * static_cast<size_t>(HQ));
-                if (Status st = lin.linear_bf16(h_norm.data(), w_buf.data(), M, HQ, H, g_bf16.data(), true); !st) return st;
-                for (int64_t m = 0; m < M; ++m) {
-                    const uint16_t* gm = g_bf16.data() + static_cast<size_t>(m) * static_cast<size_t>(HQ);
-                    uint16_t* om = attn_out.data() + static_cast<size_t>(m) * static_cast<size_t>(QDIM);
-                    for (int64_t h = 0; h < HQ; ++h) {
-                        const float gv = bf16_to_f32(gm[h]);
+                if (is_muse) {
+                    // Muse Glimmer: full-width elementwise sigmoid gate over attention output.
+                    if (gate_ref->shape.size() != 2u || gate_ref->shape[0] != QDIM || gate_ref->shape[1] != H) {
+                        return Status::error(StatusCode::VerifyFailed,
+                                             "calibrate: self_attn.gate_proj.weight must be [HQ*D, H] at layer " +
+                                                 std::to_string(l));
+                    }
+                    if (Status st = reader.load_bf16(*gate_ref, w_buf); !st) return st;
+                    g_bf16.resize(static_cast<size_t>(M) * static_cast<size_t>(QDIM));
+                    if (Status st = lin.linear_bf16(h_norm.data(), w_buf.data(), M, QDIM, H, g_bf16.data(), true); !st) return st;
+                    for (size_t i = 0; i < attn_out.size(); ++i) {
+                        const float gv = bf16_to_f32(g_bf16[i]);
                         const float sig = 1.0f / (1.0f + std::exp(-gv));
-                        uint16_t* oh = om + static_cast<size_t>(h) * static_cast<size_t>(D);
-                        for (int64_t d = 0; d < D; ++d) {
-                            oh[d] = f32_to_bf16_rn(bf16_to_f32(oh[d]) * sig);
+                        attn_out[i] = f32_to_bf16_rn(bf16_to_f32(attn_out[i]) * sig);
+                    }
+                } else {
+                    if (gate_ref->shape.size() != 2u || gate_ref->shape[0] != HQ || gate_ref->shape[1] != H) {
+                        return Status::error(StatusCode::VerifyFailed,
+                                             "calibrate: self_attn.gate_proj.weight must be [HQ, H] at layer " + std::to_string(l));
+                    }
+                    if (Status st = reader.load_bf16(*gate_ref, w_buf); !st) return st;
+                    g_bf16.resize(static_cast<size_t>(M) * static_cast<size_t>(HQ));
+                    if (Status st = lin.linear_bf16(h_norm.data(), w_buf.data(), M, HQ, H, g_bf16.data(), true); !st) return st;
+                    for (int64_t m = 0; m < M; ++m) {
+                        const uint16_t* gm = g_bf16.data() + static_cast<size_t>(m) * static_cast<size_t>(HQ);
+                        uint16_t* om = attn_out.data() + static_cast<size_t>(m) * static_cast<size_t>(QDIM);
+                        for (int64_t h = 0; h < HQ; ++h) {
+                            const float gv = bf16_to_f32(gm[h]);
+                            const float sig = 1.0f / (1.0f + std::exp(-gv));
+                            uint16_t* oh = om + static_cast<size_t>(h) * static_cast<size_t>(D);
+                            for (int64_t d = 0; d < D; ++d) {
+                                oh[d] = f32_to_bf16_rn(bf16_to_f32(oh[d]) * sig);
+                            }
                         }
                     }
                 }
@@ -1250,7 +1292,13 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
             if (Status st = reader.load_bf16(*o_ref, w_buf); !st) return st;
             if (Status st = lin.linear_bf16(attn_out.data(), w_buf.data(), M, H, QDIM, op_out.data()); !st) return st;
         }
-        if (mcfg.use_sandwich_norm) {
+        if (is_muse) {
+            const std::string pan = p + "post_attention_layernorm.weight";
+            const CalibTensorRef* pn = find_t(pan);
+            if (!pn) return Status::error(StatusCode::NotFound, "calibrate: missing " + pan);
+            if (Status st = reader.load_f32(*pn, norm_w); !st) return st;
+            rmsnorm_bf16(op_out.data(), norm_w.data(), M, H, mcfg.post_norm_eps, op_out.data(), true);
+        } else if (mcfg.use_sandwich_norm) {
             if (const CalibTensorRef* pn = find_t(p + "post_operator_norm.weight")) {
                 if (Status st = reader.load_f32(*pn, norm_w); !st) return st;
                 rmsnorm_bf16(op_out.data(), norm_w.data(), M, H, mcfg.rms_norm_eps, op_out.data());
@@ -1261,13 +1309,15 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
         }
 
         // --- FFN (dense or MoE) ---
-        const std::string ffn_norm_name = is_lfm2 ? (p + "ffn_norm.weight") : (p + "post_attention_layernorm.weight");
+        const std::string ffn_norm_name = is_muse ? (p + "pre_feedforward_layernorm.weight")
+                                                  : (is_lfm2 ? (p + "ffn_norm.weight")
+                                                             : (p + "post_attention_layernorm.weight"));
         const CalibTensorRef* ffn_norm_ref = find_t(ffn_norm_name);
         if (!ffn_norm_ref) {
             return Status::error(StatusCode::NotFound, "calibrate: missing " + ffn_norm_name);
         }
         if (Status st = reader.load_f32(*ffn_norm_ref, norm_w); !st) return st;
-        rmsnorm_bf16(h_cur.data(), norm_w.data(), M, H, mcfg.rms_norm_eps, h_norm.data());
+        rmsnorm_bf16(h_cur.data(), norm_w.data(), M, H, mcfg.rms_norm_eps, h_norm.data(), is_muse);
 
         const std::string ffn_pref = is_lfm2 ? (p + "feed_forward.") : (p + "mlp.");
         const std::string router_name = ffn_pref + "gate.weight";
@@ -1477,7 +1527,13 @@ Status calibrate_model_smooth(const CalibConfig& cfg,
             if (Status st = lin.linear_bf16(z_bf16.data(), w_buf.data(), M, H, I, ffn_out.data()); !st) return st;
         }
 
-        if (mcfg.use_sandwich_norm) {
+        if (is_muse) {
+            const std::string pfn = p + "post_feedforward_layernorm.weight";
+            const CalibTensorRef* pn = find_t(pfn);
+            if (!pn) return Status::error(StatusCode::NotFound, "calibrate: missing " + pfn);
+            if (Status st = reader.load_f32(*pn, norm_w); !st) return st;
+            rmsnorm_bf16(ffn_out.data(), norm_w.data(), M, H, mcfg.post_norm_eps, ffn_out.data(), true);
+        } else if (mcfg.use_sandwich_norm) {
             if (const CalibTensorRef* pn = find_t(p + "post_ffn_norm.weight")) {
                 if (Status st = reader.load_f32(*pn, norm_w); !st) return st;
                 rmsnorm_bf16(ffn_out.data(), norm_w.data(), M, H, mcfg.rms_norm_eps, ffn_out.data());

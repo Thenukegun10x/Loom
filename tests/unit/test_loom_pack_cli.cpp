@@ -81,6 +81,30 @@ std::map<std::string, TensorDef> make_model_tensors() {
     return t;
 }
 
+std::map<std::string, TensorDef> make_muse_tensors() {
+    std::map<std::string, TensorDef> t;
+    int seed = 400;
+    t["model.language_model.embed_tokens.weight"] = make_tensor({64, 128}, seed++);
+    t["lm_head.weight"] = make_tensor({64, 128}, seed++);
+    t["model.language_model.norm.weight"] = make_tensor({128}, seed++);
+    for (int l = 0; l < 2; ++l) {
+        const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+        t[p + "input_layernorm.weight"] = make_tensor({128}, seed++);
+        t[p + "post_attention_layernorm.weight"] = make_tensor({128}, seed++);
+        t[p + "pre_feedforward_layernorm.weight"] = make_tensor({128}, seed++);
+        t[p + "post_feedforward_layernorm.weight"] = make_tensor({128}, seed++);
+        t[p + "self_attn.q_proj.weight"] = make_tensor({128, 128}, seed++);
+        t[p + "self_attn.k_proj.weight"] = make_tensor({64, 128}, seed++);
+        t[p + "self_attn.v_proj.weight"] = make_tensor({64, 128}, seed++);
+        t[p + "self_attn.o_proj.weight"] = make_tensor({128, 128}, seed++);
+        t[p + "self_attn.gate_proj.weight"] = make_tensor({128, 128}, seed++);
+        t[p + "mlp.gate_proj.weight"] = make_tensor({128, 128}, seed++);
+        t[p + "mlp.up_proj.weight"] = make_tensor({128, 128}, seed++);
+        t[p + "mlp.down_proj.weight"] = make_tensor({128, 128}, seed++);
+    }
+    return t;
+}
+
 void write_u64_le(std::ofstream& f, uint64_t v) {
     for (int i = 0; i < 8; ++i) f.put(static_cast<char>((v >> (i * 8)) & 0xFFu));
 }
@@ -188,6 +212,38 @@ const std::string kConfigJson =
     "\"norm_topk_prob\":true,"
     "\"scoring_func\":\"softmax\","
     "\"use_gated_attention\":false"
+    "}";
+
+const std::string kMuseConfigJson =
+    "{"
+    "\"architectures\":[\"MuseGlimmerForConditionalGeneration\"],"
+    "\"model_type\":\"muse_glimmer\","
+    "\"dtype\":\"bfloat16\","
+    "\"text_config\":{"
+    "\"model_type\":\"muse_glimmer_text\","
+    "\"hidden_size\":128,"
+    "\"intermediate_size\":128,"
+    "\"num_hidden_layers\":2,"
+    "\"num_attention_heads\":4,"
+    "\"num_key_value_heads\":2,"
+    "\"head_dim\":32,"
+    "\"vocab_size\":64,"
+    "\"max_position_embeddings\":128,"
+    "\"rms_norm_eps\":1e-05,"
+    "\"post_norm_eps\":1e-08,"
+    "\"qk_scale_factor\":3.87,"
+    "\"output_multiplier\":0.19611613513818404,"
+    "\"final_logit_softcapping\":20.0,"
+    "\"sliding_window\":8,"
+    "\"layer_types\":[\"sliding_attention\",\"full_attention\"],"
+    "\"layer_rope_theta\":[500000.0,0.0],"
+    "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":500000.0},"
+    "\"hidden_activation\":\"silu\","
+    "\"attention_bias\":false,"
+    "\"tie_word_embeddings\":false,"
+    "\"bos_token_id\":1,"
+    "\"eos_token_id\":2"
+    "}"
     "}";
 
 } // namespace
@@ -1055,6 +1111,49 @@ int main(int argc, char** argv) {
         CHECK(ee && ee->group_size == gexp);
         CHECK(c.find_quant_for_tensor("model.embed_tokens.weight") == nullptr);
         CHECK(c.find_quant_for_tensor("lm_head.weight") == nullptr);
+    }
+
+    // --- 6. Muse Glimmer INT3 pack with streaming smooth calibration.
+    {
+        const std::filesystem::path muse_dir = root / "muse";
+        CHECK(std::filesystem::create_directories(muse_dir));
+        CHECK(write_safetensors(muse_dir / "model.safetensors", make_muse_tensors()));
+        CHECK(write_text(muse_dir / "config.json", kMuseConfigJson));
+        const std::filesystem::path out_path = root / "muse_cal.loom";
+        const std::vector<std::string> args = {
+            "--model-dir", muse_dir.string(), "--out", out_path.string(),
+            "--quant", "int3_g32", "--calib-ids", "1,2,3,4,5,6,7,8",
+            "--calib-tokens", "8", "--calib-seq-len", "4", "--calib-device", "cpu",
+            "--no-checksums",
+        };
+        const int rc = run_packer(packer_exe, args);
+        CHECK(rc == 0);
+        LoomContainer c;
+        Status st = LoomContainer::open_file(out_path.string(), c);
+        CHECK(st.is_ok());
+        if (st.is_ok()) {
+            CHECK(c.meta_string("model.arch") == "muse_glimmer");
+            const LoomTensorEntry* qw =
+                find_entry(c, "model.language_model.layers.0.self_attn.q_proj.weight");
+            CHECK(qw && qw->raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ));
+            const LoomQuantEntry* qe =
+                c.find_quant_for_tensor("model.language_model.layers.0.self_attn.q_proj.weight");
+            const LoomQuantEntry* ge =
+                c.find_quant_for_tensor("model.language_model.layers.0.self_attn.gate_proj.weight");
+            CHECK(qe && !qe->smooth_tensor.empty());
+            CHECK(ge && ge->smooth_tensor == qe->smooth_tensor);
+            if (qe && !qe->smooth_tensor.empty()) {
+                CHECK(find_entry(c, qe->smooth_tensor) != nullptr);
+            }
+            for (int l = 0; l < 2; ++l) {
+                const std::string lp = "model.language_model.layers." + std::to_string(l) + ".";
+                const LoomQuantEntry* og = c.find_quant_for_tensor(lp + "mlp.gate_proj.weight");
+                const LoomQuantEntry* ou = c.find_quant_for_tensor(lp + "mlp.up_proj.weight");
+                const LoomQuantEntry* od = c.find_quant_for_tensor(lp + "mlp.down_proj.weight");
+                CHECK(og && ou && od && og->smooth_tensor == ou->smooth_tensor &&
+                      !od->smooth_tensor.empty());
+            }
+        }
     }
 
     TEST_MAIN_END();

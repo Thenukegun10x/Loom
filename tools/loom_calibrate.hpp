@@ -64,6 +64,9 @@ struct CalibResult {
     //     model.layers.{l}.self_attn.{q,k,v,out_proj|o_proj}.weight
     //     model.layers.{l}.feed_forward.{w1,w2,w3}.weight
     //     model.layers.{l}.feed_forward.experts.{w1,w2,w3}.weight
+    //   Muse Glimmer (nested language_model prefix):
+    //     model.language_model.layers.{l}.self_attn.{q,k,v,o,gate}_proj.weight
+    //     model.language_model.layers.{l}.mlp.{gate,up,down}_proj.weight
     std::map<std::string, CalibSmoothData> smooth_by_tensor;
     size_t tokens_processed = 0;
     size_t layers_processed = 0;
