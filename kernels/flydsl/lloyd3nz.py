@@ -17,7 +17,7 @@ Kernels:
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, math as fmath, range_constexpr
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, gpu, rocdl, scf, vector
 
@@ -568,6 +568,654 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
         return (
             pi32, pi32, pi8, pf32, pbf,
             fx.Int32(64), fx.Int32(2048), fx.Int32(2048),
+            fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def _dot_row_lloyd3nz_f32(
+    X: fx.Pointer,
+    W: fx.Pointer,
+    WS: fx.Pointer,
+    x_row_base: fx.Int32,
+    w_row_base: fx.Int32,
+    ws_row_base: fx.Int32,
+    n_chunks: fx.Int32,
+    lane: fx.Int32,
+    shift_g: int,
+    c0: fx.Float32,
+    c1: fx.Float32,
+    c2: fx.Float32,
+    c3: fx.Float32,
+) -> fx.Float32:
+    """Shared wave32 dot product over one packed LLOYD3NZ row."""
+    m3 = fx.Int32(0x03030303)
+    m1 = fx.Int32(0x01010101)
+    mask_lo2 = fx.Int32(3)
+    mask_lo1 = fx.Int32(1)
+
+    def _chunk_body(c, accs):
+        acc = accs[0]
+        wb = w_row_base + c * fx.Int32(3)
+        w0 = W[wb]
+        w1 = W[wb + fx.Int32(1)]
+        w2 = W[wb + fx.Int32(2)]
+        sc = _load_e4m3_f32(WS, ws_row_base + _shrui_i32(c, shift_g))
+        xb = x_row_base + c * fx.Int32(16)
+        dot32 = fx.Float32(0.0)
+        for q in range_constexpr(8):
+            mw = w0 if q < 4 else w1
+            q_sh = (q & 3) * 2
+            m4 = (_shrui_i32(mw, q_sh) if q_sh > 0 else mw) & m3
+            s4 = (_shrui_i32(w2, q) if q > 0 else w2) & m1
+            xv0 = X[xb + fx.Int32(q * 2)]
+            xv1 = X[xb + fx.Int32(q * 2 + 1)]
+            x0, x1 = _decode_bf16x2_to_f32x2(xv0)
+            x2, x3 = _decode_bf16x2_to_f32x2(xv1)
+            x_tup = (x0, x1, x2, x3)
+            for bi in range_constexpr(4):
+                mi = (_shrui_i32(m4, bi * 8) if bi > 0 else m4) & mask_lo2
+                si = (_shrui_i32(s4, bi * 8) if bi > 0 else s4) & mask_lo1
+                wv = _lut4_signed_f32(mi, si, c0, c1, c2, c3)
+                dot32 = dot32 + wv * x_tup[bi]
+        return [acc + dot32 * sc]
+
+    res = _scf_for(lane, n_chunks, fx.Int32(32), [fx.Float32(0.0)], _chunk_body)
+    return _warp_sum_f32(res[0])
+
+
+def make_lloyd3nz_rmsnorm_act_prep_launcher(dtype_str: str = "bf16", rot_block: int = 128):
+    """Fused RMSNorm(x, w_norm, eps) -> optional / fp16(D[k]) -> optional RWHT-128 -> BF16 [M, K]."""
+    assert dtype_str == "bf16"
+    assert rot_block in (0, 128)
+    warps_per_cta = 8
+    block_size = warps_per_cta * 32  # 256
+
+    @fx.struct
+    class NormShared:
+        red: fx.Array[fx.Float32, warps_per_cta, 16]
+
+    if rot_block == 128:
+
+        @flyc.kernel(known_block_size=[block_size, 1, 1])
+        def _rmsnorm_prep_r128_kernel(
+            X: fx.Pointer,       # BF16 [M, K] (viewed as int32 [M, K/2])
+            W_NORM: fx.Pointer,  # BF16 [K] (viewed as int32 [K/2])
+            D: fx.Pointer,       # FP16 [K] (unread when has_smooth == 0)
+            X_OUT: fx.Pointer,   # BF16 [M, K] (viewed as int32 [M, K/2])
+            M: fx.Int32,
+            K: fx.Int32,
+            eps: fx.Float32,
+            has_smooth: fx.Int32,
+            rot_seed: fx.Int32,
+        ):
+            m = fx.block_idx.x
+            tid = fx.thread_idx.x
+            warp = _shrui_i32(tid, 5)
+            lane = tid & fx.Int32(31)
+            z = fx.Int32(0)
+            smem = fx.SharedAllocator().allocate(NormShared).peek()
+            red_lds = smem.red
+
+            if m < M:
+                k_w2 = _shrui_i32(K, 1)
+                x_row = m * k_w2
+
+                def _sq_body(i, accs):
+                    x0, x1 = _decode_bf16x2_to_f32x2(X[x_row + i])
+                    return [accs[0] + x0 * x0 + x1 * x1]
+
+                sq_part = _scf_for(tid, k_w2, fx.Int32(block_size), [fx.Float32(0.0)], _sq_body)[0]
+                ws = _warp_sum_f32(sq_part)
+                if lane == z:
+                    (red_lds.ptr + warp).store(ws.ir_value())
+                _wg_barrier()
+
+                tot = fx.Float32(0.0)
+                for wi in range_constexpr(warps_per_cta):
+                    tot = tot + (red_lds.ptr + fx.Int32(wi)).load(fx.Float32)
+                inv_rms = fx.Float32(1.0) / fmath.sqrt(tot / K.to(fx.Float32) + eps)
+
+                chunks_per_row = _shrui_i32(K, 7)
+
+                def _chunk_body(c_idx, st):
+                    k_base = c_idx * fx.Int32(128) + lane * fx.Int32(4)
+                    c_w2 = c_idx * fx.Int32(64) + lane * fx.Int32(2)
+                    x0, x1 = _decode_bf16x2_to_f32x2(X[x_row + c_w2])
+                    x2, x3 = _decode_bf16x2_to_f32x2(X[x_row + c_w2 + fx.Int32(1)])
+                    g0, g1 = _decode_bf16x2_to_f32x2(W_NORM[c_w2])
+                    g2, g3 = _decode_bf16x2_to_f32x2(W_NORM[c_w2 + fx.Int32(1)])
+                    v0 = x0 * inv_rms * g0
+                    v1 = x1 * inv_rms * g1
+                    v2 = x2 * inv_rms * g2
+                    v3 = x3 * inv_rms * g3
+                    if has_smooth != z:
+                        v0 = v0 / D[k_base].to(fx.Float32)
+                        v1 = v1 / D[k_base + fx.Int32(1)].to(fx.Float32)
+                        v2 = v2 / D[k_base + fx.Int32(2)].to(fx.Float32)
+                        v3 = v3 / D[k_base + fx.Int32(3)].to(fx.Float32)
+                    v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
+                    v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
+                    v2 = _fmix32_sign_flip(v2, k_base + fx.Int32(2), rot_seed)
+                    v3 = _fmix32_sign_flip(v3, k_base + fx.Int32(3), rot_seed)
+                    v0, v1, v2, v3 = _fwht128_wave32(v0, v1, v2, v3, lane)
+                    X_OUT[x_row + c_w2] = _pack_bf16x2_rne(v0, v1)
+                    X_OUT[x_row + c_w2 + fx.Int32(1)] = _pack_bf16x2_rne(v2, v3)
+                    return st
+
+                _scf_for(warp, chunks_per_row, fx.Int32(warps_per_cta), [z], _chunk_body)
+
+        @flyc.jit
+        def launch_r128(
+            X: fx.Pointer,
+            W_NORM: fx.Pointer,
+            D: fx.Pointer,
+            X_OUT: fx.Pointer,
+            M: fx.Int32,
+            K: fx.Int32,
+            eps: fx.Float32,
+            has_smooth: fx.Int32,
+            rot_seed: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),
+        ):
+            _rmsnorm_prep_r128_kernel(X, W_NORM, D, X_OUT, M, K, eps, has_smooth, rot_seed).launch(
+                grid=(fx.max(M, fx.Int32(1)), 1, 1),
+                block=(block_size, 1, 1),
+                stream=stream,
+            )
+
+        def sample_args_r128():
+            pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+            pf16 = flyc.from_c_void_p(fx.Float16, None, assumed_align=16)
+            return (
+                pi32, pi32, pf16, pi32,
+                fx.Int32(1), fx.Int32(2048), fx.Float32(1e-6), fx.Int32(1), fx.Int32(1337),
+                fx.Stream(None),
+            )
+
+        return launch_r128, sample_args_r128
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _rmsnorm_prep_r0_kernel(
+        X: fx.Pointer,       # BF16 [M, K] (viewed as int32 [M, K/2])
+        W_NORM: fx.Pointer,  # BF16 [K] (viewed as int32 [K/2])
+        D: fx.Pointer,       # FP16 [K] (unread when has_smooth == 0)
+        X_OUT: fx.Pointer,   # BF16 [M, K] (viewed as int32 [M, K/2])
+        M: fx.Int32,
+        K: fx.Int32,
+        eps: fx.Float32,
+        has_smooth: fx.Int32,
+        rot_seed: fx.Int32,
+    ):
+        m = fx.block_idx.x
+        tid = fx.thread_idx.x
+        warp = _shrui_i32(tid, 5)
+        lane = tid & fx.Int32(31)
+        z = fx.Int32(0)
+        smem = fx.SharedAllocator().allocate(NormShared).peek()
+        red_lds = smem.red
+
+        if m < M:
+            k_w2 = _shrui_i32(K, 1)
+            x_row = m * k_w2
+
+            def _sq_body(i, accs):
+                x0, x1 = _decode_bf16x2_to_f32x2(X[x_row + i])
+                return [accs[0] + x0 * x0 + x1 * x1]
+
+            sq_part = _scf_for(tid, k_w2, fx.Int32(block_size), [fx.Float32(0.0)], _sq_body)[0]
+            ws = _warp_sum_f32(sq_part)
+            if lane == z:
+                (red_lds.ptr + warp).store(ws.ir_value())
+            _wg_barrier()
+
+            tot = fx.Float32(0.0)
+            for wi in range_constexpr(warps_per_cta):
+                tot = tot + (red_lds.ptr + fx.Int32(wi)).load(fx.Float32)
+            inv_rms = fx.Float32(1.0) / fmath.sqrt(tot / K.to(fx.Float32) + eps)
+
+            def _out_body(i, st):
+                x0, x1 = _decode_bf16x2_to_f32x2(X[x_row + i])
+                g0, g1 = _decode_bf16x2_to_f32x2(W_NORM[i])
+                v0 = x0 * inv_rms * g0
+                v1 = x1 * inv_rms * g1
+                if has_smooth != z:
+                    k0 = i * fx.Int32(2)
+                    v0 = v0 / D[k0].to(fx.Float32)
+                    v1 = v1 / D[k0 + fx.Int32(1)].to(fx.Float32)
+                X_OUT[x_row + i] = _pack_bf16x2_rne(v0, v1)
+                return st
+
+            _scf_for(tid, k_w2, fx.Int32(block_size), [z], _out_body)
+
+    @flyc.jit
+    def launch_r0(
+        X: fx.Pointer,
+        W_NORM: fx.Pointer,
+        D: fx.Pointer,
+        X_OUT: fx.Pointer,
+        M: fx.Int32,
+        K: fx.Int32,
+        eps: fx.Float32,
+        has_smooth: fx.Int32,
+        rot_seed: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        _rmsnorm_prep_r0_kernel(X, W_NORM, D, X_OUT, M, K, eps, has_smooth, rot_seed).launch(
+            grid=(fx.max(M, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args_r0():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf16 = flyc.from_c_void_p(fx.Float16, None, assumed_align=16)
+        return (
+            pi32, pi32, pf16, pi32,
+            fx.Int32(1), fx.Int32(2048), fx.Float32(1e-6), fx.Int32(1), fx.Int32(0),
+            fx.Stream(None),
+        )
+
+    return launch_r0, sample_args_r0
+
+
+def make_lloyd3nz_qkv_launcher(dtype_str: str = "bf16", group_size: int = 32):
+    """Fused Q+K+V wave32 GEMV sharing x_prep[M, K] (1 launch instead of 3)."""
+    assert dtype_str == "bf16"
+    assert group_size in (32, 64)
+    warps_per_cta = 4
+    block_size = warps_per_cta * 32
+    shift_g = 0 if group_size == 32 else 1
+    shift_k_g = 5 if group_size == 32 else 6
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _qkv_kernel(
+        X: fx.Pointer,
+        WQ: fx.Pointer, WSQ: fx.Pointer, CBQ: fx.Pointer,
+        WK: fx.Pointer, WSK: fx.Pointer, CBK: fx.Pointer,
+        WV: fx.Pointer, WSV: fx.Pointer, CBV: fx.Pointer,
+        YQ: fx.Pointer, YK: fx.Pointer, YV: fx.Pointer,
+        M: fx.Int32, NQ: fx.Int32, NK: fx.Int32, NV: fx.Int32, K: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = _shrui_i32(tid, 5)
+        lane = tid & fx.Int32(31)
+        g_row = fx.block_idx.x * fx.Int32(warps_per_cta) + warp
+        row_m = fx.block_idx.y
+        z = fx.Int32(0)
+        n_tot = NQ + NK + NV
+
+        if (g_row < n_tot) & (row_m < M):
+            n_chunks = _shrui_i32(K, 5)
+            w_row_words = n_chunks * fx.Int32(3)
+            ws_row_bytes = _shrui_i32(K, shift_k_g)
+            x_row_base = row_m * _shrui_i32(K, 1)
+
+            if g_row < NQ:
+                tot = _dot_row_lloyd3nz_f32(
+                    X, WQ, WSQ, x_row_base, g_row * w_row_words, g_row * ws_row_bytes,
+                    n_chunks, lane, shift_g, CBQ[0], CBQ[1], CBQ[2], CBQ[3],
+                )
+                if lane == z:
+                    YQ[row_m * NQ + g_row] = tot.to(fx.BFloat16)
+            elif g_row < (NQ + NK):
+                rn = g_row - NQ
+                tot = _dot_row_lloyd3nz_f32(
+                    X, WK, WSK, x_row_base, rn * w_row_words, rn * ws_row_bytes,
+                    n_chunks, lane, shift_g, CBK[0], CBK[1], CBK[2], CBK[3],
+                )
+                if lane == z:
+                    YK[row_m * NK + rn] = tot.to(fx.BFloat16)
+            else:
+                rn = g_row - (NQ + NK)
+                tot = _dot_row_lloyd3nz_f32(
+                    X, WV, WSV, x_row_base, rn * w_row_words, rn * ws_row_bytes,
+                    n_chunks, lane, shift_g, CBV[0], CBV[1], CBV[2], CBV[3],
+                )
+                if lane == z:
+                    YV[row_m * NV + rn] = tot.to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer,
+        WQ: fx.Pointer, WSQ: fx.Pointer, CBQ: fx.Pointer,
+        WK: fx.Pointer, WSK: fx.Pointer, CBK: fx.Pointer,
+        WV: fx.Pointer, WSV: fx.Pointer, CBV: fx.Pointer,
+        YQ: fx.Pointer, YK: fx.Pointer, YV: fx.Pointer,
+        M: fx.Int32, NQ: fx.Int32, NK: fx.Int32, NV: fx.Int32, K: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        n_tot = NQ + NK + NV
+        gx = (n_tot + fx.Int32(warps_per_cta - 1)) // fx.Int32(warps_per_cta)
+        _qkv_kernel(X, WQ, WSQ, CBQ, WK, WSK, CBK, WV, WSV, CBV, YQ, YK, YV, M, NQ, NK, NV, K).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(M, fx.Int32(1)), 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (
+            pi32, pi32, pi8, pf32, pi32, pi8, pf32, pi32, pi8, pf32, pbf, pbf, pbf,
+            fx.Int32(1), fx.Int32(2048), fx.Int32(512), fx.Int32(512), fx.Int32(2048),
+            fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_lloyd3nz_moe_act_prep_launcher(dtype_str: str = "bf16", rot_block: int = 128):
+    """MoE per-slot activation prep: BF16 [M*TK, K] -> optional / fp16(D) -> optional RWHT-128 -> BF16.
+    smooth_mode: 0 = none, 1 = shared D[K], 2 = per-expert D[topk_ids[slot], K].
+    """
+    assert dtype_str == "bf16"
+    assert rot_block in (0, 128)
+    warps_per_cta = 4
+    block_size = warps_per_cta * 32
+
+    if rot_block == 128:
+
+        @flyc.kernel(known_block_size=[block_size, 1, 1])
+        def _moe_prep_r128_kernel(
+            X: fx.Pointer,         # BF16 [SLOTS, K] (int32 [SLOTS, K/2])
+            D: fx.Pointer,         # FP16 [K] or [E, K] (unread if smooth_mode == 0)
+            TOPK_IDS: fx.Pointer,  # INT32 [SLOTS] (unread if smooth_mode != 2)
+            X_OUT: fx.Pointer,     # BF16 [SLOTS, K] (int32 [SLOTS, K/2])
+            SLOTS: fx.Int32,
+            K: fx.Int32,
+            smooth_mode: fx.Int32,
+            rot_seed: fx.Int32,
+        ):
+            chunks_per_row = _shrui_i32(K, 7)
+            total_chunks = SLOTS * chunks_per_row
+            tid = fx.thread_idx.x
+            warp = _shrui_i32(tid, 5)
+            lane = tid & fx.Int32(31)
+            g_chunk = fx.block_idx.x * fx.Int32(warps_per_cta) + warp
+            z = fx.Int32(0)
+
+            if g_chunk < total_chunks:
+                slot = g_chunk // chunks_per_row
+                c_idx = g_chunk - slot * chunks_per_row
+                k_base = c_idx * fx.Int32(128) + lane * fx.Int32(4)
+                x_w2_row = _shrui_i32(K, 1)
+                idx_w2 = slot * x_w2_row + c_idx * fx.Int32(64) + lane * fx.Int32(2)
+                v0, v1 = _decode_bf16x2_to_f32x2(X[idx_w2])
+                v2, v3 = _decode_bf16x2_to_f32x2(X[idx_w2 + fx.Int32(1)])
+
+                if smooth_mode != z:
+                    d_off = (smooth_mode == fx.Int32(2)).select(TOPK_IDS[slot] * K, z) + k_base
+                    v0 = v0 / D[d_off].to(fx.Float32)
+                    v1 = v1 / D[d_off + fx.Int32(1)].to(fx.Float32)
+                    v2 = v2 / D[d_off + fx.Int32(2)].to(fx.Float32)
+                    v3 = v3 / D[d_off + fx.Int32(3)].to(fx.Float32)
+
+                v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
+                v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
+                v2 = _fmix32_sign_flip(v2, k_base + fx.Int32(2), rot_seed)
+                v3 = _fmix32_sign_flip(v3, k_base + fx.Int32(3), rot_seed)
+                v0, v1, v2, v3 = _fwht128_wave32(v0, v1, v2, v3, lane)
+
+                X_OUT[idx_w2] = _pack_bf16x2_rne(v0, v1)
+                X_OUT[idx_w2 + fx.Int32(1)] = _pack_bf16x2_rne(v2, v3)
+
+        @flyc.jit
+        def launch_r128(
+            X: fx.Pointer,
+            D: fx.Pointer,
+            TOPK_IDS: fx.Pointer,
+            X_OUT: fx.Pointer,
+            SLOTS: fx.Int32,
+            K: fx.Int32,
+            smooth_mode: fx.Int32,
+            rot_seed: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),
+        ):
+            total_chunks = SLOTS * (K // fx.Int32(128))
+            gx = (total_chunks + fx.Int32(warps_per_cta - 1)) // fx.Int32(warps_per_cta)
+            _moe_prep_r128_kernel(X, D, TOPK_IDS, X_OUT, SLOTS, K, smooth_mode, rot_seed).launch(
+                grid=(fx.max(gx, fx.Int32(1)), 1, 1),
+                block=(block_size, 1, 1),
+                stream=stream,
+            )
+
+        def sample_args_r128():
+            pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+            pf16 = flyc.from_c_void_p(fx.Float16, None, assumed_align=16)
+            return (pi32, pf16, pi32, pi32, fx.Int32(4), fx.Int32(2048), fx.Int32(2), fx.Int32(1337), fx.Stream(None))
+
+        return launch_r128, sample_args_r128
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _moe_prep_r0_kernel(
+        X: fx.Pointer,
+        D: fx.Pointer,
+        TOPK_IDS: fx.Pointer,
+        X_OUT: fx.Pointer,
+        SLOTS: fx.Int32,
+        K: fx.Int32,
+        smooth_mode: fx.Int32,
+        rot_seed: fx.Int32,
+    ):
+        g_q = fx.block_idx.x * fx.Int32(block_size) + fx.thread_idx.x
+        q_per_row = _shrui_i32(K, 2)
+        total_q = SLOTS * q_per_row
+        z = fx.Int32(0)
+
+        if g_q < total_q:
+            slot = g_q // q_per_row
+            qi = g_q - slot * q_per_row
+            k_base = qi * fx.Int32(4)
+            idx_w2 = g_q * fx.Int32(2)
+            xv0 = X[idx_w2]
+            xv1 = X[idx_w2 + fx.Int32(1)]
+            if smooth_mode != z:
+                d_off = (smooth_mode == fx.Int32(2)).select(TOPK_IDS[slot] * K, z) + k_base
+                v0, v1 = _decode_bf16x2_to_f32x2(xv0)
+                v2, v3 = _decode_bf16x2_to_f32x2(xv1)
+                v0 = v0 / D[d_off].to(fx.Float32)
+                v1 = v1 / D[d_off + fx.Int32(1)].to(fx.Float32)
+                v2 = v2 / D[d_off + fx.Int32(2)].to(fx.Float32)
+                v3 = v3 / D[d_off + fx.Int32(3)].to(fx.Float32)
+                X_OUT[idx_w2] = _pack_bf16x2_rne(v0, v1)
+                X_OUT[idx_w2 + fx.Int32(1)] = _pack_bf16x2_rne(v2, v3)
+            else:
+                X_OUT[idx_w2] = xv0
+                X_OUT[idx_w2 + fx.Int32(1)] = xv1
+
+    @flyc.jit
+    def launch_r0(
+        X: fx.Pointer,
+        D: fx.Pointer,
+        TOPK_IDS: fx.Pointer,
+        X_OUT: fx.Pointer,
+        SLOTS: fx.Int32,
+        K: fx.Int32,
+        smooth_mode: fx.Int32,
+        rot_seed: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        total_q = SLOTS * (K // fx.Int32(4))
+        gx = (total_q + fx.Int32(block_size - 1)) // fx.Int32(block_size)
+        _moe_prep_r0_kernel(X, D, TOPK_IDS, X_OUT, SLOTS, K, smooth_mode, rot_seed).launch(
+            grid=(fx.max(gx, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args_r0():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf16 = flyc.from_c_void_p(fx.Float16, None, assumed_align=16)
+        return (pi32, pf16, pi32, pi32, fx.Int32(4), fx.Int32(2048), fx.Int32(2), fx.Int32(0), fx.Stream(None))
+
+    return launch_r0, sample_args_r0
+
+
+def make_lloyd3nz_moe_w13_silu_launcher(dtype_str: str = "bf16", group_size: int = 32):
+    """Stacked 3D MoE LLOYD3NZ Gate+Up+SiLU*Mul: writes MID [M*top_k, I] BF16.
+    x_per_slot=0 reads X_PREP[m, H]; x_per_slot=1 reads X_PREP[m*top_k+s, H].
+    """
+    assert dtype_str == "bf16"
+    assert group_size in (32, 64)
+    warps_per_cta = 4
+    block_size = warps_per_cta * 32
+    shift_g = 0 if group_size == 32 else 1
+    shift_k_g = 5 if group_size == 32 else 6
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _moe_w13_kernel(
+        X: fx.Pointer,        # BF16 [M, H] or [M*TK, H] (int32)
+        TOPK_IDS: fx.Pointer, # INT32 [M*TK]
+        W1: fx.Pointer,       # uint32 [E, I, (H/32)*3]
+        WS1: fx.Pointer,      # uint8  [E, I, H/G]
+        CB1: fx.Pointer,      # fp32   [E, 4]
+        W3: fx.Pointer,       # uint32 [E, I, (H/32)*3]
+        WS3: fx.Pointer,      # uint8  [E, I, H/G]
+        CB3: fx.Pointer,      # fp32   [E, 4]
+        MID: fx.Pointer,      # BF16   [M*TK, I]
+        M: fx.Int32,
+        top_k: fx.Int32,
+        H: fx.Int32,
+        I: fx.Int32,
+        x_per_slot: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = _shrui_i32(tid, 5)
+        lane = tid & fx.Int32(31)
+        row_i = fx.block_idx.x * fx.Int32(warps_per_cta) + warp
+        slot = fx.block_idx.y
+        slots = M * top_k
+        z = fx.Int32(0)
+
+        if (row_i < I) & (slot < slots):
+            e = TOPK_IDS[slot]
+            n_chunks = _shrui_i32(H, 5)
+            w_row_words = n_chunks * fx.Int32(3)
+            ws_row_bytes = _shrui_i32(H, shift_k_g)
+            x_row_idx = (x_per_slot != z).select(slot, slot // top_k)
+            x_row_base = x_row_idx * _shrui_i32(H, 1)
+            w_base = (e * I + row_i) * w_row_words
+            ws_base = (e * I + row_i) * ws_row_bytes
+            cb_base = e * fx.Int32(4)
+
+            g_val = _dot_row_lloyd3nz_f32(
+                X, W1, WS1, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
+                CB1[cb_base], CB1[cb_base + fx.Int32(1)], CB1[cb_base + fx.Int32(2)], CB1[cb_base + fx.Int32(3)],
+            )
+            u_val = _dot_row_lloyd3nz_f32(
+                X, W3, WS3, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
+                CB3[cb_base], CB3[cb_base + fx.Int32(1)], CB3[cb_base + fx.Int32(2)], CB3[cb_base + fx.Int32(3)],
+            )
+            if lane == z:
+                log2e = fx.Float32(1.4426950408889634)
+                sig = fx.Float32(1.0) / (fx.Float32(1.0) + fmath.exp2((-g_val) * log2e))
+                MID[slot * I + row_i] = (g_val * sig * u_val).to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer,
+        TOPK_IDS: fx.Pointer,
+        W1: fx.Pointer, WS1: fx.Pointer, CB1: fx.Pointer,
+        W3: fx.Pointer, WS3: fx.Pointer, CB3: fx.Pointer,
+        MID: fx.Pointer,
+        M: fx.Int32, top_k: fx.Int32, H: fx.Int32, I: fx.Int32, x_per_slot: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (I + fx.Int32(warps_per_cta - 1)) // fx.Int32(warps_per_cta)
+        gy = M * top_k
+        _moe_w13_kernel(X, TOPK_IDS, W1, WS1, CB1, W3, WS3, CB3, MID, M, top_k, H, I, x_per_slot).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(gy, fx.Int32(1)), 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (
+            pi32, pi32, pi32, pi8, pf32, pi32, pi8, pf32, pbf,
+            fx.Int32(1), fx.Int32(4), fx.Int32(2048), fx.Int32(1024), fx.Int32(0),
+            fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32):
+    """Stacked 3D MoE LLOYD3NZ down projection: MID_PREP[M*TK, I] @ W2[e, H, I]^T -> PART[M*TK, H] BF16."""
+    assert dtype_str == "bf16"
+    assert group_size in (32, 64)
+    warps_per_cta = 4
+    block_size = warps_per_cta * 32
+    shift_g = 0 if group_size == 32 else 1
+    shift_k_g = 5 if group_size == 32 else 6
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _moe_w2_kernel(
+        X: fx.Pointer,        # BF16 [M*TK, I] (int32)
+        TOPK_IDS: fx.Pointer, # INT32 [M*TK]
+        W2: fx.Pointer,       # uint32 [E, H, (I/32)*3]
+        WS2: fx.Pointer,      # uint8  [E, H, I/G]
+        CB2: fx.Pointer,      # fp32   [E, 4]
+        PART: fx.Pointer,     # BF16   [M*TK, H]
+        SLOTS: fx.Int32,
+        H: fx.Int32,
+        I: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        warp = _shrui_i32(tid, 5)
+        lane = tid & fx.Int32(31)
+        row_h = fx.block_idx.x * fx.Int32(warps_per_cta) + warp
+        slot = fx.block_idx.y
+        z = fx.Int32(0)
+
+        if (row_h < H) & (slot < SLOTS):
+            e = TOPK_IDS[slot]
+            n_chunks = _shrui_i32(I, 5)
+            w_row_words = n_chunks * fx.Int32(3)
+            ws_row_bytes = _shrui_i32(I, shift_k_g)
+            x_row_base = slot * _shrui_i32(I, 1)
+            w_base = (e * H + row_h) * w_row_words
+            ws_base = (e * H + row_h) * ws_row_bytes
+            cb_base = e * fx.Int32(4)
+
+            tot = _dot_row_lloyd3nz_f32(
+                X, W2, WS2, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
+                CB2[cb_base], CB2[cb_base + fx.Int32(1)], CB2[cb_base + fx.Int32(2)], CB2[cb_base + fx.Int32(3)],
+            )
+            if lane == z:
+                PART[slot * H + row_h] = tot.to(fx.BFloat16)
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer,
+        TOPK_IDS: fx.Pointer,
+        W2: fx.Pointer, WS2: fx.Pointer, CB2: fx.Pointer,
+        PART: fx.Pointer,
+        SLOTS: fx.Int32, H: fx.Int32, I: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (H + fx.Int32(warps_per_cta - 1)) // fx.Int32(warps_per_cta)
+        _moe_w2_kernel(X, TOPK_IDS, W2, WS2, CB2, PART, SLOTS, H, I).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(SLOTS, fx.Int32(1)), 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (
+            pi32, pi32, pi32, pi8, pf32, pbf,
+            fx.Int32(4), fx.Int32(2048), fx.Int32(1024),
             fx.Stream(None),
         )
 

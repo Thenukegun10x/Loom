@@ -1570,6 +1570,7 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         return Status::ok();
     };
 
+    std::map<std::vector<uint8_t>, std::string> lloyd3nz_shared_smooth_dedup;
     auto append_lloyd3nz_unit = [&](const std::string& unit_name,
                                     const std::vector<size_t>& members,
                                     bool is_stacked,
@@ -1617,6 +1618,9 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         const bool has_smooth = rule && !rule->smooth_file.empty();
         uint64_t sm_total = 0;
         bool sm_per_expert = false;
+        bool emit_smooth_tensor = has_smooth;
+        std::string dedup_smooth_name;
+        std::vector<uint8_t> sm_bytes_cache;
         if (has_smooth) {
             std::error_code ec;
             const auto fsz = std::filesystem::file_size(rule->smooth_file, ec);
@@ -1629,6 +1633,17 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
             if (fsz == shared_bytes) {
                 sm_total = shared_bytes;
                 sm_per_expert = false;
+                if (!read_file_bytes(rule->smooth_file, sm_bytes_cache, 64ull * 1024ull * 1024ull) ||
+                    sm_bytes_cache.size() != static_cast<size_t>(shared_bytes)) {
+                    return Status::error(StatusCode::VerifyFailed,
+                                         "lloyd3nz smooth_file read mismatch: " + rule->smooth_file);
+                }
+                const auto dit = lloyd3nz_shared_smooth_dedup.find(sm_bytes_cache);
+                if (dit != lloyd3nz_shared_smooth_dedup.end()) {
+                    emit_smooth_tensor = false;
+                    dedup_smooth_name = dit->second;
+                    sm_total = 0;
+                }
             } else if (is_stacked && fsz == per_exp_bytes) {
                 sm_total = per_exp_bytes;
                 sm_per_expert = true;
@@ -1647,7 +1662,7 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
             !safe_add_u64(cb_off, cb_total, cursor)) {
             return Status::error(StatusCode::InvalidArg, "DATA layout offset overflow: " + unit_name);
         }
-        if (has_smooth) {
+        if (emit_smooth_tensor) {
             if (!align_up_u64(cursor, qa.align, sm_off) ||
                 !safe_add_u64(sm_off, sm_total, cursor)) {
                 return Status::error(StatusCode::InvalidArg, "DATA layout offset overflow (smooth): " + unit_name);
@@ -1701,7 +1716,7 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
 
         uint32_t sm_idx = 0xFFFFFFFFu;
         std::string sm_name;
-        if (has_smooth) {
+        if (emit_smooth_tensor) {
             sm_name = unit_name + ".smooth";
             LoomTensorEntry smte{};
             smte.name = sm_name;
@@ -1716,6 +1731,11 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
             smte.byte_size = sm_total;
             sm_idx = static_cast<uint32_t>(plan.tndx.size());
             plan.tndx.push_back(std::move(smte));
+            if (!sm_per_expert) {
+                lloyd3nz_shared_smooth_dedup.emplace(std::move(sm_bytes_cache), sm_name);
+            }
+        } else if (has_smooth) {
+            sm_name = dedup_smooth_name;
         }
 
         plan.qmet_entries.push_back(qmet_entry_json_lloyd3nz(
@@ -2820,13 +2840,19 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
             const LoomTensorEntry& cbte = plan.tndx[job.codebook_tndx_index];
             std::vector<uint8_t> smooth_raw;
             std::vector<uint16_t> smooth_f16;
-            const bool has_smooth = job.smooth_tndx_index != 0xFFFFFFFFu;
+            const bool has_smooth = !job.smooth_file.empty();
             if (has_smooth) {
                 if (!read_file_bytes(job.smooth_file, smooth_raw, 64ull * 1024ull * 1024ull)) {
                     return Status::error(StatusCode::NotFound, "failed reading lloyd3nz smooth_file: " + job.smooth_file);
                 }
-                const LoomTensorEntry& smte = plan.tndx[job.smooth_tndx_index];
-                if (smooth_raw.size() != static_cast<size_t>(smte.byte_size)) {
+                const size_t shared_bytes = static_cast<size_t>(k) * 2u;
+                const size_t per_exp_bytes = shared_bytes * job.sources.size();
+                if (job.smooth_tndx_index != 0xFFFFFFFFu) {
+                    const LoomTensorEntry& smte = plan.tndx[job.smooth_tndx_index];
+                    if (smooth_raw.size() != static_cast<size_t>(smte.byte_size)) {
+                        return Status::error(StatusCode::VerifyFailed, "lloyd3nz smooth_file size mismatch: " + job.name);
+                    }
+                } else if (smooth_raw.size() != shared_bytes && smooth_raw.size() != per_exp_bytes) {
                     return Status::error(StatusCode::VerifyFailed, "lloyd3nz smooth_file size mismatch: " + job.name);
                 }
                 smooth_f16.resize(smooth_raw.size() / 2u);
@@ -2910,7 +2936,7 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
             }
             if (do_crc) crc = loom_crc32c_update(crc, all_codebooks.data(), cb_bytes);
             written += cb_bytes;
-            if (has_smooth) {
+            if (has_smooth && job.smooth_tndx_index != 0xFFFFFFFFu) {
                 const LoomTensorEntry& smte = plan.tndx[job.smooth_tndx_index];
                 if (Status st = pad_to(smte.data_offset); !st) return st;
                 if (!out.write(reinterpret_cast<const char*>(smooth_raw.data()),

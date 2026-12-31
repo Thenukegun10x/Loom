@@ -53,12 +53,18 @@ uint64_t query_total_host_ram_bytes() {
 
 const char* plane_suffix(MoETensorKind k) {
     switch (k) {
-        case MoETensorKind::GateW: return "mlp.experts.gate_proj.weight";
-        case MoETensorKind::GateS: return "mlp.experts.gate_proj.weight.scales";
-        case MoETensorKind::UpW:   return "mlp.experts.up_proj.weight";
-        case MoETensorKind::UpS:   return "mlp.experts.up_proj.weight.scales";
-        case MoETensorKind::DownW: return "mlp.experts.down_proj.weight";
-        case MoETensorKind::DownS: return "mlp.experts.down_proj.weight.scales";
+        case MoETensorKind::GateW:      return "mlp.experts.gate_proj.weight";
+        case MoETensorKind::GateS:      return "mlp.experts.gate_proj.weight.scales";
+        case MoETensorKind::UpW:        return "mlp.experts.up_proj.weight";
+        case MoETensorKind::UpS:        return "mlp.experts.up_proj.weight.scales";
+        case MoETensorKind::DownW:      return "mlp.experts.down_proj.weight";
+        case MoETensorKind::DownS:      return "mlp.experts.down_proj.weight.scales";
+        case MoETensorKind::GateCB:     return "mlp.experts.gate_proj.weight.codebook";
+        case MoETensorKind::UpCB:       return "mlp.experts.up_proj.weight.codebook";
+        case MoETensorKind::DownCB:     return "mlp.experts.down_proj.weight.codebook";
+        case MoETensorKind::GateSmooth: return "mlp.experts.gate_proj.weight.smooth";
+        case MoETensorKind::UpSmooth:   return "mlp.experts.up_proj.weight.smooth";
+        case MoETensorKind::DownSmooth: return "mlp.experts.down_proj.weight.smooth";
         default: return "";
     }
 }
@@ -95,10 +101,16 @@ bool ExpertTier::is_routed_expert_tensor(std::string_view name) {
     if (name.find(kNeedle, kPrefix.size()) == std::string_view::npos) return false;
     return name.ends_with(".gate_proj.weight") ||
            name.ends_with(".gate_proj.weight.scales") ||
+           name.ends_with(".gate_proj.weight.codebook") ||
+           name.ends_with(".gate_proj.weight.smooth") ||
            name.ends_with(".up_proj.weight") ||
            name.ends_with(".up_proj.weight.scales") ||
+           name.ends_with(".up_proj.weight.codebook") ||
+           name.ends_with(".up_proj.weight.smooth") ||
            name.ends_with(".down_proj.weight") ||
-           name.ends_with(".down_proj.weight.scales");
+           name.ends_with(".down_proj.weight.scales") ||
+           name.ends_with(".down_proj.weight.codebook") ||
+           name.ends_with(".down_proj.weight.smooth");
 }
 
 bool ExpertTier::is_inkling_offload_tensor(std::string_view name, uint32_t nvfp4_layer_end) {
@@ -543,6 +555,7 @@ void ExpertTier::les_proto_worker_loop() {
                 bool ok = true;
                 for (size_t k = 0; k < n_planes_; ++k) {
                     const PlaneInfo& pi = lm.planes[k];
+                    if (pi.expert_bytes == 0u) continue;
                     uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(dst_slot) * pi.expert_bytes;
                     if (hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs) != hipSuccess) {
                         ok = false;
@@ -583,6 +596,7 @@ void* ExpertTier::device_ptr(uint32_t moe_idx, MoETensorKind kind, bool full_sta
     }
     const LayerMeta& lm = layers_[moe_idx];
     const PlaneInfo& pi = lm.planes[static_cast<size_t>(kind)];
+    if (pi.expert_bytes == 0u) return nullptr;
     if (full_stage) {
         return stage_base_ ? (static_cast<uint8_t*>(stage_base_) + pi.stage_offset) : nullptr;
     }
@@ -626,7 +640,8 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     top_k_ = cfg.num_experts_per_tok;
     first_moe_layer_ = cfg.num_hidden_layers;
     const bool inkling_i8 = cfg.is_inkling2_loop();
-    n_planes_ = inkling_i8 ? 4u : static_cast<uint32_t>(MoETensorKind::Count);
+    n_planes_ = inkling_i8 ? 4u : 6u;
+    bool planes_detected = inkling_i8;
 
     for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
         if (inkling_i8 && l < cfg.nvfp4_layer_end) continue;
@@ -634,10 +649,32 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
         const char* p0 = inkling_i8 ? inkling_plane_suffix(MoETensorKind::GateW) : plane_suffix(MoETensorKind::GateW);
         const LoomTensorEntry* g = find_tndx(container, prefix + p0);
         if (!g) continue;
-        const DType expect_dt = inkling_i8 ? DType::INT8 : DType::INT4_SYM_G;
-        if (g->rank != 3 || g->dims[0] != static_cast<int64_t>(n_experts_) || g->dtype != expect_dt) {
+        const bool ok_dt = inkling_i8 ? (g->dtype == DType::INT8)
+                                      : (g->dtype == DType::INT4_SYM_G || g->dtype == DType::LLOYD3NZ);
+        if (g->rank != 3 || g->dims[0] != static_cast<int64_t>(n_experts_) || !ok_dt) {
             return Status::error(StatusCode::Unsupported,
                                  "--expert-cache-gb unexpected expert dtype/shape at layer " + std::to_string(l));
+        }
+        if (!planes_detected) {
+            planes_detected = true;
+            if (g->dtype == DType::LLOYD3NZ) {
+                bool any_per_exp_sm = false;
+                for (uint32_t l2 = l; l2 < cfg.num_hidden_layers; ++l2) {
+                    const std::string p2 = "model.layers." + std::to_string(l2) + ".";
+                    const LoomTensorEntry* gs = find_tndx(container, p2 + plane_suffix(MoETensorKind::GateSmooth));
+                    const LoomTensorEntry* us = find_tndx(container, p2 + plane_suffix(MoETensorKind::UpSmooth));
+                    const LoomTensorEntry* ds = find_tndx(container, p2 + plane_suffix(MoETensorKind::DownSmooth));
+                    if ((gs && gs->rank == 2 && gs->dims[0] == static_cast<int64_t>(n_experts_)) ||
+                        (us && us->rank == 2 && us->dims[0] == static_cast<int64_t>(n_experts_)) ||
+                        (ds && ds->rank == 2 && ds->dims[0] == static_cast<int64_t>(n_experts_))) {
+                        any_per_exp_sm = true;
+                        break;
+                    }
+                }
+                n_planes_ = any_per_exp_sm ? 12u : 9u;
+            } else {
+                n_planes_ = 6u;
+            }
         }
         LayerMeta lm{};
         lm.model_layer = l;
@@ -647,9 +684,15 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             const MoETensorKind tk = static_cast<MoETensorKind>(k);
             const char* suf = inkling_i8 ? inkling_plane_suffix(tk) : plane_suffix(tk);
             const LoomTensorEntry* te = find_tndx(container, prefix + suf);
+            const bool is_opt_smooth = (!inkling_i8 && n_planes_ == 12u && k >= 9u);
             if (!te) {
+                if (is_opt_smooth) continue;
                 return Status::error(StatusCode::NotFound,
                                      "missing MoE tensor for offloading: " + prefix + suf);
+            }
+            if (is_opt_smooth && te->rank != 2) {
+                // Rank-1 shared smooth stays resident in VRAM via skip_fn.
+                continue;
             }
             if (te->dims[0] != static_cast<int64_t>(n_experts_) || (te->byte_size % n_experts_) != 0) {
                 return Status::error(StatusCode::VerifyFailed,
@@ -665,6 +708,9 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
             if (te->raw_dtype == static_cast<uint32_t>(DType::INT4_SYM_G) &&
                 te->layout_kind == static_cast<uint32_t>(LayoutKind::PackedI4NibbleK)) {
                 pi.base_desc = TensorDesc::make_packed_i4(dims_v, 256u);
+            } else if (te->raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ) &&
+                       te->layout_kind == static_cast<uint32_t>(LayoutKind::PackedLloyd3NZK)) {
+                pi.base_desc = TensorDesc::make_packed_lloyd3nz(dims_v, 256u);
             } else {
                 const DType dt = te->dtype != DType::Invalid ? te->dtype : DType::INT8;
                 pi.base_desc = TensorDesc::make_dense_vec(dt, dims_v, 256u);
@@ -678,7 +724,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     }
 
     if (layers_.empty()) {
-        return Status::error(StatusCode::Unsupported, "--expert-cache-gb found no INT4 stacked MoE layers");
+        return Status::error(StatusCode::Unsupported, "--expert-cache-gb found no INT4/LLOYD3NZ stacked MoE layers");
     }
     n_moe_layers_ = static_cast<uint32_t>(layers_.size());
 
@@ -764,6 +810,7 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
         uint8_t* layer_host = static_cast<uint8_t*>(host_slab_) + lm.host_layer_offset;
         for (size_t k = 0; k < n_planes_; ++k) {
             const PlaneInfo& pi = lm.planes[k];
+            if (pi.expert_bytes == 0u) continue;
             const size_t plane_total = pi.expert_bytes * n_experts_;
             tmp.resize(plane_total);
             if (!read_exact_at(in, pi.file_offset, tmp.data(), plane_total)) {
@@ -1602,6 +1649,7 @@ Status ExpertTier::stage_full_layer(uint32_t moe_idx, void* compute_stream) {
 
     for (size_t k = 0; k < n_planes_; ++k) {
         const PlaneInfo& pi = lm.planes[k];
+        if (pi.expert_bytes == 0u) continue;
         uint8_t* dst_plane = stage + pi.stage_offset;
         for (uint32_t e = 0; e < n_experts_; ++e) {
             const uint8_t* src = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes + pi.slab_offset;
@@ -1666,6 +1714,10 @@ Status ExpertTier::stage_expert_group(uint32_t moe_idx, uint32_t e_beg, uint32_t
     uint64_t group_bytes = 0;
     for (size_t k = 0; k < n_planes_; ++k) {
         const PlaneInfo& pi = lm.planes[k];
+        if (pi.expert_bytes == 0u) {
+            out_ptrs[k] = nullptr;
+            continue;
+        }
         const size_t plane_bytes = static_cast<size_t>(e_cnt) * pi.expert_bytes;
         const size_t plane_span = align_up_256(plane_bytes);
         if (off + plane_span > vram_pool_bytes_) {
@@ -1722,6 +1774,10 @@ Status ExpertTier::enqueue_expert_group(uint32_t moe_idx, uint32_t e_beg, uint32
     uint64_t group_bytes = 0;
     for (size_t k = 0; k < n_planes_; ++k) {
         const PlaneInfo& pi = lm.planes[k];
+        if (pi.expert_bytes == 0u) {
+            out_ptrs[k] = nullptr;
+            continue;
+        }
         const size_t plane_bytes = static_cast<size_t>(e_cnt) * pi.expert_bytes;
         const size_t plane_span = align_up_256(plane_bytes);
         if (off + plane_span > buf_span) {
@@ -2035,6 +2091,7 @@ Status ExpertTier::stage_sparse_verify(uint32_t moe_idx, void* topk_ids_dev,
         const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
         for (size_t k = 0; k < n_planes_; ++k) {
             const PlaneInfo& pi = lm.planes[k];
+            if (pi.expert_bytes == 0u) continue;
             uint8_t* dst = stage + pi.stage_offset + static_cast<size_t>(e) * pi.expert_bytes;
             he = hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs);
             if (he != hipSuccess) {
@@ -2082,8 +2139,9 @@ Status ExpertTier::stage_sparse_verify(uint32_t moe_idx, void* topk_ids_dev,
         }
     } else {
         for (const VerifyHit& vh : verify_hit_list_) {
-            for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+            for (size_t k = 0; k < n_planes_; ++k) {
                 const PlaneInfo& pi = lm.planes[k];
+                if (pi.expert_bytes == 0u) continue;
                 const uint8_t* src = layer_vram + pi.vram_offset + static_cast<size_t>(vh.slot) * pi.expert_bytes;
                 uint8_t* dst = stage + pi.stage_offset + static_cast<size_t>(vh.expert) * pi.expert_bytes;
                 he = hipMemcpyAsync(dst, src, pi.expert_bytes, hipMemcpyDeviceToDevice, hs);
@@ -2139,8 +2197,9 @@ Status ExpertTier::stage_sparse_verify(uint32_t moe_idx, void* topk_ids_dev,
             for (int32_t e : verify_miss_experts_) {
                 const int32_t cache_slot = policy_.insert_if_unpinned(moe_idx, e);
                 if (cache_slot < 0) break;
-                for (size_t k = 0; k < static_cast<size_t>(MoETensorKind::Count); ++k) {
+                for (size_t k = 0; k < n_planes_; ++k) {
                     const PlaneInfo& pi = lm.planes[k];
+                    if (pi.expert_bytes == 0u) continue;
                     const uint8_t* src = stage + pi.stage_offset + static_cast<size_t>(e) * pi.expert_bytes;
                     uint8_t* dst = layer_vram + pi.vram_offset +
                                    static_cast<size_t>(cache_slot) * pi.expert_bytes;
@@ -2434,6 +2493,7 @@ Status ExpertTier::launch_cpu_miss(uint32_t moe_idx, void* act_bf16_dev, void* c
             const uint8_t* src_e = layer_host + static_cast<size_t>(e) * lm.expert_blob_bytes;
             for (size_t k = 0; k < n_planes_; ++k) {
                 const PlaneInfo& pi = lm.planes[k];
+                if (pi.expert_bytes == 0u) continue;
                 uint8_t* dst = layer_vram + pi.vram_offset + static_cast<size_t>(dst_slot) * pi.expert_bytes;
                 if (hipMemcpyAsync(dst, src_e + pi.slab_offset, pi.expert_bytes, hipMemcpyHostToDevice, cs) == hipSuccess) {
                     promo_bytes += pi.expert_bytes;

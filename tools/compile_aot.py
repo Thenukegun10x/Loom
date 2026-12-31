@@ -546,6 +546,116 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "lloyd3nz_rmsnorm_act_prep":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    if (xd.rank != 2) return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 x");
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xd.dims[1]);
+    if (M <= 0 || K <= 0) return Status::ok();
+    const float eps = static_cast<float>(ctx.attrs ? ctx.attrs->get_f64("eps", 1e-6) : 1e-6);
+    const int32_t has_smooth = (ctx.num_inputs >= 3) ? 1 : 0;
+    void* smooth_ptr = has_smooth ? bufs[2] : bufs[0];
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], smooth_ptr, bufs[ctx.num_inputs],
+        M, K, eps, has_smooth, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "lloyd3nz_qkv":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xd.dims[1]);
+    const int32_t NQ = static_cast<int32_t>(ctx.inputs[1].dims[0]);
+    const int32_t NK = static_cast<int32_t>(ctx.inputs[4].dims[0]);
+    const int32_t NV = static_cast<int32_t>(ctx.inputs[7].dims[0]);
+    if (M <= 0 || K <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+        bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], bufs[12],
+        M, NQ, NK, NV, K, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "lloyd3nz_moe_act_prep":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const int32_t K = static_cast<int32_t>(xd.dims[xd.rank - 1]);
+    size_t numel = 0;
+    if (Status st = xd.numel(numel); !st) return st;
+    const int32_t SLOTS = static_cast<int32_t>(numel / static_cast<size_t>(K));
+    if (SLOTS <= 0 || K <= 0) return Status::ok();
+    int32_t smooth_mode = 0;
+    void* smooth_ptr = bufs[0];
+    void* ids_ptr = bufs[0];
+    if (ctx.num_inputs >= 2) {{
+        smooth_ptr = bufs[1];
+        if (ctx.inputs[1].rank == 2 && ctx.num_inputs >= 3) {{
+            smooth_mode = 2;
+            ids_ptr = bufs[2];
+        }} else {{
+            smooth_mode = 1;
+        }}
+    }}
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    const int32_t rc = {sym}_call(
+        bufs[0], smooth_ptr, ids_ptr, bufs[ctx.num_inputs],
+        SLOTS, K, smooth_mode, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "lloyd3nz_moe_w13_silu":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[1];
+    const TensorDesc& w1 = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(ids.dims[0]);
+    const int32_t TK = static_cast<int32_t>(ids.dims[1]);
+    const int32_t I = static_cast<int32_t>(w1.dims[1]);
+    const int32_t H = static_cast<int32_t>(w1.dims[2]);
+    const int32_t per_slot = (ctx.attrs && ctx.attrs->get_bool("per_slot", false)) ? 1 : 0;
+    if (M <= 0 || TK <= 0 || I <= 0 || H <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8],
+        M, TK, H, I, per_slot, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "lloyd3nz_moe_w2":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[1];
+    const TensorDesc& w2 = ctx.inputs[2];
+    const int32_t SLOTS = static_cast<int32_t>(ids.dims[0] * ids.dims[1]);
+    const int32_t H = static_cast<int32_t>(w2.dims[1]);
+    const int32_t I = static_cast<int32_t>(w2.dims[2]);
+    if (SLOTS <= 0 || H <= 0 || I <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+        SLOTS, H, I, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "internal_only":
         return f"""
 static void init_{kid}() {{
@@ -7848,6 +7958,38 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             const TensorDesc& x = (*q.inputs)[0];
             const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
             return g == {g_val} && x.rank == 2 && {m_cond};
+        }};
+"""
+        if e.get("factory") == "lloyd3nz_rmsnorm_act_prep":
+            rb_val = int(e.get("_active_params", e.get("params", {})).get("rot_block", 128))
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 2 && q.inputs->size() != 3) || !q.outputs || q.outputs->size() != 1) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::BF16 || in[1].dtype != DType::BF16 || (*q.outputs)[0].dtype != DType::BF16) return false;
+            if (in.size() == 3 && in[2].dtype != DType::FP16) return false;
+            const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 128) : 128;
+            return rb == {rb_val};
+        }};
+"""
+        if e.get("factory") == "lloyd3nz_moe_act_prep":
+            rb_val = int(e.get("_active_params", e.get("params", {})).get("rot_block", 128))
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() < 1 || q.inputs->size() > 3 || !q.outputs || q.outputs->size() != 1) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::BF16 || (*q.outputs)[0].dtype != DType::BF16) return false;
+            if (in.size() >= 2 && in[1].dtype != DType::FP16) return false;
+            if (in.size() == 3 && in[2].dtype != DType::INT32) return false;
+            const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 128) : 128;
+            return rb == {rb_val};
+        }};
+"""
+        if e.get("factory") in ("lloyd3nz_qkv", "lloyd3nz_moe_w13_silu", "lloyd3nz_moe_w2"):
+            g_val = int(e.get("_active_params", e.get("params", {})).get("group_size", 32))
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
+            return g == {g_val};
         }};
 """
         if e.get("factory") == "rope_kv_append":

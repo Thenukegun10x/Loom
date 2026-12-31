@@ -15,7 +15,8 @@
 namespace loom {
 class CpuThreadPool;
 
-// Identifies one of the 6 tensors belonging to an INT4 stacked MoE layer.
+// Identifies one of the tensors belonging to a stacked MoE layer
+// (4 planes for Inkling INT8, 6 for INT4_SYM_G, 9 or 12 for LLOYD3NZ).
 enum class MoETensorKind : uint8_t {
     GateW = 0,
     GateS = 1,
@@ -23,7 +24,13 @@ enum class MoETensorKind : uint8_t {
     UpS = 3,
     DownW = 4,
     DownS = 5,
-    Count = 6,
+    GateCB = 6,
+    UpCB = 7,
+    DownCB = 8,
+    GateSmooth = 9,
+    UpSmooth = 10,
+    DownSmooth = 11,
+    Count = 12,
 };
 
 struct ExpertTierConfig {

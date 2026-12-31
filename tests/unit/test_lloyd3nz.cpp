@@ -234,6 +234,324 @@ void run_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStre
     (void)hipFree(d_y);
 }
 
+void run_rmsnorm_prep_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream,
+                           int64_t M, int64_t K, uint32_t rot_block, bool use_smooth) {
+    std::mt19937 rng(static_cast<uint32_t>(2000 + M * 11 + K + rot_block + (use_smooth ? 1 : 0)));
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> x_f32(static_cast<size_t>(M * K));
+    std::vector<uint16_t> x_bf16(static_cast<size_t>(M * K));
+    std::vector<float> wn_f32(static_cast<size_t>(K));
+    std::vector<uint16_t> wn_bf16(static_cast<size_t>(K));
+    for (size_t i = 0; i < x_f32.size(); ++i) {
+        const uint16_t b = f32_to_bf16_rn(dist(rng));
+        x_bf16[i] = b; x_f32[i] = bf16_to_f32(b);
+    }
+    for (size_t i = 0; i < wn_f32.size(); ++i) {
+        const uint16_t b = f32_to_bf16_rn(0.5f + 0.5f * dist(rng));
+        wn_bf16[i] = b; wn_f32[i] = bf16_to_f32(b);
+    }
+    std::vector<uint16_t> smooth_f16;
+    const uint16_t* sm_ptr = nullptr;
+    if (use_smooth) {
+        CHECK(lloyd3nz_fit_smooth_diag(x_f32.data(), M, K, 0.2f, smooth_f16).is_ok());
+        sm_ptr = smooth_f16.data();
+    }
+    const double eps = 1e-6;
+    std::vector<float> normed(static_cast<size_t>(M * K));
+    for (int64_t m = 0; m < M; ++m) {
+        double sq = 0.0;
+        for (int64_t j = 0; j < K; ++j) {
+            const double v = x_f32[static_cast<size_t>(m * K + j)];
+            sq += v * v;
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(sq / static_cast<double>(K) + eps));
+        for (int64_t j = 0; j < K; ++j) {
+            normed[static_cast<size_t>(m * K + j)] = x_f32[static_cast<size_t>(m * K + j)] * inv * wn_f32[static_cast<size_t>(j)];
+        }
+    }
+    std::vector<float> ref;
+    CHECK(lloyd3nz_apply_act_prep(normed.data(), M, K, sm_ptr, rot_block, 1337u, ref).is_ok());
+
+    uint16_t* d_x = upload(x_bf16);
+    uint16_t* d_wn = upload(wn_bf16);
+    uint16_t* d_sm = use_smooth ? upload(smooth_f16) : nullptr;
+    uint16_t* d_out = nullptr;
+    CHECK(hipMalloc(&d_out, static_cast<size_t>(M * K) * 2u) == hipSuccess);
+
+    const OpSchema* sc = opset.resolve("core", "lloyd3nz_rmsnorm_act_prep", 2);
+    CHECK(sc != nullptr);
+    AttrMap attrs;
+    attrs.set("eps", eps);
+    attrs.set("rot_block", static_cast<int64_t>(rot_block));
+    attrs.set("rot_seed", int64_t{1337});
+    std::vector<TensorDesc> ins = {TensorDesc::make_dense(DType::BF16, {M, K}), TensorDesc::make_dense(DType::BF16, {K})};
+    if (use_smooth) ins.push_back(TensorDesc::make_dense(DType::FP16, {K}));
+    std::vector<TensorDesc> outs = {TensorDesc::make_dense(DType::BF16, {M, K})};
+    KernelMatchQuery q; q.op_id = sc->id; q.arch = "gfx1201"; q.device = DeviceType::Hip;
+    q.inputs = &ins; q.outputs = &outs; q.attrs = &attrs;
+    const KernelEntry* ke = kernels.select(q, sc->qualified_name());
+    CHECK(ke != nullptr);
+    if (ke) {
+        std::vector<void*> bufs = {d_x, d_wn};
+        if (use_smooth) bufs.push_back(d_sm);
+        bufs.push_back(d_out);
+        LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = static_cast<uint32_t>(ins.size());
+        ctx.outputs = outs.data(); ctx.num_outputs = 1u; ctx.attrs = &attrs;
+        CHECK(ke->launch(bufs.data(), ctx).is_ok());
+    }
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    const std::vector<uint16_t> got_b = download(d_out, static_cast<size_t>(M * K));
+    std::vector<float> got_f(got_b.size());
+    for (size_t i = 0; i < got_b.size(); ++i) got_f[i] = bf16_to_f32(got_b[i]);
+    const double err = rel_l2(ref, got_f);
+    std::printf("[%s] rmsnorm_act_prep rot=%u smooth=%d M=%lld K=%lld rel=%.5f\n",
+                err < 5e-3 ? "PASS" : "FAIL", rot_block, use_smooth ? 1 : 0,
+                static_cast<long long>(M), static_cast<long long>(K), err);
+    CHECK(err < 5e-3);
+    (void)hipFree(d_x); (void)hipFree(d_wn); if (d_sm) (void)hipFree(d_sm); (void)hipFree(d_out);
+}
+
+void run_qkv_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream,
+                  int64_t M, int64_t NQ, int64_t NK, int64_t NV, int64_t K, uint32_t group_size) {
+    std::mt19937 rng(static_cast<uint32_t>(3000 + group_size + M * 5 + K));
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> x_f(static_cast<size_t>(M * K));
+    std::vector<uint16_t> x_b(static_cast<size_t>(M * K));
+    for (size_t i = 0; i < x_f.size(); ++i) {
+        const uint16_t b = f32_to_bf16_rn(dist(rng)); x_b[i] = b; x_f[i] = bf16_to_f32(b);
+    }
+    struct WB {
+        std::vector<uint32_t> w; std::vector<uint8_t> ws; std::vector<float> cb; std::vector<float> ref;
+        uint32_t* dw = nullptr; uint8_t* dws = nullptr; float* dcb = nullptr; uint16_t* dy = nullptr;
+    };
+    auto make_wb = [&](int64_t N) -> WB {
+        WB b;
+        std::vector<float> wf(static_cast<size_t>(N * K));
+        for (float& v : wf) v = dist(rng);
+        Lloyd3nzQuantOptions opt; opt.group_size = group_size; opt.rot_block = 0u;
+        std::array<float, 4> cba{};
+        CHECK(lloyd3nz_quantize_chunk(wf.data(), DType::FP32, N, K, opt, nullptr, b.w, b.ws, cba).is_ok());
+        b.cb.assign(cba.begin(), cba.end());
+        std::vector<float> wd;
+        CHECK(lloyd3nz_dequantize_chunk(b.w.data(), b.ws.data(), cba.data(), N, K, group_size, wd).is_ok());
+        b.ref = matmul_nt(x_f, wd, M, N, K);
+        b.dw = upload(b.w); b.dws = upload(b.ws); b.dcb = upload(b.cb);
+        CHECK(hipMalloc(&b.dy, static_cast<size_t>(M * N) * 2u) == hipSuccess);
+        return b;
+    };
+    WB q = make_wb(NQ), k = make_wb(NK), v = make_wb(NV);
+    uint16_t* d_x = upload(x_b);
+    const OpSchema* sc = opset.resolve("core", "lloyd3nz_qkv", 2);
+    CHECK(sc != nullptr);
+    AttrMap attrs; attrs.set("group_size", static_cast<int64_t>(group_size));
+    std::vector<TensorDesc> ins = {
+        TensorDesc::make_dense(DType::BF16, {M, K}),
+        TensorDesc::make_packed_lloyd3nz({NQ, K}), TensorDesc::make_dense(DType::FP8_E4M3, {NQ, K / group_size}), TensorDesc::make_dense(DType::FP32, {4}),
+        TensorDesc::make_packed_lloyd3nz({NK, K}), TensorDesc::make_dense(DType::FP8_E4M3, {NK, K / group_size}), TensorDesc::make_dense(DType::FP32, {4}),
+        TensorDesc::make_packed_lloyd3nz({NV, K}), TensorDesc::make_dense(DType::FP8_E4M3, {NV, K / group_size}), TensorDesc::make_dense(DType::FP32, {4}),
+    };
+    std::vector<TensorDesc> outs = {
+        TensorDesc::make_dense(DType::BF16, {M, NQ}), TensorDesc::make_dense(DType::BF16, {M, NK}), TensorDesc::make_dense(DType::BF16, {M, NV}),
+    };
+    KernelMatchQuery mq; mq.op_id = sc->id; mq.arch = "gfx1201"; mq.device = DeviceType::Hip;
+    mq.inputs = &ins; mq.outputs = &outs; mq.attrs = &attrs;
+    const KernelEntry* ke = kernels.select(mq, sc->qualified_name());
+    CHECK(ke != nullptr);
+    if (ke) {
+        void* bufs[13] = {d_x, q.dw, q.dws, q.dcb, k.dw, k.dws, k.dcb, v.dw, v.dws, v.dcb, q.dy, k.dy, v.dy};
+        LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = 10u;
+        ctx.outputs = outs.data(); ctx.num_outputs = 3u; ctx.attrs = &attrs;
+        CHECK(ke->launch(bufs, ctx).is_ok());
+    }
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    auto chk = [&](const char* nm, const WB& wb, int64_t N) {
+        const auto gb = download(wb.dy, static_cast<size_t>(M * N));
+        std::vector<float> gf(gb.size());
+        for (size_t i = 0; i < gb.size(); ++i) gf[i] = bf16_to_f32(gb[i]);
+        const double err = rel_l2(wb.ref, gf);
+        std::printf("[%s] qkv.%s g=%u M=%lld N=%lld K=%lld rel=%.5f\n",
+                    err < 5e-3 ? "PASS" : "FAIL", nm, group_size,
+                    static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K), err);
+        CHECK(err < 5e-3);
+    };
+    chk("q", q, NQ); chk("k", k, NK); chk("v", v, NV);
+    (void)hipFree(d_x);
+    for (WB* b : {&q, &k, &v}) { (void)hipFree(b->dw); (void)hipFree(b->dws); (void)hipFree(b->dcb); (void)hipFree(b->dy); }
+}
+
+void run_moe_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream,
+                  int64_t M, int64_t E, int64_t TK, int64_t H, int64_t I,
+                  uint32_t g, uint32_t rb2, int smooth2_mode) {
+    std::mt19937 rng(static_cast<uint32_t>(4000 + g + rb2 + smooth2_mode * 17 + M));
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> x_f(static_cast<size_t>(M * H));
+    std::vector<uint16_t> x_b(static_cast<size_t>(M * H));
+    for (size_t i = 0; i < x_f.size(); ++i) {
+        const uint16_t b = f32_to_bf16_rn(dist(rng)); x_b[i] = b; x_f[i] = bf16_to_f32(b);
+    }
+    std::vector<int32_t> ids(static_cast<size_t>(M * TK));
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t s = 0; s < TK; ++s) ids[static_cast<size_t>(m * TK + s)] = static_cast<int32_t>((m * 3 + s * 2) % E);
+    }
+    struct Stacked {
+        std::vector<uint32_t> w; std::vector<uint8_t> ws; std::vector<float> cb;
+        std::vector<std::vector<float>> wd;
+    };
+    auto pack_e = [&](int64_t N, int64_t K, uint32_t rb, const std::vector<uint16_t>* sm_all) -> Stacked {
+        Stacked st;
+        st.wd.resize(static_cast<size_t>(E));
+        Lloyd3nzQuantOptions opt; opt.group_size = g; opt.rot_block = rb; opt.rot_seed = 1337u;
+        for (int64_t e = 0; e < E; ++e) {
+            std::vector<float> wf(static_cast<size_t>(N * K));
+            for (float& v : wf) v = dist(rng);
+            std::vector<uint32_t> ew; std::vector<uint8_t> ews; std::array<float, 4> ecb{};
+            const uint16_t* sp = nullptr;
+            if (sm_all && !sm_all->empty()) {
+                sp = sm_all->data() + ((sm_all->size() == static_cast<size_t>(E * K)) ? static_cast<size_t>(e * K) : 0u);
+            }
+            CHECK(lloyd3nz_quantize_chunk(wf.data(), DType::FP32, N, K, opt, sp, ew, ews, ecb).is_ok());
+            st.w.insert(st.w.end(), ew.begin(), ew.end());
+            st.ws.insert(st.ws.end(), ews.begin(), ews.end());
+            st.cb.insert(st.cb.end(), ecb.begin(), ecb.end());
+            CHECK(lloyd3nz_dequantize_chunk(ew.data(), ews.data(), ecb.data(), N, K, g, st.wd[static_cast<size_t>(e)]).is_ok());
+        }
+        return st;
+    };
+    std::vector<uint16_t> sm2;
+    if (smooth2_mode == 1) {
+        sm2.resize(static_cast<size_t>(I));
+        for (auto& v : sm2) v = float_to_f16_bits(0.5f + std::fabs(dist(rng)) * 0.5f);
+    } else if (smooth2_mode == 2) {
+        sm2.resize(static_cast<size_t>(E * I));
+        for (auto& v : sm2) v = float_to_f16_bits(0.5f + std::fabs(dist(rng)) * 0.5f);
+    }
+    Stacked w1 = pack_e(I, H, 0u, nullptr);
+    Stacked w3 = pack_e(I, H, 0u, nullptr);
+    Stacked w2 = pack_e(H, I, rb2, smooth2_mode > 0 ? &sm2 : nullptr);
+
+    // CPU ref
+    std::vector<float> mid_ref(static_cast<size_t>(M * TK * I));
+    std::vector<float> mid_prep_ref(static_cast<size_t>(M * TK * I));
+    std::vector<float> part_ref(static_cast<size_t>(M * TK * H));
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t s = 0; s < TK; ++s) {
+            const int64_t slot = m * TK + s;
+            const int64_t e = ids[static_cast<size_t>(slot)];
+            std::vector<float> xm(x_f.begin() + m * H, x_f.begin() + (m + 1) * H);
+            const auto gv = matmul_nt(xm, w1.wd[static_cast<size_t>(e)], 1, I, H);
+            const auto uv = matmul_nt(xm, w3.wd[static_cast<size_t>(e)], 1, I, H);
+            std::vector<float> mv(static_cast<size_t>(I));
+            for (int64_t i = 0; i < I; ++i) {
+                const float gv_b = bf16_to_f32(f32_to_bf16_rn(gv[static_cast<size_t>(i)] / (1.0f + std::exp(-gv[static_cast<size_t>(i)])) * uv[static_cast<size_t>(i)]));
+                mv[static_cast<size_t>(i)] = gv_b;
+                mid_ref[static_cast<size_t>(slot * I + i)] = gv_b;
+            }
+            const uint16_t* sp = (smooth2_mode == 1) ? sm2.data() : ((smooth2_mode == 2) ? (sm2.data() + e * I) : nullptr);
+            std::vector<float> mp;
+            CHECK(lloyd3nz_apply_act_prep(mv.data(), 1, I, sp, rb2, 1337u, mp).is_ok());
+            for (int64_t i = 0; i < I; ++i) {
+                mp[static_cast<size_t>(i)] = bf16_to_f32(f32_to_bf16_rn(mp[static_cast<size_t>(i)]));
+                mid_prep_ref[static_cast<size_t>(slot * I + i)] = mp[static_cast<size_t>(i)];
+            }
+            const auto pv = matmul_nt(mp, w2.wd[static_cast<size_t>(e)], 1, H, I);
+            std::copy(pv.begin(), pv.end(), part_ref.begin() + slot * H);
+        }
+    }
+
+    uint16_t* d_x = upload(x_b);
+    int32_t* d_ids = upload(ids);
+    uint32_t *d_w1 = upload(w1.w), *d_w3 = upload(w3.w), *d_w2 = upload(w2.w);
+    uint8_t *d_ws1 = upload(w1.ws), *d_ws3 = upload(w3.ws), *d_ws2 = upload(w2.ws);
+    float *d_cb1 = upload(w1.cb), *d_cb3 = upload(w3.cb), *d_cb2 = upload(w2.cb);
+    uint16_t* d_sm2 = (smooth2_mode > 0) ? upload(sm2) : nullptr;
+    uint16_t *d_mid = nullptr, *d_mp = nullptr, *d_part = nullptr;
+    CHECK(hipMalloc(&d_mid, static_cast<size_t>(M * TK * I) * 2u) == hipSuccess);
+    CHECK(hipMalloc(&d_mp, static_cast<size_t>(M * TK * I) * 2u) == hipSuccess);
+    CHECK(hipMalloc(&d_part, static_cast<size_t>(M * TK * H) * 2u) == hipSuccess);
+
+    // 1. w13_silu
+    {
+        const OpSchema* sc = opset.resolve("core", "lloyd3nz_moe_w13_silu", 2);
+        CHECK(sc != nullptr);
+        AttrMap a; a.set("group_size", static_cast<int64_t>(g)); a.set("per_slot", false);
+        std::vector<TensorDesc> ins = {
+            TensorDesc::make_dense(DType::BF16, {M, H}), TensorDesc::make_dense(DType::INT32, {M, TK}),
+            TensorDesc::make_packed_lloyd3nz({E, I, H}), TensorDesc::make_dense(DType::FP8_E4M3, {E, I, H / g}), TensorDesc::make_dense(DType::FP32, {E, 4}),
+            TensorDesc::make_packed_lloyd3nz({E, I, H}), TensorDesc::make_dense(DType::FP8_E4M3, {E, I, H / g}), TensorDesc::make_dense(DType::FP32, {E, 4}),
+        };
+        std::vector<TensorDesc> outs = {TensorDesc::make_dense(DType::BF16, {M, TK, I})};
+        KernelMatchQuery q; q.op_id = sc->id; q.arch = "gfx1201"; q.device = DeviceType::Hip; q.inputs = &ins; q.outputs = &outs; q.attrs = &a;
+        const KernelEntry* ke = kernels.select(q, sc->qualified_name());
+        CHECK(ke != nullptr);
+        if (ke) {
+            void* bufs[9] = {d_x, d_ids, d_w1, d_ws1, d_cb1, d_w3, d_ws3, d_cb3, d_mid};
+            LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = 8u; ctx.outputs = outs.data(); ctx.num_outputs = 1u; ctx.attrs = &a;
+            CHECK(ke->launch(bufs, ctx).is_ok());
+        }
+    }
+    // 2. moe_act_prep
+    {
+        const OpSchema* sc = opset.resolve("core", "lloyd3nz_moe_act_prep", 2);
+        CHECK(sc != nullptr);
+        AttrMap a; a.set("rot_block", static_cast<int64_t>(rb2)); a.set("rot_seed", int64_t{1337});
+        std::vector<TensorDesc> ins = {TensorDesc::make_dense(DType::BF16, {M, TK, I})};
+        std::vector<void*> bufs = {d_mid};
+        if (smooth2_mode == 1) { ins.push_back(TensorDesc::make_dense(DType::FP16, {I})); bufs.push_back(d_sm2); }
+        else if (smooth2_mode == 2) { ins.push_back(TensorDesc::make_dense(DType::FP16, {E, I})); ins.push_back(TensorDesc::make_dense(DType::INT32, {M, TK})); bufs.push_back(d_sm2); bufs.push_back(d_ids); }
+        bufs.push_back(d_mp);
+        std::vector<TensorDesc> outs = {TensorDesc::make_dense(DType::BF16, {M, TK, I})};
+        KernelMatchQuery q; q.op_id = sc->id; q.arch = "gfx1201"; q.device = DeviceType::Hip; q.inputs = &ins; q.outputs = &outs; q.attrs = &a;
+        const KernelEntry* ke = kernels.select(q, sc->qualified_name());
+        CHECK(ke != nullptr);
+        if (ke) {
+            LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = static_cast<uint32_t>(ins.size()); ctx.outputs = outs.data(); ctx.num_outputs = 1u; ctx.attrs = &a;
+            CHECK(ke->launch(bufs.data(), ctx).is_ok());
+        }
+    }
+    // 3. w2
+    {
+        const OpSchema* sc = opset.resolve("core", "lloyd3nz_moe_w2", 2);
+        CHECK(sc != nullptr);
+        AttrMap a; a.set("group_size", static_cast<int64_t>(g));
+        std::vector<TensorDesc> ins = {
+            TensorDesc::make_dense(DType::BF16, {M, TK, I}), TensorDesc::make_dense(DType::INT32, {M, TK}),
+            TensorDesc::make_packed_lloyd3nz({E, H, I}), TensorDesc::make_dense(DType::FP8_E4M3, {E, H, I / g}), TensorDesc::make_dense(DType::FP32, {E, 4}),
+        };
+        std::vector<TensorDesc> outs = {TensorDesc::make_dense(DType::BF16, {M, TK, H})};
+        KernelMatchQuery q; q.op_id = sc->id; q.arch = "gfx1201"; q.device = DeviceType::Hip; q.inputs = &ins; q.outputs = &outs; q.attrs = &a;
+        const KernelEntry* ke = kernels.select(q, sc->qualified_name());
+        CHECK(ke != nullptr);
+        if (ke) {
+            void* bufs[6] = {d_mp, d_ids, d_w2, d_ws2, d_cb2, d_part};
+            LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = 5u; ctx.outputs = outs.data(); ctx.num_outputs = 1u; ctx.attrs = &a;
+            CHECK(ke->launch(bufs, ctx).is_ok());
+        }
+    }
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    const auto gm = download(d_mid, static_cast<size_t>(M * TK * I));
+    const auto gmp = download(d_mp, static_cast<size_t>(M * TK * I));
+    const auto gp = download(d_part, static_cast<size_t>(M * TK * H));
+    std::vector<float> fm(gm.size()), fmp(gmp.size()), fp(gp.size());
+    for (size_t i = 0; i < fm.size(); ++i) fm[i] = bf16_to_f32(gm[i]);
+    for (size_t i = 0; i < fmp.size(); ++i) fmp[i] = bf16_to_f32(gmp[i]);
+    for (size_t i = 0; i < fp.size(); ++i) fp[i] = bf16_to_f32(gp[i]);
+    const double e_mid = rel_l2(mid_ref, fm);
+    const double e_mp = rel_l2(mid_prep_ref, fmp);
+    const double e_part = rel_l2(part_ref, fp);
+    std::printf("[%s] moe g=%u rot2=%u sm2=%d M=%lld E=%lld TK=%lld mid=%.5f mp=%.5f part=%.5f\n",
+                (e_mid < 1e-2 && e_mp < 1e-2 && e_part < 1e-2) ? "PASS" : "FAIL",
+                g, rb2, smooth2_mode, static_cast<long long>(M), static_cast<long long>(E), static_cast<long long>(TK),
+                e_mid, e_mp, e_part);
+    CHECK(e_mid < 1e-2 && e_mp < 1e-2 && e_part < 1e-2);
+
+    (void)hipFree(d_x); (void)hipFree(d_ids);
+    (void)hipFree(d_w1); (void)hipFree(d_ws1); (void)hipFree(d_cb1);
+    (void)hipFree(d_w3); (void)hipFree(d_ws3); (void)hipFree(d_cb3);
+    (void)hipFree(d_w2); (void)hipFree(d_ws2); (void)hipFree(d_cb2);
+    if (d_sm2) (void)hipFree(d_sm2);
+    (void)hipFree(d_mid); (void)hipFree(d_mp); (void)hipFree(d_part);
+}
+
 } // namespace
 
 int main() {
@@ -275,6 +593,23 @@ int main() {
     run_case(opset, kernels, stream, 33, 70, 192, 64, 0, true, "flydsl_lloyd3nz_wmma_g64_bf16");
     run_case(opset, kernels, stream, 64, 128, 512, 64, 128, true, "flydsl_lloyd3nz_wmma_g64_bf16");
     run_case(opset, kernels, stream, 16, 100, 256, 64, 128, false, "flydsl_lloyd3nz_wmma_g64_bf16");
+
+    // Fused RMSNorm + act_prep (rot=0/128, smooth=0/1, non-128 K for rot=0).
+    run_rmsnorm_prep_case(opset, kernels, stream, 1, 256, 0, false);
+    run_rmsnorm_prep_case(opset, kernels, stream, 5, 192, 0, true);
+    run_rmsnorm_prep_case(opset, kernels, stream, 1, 512, 128, false);
+    run_rmsnorm_prep_case(opset, kernels, stream, 7, 512, 128, true);
+
+    // Fused QKV (g32/g64, M=1 and M=3).
+    run_qkv_case(opset, kernels, stream, 1, 128, 64, 64, 256, 32);
+    run_qkv_case(opset, kernels, stream, 3, 100, 50, 50, 192, 64);
+
+    // Stacked 3D MoE (w13_silu -> moe_act_prep -> w2 across g32/g64, rot2=0/128, smooth2_mode=0/1/2).
+    run_moe_case(opset, kernels, stream, 1, 4, 2, 128, 256, 32, 0, 0);
+    run_moe_case(opset, kernels, stream, 1, 4, 2, 128, 256, 32, 128, 1);
+    run_moe_case(opset, kernels, stream, 3, 6, 2, 128, 256, 32, 128, 2);
+    run_moe_case(opset, kernels, stream, 2, 4, 2, 128, 192, 64, 0, 2);
+    run_moe_case(opset, kernels, stream, 2, 4, 2, 128, 256, 64, 128, 2);
 
     (void)hipStreamDestroy(stream);
     TEST_MAIN_END();

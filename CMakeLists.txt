@@ -409,6 +409,16 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_lloyd3nz_gemv_g64_bf16
     flydsl_lloyd3nz_wmma_g32_bf16
     flydsl_lloyd3nz_wmma_g64_bf16
+    flydsl_lloyd3nz_rmsnorm_act_prep_r0_bf16
+    flydsl_lloyd3nz_rmsnorm_act_prep_r128_bf16
+    flydsl_lloyd3nz_qkv_g32_bf16
+    flydsl_lloyd3nz_qkv_g64_bf16
+    flydsl_lloyd3nz_moe_act_prep_r0_bf16
+    flydsl_lloyd3nz_moe_act_prep_r128_bf16
+    flydsl_lloyd3nz_moe_w13_silu_g32_bf16
+    flydsl_lloyd3nz_moe_w13_silu_g64_bf16
+    flydsl_lloyd3nz_moe_w2_g32_bf16
+    flydsl_lloyd3nz_moe_w2_g64_bf16
   )
 
   if(WIN32)
