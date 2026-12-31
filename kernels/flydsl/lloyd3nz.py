@@ -271,6 +271,10 @@ def make_lloyd3nz_linear_gemv_launcher(dtype_str: str = "bf16", group_size: int 
     shift_g = 0 if group_size == 32 else 1
     shift_k_g = 5 if group_size == 32 else 6
 
+    @fx.struct
+    class GemvShared:
+        lut: fx.Array[fx.Float32, 8, 16]
+
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _gemv_kernel(
         X: fx.Pointer,   # BF16 [M, K] (viewed as int32 [M, K/2])
@@ -288,55 +292,30 @@ def make_lloyd3nz_linear_gemv_launcher(dtype_str: str = "bf16", group_size: int 
         row_n = fx.block_idx.x * fx.Int32(warps_per_cta) + warp
         row_m = fx.block_idx.y
         z = fx.Int32(0)
+        smem = fx.SharedAllocator().allocate(GemvShared).peek()
+        lut_lds = smem.lut
+        if tid < fx.Int32(8):
+            mi4 = tid & fx.Int32(3)
+            sgn = (tid >= fx.Int32(4)).select(fx.Float32(-1.0), fx.Float32(1.0))
+            (lut_lds.ptr + tid).store((CB[mi4] * sgn).ir_value())
+        _wg_barrier()
+        x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * _shrui_i32(K, 1), 1)))
+        x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
 
         if (row_n < N) & (row_m < M):
-            c0 = CB[0]
-            c1 = CB[1]
-            c2 = CB[2]
-            c3 = CB[3]
-
             n_chunks = _shrui_i32(K, 5)
             w_row_words = n_chunks * fx.Int32(3)
             ws_row_bytes = _shrui_i32(K, shift_k_g)
-            x_w2_row = _shrui_i32(K, 1)
 
             w_row_base = row_n * w_row_words
             ws_row_base = row_n * ws_row_bytes
-            x_row_base = row_m * x_w2_row
+            x_vec_base = row_m * _shrui_i32(K, 3)
 
-            m3 = fx.Int32(0x03030303)
-            m1 = fx.Int32(0x01010101)
-            mask_lo2 = fx.Int32(3)
-            mask_lo1 = fx.Int32(1)
-
-            def _chunk_body(c, accs):
-                acc = accs[0]
-                wb = w_row_base + c * fx.Int32(3)
-                w0 = W[wb]
-                w1 = W[wb + fx.Int32(1)]
-                w2 = W[wb + fx.Int32(2)]
-                sc = _load_e4m3_f32(WS, ws_row_base + _shrui_i32(c, shift_g))
-                xb = x_row_base + c * fx.Int32(16)
-                dot32 = fx.Float32(0.0)
-                for q in range_constexpr(8):
-                    mw = w0 if q < 4 else w1
-                    q_sh = (q & 3) * 2
-                    m4 = (_shrui_i32(mw, q_sh) if q_sh > 0 else mw) & m3
-                    s4 = (_shrui_i32(w2, q) if q > 0 else w2) & m1
-                    xv0 = X[xb + fx.Int32(q * 2)]
-                    xv1 = X[xb + fx.Int32(q * 2 + 1)]
-                    x0, x1 = _decode_bf16x2_to_f32x2(xv0)
-                    x2, x3 = _decode_bf16x2_to_f32x2(xv1)
-                    x_tup = (x0, x1, x2, x3)
-                    for bi in range_constexpr(4):
-                        mi = (_shrui_i32(m4, bi * 8) if bi > 0 else m4) & mask_lo2
-                        si = (_shrui_i32(s4, bi * 8) if bi > 0 else s4) & mask_lo1
-                        wv = _lut4_signed_f32(mi, si, c0, c1, c2, c3)
-                        dot32 = dot32 + wv * x_tup[bi]
-                return [acc + dot32 * sc]
-
-            res = _scf_for(lane, n_chunks, fx.Int32(32), [fx.Float32(0.0)], _chunk_body)
-            tot = _warp_sum_f32(res[0])
+            tot = _dot_row_lloyd3nz_lut_v_f32(
+                x_d, a_atom, x_vec_base, lut_lds.ptr,
+                W, WS, w_row_base, ws_row_base, n_chunks, lane, shift_g,
+            )
             if lane == z:
                 Y[row_m * N + row_n] = tot.to(fx.BFloat16)
 
@@ -985,6 +964,10 @@ def make_lloyd3nz_qkv_launcher(dtype_str: str = "bf16", group_size: int = 32):
     shift_g = 0 if group_size == 32 else 1
     shift_k_g = 5 if group_size == 32 else 6
 
+    @fx.struct
+    class QkvShared:
+        lut: fx.Array[fx.Float32, 24, 16]
+
     @flyc.kernel(known_block_size=[block_size, 1, 1])
     def _qkv_kernel(
         X: fx.Pointer,
@@ -1001,6 +984,23 @@ def make_lloyd3nz_qkv_launcher(dtype_str: str = "bf16", group_size: int = 32):
         row_m = fx.block_idx.y
         z = fx.Int32(0)
         n_tot = NQ + NK + NV
+        smem = fx.SharedAllocator().allocate(QkvShared).peek()
+        lut_lds = smem.lut
+        if tid < fx.Int32(8):
+            mi4 = tid & fx.Int32(3)
+            sgn = (tid >= fx.Int32(4)).select(fx.Float32(-1.0), fx.Float32(1.0))
+            (lut_lds.ptr + tid).store((CBQ[mi4] * sgn).ir_value())
+        if (tid >= fx.Int32(8)) & (tid < fx.Int32(16)):
+            t2 = tid - fx.Int32(8)
+            mi4 = t2 & fx.Int32(3)
+            sgn = (t2 >= fx.Int32(4)).select(fx.Float32(-1.0), fx.Float32(1.0))
+            (lut_lds.ptr + tid).store((CBK[mi4] * sgn).ir_value())
+        if (tid >= fx.Int32(16)) & (tid < fx.Int32(24)):
+            t2 = tid - fx.Int32(16)
+            mi4 = t2 & fx.Int32(3)
+            sgn = (t2 >= fx.Int32(4)).select(fx.Float32(-1.0), fx.Float32(1.0))
+            (lut_lds.ptr + tid).store((CBV[mi4] * sgn).ir_value())
+        _wg_barrier()
         x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * _shrui_i32(K, 1), 1)))
         x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
         a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
@@ -1012,25 +1012,28 @@ def make_lloyd3nz_qkv_launcher(dtype_str: str = "bf16", group_size: int = 32):
             x_vec_base = row_m * _shrui_i32(K, 3)
 
             if g_row < NQ:
-                tot = _dot_row_lloyd3nz_v_f32(
-                    x_d, a_atom, x_vec_base, WQ, WSQ, g_row * w_row_words, g_row * ws_row_bytes,
-                    n_chunks, lane, shift_g, CBQ[0], CBQ[1], CBQ[2], CBQ[3],
+                tot = _dot_row_lloyd3nz_lut_v_f32(
+                    x_d, a_atom, x_vec_base, lut_lds.ptr,
+                    WQ, WSQ, g_row * w_row_words, g_row * ws_row_bytes,
+                    n_chunks, lane, shift_g,
                 )
                 if lane == z:
                     YQ[row_m * NQ + g_row] = tot.to(fx.BFloat16)
             elif g_row < (NQ + NK):
                 rn = g_row - NQ
-                tot = _dot_row_lloyd3nz_v_f32(
-                    x_d, a_atom, x_vec_base, WK, WSK, rn * w_row_words, rn * ws_row_bytes,
-                    n_chunks, lane, shift_g, CBK[0], CBK[1], CBK[2], CBK[3],
+                tot = _dot_row_lloyd3nz_lut_v_f32(
+                    x_d, a_atom, x_vec_base, lut_lds.ptr + fx.Int32(8),
+                    WK, WSK, rn * w_row_words, rn * ws_row_bytes,
+                    n_chunks, lane, shift_g,
                 )
                 if lane == z:
                     YK[row_m * NK + rn] = tot.to(fx.BFloat16)
             else:
                 rn = g_row - (NQ + NK)
-                tot = _dot_row_lloyd3nz_v_f32(
-                    x_d, a_atom, x_vec_base, WV, WSV, rn * w_row_words, rn * ws_row_bytes,
-                    n_chunks, lane, shift_g, CBV[0], CBV[1], CBV[2], CBV[3],
+                tot = _dot_row_lloyd3nz_lut_v_f32(
+                    x_d, a_atom, x_vec_base, lut_lds.ptr + fx.Int32(16),
+                    WV, WSV, rn * w_row_words, rn * ws_row_bytes,
+                    n_chunks, lane, shift_g,
                 )
                 if lane == z:
                     YV[row_m * NV + rn] = tot.to(fx.BFloat16)
