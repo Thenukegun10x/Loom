@@ -673,7 +673,11 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
     (void)io_internal::get_u32(obj, "vocab_size", d.vocab_size);
     d.draft_vocab_size = d.vocab_size;
     (void)io_internal::get_u32(obj, "draft_vocab_size", d.draft_vocab_size);
-    if (!io_internal::get_u32(obj, "block_size", d.block_size)) d.block_size = 7;
+    if (const io_internal::JsonValue* bv = find("block_size"); bv && bv->is_number()) {
+        const double bd = std::get<double>(bv->v);
+        if (bd > 0.0) d.block_size = static_cast<uint32_t>(bd);
+    }
+    if (d.block_size == 0) d.block_size = 7;
     if (const io_internal::JsonValue* mv = find("mask_token_id"); mv && mv->is_number()) {
         d.mask_token_id = static_cast<uint32_t>(std::get<double>(mv->v));
     } else if (d.is_dflash2) {
@@ -688,6 +692,10 @@ bool parse_draft_info(const io_internal::JsonObject& obj, DraftInfo& d) {
         "context_window", "draft_window", "sliding_window", "sliding_window_size", "dspark_window",
     };
     for (const char* wk : kDraftWindowKeys) {
+        // DFlash2 block attention is full-context; ignore target-style sliding_window hints.
+        if (d.is_dflash2 && (std::string(wk) == "sliding_window" || std::string(wk) == "sliding_window_size")) {
+            continue;
+        }
         const io_internal::JsonValue* wv = find(wk);
         if (wv && wv->is_number()) {
             const double wd = std::get<double>(wv->v);

@@ -5829,7 +5829,8 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
                                 Graph& out_graph,
                                 std::vector<InputBind>& out_binds,
                                 void* d_greedy_tok = nullptr,
-                                void* d_emb_in = nullptr) {
+                                void* d_emb_in = nullptr,
+                                const std::vector<int32_t>* tap_layers = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     uint32_t next_in = 0;
@@ -5852,6 +5853,21 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
     const int64_t QDIM = HQ * D;
     const int64_t half_d = D / 2;
     const std::string wp = "model.language_model.";
+    std::vector<int32_t> tap_list;
+    std::vector<int32_t> tap_slot_by_layer;
+    std::vector<uint32_t> tap_tids;
+    if (tap_layers && !tap_layers->empty()) {
+        tap_list = *tap_layers;
+        tap_tids.assign(tap_list.size(), kInvalidId);
+        tap_slot_by_layer.assign(cfg.num_hidden_layers, -1);
+        for (size_t i = 0; i < tap_list.size(); ++i) {
+            const int32_t tl = tap_list[i];
+            if (tl < 0 || static_cast<uint32_t>(tl) >= cfg.num_hidden_layers) {
+                return Status::error(StatusCode::VerifyFailed, "Muse Glimmer tap layer out of range");
+            }
+            tap_slot_by_layer[static_cast<size_t>(tl)] = static_cast<int32_t>(i);
+        }
+    }
 
     uint32_t tok_id = 0, pos_ids = 0, seq_len = 0, cos_t = 0, sin_t = 0;
     if (!d_emb_in) {
@@ -6221,10 +6237,19 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
         ffn_post = tmp[0];
         if (Status st = gb.add_node("core", "add", {h, ffn_post}, 1, AttrMap{}, {}, tmp); !st) return st;
         h = tmp[0];
+        if (!tap_list.empty() && tap_slot_by_layer[l] >= 0) {
+            tap_tids[static_cast<size_t>(tap_slot_by_layer[l])] = h;
+        }
     }
 
     if (!emit_lm_head) {
         if (Status st = gb.mark_output(h, "hidden"); !st) return st;
+        for (size_t i = 0; i < tap_list.size(); ++i) {
+            if (tap_tids[i] == kInvalidId) {
+                return Status::error(StatusCode::Internal, "Muse Glimmer tap was not captured");
+            }
+            if (Status st = gb.mark_output(tap_tids[i], "tap_l" + std::to_string(tap_list[i])); !st) return st;
+        }
         return gb.finalize(out_graph);
     }
 
@@ -6395,6 +6420,12 @@ Status load_dspark_config(const LoomContainer& c, DSparkConfig& d) {
     if (!d.dflash2) {
         const std::string& a = d.arch;
         d.dflash2 = a.find("DFlash2") != std::string::npos || a.find("dflash2") != std::string::npos;
+    }
+    if (c.find_meta("draft.rope_interleaved")) {
+        d.rope_interleaved = c.meta_bool("draft.rope_interleaved", false);
+    } else if (d.dflash2) {
+        // Legacy DFlash2 artifacts (LFM3) predate the draft.rope_interleaved key and use NeoX-style RoPE.
+        d.rope_interleaved = true;
     }
     d.dflare = (d.arch == "inkling2_loop_mtp") ||
                (d.fc_tensor.empty() && c.find("fuse_weight") != nullptr);
@@ -7207,7 +7238,7 @@ Status build_dflash2_ctx_graph(const OpsetRegistry& opset, const ModelConfig& ta
     if (Status st = io.rmsnorm(draft_w, acc, "hidden_norm.weight", dcfg.rms_norm_eps, g); !st) return st;
     AttrMap rope_attrs;
     rope_attrs.set("head_dim", static_cast<int64_t>(dcfg.head_dim));
-    rope_attrs.set("interleaved", true);
+    rope_attrs.set("interleaved", dcfg.rope_interleaved);
     const std::vector<int64_t> kv_shape = {M, dcfg.num_kv_heads, dcfg.head_dim};
     for (int64_t l = 0; l < dcfg.num_layers; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".self_attn.";
@@ -7217,8 +7248,11 @@ Status build_dflash2_ctx_graph(const OpsetRegistry& opset, const ModelConfig& ta
         uint32_t k3 = 0, v3 = 0;
         if (Status st = io.reshape(k_raw, kv_shape, k3); !st) return st;
         if (Status st = io.reshape(v_raw, kv_shape, v3); !st) return st;
+        const std::string k_norm_name =
+            find_weight_any(draft_w, p + "k_norm.weight") != nullptr ? (p + "k_norm.weight")
+                                                                     : (p + "k_layernorm.weight");
         uint32_t k_n = 0;
-        if (Status st = io.rmsnorm(draft_w, k3, p + "k_layernorm.weight", dcfg.rms_norm_eps, k_n); !st) return st;
+        if (Status st = io.rmsnorm(draft_w, k3, k_norm_name, dcfg.rms_norm_eps, k_n); !st) return st;
         std::vector<uint32_t> ro;
         if (Status st = gb.add_node("core", "rope_kv_append",
                                     {k_n, k_n, v3, cos_tid, sin_tid, pos_tid,
@@ -7234,7 +7268,8 @@ Status build_dflash2_block_graph(const OpsetRegistry& opset, const ModelConfig& 
                                  const LoomContainer* draft_loom, const WeightStore& target_w,
                                  KvCache& draft_kv, void* tok_ptr, void* pos_ptr, void* seq_ptr,
                                  void* cos_ptr, void* sin_ptr,
-                                 Graph& out_graph, std::vector<InputBind>& out_binds) {
+                                 Graph& out_graph, std::vector<InputBind>& out_binds,
+                                 void* ext_emb_ptr = nullptr) {
     GraphBuilder gb(opset, "core", 2);
     out_binds.clear();
     DraftGraphIo io{gb, out_binds};
@@ -7263,14 +7298,22 @@ Status build_dflash2_block_graph(const OpsetRegistry& opset, const ModelConfig& 
         if (Status st = io.bind_in("l" + std::to_string(l) + ".v_cache", kv_desc,
                                    draft_kv.layer_v(static_cast<uint32_t>(l)), vc_tids[static_cast<size_t>(l)]); !st) return st;
     }
-    uint32_t w_emb = 0;
-    if (Status st = io.bind_weight(target_w, "model.embed_tokens.weight", w_emb); !st) return st;
-    std::vector<uint32_t> emb_o;
-    if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, emb_o); !st) return st;
-    uint32_t x = emb_o[0];
+    uint32_t x = 0;
+    if (ext_emb_ptr) {
+        if (Status st = io.bind_in("emb_in", TensorDesc::make_dense(DType::BF16, {B, H}), ext_emb_ptr, x); !st) return st;
+    } else {
+        uint32_t w_emb = 0;
+        const std::string emb_name =
+            find_weight_any(target_w, "model.language_model.embed_tokens.weight") != nullptr
+                ? "model.language_model.embed_tokens.weight" : "model.embed_tokens.weight";
+        if (Status st = io.bind_weight(target_w, emb_name, w_emb); !st) return st;
+        std::vector<uint32_t> emb_o;
+        if (Status st = gb.add_node("core", "embedding", {w_emb, tok_tid}, 1, AttrMap{}, {}, emb_o); !st) return st;
+        x = emb_o[0];
+    }
     AttrMap rope_attrs, sdpa_attrs;
     rope_attrs.set("head_dim", D);
-    rope_attrs.set("interleaved", true);
+    rope_attrs.set("interleaved", dcfg.rope_interleaved);
     sdpa_attrs.set("scale", 0.0);
     sdpa_attrs.set("causal", false);
     sdpa_attrs.set("sliding_window", static_cast<int64_t>(0));
@@ -7286,6 +7329,19 @@ Status build_dflash2_block_graph(const OpsetRegistry& opset, const ModelConfig& 
     };
     for (int64_t l = 0; l < dcfg.num_layers; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
+        auto has_w = [&](const std::string& n) { return find_weight_any(draft_w, n) != nullptr; };
+        const std::string q_norm_name = has_w(p + "self_attn.q_norm.weight")
+                                            ? p + "self_attn.q_norm.weight" : p + "self_attn.q_layernorm.weight";
+        const std::string k_norm_name = has_w(p + "self_attn.k_norm.weight")
+                                            ? p + "self_attn.k_norm.weight" : p + "self_attn.k_layernorm.weight";
+        const std::string o_proj_name = has_w(p + "self_attn.o_proj.weight")
+                                            ? p + "self_attn.o_proj.weight" : p + "self_attn.out_proj.weight";
+        const std::string g_proj_name = has_w(p + "mlp.w1.weight")
+                                            ? p + "mlp.w1.weight" : p + "mlp.gate_proj.weight";
+        const std::string u_proj_name = has_w(p + "mlp.w3.weight")
+                                            ? p + "mlp.w3.weight" : p + "mlp.up_proj.weight";
+        const std::string d_proj_name = has_w(p + "mlp.w2.weight")
+                                            ? p + "mlp.w2.weight" : p + "mlp.down_proj.weight";
         uint32_t h = x;
         uint32_t xn = 0;
         if (Status st = io.rmsnorm(draft_w, h, p + "input_layernorm.weight", dcfg.rms_norm_eps, xn); !st) return st;
@@ -7303,8 +7359,8 @@ Status build_dflash2_block_graph(const OpsetRegistry& opset, const ModelConfig& 
         if (Status st = io.reshape(k_raw, {B, HKV, D}, k3); !st) return st;
         if (Status st = io.reshape(v_raw, {B, HKV, D}, v3); !st) return st;
         uint32_t q_n = 0, k_n = 0;
-        if (Status st = io.rmsnorm(draft_w, q3, p + "self_attn.q_layernorm.weight", dcfg.rms_norm_eps, q_n); !st) return st;
-        if (Status st = io.rmsnorm(draft_w, k3, p + "self_attn.k_layernorm.weight", dcfg.rms_norm_eps, k_n); !st) return st;
+        if (Status st = io.rmsnorm(draft_w, q3, q_norm_name, dcfg.rms_norm_eps, q_n); !st) return st;
+        if (Status st = io.rmsnorm(draft_w, k3, k_norm_name, dcfg.rms_norm_eps, k_n); !st) return st;
         std::vector<uint32_t> q_rot;
         if (Status st = gb.add_node("core", "rope_kv_append",
                                     {q_n, k_n, v3, cos_tid, sin_tid, pos_tid,
@@ -7316,7 +7372,7 @@ Status build_dflash2_block_graph(const OpsetRegistry& opset, const ModelConfig& 
                                     1, sdpa_attrs, {}, att); !st) return st;
         uint32_t flat = 0, o = 0;
         if (Status st = io.reshape(att[0], {B, HQ * D}, flat); !st) return st;
-        if (Status st = io.linear(draft_w, draft_loom, flat, p + "self_attn.out_proj.weight", o); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, flat, o_proj_name, o); !st) return st;
         uint32_t o_conv = 0;
         if (Status st = dconv(o, dyn_a, base_a, 1, o_conv); !st) return st;
         std::vector<uint32_t> h1;
@@ -7330,8 +7386,8 @@ Status build_dflash2_block_graph(const OpsetRegistry& opset, const ModelConfig& 
         if (Status st = dconv(xn2, dyn_m, base_m, 0, mlp_in); !st) return st;
         uint32_t act = 0, down = 0;
         if (Status st = io.gu_silu(draft_w, draft_loom, mlp_in,
-                                   p + "mlp.w1.weight", p + "mlp.w3.weight", act); !st) return st;
-        if (Status st = io.linear(draft_w, draft_loom, act, p + "mlp.w2.weight", down); !st) return st;
+                                   g_proj_name, u_proj_name, act); !st) return st;
+        if (Status st = io.linear(draft_w, draft_loom, act, d_proj_name, down); !st) return st;
         uint32_t down_conv = 0;
         if (Status st = dconv(down, dyn_m, base_m, 1, down_conv); !st) return st;
         std::vector<uint32_t> h2;
@@ -7410,6 +7466,69 @@ Status build_dflash2_head_graph(const OpsetRegistry& opset, const ModelConfig& t
     if (Status st = gb.mark_output(tree_o[1], "tree_parent"); !st) return st;
     if (Status st = gb.mark_output(tree_o[2], "tree_depth"); !st) return st;
     if (Status st = gb.mark_output(tree_o[3], "tree_anc"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+// Simple linear-chain DFlash2 head: per-row argmax of the shared target LM head.
+// Row 0 is overwritten with the anchor token on the host; rows 1..B-1 become the
+// verified draft chain.
+Status build_dflash2_chain_head_graph(const OpsetRegistry& opset, const ModelConfig& target_cfg,
+                                      const DSparkConfig& dcfg, const WeightStore& target_w,
+                                      const LoomContainer* target_loom,
+                                      void* hidden_ptr,
+                                      Graph& out_graph, std::vector<InputBind>& out_binds) {
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    DraftGraphIo io{gb, out_binds};
+    const int64_t B = dcfg.block_size;
+    const int64_t H = dcfg.hidden_size;
+    uint32_t h_tid = 0;
+    if (Status st = io.bind_in("hidden", TensorDesc::make_dense(DType::BF16, {B, H}), hidden_ptr, h_tid); !st) return st;
+    const std::string lm_name = choose_lm_head_weight_name(target_cfg, target_w);
+    uint32_t logits = 0;
+    if (Status st = io.linear(target_w, target_loom, h_tid, lm_name, logits); !st) return st;
+    std::vector<uint32_t> am;
+    if (Status st = gb.add_node("core", "argmax", {logits}, 1, AttrMap{}, {}, am); !st) return st;
+    if (Status st = gb.mark_output(am[0], "tree_tokens"); !st) return st;
+    return gb.finalize(out_graph);
+}
+
+// Multi-row Muse Glimmer final norm + softcapped INT4/LLOYD3NZ lm_head + per-row argmax.
+Status build_muse_lm_head_m_graph(const OpsetRegistry& opset, const ModelConfig& cfg,
+                                  const WeightStore& weights, const LoomContainer* loom_c, int64_t M,
+                                  void* hidden_ptr, void* logits_ptr, void* argmax_ptr,
+                                  Graph& out_graph, std::vector<InputBind>& out_binds) {
+    if (M <= 0) return Status::error(StatusCode::InvalidArg, "Muse LM head M must be > 0");
+    GraphBuilder gb(opset, "core", 2);
+    out_binds.clear();
+    DraftGraphIo io{gb, out_binds};
+    const int64_t H = static_cast<int64_t>(cfg.hidden_size);
+    uint32_t h_tid = 0;
+    if (Status st = io.bind_in("hidden", TensorDesc::make_dense(DType::BF16, {M, H}), hidden_ptr, h_tid); !st) return st;
+    uint32_t w_fn = 0;
+    if (Status st = io.bind_weight(weights, "model.language_model.norm.weight", w_fn); !st) return st;
+    AttrMap na;
+    na.set("eps", cfg.rms_norm_eps);
+    std::vector<uint32_t> norm_o;
+    if (Status st = gb.add_node("core", "rmsnorm", {h_tid, w_fn}, 1, na, {}, norm_o); !st) return st;
+    const std::string lm_name = choose_lm_head_weight_name(cfg, weights);
+    uint32_t logits = 0;
+    if (Status st = io.linear(weights, loom_c, norm_o[0], lm_name, logits); !st) return st;
+    if (cfg.final_logit_softcapping > 0.0) {
+        AttrMap sc;
+        sc.set("cap", cfg.final_logit_softcapping);
+        sc.set("scale", cfg.output_multiplier > 0.0 ? cfg.output_multiplier : 1.0);
+        std::vector<uint32_t> sc_o;
+        if (Status st = gb.add_node("core", "softcap", {logits}, 1, sc, {}, sc_o); !st) return st;
+        logits = sc_o[0];
+    }
+    if (Status st = gb.mark_output(logits, "logits"); !st) return st;
+    if (argmax_ptr) {
+        std::vector<uint32_t> am;
+        if (Status st = gb.add_node("core", "argmax", {logits}, 1, AttrMap{}, {}, am); !st) return st;
+        if (Status st = gb.mark_output(am[0], "argmax"); !st) return st;
+    }
+    (void)logits_ptr;
     return gb.finalize(out_graph);
 }
 
@@ -8387,6 +8506,7 @@ struct LoomEngine::Impl {
     std::unique_ptr<Bindings> vf_lm_b, ctx1_b, ctx_verify_b, ctx_chunk_b, block_b, draft_lm_b;
     // DFlash2 draft companion state (LFM3 target, chain verification path).
     bool use_dflash2 = false;
+    bool dflash2_chain = false;
     std::vector<void*> lfm3_conv_backup;
     void* lfm3_conv_backup_slab = nullptr;
     size_t lfm3_conv_backup_bytes = 0;
@@ -9549,9 +9669,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         s.use_dflash2 = s.dcfg.dflash2;
         std::fflush(stderr);
         if (s.use_dflash2) {
-            if (!s.use_lfm3) {
+            if (!s.use_lfm3 && !s.use_muse) {
                 return Status::error(StatusCode::Unsupported,
-                                     "DFlash2 draft companions are currently supported for LFM3 targets only");
+                                     "DFlash2 draft companions are currently supported for LFM3 and Muse Glimmer targets only");
             }
             if (s.eng_cfg.chunk_size <= 32u || s.eng_cfg.max_seq < s.eng_cfg.chunk_size) {
                 return Status::error(StatusCode::Unsupported,
@@ -9641,8 +9761,12 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     }
 
     KvCacheConfig kv_cfg;
-    if (s.use_lfm3 && s.use_dflash2 && (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8")) {
-        return Status::error(StatusCode::Unsupported, "LFM3 DFlash2 currently requires --kv-dtype bf16");
+    if ((s.use_lfm3 || s.use_muse) && s.use_dflash2 &&
+        (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8")) {
+        return Status::error(StatusCode::Unsupported, "DFlash2 currently requires --kv-dtype bf16");
+    }
+    if (s.use_muse && s.use_dflash2) {
+        s.dflash2_chain = true;
     }
     if (s.use_lfm3 && s.cfg.head_dim != 128) {
         return Status::error(StatusCode::Unsupported, "LFM3 currently requires head_dim=128");
@@ -9654,9 +9778,6 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         return Status::error(StatusCode::Unsupported, "LFM2 MoE currently requires head_dim in {64, 128}");
     }
     if (s.use_muse) {
-        if (!s.eng_cfg.draft_model_path.empty()) {
-            return Status::error(StatusCode::Unsupported, "Muse Glimmer draft companions are not supported yet");
-        }
         if (s.cfg.head_dim != 128) {
             return Status::error(StatusCode::Unsupported, "Muse Glimmer currently requires head_dim=128");
         }
@@ -10497,7 +10618,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             bst = build_muse_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
                                            s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
                                            s.d_muse_ones_h, s.d_muse_ones_d, s.d_muse_qscale_d,
-                                           g, binds, greedy_out, s.d_emb_1);
+                                           g, binds, greedy_out, s.d_emb_1,
+                                           s.use_dflash2 ? nullptr : tap_layers_ptr);
         } else {
             bst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                       s.kv, s.kv_seq_cap, 1u, true, s.d_tok, s.d_cos, s.d_sin,
@@ -10922,7 +11044,8 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                 pbst = build_muse_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
                                                 s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok,
                                                 s.d_cos, s.d_sin, s.d_muse_ones_h, s.d_muse_ones_d,
-                                                s.d_muse_qscale_d, pg, pbinds, nullptr, s.d_emb_chunk);
+                                                s.d_muse_qscale_d, pg, pbinds, nullptr, s.d_emb_chunk,
+                                                tap_layers_ptr);
             } else {
                 pbst = build_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.eng_cfg.act_group,
                                            s.kv, s.kv_seq_cap, s.chunk_size, false, s.d_chunk_tok, s.d_cos, s.d_sin,
@@ -10954,7 +11077,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             // chunk (e.g. 1024) does not pad short/medium prompts to the full chunk.
             const bool lfm_hybrid = s.use_lfm3 || s.use_lfm2_moe || s.use_dory2;
             if ((s.use_zaya || s.use_inkling || lfm_hybrid || s.use_muse) &&
-                (!s.use_draft || (s.use_lfm3 && s.dcfg.dflash2))) {
+                (!s.use_draft || ((s.use_lfm3 || s.use_muse) && s.dcfg.dflash2))) {
                 const uint32_t zaya_ms[] = {64u, 256u, 512u};
                 const uint32_t lfm3_ms[] = {16u, 32u, 64u, 256u, 512u};
                 const uint32_t dory2_ms[] = {2u, 4u, 8u, 16u, 32u, 64u, 256u, 512u};
@@ -10999,7 +11122,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
                         tbst = build_muse_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
                                                         s.kv_seq_cap, tm, false, s.d_chunk_tok, s.d_cos, s.d_sin,
                                                         s.d_muse_ones_h, s.d_muse_ones_d, s.d_muse_qscale_d,
-                                                        tg, tbinds, nullptr, s.d_emb_chunk);
+                                                        tg, tbinds, nullptr, s.d_emb_chunk, tap_layers_ptr);
                     } else {
                         tbst = build_zaya_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
                                                         s.kv, s.kv_seq_cap, tm, false, s.d_chunk_tok,
@@ -11281,25 +11404,42 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         const int64_t n_taps = s.dcfg.target_layer_ids.size();
         Graph vg;
         std::vector<InputBind> vbinds;
-        if (Status st = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
-                                                 static_cast<uint32_t>(s.verify_M), false, s.d_tree_tokens,
-                                                 s.d_lfm3_cos_full, s.d_lfm3_sin_full,
-                                                 s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
-                                                 s.lfm3_conv, vg, vbinds, nullptr, nullptr,
-                                                 &s.dcfg.target_layer_ids, true, true,
-                                                 true, s.d_tree_parent, s.d_tree_depth, s.d_tree_anc); !st) return st;
+        if (s.use_muse) {
+            if (Status st = build_muse_decoder_graph(
+                    s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
+                    s.kv_seq_cap, static_cast<uint32_t>(s.verify_M), false, s.d_tree_tokens,
+                    s.d_cos, s.d_sin, s.d_muse_ones_h, s.d_muse_ones_d, s.d_muse_qscale_d,
+                    vg, vbinds, nullptr, s.h_embed_pin ? s.d_emb_verify : nullptr,
+                    &s.dcfg.target_layer_ids); !st) return st;
+        } else {
+            if (Status st = build_lfm3_decoder_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(), s.kv,
+                                                     static_cast<uint32_t>(s.verify_M), false, s.d_tree_tokens,
+                                                     s.d_lfm3_cos_full, s.d_lfm3_sin_full,
+                                                     s.d_lfm3_cos_slide, s.d_lfm3_sin_slide,
+                                                     s.lfm3_conv, vg, vbinds, nullptr, nullptr,
+                                                     &s.dcfg.target_layer_ids, true, true,
+                                                     true, s.d_tree_parent, s.d_tree_depth, s.d_tree_anc); !st) return st;
+        }
         std::vector<void*> vouts = {s.d_verify_hidden};
         for (int64_t t = 0; t < n_taps; ++t) vouts.push_back(s.tap_verify[static_cast<size_t>(t)]);
-        for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
-            if (s.cfg.lfm3_layer_kind(l) == 0u) vouts.push_back(s.dflash2_conv_gated[l]);
+        if (!s.use_muse) {
+            for (uint32_t l = 0; l < s.cfg.num_hidden_layers; ++l) {
+                if (s.cfg.lfm3_layer_kind(l) == 0u) vouts.push_back(s.dflash2_conv_gated[l]);
+            }
         }
         if (Status st = compile_capture(vg, vbinds, vouts, s.dflash2_verify_exec, s.dflash2_verify_b); !st) return st;
 
         Graph vlg;
         std::vector<InputBind> vlbinds;
-        if (Status st = build_lfm3_lm_head_m_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
-                                                   s.verify_M, s.d_verify_hidden, s.d_verify_logits,
-                                                   s.d_verify_argmax, nullptr, vlg, vlbinds); !st) return st;
+        if (s.use_muse) {
+            if (Status st = build_muse_lm_head_m_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                       s.verify_M, s.d_verify_hidden, s.d_verify_logits,
+                                                       s.d_verify_argmax, vlg, vlbinds); !st) return st;
+        } else {
+            if (Status st = build_lfm3_lm_head_m_graph(s.opset, s.cfg, *s.weights, s.loom_weights.get(),
+                                                       s.verify_M, s.d_verify_hidden, s.d_verify_logits,
+                                                       s.d_verify_argmax, nullptr, vlg, vlbinds); !st) return st;
+        }
         if (Status st = compile_capture(vlg, vlbinds, {s.d_verify_logits, s.d_verify_argmax},
                                         s.dflash2_verify_lm_exec, s.dflash2_verify_lm_b); !st) return st;
 
@@ -11337,21 +11477,30 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = build_dflash2_block_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights,
                                                       s.draft_loom.get(), *s.weights, s.draft_kv,
                                                       s.d_block_tok, s.d_block_pos, s.d_block_seq,
-                                                      s.d_draft_cos, s.d_draft_sin, bg, bbinds); !st) return st;
+                                                      s.d_draft_cos, s.d_draft_sin, bg, bbinds,
+                                                      s.h_embed_pin ? s.d_emb_block : nullptr); !st) return st;
             if (Status st = compile_capture(bg, bbinds, {s.d_draft_hn},
                                             s.dflash2_block_exec, s.dflash2_block_b); !st) return st;
         }
         {
             Graph hg;
             std::vector<InputBind> hbinds;
-            if (Status st = build_dflash2_head_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights,
-                                                     s.draft_loom.get(), *s.weights, s.loom_weights.get(),
-                                                     s.d_draft_hn, s.d_prev_id, hg, hbinds); !st) return st;
-            if (Status st = compile_capture(hg, hbinds,
-                                            {s.d_tree_tokens, s.d_tree_parent, s.d_tree_depth, s.d_tree_anc},
-                                            s.dflash2_head_exec, s.dflash2_head_b); !st) return st;
+            if (s.use_muse) {
+                if (Status st = build_dflash2_chain_head_graph(s.opset, s.cfg, s.dcfg, *s.weights,
+                                                               s.loom_weights.get(), s.d_draft_hn,
+                                                               hg, hbinds); !st) return st;
+                if (Status st = compile_capture(hg, hbinds, {s.d_tree_tokens},
+                                                s.dflash2_head_exec, s.dflash2_head_b); !st) return st;
+            } else {
+                if (Status st = build_dflash2_head_graph(s.opset, s.cfg, s.dcfg, *s.draft_weights,
+                                                         s.draft_loom.get(), *s.weights, s.loom_weights.get(),
+                                                         s.d_draft_hn, s.d_prev_id, hg, hbinds); !st) return st;
+                if (Status st = compile_capture(hg, hbinds,
+                                                {s.d_tree_tokens, s.d_tree_parent, s.d_tree_depth, s.d_tree_anc},
+                                                s.dflash2_head_exec, s.dflash2_head_b); !st) return st;
+            }
         }
-        {
+        if (!s.use_muse) {
             Graph cmg;
             std::vector<InputBind> cmbinds;
             if (Status st = build_dflash2_commit_graph(s.opset, s.cfg, s.lfm3_conv_backup,
@@ -11364,7 +11513,7 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             if (Status st = compile_capture(cmg, cmbinds, couts,
                                             s.dflash2_commit_exec, s.dflash2_commit_b); !st) return st;
         }
-        {
+        if (!s.use_muse) {
             GraphBuilder kgb(s.opset, "core", 2);
             Graph kg;
             std::vector<InputBind> kbinds;
@@ -14147,6 +14296,16 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 host_anchor[0] = anchor_tok;
 
                 const auto t_dr0 = std::chrono::steady_clock::now();
+                if (s.h_embed_pin && s.d_emb_block) {
+                    std::string gerr;
+                    if (!s.gather_embed_rows(host_block_tok, static_cast<size_t>(B), s.h_emb_block_pin, gerr) ||
+                        !hip_ok(hipMemcpyAsync(s.d_emb_block, s.h_emb_block_pin,
+                                               static_cast<size_t>(B) * s.h_row_bytes,
+                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 block emb")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "DFlash2 block embed gather failed");
+                    }
+                }
                 if (!hip_ok(hipMemcpyAsync(s.d_block_tok, host_block_tok, static_cast<size_t>(B) * sizeof(int32_t),
                                            hipMemcpyHostToDevice, s.stream), "H2D dflash2 block_tok") ||
                     !hip_ok(hipMemcpyAsync(s.d_block_pos, host_block_pos, static_cast<size_t>(B) * sizeof(int32_t),
@@ -14165,6 +14324,34 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 if (Status st = s.dflash2_head_exec.run(*s.dflash2_head_b, s.stream); !st) {
                     s.clear_prefix_cache_unlocked();
                     return st;
+                }
+                if (s.dflash2_chain) {
+                    if (!hip_ok(hipMemcpyAsync(host_tree_tok, s.d_tree_tokens,
+                                               static_cast<size_t>(B) * sizeof(int32_t),
+                                               hipMemcpyDeviceToHost, s.stream), "D2H dflash2 chain tokens") ||
+                        !hip_ok(hipStreamSynchronize(s.stream), "sync dflash2 chain head")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "DFlash2 chain head D2H/sync failed");
+                    }
+                    host_tree_tok[0] = anchor_tok;
+                    host_tree_par[0] = -1;
+                    for (int64_t i = 1; i < B; ++i) host_tree_par[i] = static_cast<int32_t>(i - 1);
+                    if (!hip_ok(hipMemcpyAsync(s.d_tree_tokens, host_tree_tok,
+                                               static_cast<size_t>(B) * sizeof(int32_t),
+                                               hipMemcpyHostToDevice, s.stream), "H2D dflash2 chain tokens")) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "DFlash2 chain H2D failed");
+                    }
+                    if (s.h_embed_pin && s.d_emb_verify) {
+                        std::string gerr;
+                        if (!s.gather_embed_rows(host_tree_tok, static_cast<size_t>(B), s.h_emb_verify_pin, gerr) ||
+                            !hip_ok(hipMemcpyAsync(s.d_emb_verify, s.h_emb_verify_pin,
+                                                   static_cast<size_t>(B) * s.h_row_bytes,
+                                                   hipMemcpyHostToDevice, s.stream), "H2D dflash2 verify emb")) {
+                            s.clear_prefix_cache_unlocked();
+                            return Status::error(StatusCode::BackendError, "DFlash2 verify embed gather failed");
+                        }
+                    }
                 }
                 const auto t_dr1 = std::chrono::steady_clock::now();
                 out.spec_draft_ms += std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
@@ -14192,27 +14379,35 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                 }
                 if (!hip_ok(hipMemcpyAsync(host_verify_argmax, s.d_verify_argmax,
                                            static_cast<size_t>(B) * sizeof(int32_t),
-                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 verify argmax") ||
-                    !hip_ok(hipMemcpyAsync(host_tree_tok, s.d_tree_tokens,
-                                           static_cast<size_t>(B) * sizeof(int32_t),
-                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree tokens") ||
-                    !hip_ok(hipMemcpyAsync(host_tree_par, s.d_tree_parent,
-                                           static_cast<size_t>(B) * sizeof(int32_t),
-                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree parent") ||
-                    (df2_trace &&
-                     (!hip_ok(hipMemcpyAsync(dbg_depth.data(), s.d_tree_depth,
-                                             static_cast<size_t>(B) * sizeof(int32_t),
-                                             hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree depth") ||
-                      !hip_ok(hipMemcpyAsync(dbg_anc.data(), s.d_tree_anc,
-                                             static_cast<size_t>(B) * sizeof(int32_t),
-                                             hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree anc"))) ||
-                    (sampling_req &&
+                                           hipMemcpyDeviceToHost, s.stream), "D2H dflash2 verify argmax")) {
+                    s.clear_prefix_cache_unlocked();
+                    return Status::error(StatusCode::BackendError, "DFlash2 verify argmax D2H failed");
+                }
+                if (!s.dflash2_chain) {
+                    if (!hip_ok(hipMemcpyAsync(host_tree_tok, s.d_tree_tokens,
+                                               static_cast<size_t>(B) * sizeof(int32_t),
+                                               hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree tokens") ||
+                        !hip_ok(hipMemcpyAsync(host_tree_par, s.d_tree_parent,
+                                               static_cast<size_t>(B) * sizeof(int32_t),
+                                               hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree parent") ||
+                        (df2_trace &&
+                         (!hip_ok(hipMemcpyAsync(dbg_depth.data(), s.d_tree_depth,
+                                                 static_cast<size_t>(B) * sizeof(int32_t),
+                                                 hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree depth") ||
+                          !hip_ok(hipMemcpyAsync(dbg_anc.data(), s.d_tree_anc,
+                                                 static_cast<size_t>(B) * sizeof(int32_t),
+                                                 hipMemcpyDeviceToHost, s.stream), "D2H dflash2 tree anc")))) {
+                        s.clear_prefix_cache_unlocked();
+                        return Status::error(StatusCode::BackendError, "DFlash2 tree D2H failed");
+                    }
+                }
+                if ((sampling_req &&
                      !hip_ok(hipMemcpyAsync(h_dflash_logits.data(), s.d_verify_logits,
                                             static_cast<size_t>(B) * static_cast<size_t>(Vrow) * sizeof(uint16_t),
                                             hipMemcpyDeviceToHost, s.stream), "D2H dflash2 verify logits")) ||
                     !hip_ok(hipStreamSynchronize(s.stream), "sync dflash2 verify")) {
                     s.clear_prefix_cache_unlocked();
-                    return Status::error(StatusCode::BackendError, "DFlash2 verify/tree D2H/sync failed");
+                    return Status::error(StatusCode::BackendError, "DFlash2 verify D2H/sync failed");
                 }
 
                 int accepted_drafts = 0;
@@ -14299,13 +14494,17 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
                     s.clear_prefix_cache_unlocked();
                     return Status::error(StatusCode::BackendError, "DFlash2 commit/compact H2D failed");
                 }
-                if (Status st = s.dflash2_compact_exec.run(*s.dflash2_compact_b, s.stream); !st) {
-                    s.clear_prefix_cache_unlocked();
-                    return st;
+                if (s.dflash2_compact_b) {
+                    if (Status st = s.dflash2_compact_exec.run(*s.dflash2_compact_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
                 }
-                if (Status st = s.dflash2_commit_exec.run(*s.dflash2_commit_b, s.stream); !st) {
-                    s.clear_prefix_cache_unlocked();
-                    return st;
+                if (s.dflash2_commit_b) {
+                    if (Status st = s.dflash2_commit_exec.run(*s.dflash2_commit_b, s.stream); !st) {
+                        s.clear_prefix_cache_unlocked();
+                        return st;
+                    }
                 }
                 for (int64_t i = 0; i < B; ++i) {
                     host_ctx_pos[i] = (i < accepted_rows) ? (p + static_cast<int32_t>(i)) : -1;
@@ -15386,7 +15585,7 @@ Status LoomEngine::profile(size_t prompt_len, ProfileReport& out) {
         run_prof("target verify", s.dflash2_verify_exec, *s.dflash2_verify_b, true);
         run_prof("dflash2 verify lm", s.dflash2_verify_lm_exec, *s.dflash2_verify_lm_b, false);
         run_prof("dflash2 ctx", s.dflash2_ctx_verify_exec, *s.dflash2_ctx_verify_b, false);
-        run_prof("dflash2 commit", s.dflash2_commit_exec, *s.dflash2_commit_b, false);
+        if (s.dflash2_commit_b) run_prof("dflash2 commit", s.dflash2_commit_exec, *s.dflash2_commit_b, false);
         if (s.dflash2_compact_b) run_prof("dflash2 compact", s.dflash2_compact_exec, *s.dflash2_compact_b, false);
     } else if (s.use_draft) {
         if (section_enabled("draft block")) {
