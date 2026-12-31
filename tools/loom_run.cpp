@@ -183,6 +183,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[loom_run] --model <path> is required (use --help for usage)\n");
         return 2;
     }
+    {
+        int child_rc = 0;
+        if (maybe_reexec_single_hip_device(ecfg, child_rc)) return child_rc;
+    }
     if (!prompt_file.empty()) {
         if (prompt_text_set) {
             std::fprintf(stderr, "[loom_run] specify only one of --prompt or --prompt-file\n");

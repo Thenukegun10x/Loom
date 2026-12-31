@@ -40,6 +40,16 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 using namespace loom;
 
 namespace {
@@ -14671,6 +14681,92 @@ std::string LoomEngine::expert_tier_summary() const {
         out += cbuf;
     }
     return out;
+}
+
+bool maybe_reexec_single_hip_device(const EngineConfig& cfg, int& out_exit_code) {
+    out_exit_code = 0;
+#if defined(_WIN32)
+    if (cfg.expert_cache_gb <= 0.0) return false;
+    if (const char* hvd = std::getenv("HIP_VISIBLE_DEVICES"); hvd && hvd[0] != '\0') return false;
+    if (const char* re = std::getenv("LOOM_GPU_REEXEC"); re && re[0] != '\0') return false;
+    if (const char* dis = std::getenv("LOOM_DISABLE_GPU_ISOLATE"); dis && std::strcmp(dis, "1") == 0) return false;
+
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count <= 1) return false;
+
+    std::string dev_name, dev_arch;
+    const int dev_idx = select_hip_device(cfg.target_arch, cfg.device_index, dev_name, dev_arch);
+    if (dev_idx < 0 || dev_idx >= count) return false;
+
+    std::wstring exe_path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size()));
+        if (n == 0) return false;
+        if (n < exe_path.size()) {
+            exe_path.resize(n);
+            break;
+        }
+        if (exe_path.size() >= 32768u) return false;
+        exe_path.resize(exe_path.size() * 2u);
+    }
+
+    const wchar_t* raw_cmd = GetCommandLineW();
+    if (!raw_cmd) return false;
+    std::wstring cmdline(raw_cmd);
+    const std::wstring idx_w = std::to_wstring(dev_idx);
+
+    std::fprintf(stderr,
+                 "[loom] %d HIP devices visible on Windows; re-launching with HIP_VISIBLE_DEVICES=%d (%s) "
+                 "to avoid ROCm WDDM dual-adapter pinned-RAM TDR\n",
+                 count, dev_idx, dev_arch.empty() ? dev_name.c_str() : dev_arch.c_str());
+    std::fflush(stderr);
+
+    if (!SetEnvironmentVariableW(L"HIP_VISIBLE_DEVICES", idx_w.c_str()) ||
+        !SetEnvironmentVariableW(L"LOOM_GPU_REEXEC", L"1")) {
+        (void)SetEnvironmentVariableW(L"HIP_VISIBLE_DEVICES", nullptr);
+        (void)SetEnvironmentVariableW(L"LOOM_GPU_REEXEC", nullptr);
+        return false;
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe_path.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
+                        0, nullptr, nullptr, &si, &pi)) {
+        std::fprintf(stderr, "[loom] warning: single-GPU re-launch failed (win32=%lu); continuing in-process\n",
+                     static_cast<unsigned long>(GetLastError()));
+        (void)SetEnvironmentVariableW(L"HIP_VISIBLE_DEVICES", nullptr);
+        (void)SetEnvironmentVariableW(L"LOOM_GPU_REEXEC", nullptr);
+        return false;
+    }
+
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)) ||
+            !AssignProcessToJobObject(hJob, pi.hProcess)) {
+            CloseHandle(hJob);
+            hJob = nullptr;
+        }
+    }
+
+    (void)SetConsoleCtrlHandler(nullptr, TRUE);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    (void)GetExitCodeProcess(pi.hProcess, &exit_code);
+    (void)SetConsoleCtrlHandler(nullptr, FALSE);
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (hJob) CloseHandle(hJob);
+
+    out_exit_code = static_cast<int>(exit_code);
+    return true;
+#else
+    (void)cfg;
+    return false;
+#endif
 }
 
 } // namespace loom

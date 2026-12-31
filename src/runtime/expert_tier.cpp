@@ -803,6 +803,24 @@ Status ExpertTier::init(const LoomContainer& container, const ModelConfig& cfg,
     n_total = policy_.n_total();
 
     // Enforce Windows WDDM pinned-RAM safety cap (Basalt: 45% of total RAM).
+    // On dual-AMD-adapter Windows boxes (e.g. iGPU + dGPU), ROCm 7.2 maps
+    // hipHostMalloc across all visible adapters and TDRs (rc=719) above ~7.5 GiB.
+#if defined(_WIN32)
+    {
+        int hip_dev_cnt = 0;
+        if (hipGetDeviceCount(&hip_dev_cnt) == hipSuccess && hip_dev_cnt > 1) {
+            constexpr uint64_t kDualGpuPinnedCap = 7ull * 1024ull * 1024ull * 1024ull;
+            if (total_host_bytes > kDualGpuPinnedCap) {
+                return Status::error(
+                    StatusCode::OutOfMemory,
+                    "MoE experts (" + std::to_string(total_host_bytes / (1024 * 1024)) +
+                    " MiB) exceed safe ~7 GiB Windows multi-GPU ROCm pinned-RAM cap (" +
+                    std::to_string(hip_dev_cnt) + " HIP devices visible); "
+                    "set HIP_VISIBLE_DEVICES=<dGPU_index> to avoid WDDM TDR");
+            }
+        }
+    }
+#endif
     const uint64_t total_ram = query_total_host_ram_bytes();
     if (total_ram > 0 && tier_cfg.max_pinned_ram_frac > 0.0) {
         const uint64_t cap = static_cast<uint64_t>(static_cast<double>(total_ram) * tier_cfg.max_pinned_ram_frac);

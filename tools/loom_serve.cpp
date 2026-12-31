@@ -1948,6 +1948,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[loom_serve] --model <path> is required\n");
         return 2;
     }
+    {
+        int child_rc = 0;
+        if (maybe_reexec_single_hip_device(ecfg, child_rc)) return child_rc;
+    }
     if (state.model_id.empty()) {
         state.model_id = std::filesystem::path(ecfg.model_path).stem().string();
     }

@@ -236,4 +236,14 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Windows ROCm dual-adapter workaround: when offloading MoE experts
+// (expert_cache_gb > 0) with HIP_VISIBLE_DEVICES unset and multiple HIP
+// devices visible, re-execs the current executable once with
+// HIP_VISIBLE_DEVICES=<selected_idx> so hipHostMalloc is not double-accounted
+// across iGPU + dGPU (which halves WDDM's cap and triggers TDR/rc=719 above
+// ~7.5 GiB). Returns true when a child process ran (caller should return
+// `out_exit_code`). No-op on single-GPU systems, non-Windows, or when
+// HIP_VISIBLE_DEVICES is already set.
+bool maybe_reexec_single_hip_device(const EngineConfig& cfg, int& out_exit_code);
+
 } // namespace loom
