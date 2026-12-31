@@ -164,9 +164,12 @@ struct PackQuantArgs {
     uint32_t align = kLoomDefaultAlign;
     // Python-compatible mixed-precision policy (non-draft packs).
     bool python_mode = false;
-    std::string attn_dtype = "int4";      // eff: bf16 / int4 / int8
-    std::string dense_dtype = "int4";     // eff: bf16 / int4 / int8
+    std::string attn_dtype = "int4";      // eff: bf16 / int4 / int8 / int3
+    std::string dense_dtype = "int4";     // eff: bf16 / int4 / int8 / int3
     std::string lm_head_dtype = "bf16";   // eff: bf16 / int4 / int8
+    // Easy-mode INT3 (LLOYD3NZ) defaults when `--quant int3[_g32|_g64]`.
+    bool l3_mode = false;
+    uint32_t l3_group_size = 32;
     // Optional per-tensor regex override rules (first match wins).
     std::string quant_rules_path;
     std::vector<QuantRule> quant_rules;
@@ -1084,6 +1087,17 @@ bool py_should_quantize(const std::string& name, const std::vector<int64_t>& sha
     return false;
 }
 
+bool l3_shape_eligible(const std::vector<int64_t>& shape, const PackQuantArgs& qa) {
+    if (shape.size() != 2u) return false;
+    const int64_t k = shape[1];
+    if (k <= 0) return false;
+    const uint32_t g = qa.l3_group_size;
+    if (g != 32u && g != 64u) return false;
+    if ((k % static_cast<int64_t>(g)) != 0) return false;
+    if (qa.rot_block == 128u && (k % 128) != 0) return false;
+    return true;
+}
+
 PyQuantTarget py_target_dtype(const std::string& name, const std::vector<int64_t>& shape,
                               bool quant_lm_head, const PackQuantArgs& qa) {
     if (qa.component_mode) {
@@ -1120,6 +1134,7 @@ PyQuantTarget py_target_dtype(const std::string& name, const std::vector<int64_t
         const bool is_mlp = ends_with(name, ".up_proj.weight") || ends_with(name, ".down_proj.weight");
         const std::string& dt = is_mlp ? qa.dense_dtype : qa.attn_dtype;
         if (dt == "bf16") return PyQuantTarget::Dense;
+        if (dt == "int3") return l3_shape_eligible(shape, qa) ? PyQuantTarget::Lloyd3nz : PyQuantTarget::Dense;
         return dt == "int8" ? PyQuantTarget::Int8 : PyQuantTarget::Int4;
     }
     if (!py_should_quantize(name, shape, quant_lm_head)) return PyQuantTarget::Dense;
@@ -1128,15 +1143,21 @@ PyQuantTarget py_target_dtype(const std::string& name, const std::vector<int64_t
          name.find("v_proj") != std::string::npos || name.find("o_proj") != std::string::npos ||
          name.find("out_proj") != std::string::npos)) {
         if (qa.attn_dtype == "bf16") return PyQuantTarget::Dense;
+        if (qa.attn_dtype == "int3") return l3_shape_eligible(shape, qa) ? PyQuantTarget::Lloyd3nz : PyQuantTarget::Dense;
         return qa.attn_dtype == "int8" ? PyQuantTarget::Int8 : PyQuantTarget::Int4;
     }
-    if (name.find(".experts.") != std::string::npos) return PyQuantTarget::Int4;
+    if (name.find(".experts.") != std::string::npos) {
+        if (qa.dense_dtype == "int3") return l3_shape_eligible(shape, qa) ? PyQuantTarget::Lloyd3nz : PyQuantTarget::Dense;
+        return PyQuantTarget::Int4;
+    }
     if (name.find(".mlp.") != std::string::npos ||
         name.find(".feed_forward.") != std::string::npos ||
         name.find(".conv.") != std::string::npos) {
         if (qa.dense_dtype == "bf16") return PyQuantTarget::Dense;
+        if (qa.dense_dtype == "int3") return l3_shape_eligible(shape, qa) ? PyQuantTarget::Lloyd3nz : PyQuantTarget::Dense;
         return qa.dense_dtype == "int8" ? PyQuantTarget::Int8 : PyQuantTarget::Int4;
     }
+    if (qa.dense_dtype == "int3" && l3_shape_eligible(shape, qa)) return PyQuantTarget::Lloyd3nz;
     return PyQuantTarget::Int4;
 }
 
@@ -1617,14 +1638,15 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         }
         const int64_t n = shp[0];
         const int64_t k = shp[1];
-        const uint32_t eff_g = (rule && rule->has_group_size) ? rule->group_size : 32u;
+        const uint32_t eff_g = (rule && rule->has_group_size) ? rule->group_size
+                                                             : (qa.l3_mode ? qa.l3_group_size : 32u);
         const uint32_t eff_rot_block = (rule && rule->has_rot_block) ? rule->rot_block : qa.rot_block;
         const uint64_t eff_rot_seed = (rule && rule->has_rot_seed) ? rule->rot_seed : qa.rot_seed;
         if (eff_g != 32u && eff_g != 64u) {
-            return Status::error(StatusCode::InvalidArg, unit_name + ": lloyd3nz group_size must be 32 or 64");
+            return Status::error(StatusCode::InvalidArg, unit_name + ": int3 group_size must be 32 or 64");
         }
         if (eff_rot_block != 0u && eff_rot_block != 128u) {
-            return Status::error(StatusCode::InvalidArg, unit_name + ": lloyd3nz rot_block must be 0 or 128");
+            return Status::error(StatusCode::InvalidArg, unit_name + ": int3 rot_block must be 0 or 128");
         }
         if ((k % static_cast<int64_t>(eff_g)) != 0 || (eff_rot_block == 128u && (k % 128) != 0)) {
             return Status::error(StatusCode::InvalidArg, unit_name + ": incompatible K=" + std::to_string(k));
@@ -1922,7 +1944,11 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
             else target = PyQuantTarget::Dense;
         } else {
             const bool quant = py_should_quantize(entries[sg.members[0]].name, base_shape, qa.quant_lm_head);
-            target = quant ? PyQuantTarget::Int4 : PyQuantTarget::Dense;
+            if (quant && qa.dense_dtype == "int3") {
+                target = l3_shape_eligible(base_shape, qa) ? PyQuantTarget::Lloyd3nz : PyQuantTarget::Dense;
+            } else {
+                target = quant ? PyQuantTarget::Int4 : PyQuantTarget::Dense;
+            }
         }
         if (target == PyQuantTarget::Lloyd3nz) {
             if (base_shape.size() != 2u) {
@@ -3420,7 +3446,7 @@ void print_usage() {
         "  --embed-tokenizer            (embeds tokenizer.json + chat_template.jinja)\n"
         "  --embed-graph                (embeds core@v2 decode/prefill GRPH JSON)\n"
         "  --no-checksums               (disable CRC32C)\n"
-        "  --quant <auto|none|int4|int8> (auto=Python-compatible mixed policy; default auto)\n"
+        "  --quant <auto|none|int4|int8|int3|int3_g32|int3_g64> (default auto; int3 = INT3/LLOYD3NZ policy)\n"
         "  --quant-rules <file.json>    (per-tensor regex overrides, alias --tensor-types; first match wins; dtypes bf16|int8|int4|int3|int3_g32|int3_g64)\n"
         "  --attn-dtype <auto|bf16|int4|int8>   (attention projections; default auto)\n"
         "  --dense-dtype <auto|bf16|int4|int8>  (dense MLP projections; default auto)\n"
@@ -4408,9 +4434,19 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (quant_mode != "none" && quant_mode != "int4" && quant_mode != "int8" && quant_mode != "auto") {
-        std::fprintf(stderr, "[loom_pack] --quant must be 'auto', 'none', 'int4', or 'int8'\n");
+    if (quant_mode == "int3-g32") quant_mode = "int3_g32";
+    if (quant_mode == "int3-g64") quant_mode = "int3_g64";
+    const bool quant_mode_int3 = (quant_mode == "int3" || quant_mode == "int3_g32" || quant_mode == "int3_g64");
+    if (quant_mode != "none" && quant_mode != "int4" && quant_mode != "int8" &&
+        quant_mode != "auto" && !quant_mode_int3) {
+        std::fprintf(stderr, "[loom_pack] --quant must be 'auto', 'none', 'int4', 'int8', 'int3', 'int3_g32', or 'int3_g64'\n");
         return 2;
+    }
+    if (quant_mode_int3) {
+        qa.l3_mode = true;
+        if (quant_mode == "int3_g64") qa.l3_group_size = 64u;
+        else if (quant_mode == "int3_g32") qa.l3_group_size = 32u;
+        else qa.l3_group_size = (qa.group_size == 64u) ? 64u : 32u;
     }
     auto valid_dtype_arg = [](const std::string& s) {
         return s == "auto" || s == "int4" || s == "int8" || s == "bf16";
@@ -4739,6 +4775,7 @@ int main(int argc, char** argv) {
         }
         auto resolve_eff = [&](const std::string& arg, const std::string& auto_val) -> std::string {
             if (arg != "auto") return arg;
+            if (quant_mode_int3) return "int3";
             if (quant_mode == "int4") return "int4";
             if (quant_mode == "int8") return "int8";
             return auto_val;
@@ -4750,6 +4787,8 @@ int main(int argc, char** argv) {
             qa.lm_head_dtype = lm_head_dtype_arg;
         } else if (model_type == "zaya" || model_type == "lfm2_moe" || qa.is_dory2) {
             qa.lm_head_dtype = "int8";
+        } else if (quant_mode_int3) {
+            qa.lm_head_dtype = qa.quant_lm_head ? "int8" : "bf16";
         } else if (quant_mode == "int4") {
             qa.lm_head_dtype = qa.quant_lm_head ? "int4" : "bf16";
         } else if (quant_mode == "int8") {
@@ -5478,8 +5517,8 @@ int main(int argc, char** argv) {
         if (python_mode) {
             std::printf("[loom_pack] mixed auto: attn=%s dense=%s lm_head=%s rot=%u g=%u q=[%d,7] clip=%d rules=%zu (%llu quantized)\n",
                         qa.attn_dtype.c_str(), qa.dense_dtype.c_str(), qa.lm_head_dtype.c_str(),
-                        qa.rot_block, qa.group_size, qa.qmin, qa.mse_clip ? 1 : 0,
-                        qa.quant_rules.size(),
+                        qa.rot_block, quant_mode_int3 ? qa.l3_group_size : qa.group_size,
+                        qa.qmin, qa.mse_clip ? 1 : 0, qa.quant_rules.size(),
                         static_cast<unsigned long long>(plan.q_count));
         } else if (quant_i8) {
             std::printf("[loom_pack] INT8 %llu matrices @ %.3f bpw, per-channel\n",

@@ -1030,5 +1030,31 @@ int main(int argc, char** argv) {
         check_bad_rules("none", "[{\"pattern\": \"q_proj\", \"dtype\": \"int8\"}]", "none");
     }
 
+    // --- 5. Easy INT3 modes: --quant int3_g32 / int3_g64.
+    for (const auto& [qmode, gexp] : std::vector<std::pair<std::string, uint32_t>>{
+             {"int3_g32", 32u}, {"int3_g64", 64u}}) {
+        const std::filesystem::path out_path = root / ("packed_" + qmode + ".loom");
+        const std::vector<std::string> args = {
+            "--model-dir", model_dir.string(), "--out", out_path.string(),
+            "--quant", qmode, "--no-checksums",
+        };
+        const int rc = run_packer(packer_exe, args);
+        CHECK(rc == 0);
+        LoomContainer c;
+        Status st = LoomContainer::open_file(out_path.string(), c);
+        CHECK(st.is_ok());
+        if (!st.is_ok()) continue;
+        const LoomTensorEntry* qw = find_entry(c, "model.layers.0.self_attn.q_proj.weight");
+        CHECK(qw && qw->raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ));
+        const LoomQuantEntry* qe = c.find_quant_for_tensor("model.layers.0.self_attn.q_proj.weight");
+        CHECK(qe && qe->group_size == gexp);
+        const LoomTensorEntry* ew = find_entry(c, "model.layers.0.mlp.experts.gate_proj.weight");
+        CHECK(ew && ew->raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ));
+        const LoomQuantEntry* ee = c.find_quant_for_tensor("model.layers.0.mlp.experts.gate_proj.weight");
+        CHECK(ee && ee->group_size == gexp);
+        CHECK(c.find_quant_for_tensor("model.embed_tokens.weight") == nullptr);
+        CHECK(c.find_quant_for_tensor("lm_head.weight") == nullptr);
+    }
+
     TEST_MAIN_END();
 }
