@@ -848,7 +848,8 @@ int main() {
     // Prefill WMMA: aligned & tail M/N, both g32/g64, rot=0/128, smooth=0/1.
     run_case(opset, kernels, stream, 33, 70, 256, 32, 0, true, "flydsl_lloyd3nz_wmma_g32_bf16");
     run_case(opset, kernels, stream, 64, 128, 512, 32, 128, true, "flydsl_lloyd3nz_wmma_g32_bf16");
-    run_case(opset, kernels, stream, 128, 256, 2048, 32, 128, false, "flydsl_lloyd3nz_wmma_g32_bf16");
+    run_case(opset, kernels, stream, 128, 256, 2048, 32, 128, false, "flydsl_lloyd3nz_wmma_g32_bm128_bf16");
+    run_case(opset, kernels, stream, 128, 128, 8192, 32, 128, false, "flydsl_lloyd3nz_wmma_g32_bm128_bn128_bf16");
     run_case(opset, kernels, stream, 33, 70, 192, 64, 0, true, "flydsl_lloyd3nz_wmma_g64_bf16");
     run_case(opset, kernels, stream, 64, 128, 512, 64, 128, true, "flydsl_lloyd3nz_wmma_g64_bf16");
     run_case(opset, kernels, stream, 16, 100, 256, 64, 128, false, "flydsl_lloyd3nz_wmma_g64_bf16");

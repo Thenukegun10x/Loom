@@ -6000,9 +6000,17 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
         k_n = tmp[0];
 
         const TensorDesc kv_desc = kv.layer_kv_desc(l);
-        uint32_t kc = 0, vc = 0;
+        const bool kv_i8 = kv.is_int8();
+        uint32_t kc = 0, vc = 0, ks = 0, vs = 0;
         if (Status st = bind_in("l" + std::to_string(l) + ".k_cache", kv_desc, kv.layer_k(l), kc); !st) return st;
         if (Status st = bind_in("l" + std::to_string(l) + ".v_cache", kv_desc, kv.layer_v(l), vc); !st) return st;
+        if (kv_i8) {
+            const TensorDesc kvs_desc = kv.layer_kv_scale_desc(l);
+            if (Status st = bind_in("l" + std::to_string(l) + ".k_scale", kvs_desc,
+                                    kv.layer_k_scale(l), ks); !st) return st;
+            if (Status st = bind_in("l" + std::to_string(l) + ".v_scale", kvs_desc,
+                                    kv.layer_v_scale(l), vs); !st) return st;
+        }
 
         uint32_t q_attn = q_n;
         if (use_rope) {
@@ -6011,12 +6019,26 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
             ra.set("interleaved", false);
             ra.set("ring", ring);
             std::vector<uint32_t> qro;
-            if (Status st = gb.add_node("core", "rope_kv_append",
-                                        {q_n, k_n, v3, cos_t, sin_t, pos_ids, kc, vc}, 1, ra, {}, qro); !st) return st;
+            if (kv_i8) {
+                if (Status st = gb.add_node("core", "rope_kv_append_i8",
+                                            {q_n, k_n, v3, cos_t, sin_t, pos_ids, kc, vc, ks, vs},
+                                            1, ra, {}, qro); !st) return st;
+            } else {
+                if (Status st = gb.add_node("core", "rope_kv_append",
+                                            {q_n, k_n, v3, cos_t, sin_t, pos_ids, kc, vc},
+                                            1, ra, {}, qro); !st) return st;
+            }
             q_attn = qro[0];
         } else {
             std::vector<uint32_t> no_out;
-            if (Status st = gb.add_node("core", "kv_append", {k_n, v3, kc, vc, pos_ids}, 0, AttrMap{}, {}, no_out); !st) return st;
+            if (kv_i8) {
+                AttrMap ka;
+                ka.set("ring", ring);
+                if (Status st = gb.add_node("core", "kv_append_i8",
+                                            {k_n, v3, kc, vc, ks, vs, pos_ids}, 0, ka, {}, no_out); !st) return st;
+            } else {
+                if (Status st = gb.add_node("core", "kv_append", {k_n, v3, kc, vc, pos_ids}, 0, AttrMap{}, {}, no_out); !st) return st;
+            }
         }
 
         AttrMap sa;
@@ -6025,7 +6047,12 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
         sa.set("sliding_window", is_sliding ? static_cast<int64_t>(cfg.sliding_window_size) : static_cast<int64_t>(0));
         sa.set("ring", ring);
         uint32_t attn3 = 0;
-        if (Status st = gb.add_node("core", "sdpa_kv", {q_attn, kc, vc, seq_len}, 1, sa, {}, tmp); !st) return st;
+        if (kv_i8) {
+            if (Status st = gb.add_node("core", "sdpa_kv_i8",
+                                        {q_attn, kc, vc, ks, vs, seq_len}, 1, sa, {}, tmp); !st) return st;
+        } else {
+            if (Status st = gb.add_node("core", "sdpa_kv", {q_attn, kc, vc, seq_len}, 1, sa, {}, tmp); !st) return st;
+        }
         attn3 = tmp[0];
 
         uint32_t attn_flat = 0;
@@ -9493,9 +9520,6 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
         return Status::error(StatusCode::Unsupported, "LFM2 MoE currently requires head_dim in {64, 128}");
     }
     if (s.use_muse) {
-        if (s.eng_cfg.kv_dtype == "int8" || s.eng_cfg.kv_dtype == "i8") {
-            return Status::error(StatusCode::Unsupported, "Muse Glimmer currently requires --kv-dtype bf16");
-        }
         if (!s.eng_cfg.draft_model_path.empty()) {
             return Status::error(StatusCode::Unsupported, "Muse Glimmer draft companions are not supported yet");
         }

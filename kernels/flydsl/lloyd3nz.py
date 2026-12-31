@@ -352,18 +352,30 @@ def make_lloyd3nz_linear_gemv_launcher(dtype_str: str = "bf16", group_size: int 
     return launch, sample_args
 
 
-def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int = 32):
-    """RDNA4 BF16 WMMA prefill/batched kernel for LLOYD3NZ (g32 or g64): BM=64, BN=64, BK=32."""
+def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int = 32,
+                                       bm: int = 64, bn: int = 64):
+    """RDNA4 BF16 WMMA prefill/batched kernel for LLOYD3NZ (g32 or g64): BM/BN 64 or 128, BK=32."""
     assert dtype_str == "bf16"
     assert group_size in (32, 64)
-    BM = 64
-    BN = 64
+    assert bm in (64, 128) and bn in (64, 128)
+    assert bm * bn <= 128 * 128
+    BM = bm
+    BN = bn
     BK = 32
     REG_M = 2
     REG_N = 2
-    WAVES_M = 2
-    WAVES_N = 2
-    NTHR = WAVES_M * WAVES_N * 32  # 128
+    WAVES_M = BM // (REG_M * 16)
+    WAVES_N = BN // (REG_N * 16)
+    NTHR = WAVES_M * WAVES_N * 32  # 128 (64x64), 256 (64x128/128x64) or 512 (128x128)
+    assert NTHR <= 512
+    B_THREADS = NTHR // BN          # threads decoding one B row
+    assert B_THREADS in (2, 4)
+    Q_SPLIT = B_THREADS // 2        # q_loc groups split per row half
+    Q_LOCS = 4 // Q_SPLIT           # q_loc iterations per thread
+    B_WORDS = Q_LOCS * 2            # int32 (BF16x2) outputs per thread
+    A_ROW_STEP = NTHR // 4          # rows per A staging iteration (4 x int32x4 per row)
+    A_ITERS = BM // A_ROW_STEP
+    assert A_ITERS >= 1
     BK_W2 = BK // 2                # 16 int32 (BF16x2)
     PAD = 4                        # 16B-aligned stride (20 int32 = 80 B)
     A_STRIDE = BK_W2 + PAD         # 20
@@ -424,15 +436,17 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
         zero_i4 = fx.Vector.from_elements([z, z, z, z], fx.Int32)
         zero_f8 = fx.Vector.from_elements([zf] * 8, fx.Float32)
 
-        # A load mapping: 128 threads x 2 iters -> 64 rows x 4 int32x4 cols (16 int32 = 32 BF16)
+        # A load mapping: NTHR threads x A_ITERS -> BM rows x 4 int32x4 cols (16 int32 = 32 BF16)
         a_r0 = _shrui_i32(tid, 2)
         a_c_v4 = tid & fx.Int32(3)
         a_c_i32 = a_c_v4 * fx.Int32(4)
 
-        # B load mapping: 128 threads -> 64 rows x 2 halves (16 weights/thread = 8 int32 = 2x int32x4)
-        b_r = _shrui_i32(tid, 1)
-        b_half = tid & fx.Int32(1)
-        b_col_i32 = b_half * fx.Int32(8)
+        # B load mapping: NTHR threads -> BN rows x B_THREADS parts/row.
+        b_r = tid // fx.Int32(B_THREADS)
+        b_part = tid % fx.Int32(B_THREADS)
+        b_half = b_part // fx.Int32(Q_SPLIT)
+        q_off = (b_part % fx.Int32(Q_SPLIT)) * fx.Int32(Q_LOCS)
+        b_col_i32 = b_part * fx.Int32(B_WORDS)
         m3 = fx.Int32(0x03030303)
         m1 = fx.Int32(0x01010101)
         mask_lo2 = fx.Int32(3)
@@ -440,8 +454,8 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
 
         def _tile_body(kt, st):
             # Stage A tile [BM, BK] -> a_lds
-            for it in range_constexpr(2):
-                r_loc = a_r0 + fx.Int32(it * 32)
+            for it in range_constexpr(A_ITERS):
+                r_loc = a_r0 + fx.Int32(it * A_ROW_STEP)
                 r_glob = m_base + r_loc
                 if_a = scf.IfOp((r_glob < M).ir_value(), [zero_i4.ir_value().type], has_else=True)
                 with ir.InsertionPoint(if_a.then_block):
@@ -462,10 +476,11 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
                 w2 = W[wb + fx.Int32(2)]
                 sc = _load_e4m3_f32(WS, nr_glob * ws_row_bytes + _shrui_i32(kt, shift_g))
                 out_words = []
-                for q_loc in range_constexpr(4):
-                    q_sh = q_loc * 2
-                    m4 = (_shrui_i32(mw, q_sh) if q_sh > 0 else mw) & m3
-                    q_s = b_half * fx.Int32(4) + fx.Int32(q_loc)
+                for ql in range_constexpr(Q_LOCS):
+                    q_loc = q_off + fx.Int32(ql)
+                    q_sh = q_loc * fx.Int32(2)
+                    m4 = _shrui_i32(mw, q_sh) & m3
+                    q_s = b_half * fx.Int32(4) + q_loc
                     s4 = _shrui_i32(w2, q_s) & m1
                     f_vals = []
                     for bi in range_constexpr(4):
@@ -474,16 +489,17 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
                         f_vals.append(_lut4_signed_f32(mi, si, c0, c1, c2, c3) * sc)
                     out_words.append(_pack_bf16x2_rne(f_vals[0], f_vals[1]))
                     out_words.append(_pack_bf16x2_rne(f_vals[2], f_vals[3]))
-                bp_base.store(fx.Vector.from_elements(out_words[:4], fx.Int32).ir_value())
-                (bp_base + fx.Int32(4)).store(fx.Vector.from_elements(out_words[4:], fx.Int32).ir_value())
+                for vi in range_constexpr(B_WORDS // 4):
+                    (bp_base + fx.Int32(vi * 4)).store(
+                        fx.Vector.from_elements(out_words[vi * 4:(vi + 1) * 4], fx.Int32).ir_value())
 
             if_b = scf.IfOp(in_n.ir_value(), [], has_else=True)
             with ir.InsertionPoint(if_b.then_block):
                 _dec_b()
                 scf.yield_([])
             with ir.InsertionPoint(if_b.else_block):
-                bp_base.store(zero_i4.ir_value())
-                (bp_base + fx.Int32(4)).store(zero_i4.ir_value())
+                for vi in range_constexpr(B_WORDS // 4):
+                    (bp_base + fx.Int32(vi * 4)).store(zero_i4.ir_value())
                 scf.yield_([])
 
             _wg_barrier()

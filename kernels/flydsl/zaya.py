@@ -1419,7 +1419,7 @@ def make_sdpa_kv_wmma_launcher(
         Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
         Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
         HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
-        sliding_w: fx.Int32,
+        sliding_w: fx.Int32, ring: fx.Int32,
     ):
         blk_x = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -1444,7 +1444,8 @@ def make_sdpa_kv_wmma_launcher(
         q_h = hkv * G + (row_safe - q_m * G)
 
         S_k = SEQ_LEN[0]
-        s_clamped = fx.min(fx.max(S_k, fx.Int32(0)), KV_CAP)
+        s_raw = fx.max(S_k, fx.Int32(0))
+        s_clamped = (ring != 0).select(s_raw, fx.min(s_raw, KV_CAP))
         kv_start = (causal != fx.Int32(0)).select(fx.max(s_clamped - M, fx.Int32(0)), fx.Int32(0))
         q_abs = kv_start + q_m
         q_hi = (causal != fx.Int32(0)).select(fx.min(q_abs + fx.Int32(1), s_clamped), s_clamped)
@@ -1514,7 +1515,8 @@ def make_sdpa_kv_wmma_launcher(
                         c8 = vid % fx.Int32(16)
                         raw = base_row + tk
                         kv_r = (raw < t_end).select(raw, last_vc)
-                        src = (kv_r * HKV + hkv) * fx.Int32(16) + c8
+                        slot = (ring != 0).select(kv_r % KV_CAP, kv_r)
+                        src = (slot * HKV + hkv) * fx.Int32(16) + c8
                         fx.copy(kv_atom, fx.slice(kc_div, (None, src)), kr[st])
                         fx.copy(kv_atom, fx.slice(vc_div, (None, src)), vr[st])
 
@@ -1636,13 +1638,13 @@ def make_sdpa_kv_wmma_launcher(
         Q: fx.Pointer, K: fx.Pointer, V: fx.Pointer, SEQ_LEN: fx.Pointer,
         Y: fx.Pointer, M: fx.Int32, KV_CAP: fx.Int32,
         HQ: fx.Int32, HKV: fx.Int32, scale: fx.Float32, causal: fx.Int32,
-        sliding_w: fx.Int32,
+        sliding_w: fx.Int32, ring: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         G = HQ // HKV
         q_blks = (M * G + fx.Int32(q_per_cta - 1)) // fx.Int32(q_per_cta)
         _sdpa_kv_wmma_kernel(
-            Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal, sliding_w
+            Q, K, V, SEQ_LEN, Y, M, KV_CAP, HQ, HKV, scale, causal, sliding_w, ring
         ).launch(grid=(q_blks * HKV, 1, 1), block=(block_size, 1, 1), stream=stream)
 
     def sample_args():
@@ -1651,7 +1653,7 @@ def make_sdpa_kv_wmma_launcher(
             p(fx.BFloat16), p(fx.BFloat16), p(fx.BFloat16), p(fx.Int32),
             p(fx.BFloat16), fx.Int32(768), fx.Int32(4096),
             fx.Int32(16), fx.Int32(4), fx.Float32(0.0883883476), fx.Int32(1), fx.Int32(0),
-            fx.Stream(None),
+            fx.Int32(0), fx.Stream(None),
         )
 
     return launch, sample_args

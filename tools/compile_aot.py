@@ -259,10 +259,11 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t M = static_cast<int32_t>(kd.dims[0]);
     const int32_t HKV = static_cast<int32_t>(kc.dims[1]);
     const int32_t KV_CAP = static_cast<int32_t>(kc.dims[0]);
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     if (M == 0) return Status::ok();
     const int32_t rc = {sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
-        M, HKV, KV_CAP, ctx.stream);
+        M, HKV, KV_CAP, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -278,11 +279,13 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
     const int32_t HKV = static_cast<int32_t>(kc.dims[1]);
     const int32_t KV_CAP = static_cast<int32_t>(kc.dims[0]);
+    const int32_t ROPE_CAP = static_cast<int32_t>(ctx.inputs[3].dims[0]);
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     if (M == 0) return Status::ok();
     const int32_t rc = {sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
         bufs[6], bufs[7], bufs[8], bufs[9], bufs[ctx.num_inputs],
-        M, HQ, HKV, KV_CAP, ctx.stream);
+        M, HQ, HKV, KV_CAP, ROPE_CAP, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -825,9 +828,10 @@ static Status launch_loom_decode_i8_pair_bf16(void* const* bufs, const LaunchCon
     void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
 
     const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     int32_t rc = {sk_sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ctx.stream);
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_decode_i8 splitk failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -890,9 +894,10 @@ static Status launch_loom_decode_i8_g4_pair_bf16(void* const* bufs, const Launch
     void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
 
     const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     int32_t rc = {sk4_sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ctx.stream);
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_decode_i8_g4 splitk failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -955,9 +960,10 @@ static Status launch_loom_decode_i8_g3_pair_bf16(void* const* bufs, const Launch
     void* p_l = ws ? static_cast<void*>(ws + acc_elems + ml_elems) : out_ptr;
 
     const int32_t sliding_w = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     int32_t rc = {sk3_sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ctx.stream);
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_decode_i8_g3 splitk failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -1052,6 +1058,38 @@ static Status launch_loom_prefill_i8_kv_i8_pair_bf16(void* const* bufs, const La
         M, KV, s_pad, HQ, HKV, causal, n_q_tiles, swizzle, sm_scale_log2, has_seq_len, sliding_w, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "loom_prefill_i8 attn (kv_i8) failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+""")
+    if "flydsl_sdpa_kv_i8_tiled_bf16" in entry_ids:
+        t_sym = f"loom_aot_flydsl_sdpa_kv_i8_tiled_bf16_{arch}"
+        parts.append(f"""
+static Status launch_flydsl_sdpa_kv_i8_tiled_bf16(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& qd = ctx.inputs[0];
+    const TensorDesc& kd = ctx.inputs[1];
+    const int32_t M = static_cast<int32_t>(qd.dims[0]);
+    const int32_t HQ = static_cast<int32_t>(qd.dims[1]);
+    const int32_t KV_CAP = static_cast<int32_t>(kd.dims[0]);
+    const int32_t HKV = static_cast<int32_t>(kd.dims[1]);
+    if (M == 0 || KV_CAP == 0) return Status::ok();
+    const double attr_scale = ctx.attrs->get_f64("scale", 0.0);
+    const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
+                                         : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
+    const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
+    const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
+    int32_t has_seq_len = 0;
+    void* seq_len_ptr = bufs[0];
+    if (ctx.num_inputs == 6 && ctx.inputs[5].dtype == DType::INT32) {{
+        has_seq_len = 1;
+        seq_len_ptr = bufs[5];
+    }}
+    const int32_t rc = {t_sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], seq_len_ptr, bufs[ctx.num_inputs],
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ring, has_seq_len, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "sdpa_kv_i8 tiled failed (rc=" + std::to_string(rc) + ")");
     }}
     return Status::ok();
 }}
@@ -1196,6 +1234,7 @@ def _emit_kv_i8_reg(entry_ids: set, arch: str) -> str:
             if (qd.dtype != DType::BF16 || kd.dtype != DType::INT8) return false;
             if (qd.rank != 3 || kd.rank != 3 || qd.dims[2] != 128 || qd.dims[0] < 1) return false;
             if (kd.dims[0] < 1 || qd.dims[0] > kd.dims[0]) return false;
+            if (q.attrs && q.attrs->get_bool("ring", false)) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             return hkv > 0 && (hq % hkv) == 0;
@@ -1209,6 +1248,37 @@ def _emit_kv_i8_reg(entry_ids: set, arch: str) -> str:
         ke.launch = launch_loom_prefill_i8_kv_i8_pair_bf16;
         ke.init_module = init_loom_prefill_i8_kv_i8_pair_bf16;
         ke.unload_module = unload_loom_prefill_i8_kv_i8_pair_bf16;
+        if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
+    }}""")
+    if "flydsl_sdpa_kv_i8_tiled_bf16" in entry_ids:
+        parts.append(f"""    if (const OpSchema* s = opset.resolve("core", "sdpa_kv_i8", 2)) {{
+        KernelEntry ke;
+        ke.op_id = s->id;
+        ke.op_qualified_name = s->qualified_name();
+        ke.variant_id = "flydsl_sdpa_kv_i8_tiled_bf16";
+        ke.arch = "{arch}";
+        ke.backend = Backend::FlyDsl;
+        ke.device = DeviceType::Hip;
+        ke.input_dtypes = {{DType::BF16, DType::INT8, DType::INT8, DType::FP16, DType::FP16, DType::INT32}};
+        ke.output_dtypes = {{DType::BF16}};
+        ke.hip_graph_safe = true;
+        ke.priority = 230;
+        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 5 && q.inputs->size() != 6) || !q.outputs || q.outputs->empty()) return false;
+            const TensorDesc& qd = (*q.inputs)[0];
+            const TensorDesc& kd = (*q.inputs)[1];
+            if (qd.dtype != DType::BF16 || kd.dtype != DType::INT8) return false;
+            if ((*q.outputs)[0].dtype != DType::BF16) return false;
+            if (qd.rank != 3 || kd.rank != 3 || qd.dims[2] != 128 || kd.dims[2] != 128) return false;
+            if (kd.dims[0] < 1 || qd.dims[0] < 1) return false;
+            if (!q.attrs || !q.attrs->get_bool("ring", false)) return false;
+            const int64_t hq = qd.dims[1];
+            const int64_t hkv = kd.dims[1];
+            return hkv > 0 && (hq % hkv) == 0 && ((hq / hkv) % 4) == 0;
+        }};
+        ke.launch = launch_flydsl_sdpa_kv_i8_tiled_bf16;
+        ke.init_module = init_flydsl_sdpa_kv_i8_tiled_bf16;
+        ke.unload_module = unload_flydsl_sdpa_kv_i8_tiled_bf16;
         if (Status st = kernels.register_kernel(std::move(ke)); !st) return st;
     }}""")
     return "\n".join(parts)
@@ -5087,10 +5157,11 @@ static Status launch_flydsl_sdpa_kv_wmma_bf16(void* const* bufs, const LaunchCon
                                          : (1.0f / std::sqrt(static_cast<float>(qd.dims[2])));
     const int32_t causal = ctx.attrs->get_bool("causal", true) ? 1 : 0;
     const int32_t sliding_window = static_cast<int32_t>(ctx.attrs->get_i64("sliding_window", 0));
+    const int32_t ring = ctx.attrs->get_bool("ring", false) ? 1 : 0;
     const int32_t oi = static_cast<int32_t>(ctx.num_inputs);
     const int32_t rc = {sym("flydsl_sdpa_kv_wmma_bf16")}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[oi],
-        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ctx.stream);
+        M, KV_CAP, HQ, HKV, scale, causal, sliding_window, ring, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) return Status::error(StatusCode::BackendError, "sdpa_kv wmma failed");
     return Status::ok();
 }}
@@ -5765,7 +5836,6 @@ def _emit_zaya_reg(entry_ids: set, arch: str) -> str:
             if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
             if (qd.dims[0] < 64 || qd.dims[2] != 128 || !kd.same_shape(vd) || kd.dims[2] != 128) return false;
             if (q.attrs && !q.attrs->get_bool("tiled", true)) return false;
-            if (q.attrs && q.attrs->get_bool("ring", false)) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             return hkv > 0 && (hq % hkv) == 0;
@@ -8039,8 +8109,16 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
         }};
 """
         if e.get("factory") in ("lloyd3nz_linear_gemv", "lloyd3nz_linear_wmma"):
-            g_val = int(e.get("_active_params", e.get("params", {})).get("group_size", 32))
-            m_cond = "x.dims[0] >= 16" if e.get("factory") == "lloyd3nz_linear_wmma" else "x.dims[0] >= 1"
+            act_p = e.get("_active_params", e.get("params", {}))
+            g_val = int(act_p.get("group_size", 32))
+            if e.get("factory") == "lloyd3nz_linear_wmma":
+                bm_v = int(act_p.get("bm", 64))
+                bn_v = int(act_p.get("bn", 64))
+                m_cond = f"x.dims[0] >= {16 if bm_v <= 64 else bm_v}"
+                if bn_v >= 128:
+                    m_cond += f" && x.dims.size() >= 2 && x.dims[1] >= {int(act_p.get('bn128_min_k', 8192))}"
+            else:
+                m_cond = "x.dims[0] >= 1"
             pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
             if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->size() != 1) return false;
             const TensorDesc& x = (*q.inputs)[0];

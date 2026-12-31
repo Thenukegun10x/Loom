@@ -329,6 +329,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     rkv8.attrs = {
         {"head_dim", AttrKind::I64, false, true, static_cast<int64_t>(128)},
         {"interleaved", AttrKind::Bool, false, true, false},
+        {"ring", AttrKind::Bool, false, true, false},
     };
     rkv8.flags = OpFlags::HipGraphSafe; // Mutates k_cache/v_cache/k_scale/v_scale in-place.
     rkv8.verify = [](const OpCallView& c) {
@@ -391,6 +392,7 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         {"scale", AttrKind::F64, false, true, 0.0},
         {"causal", AttrKind::Bool, false, true, true},
         {"sliding_window", AttrKind::I64, false, true, int64_t{0}},
+        {"ring", AttrKind::Bool, false, true, false},
     };
     sdpa8.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
     sdpa8.verify = [](const OpCallView& c) {
@@ -444,6 +446,9 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         {"k_scale", dtype_bit(DType::FP16), false, true},
         {"v_scale", dtype_bit(DType::FP16), false, true},
         {"pos_ids", dtype_bit(DType::INT32), false, false},
+    };
+    kva8.attrs = {
+        {"ring", AttrKind::Bool, false, true, false},
     };
     kva8.flags = OpFlags::HipGraphSafe; // Not Pure: mutates k_cache/v_cache/scales in-place.
     kva8.verify = [](const OpCallView& c) {

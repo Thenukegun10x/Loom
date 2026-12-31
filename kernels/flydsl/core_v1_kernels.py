@@ -1752,6 +1752,7 @@ from kv_i8 import (
     make_loom_prefill_kv_pack_i8_launcher,
     make_loom_prefill_kv_stats_i8_launcher,
     make_rope_kv_append_i8_launcher,
+    make_sdpa_kv_i8_tiled_launcher,
 )
 from linear_i4_w4a8 import (
     make_act_rwht_quant_a8_g_launcher,
@@ -2028,6 +2029,7 @@ FACTORIES = {
     "lfm3_audio_shortconv": make_lfm3_audio_shortconv_launcher,
     "lfm3_audio_sdpa": make_lfm3_audio_sdpa_launcher,
     "sdpa_kv_tiled": make_sdpa_kv_tiled_launcher,
+    "sdpa_kv_i8_tiled": make_sdpa_kv_i8_tiled_launcher,
     "sdpa_kv_wmma": make_sdpa_kv_wmma_launcher,
     "sdpa_kv_sf": make_sdpa_kv_sf_launcher,
     "sdpa_kv_sf_wmma": make_sdpa_kv_sf_wmma_launcher,
