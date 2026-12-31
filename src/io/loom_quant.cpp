@@ -1,6 +1,7 @@
 #include "loom/loom_quant.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -689,6 +690,459 @@ Status int8_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64
             const int64_t r1 = (rows * (t + 1)) / nt;
             worker(r0, r1);
         });
+    }
+    return Status::ok();
+}
+
+namespace {
+
+const std::array<float, 127>& e4m3fn_pos_table() {
+    static const std::array<float, 127> kVals = [] {
+        std::array<float, 127> t{};
+        for (uint32_t c = 0; c < 127u; ++c) {
+            const uint32_t exp = (c >> 3) & 0x0Fu;
+            const uint32_t mant = c & 0x07u;
+            if (exp == 0u) {
+                t[c] = std::ldexp(static_cast<float>(mant), -9);
+            } else {
+                t[c] = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, static_cast<int>(exp) - 7);
+            }
+        }
+        return t;
+    }();
+    return kVals;
+}
+
+inline uint8_t round_e4m3fn_pos_nonzero(float v) {
+    const auto& vals = e4m3fn_pos_table();
+    if (std::isnan(v) || v <= vals[1]) return 1u;
+    if (!std::isfinite(v) || v >= vals[126]) return 126u;
+    size_t lo = 1u;
+    size_t hi = 126u;
+    while (hi - lo > 1u) {
+        const size_t mid = (lo + hi) >> 1;
+        if (vals[mid] <= v) lo = mid;
+        else hi = mid;
+    }
+    return ((vals[hi] - v) < (v - vals[lo])) ? static_cast<uint8_t>(hi) : static_cast<uint8_t>(lo);
+}
+
+inline uint64_t splitmix64_next(uint64_t& state) {
+    state += 0x9E3779B97F4A7C15ull;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+inline uint32_t assign_pos4(float mag, const float mid[3]) {
+    uint32_t idx = 0u;
+    if (mag > mid[0]) idx = 1u;
+    if (mag > mid[1]) idx = 2u;
+    if (mag > mid[2]) idx = 3u;
+    return idx;
+}
+
+std::array<float, 4> fit_lloyd_positive4(std::vector<float>& samples, uint32_t iters) {
+    std::array<float, 4> centers = {1e-6f, 1e-6f, 1e-6f, 1e-6f};
+    if (samples.empty()) return centers;
+    std::sort(samples.begin(), samples.end());
+    const size_t n = samples.size();
+    for (size_t c = 0; c < 4u; ++c) {
+        const double q = (static_cast<double>(c) + 0.5) / 4.0;
+        const double pos = q * static_cast<double>(n - 1u);
+        const size_t lo = static_cast<size_t>(std::floor(pos));
+        const size_t hi = std::min(lo + 1u, n - 1u);
+        const double frac = pos - static_cast<double>(lo);
+        const float v = static_cast<float>(static_cast<double>(samples[lo]) * (1.0 - frac) +
+                                           static_cast<double>(samples[hi]) * frac);
+        centers[c] = std::max(v, 1e-6f);
+    }
+    for (size_t c = 1; c < 4u; ++c) {
+        if (centers[c] < centers[c - 1u]) centers[c] = centers[c - 1u];
+    }
+    for (uint32_t it = 0; it < iters; ++it) {
+        const float m0 = 0.5f * (centers[0] + centers[1]);
+        const float m1 = 0.5f * (centers[1] + centers[2]);
+        const float m2 = 0.5f * (centers[2] + centers[3]);
+        double sums[4] = {0.0, 0.0, 0.0, 0.0};
+        uint64_t counts[4] = {0u, 0u, 0u, 0u};
+        for (float v : samples) {
+            uint32_t idx = 0u;
+            if (v > m0) idx = 1u;
+            if (v > m1) idx = 2u;
+            if (v > m2) idx = 3u;
+            sums[idx] += static_cast<double>(v);
+            ++counts[idx];
+        }
+        for (size_t c = 0; c < 4u; ++c) {
+            if (counts[c] > 0u) {
+                centers[c] = std::max(static_cast<float>(sums[c] / static_cast<double>(counts[c])), 1e-6f);
+            }
+        }
+        for (size_t c = 1; c < 4u; ++c) {
+            if (centers[c] < centers[c - 1u]) centers[c] = centers[c - 1u];
+        }
+    }
+    return centers;
+}
+
+inline void quantize_lloyd3nz_row(const float* frow, int64_t k, uint32_t group_size,
+                                  uint32_t ls_iters, const std::array<float, 4>& cb,
+                                  uint32_t* packed_row, uint8_t* scales_row) {
+    const float mid[3] = {
+        0.5f * (cb[0] + cb[1]),
+        0.5f * (cb[1] + cb[2]),
+        0.5f * (cb[2] + cb[3]),
+    };
+    const float maxlv = std::max(cb[3], 1e-30f);
+    constexpr float kMinInit = 1.0f / 512.0f;         // 2^-9
+    constexpr float kMinScale = 1.0f / 16777216.0f;   // 2^-24
+    const int64_t g = static_cast<int64_t>(group_size);
+    const int64_t ng = k / g;
+    const int64_t nchunks = k / 32;
+    std::memset(packed_row, 0, static_cast<size_t>(nchunks) * 3u * sizeof(uint32_t));
+
+    for (int64_t gi = 0; gi < ng; ++gi) {
+        const float* gp = frow + gi * g;
+        float amax = 0.0f;
+        for (int64_t j = 0; j < g; ++j) {
+            const float a = std::fabs(gp[j]);
+            if (a > amax) amax = a;
+        }
+        if (amax == 0.0f) {
+            scales_row[static_cast<size_t>(gi)] = 0u;
+            continue;
+        }
+        float s = std::max(amax / maxlv, kMinInit);
+        for (uint32_t it = 0; it < ls_iters; ++it) {
+            float num = 0.0f;
+            float den = 0.0f;
+            for (int64_t j = 0; j < g; ++j) {
+                const float av = std::fabs(gp[j]);
+                const uint32_t idx = assign_pos4(av / s, mid);
+                const float lq = cb[idx];
+                num += av * lq;
+                den += lq * lq;
+            }
+            if (den > 0.0f) s = num / den;
+            if (s < kMinScale) s = kMinScale;
+        }
+        const uint8_t sb = round_e4m3fn_pos_nonzero(s);
+        scales_row[static_cast<size_t>(gi)] = sb;
+        const float sq = e4m3fn_pos_table()[sb];
+
+        for (int64_t j = 0; j < g; ++j) {
+            const int64_t col = gi * g + j;
+            const int64_t chunk = col >> 5;
+            const uint32_t i = static_cast<uint32_t>(col & 31);
+            const uint32_t b = i & 3u;
+            const float v = gp[j];
+            const uint32_t m = assign_pos4(std::fabs(v) / sq, mid);
+            const uint32_t sgn = (v < 0.0f) ? 1u : 0u;
+            uint32_t* w = packed_row + static_cast<size_t>(chunk) * 3u;
+            if (i < 16u) {
+                w[0] |= (m << (b * 8u + (i >> 2) * 2u));
+            } else {
+                w[1] |= (m << (b * 8u + ((i - 16u) >> 2) * 2u));
+            }
+            w[2] |= (sgn << (b * 8u + (i >> 2)));
+        }
+    }
+}
+
+} // namespace
+
+uint8_t float_to_e4m3fn_pos_byte(float value) {
+    if (std::isnan(value) || value <= 0.0f) return 0u;
+    const auto& vals = e4m3fn_pos_table();
+    if (!std::isfinite(value) || value >= vals[126]) return 126u;
+    size_t lo = 0u;
+    size_t hi = 126u;
+    while (hi - lo > 1u) {
+        const size_t mid = (lo + hi) >> 1;
+        if (vals[mid] <= value) lo = mid;
+        else hi = mid;
+    }
+    return ((vals[hi] - value) < (value - vals[lo])) ? static_cast<uint8_t>(hi) : static_cast<uint8_t>(lo);
+}
+
+float e4m3fn_byte_to_float(uint8_t byte) {
+    const float sign = (byte & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t exp = (byte >> 3) & 0x0Fu;
+    const uint32_t mant = byte & 0x07u;
+    if (exp == 15u && mant == 7u) return std::numeric_limits<float>::quiet_NaN();
+    if (exp == 0u) return sign * std::ldexp(static_cast<float>(mant), -9);
+    return sign * std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, static_cast<int>(exp) - 7);
+}
+
+Status lloyd3nz_fit_smooth_diag(const float* x_rows, int64_t n_rows, int64_t k,
+                                float alpha, std::vector<uint16_t>& smooth_f16) {
+    if (x_rows == nullptr) return Status::error(StatusCode::InvalidArg, "lloyd3nz smooth: null x_rows");
+    if (n_rows <= 0 || k <= 0) return Status::error(StatusCode::InvalidArg, "lloyd3nz smooth: invalid shape");
+    if (!std::isfinite(alpha) || alpha < 0.0f) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz smooth: alpha must be finite and >= 0");
+    }
+    std::vector<double> col_ms(static_cast<size_t>(k), 0.0);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const float* row = x_rows + static_cast<size_t>(r) * static_cast<size_t>(k);
+        for (int64_t j = 0; j < k; ++j) {
+            const double v = static_cast<double>(row[static_cast<size_t>(j)]);
+            col_ms[static_cast<size_t>(j)] += v * v;
+        }
+    }
+    double sum_ms = 0.0;
+    const double inv_n = 1.0 / static_cast<double>(n_rows);
+    for (int64_t j = 0; j < k; ++j) {
+        col_ms[static_cast<size_t>(j)] *= inv_n;
+        sum_ms += col_ms[static_cast<size_t>(j)];
+    }
+    const double mean_ms = sum_ms / static_cast<double>(k);
+    smooth_f16.resize(static_cast<size_t>(k));
+    const uint16_t one_f16 = float_to_f16_bits(1.0f);
+    if (!(mean_ms > 0.0) || !std::isfinite(mean_ms)) {
+        std::fill(smooth_f16.begin(), smooth_f16.end(), one_f16);
+        return Status::ok();
+    }
+    for (int64_t j = 0; j < k; ++j) {
+        const double ratio = std::max(col_ms[static_cast<size_t>(j)] / mean_ms, 0.0);
+        double d = std::pow(ratio, static_cast<double>(alpha));
+        if (!std::isfinite(d) || d < 0.05) d = 0.05;
+        if (d > 20.0) d = 20.0;
+        smooth_f16[static_cast<size_t>(j)] = float_to_f16_bits(static_cast<float>(d));
+    }
+    return Status::ok();
+}
+
+Status lloyd3nz_quantize_chunk(const void* raw, DType src_dtype, int64_t rows, int64_t k,
+                               const Lloyd3nzQuantOptions& opt,
+                               const uint16_t* smooth_f16,
+                               std::vector<uint32_t>& packed_words,
+                               std::vector<uint8_t>& scales_e4m3,
+                               std::array<float, 4>& codebook_f32) {
+    if (raw == nullptr) return Status::error(StatusCode::InvalidArg, "lloyd3nz: null source pointer");
+    if (rows <= 0 || k <= 0) return Status::error(StatusCode::InvalidArg, "lloyd3nz: rows and K must be positive");
+    if (k > std::numeric_limits<int64_t>::max() / rows) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz: element count overflow");
+    }
+    if (opt.group_size != 32u && opt.group_size != 64u) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz: group_size must be 32 or 64");
+    }
+    if ((k % static_cast<int64_t>(opt.group_size)) != 0) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz: K must be divisible by group_size");
+    }
+    if (opt.rot_block != 0u && opt.rot_block != 128u) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz: rot_block must be 0 or 128");
+    }
+    if (opt.rot_block == 128u && (k % kRotBlock) != 0) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz: rot_block=128 requires K divisible by 128");
+    }
+    size_t elem_size = 0;
+    if (src_dtype == DType::BF16 || src_dtype == DType::FP16) elem_size = 2u;
+    else if (src_dtype == DType::FP32) elem_size = 4u;
+    else return Status::error(StatusCode::Unsupported, "lloyd3nz: requires BF16/FP16/FP32 source");
+
+    const uint64_t total_elems = static_cast<uint64_t>(rows) * static_cast<uint64_t>(k);
+    if (total_elems > std::numeric_limits<size_t>::max() / elem_size) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz: source byte size overflow");
+    }
+
+    std::vector<float> smooth_f32;
+    if (smooth_f16 != nullptr) {
+        smooth_f32.resize(static_cast<size_t>(k));
+        for (int64_t j = 0; j < k; ++j) {
+            const float d = f16_bits_to_float(smooth_f16[static_cast<size_t>(j)]);
+            if (!std::isfinite(d) || d <= 0.0f) {
+                return Status::error(StatusCode::InvalidArg, "lloyd3nz: smooth diagonal must be finite and > 0");
+            }
+            smooth_f32[static_cast<size_t>(j)] = d;
+        }
+    }
+
+    const int64_t g = static_cast<int64_t>(opt.group_size);
+    const int64_t groups_per_row = k / g;
+    const int64_t total_groups = rows * groups_per_row;
+    const int64_t words_per_row = (k / 32) * 3;
+    const uint8_t* raw_bytes = static_cast<const uint8_t*>(raw);
+    const size_t row_bytes = static_cast<size_t>(k) * elem_size;
+    const bool use_rot = opt.rot_block == 128u;
+    const std::vector<float> signs = use_rot ? int4_rwht_signs(k, opt.rot_seed) : std::vector<float>{};
+
+    // Pass 1: deterministically sample normalized group magnitudes to fit 4-level codebook.
+    const int64_t max_samp = static_cast<int64_t>(std::max<uint32_t>(opt.max_sample_groups, 1u));
+    std::vector<int64_t> picks;
+    if (total_groups <= max_samp) {
+        picks.resize(static_cast<size_t>(total_groups));
+        for (int64_t i = 0; i < total_groups; ++i) picks[static_cast<size_t>(i)] = i;
+    } else {
+        // Reservoir-free Fisher-Yates partial selection for deterministic uniform sampling without replacement.
+        std::vector<int64_t> idx_pool;
+        if (total_groups <= 262144) {
+            idx_pool.resize(static_cast<size_t>(total_groups));
+            for (int64_t i = 0; i < total_groups; ++i) idx_pool[static_cast<size_t>(i)] = i;
+            uint64_t rng = opt.sample_seed ^ 0xA5A5A5A5A5A5A5A5ull;
+            picks.resize(static_cast<size_t>(max_samp));
+            for (int64_t i = 0; i < max_samp; ++i) {
+                const int64_t rem = total_groups - i;
+                const int64_t j = i + static_cast<int64_t>(splitmix64_next(rng) % static_cast<uint64_t>(rem));
+                std::swap(idx_pool[static_cast<size_t>(i)], idx_pool[static_cast<size_t>(j)]);
+                picks[static_cast<size_t>(i)] = idx_pool[static_cast<size_t>(i)];
+            }
+        } else {
+            // Even stride sampling for huge matrices avoids allocating large index pools.
+            picks.resize(static_cast<size_t>(max_samp));
+            const uint64_t step = static_cast<uint64_t>(total_groups) / static_cast<uint64_t>(max_samp);
+            uint64_t rng = opt.sample_seed ^ 0xA5A5A5A5A5A5A5A5ull;
+            const uint64_t off = splitmix64_next(rng) % std::max<uint64_t>(step, 1u);
+            for (int64_t i = 0; i < max_samp; ++i) {
+                picks[static_cast<size_t>(i)] =
+                    static_cast<int64_t>(std::min<uint64_t>(static_cast<uint64_t>(i) * step + off,
+                                                            static_cast<uint64_t>(total_groups - 1)));
+            }
+        }
+        std::sort(picks.begin(), picks.end());
+    }
+
+    std::vector<float> samples;
+    samples.reserve(picks.size() * static_cast<size_t>(g));
+    tls_frow.resize(static_cast<size_t>(k));
+    if (use_rot) tls_blk.resize(static_cast<size_t>(kRotBlock));
+    int64_t cached_row = -1;
+    for (int64_t gi_all : picks) {
+        const int64_t r = gi_all / groups_per_row;
+        const int64_t gi = gi_all - r * groups_per_row;
+        if (r != cached_row) {
+            decode_row_scalar(raw_bytes + static_cast<size_t>(r) * row_bytes, src_dtype, k, tls_frow.data());
+            if (!smooth_f32.empty()) {
+                for (int64_t j = 0; j < k; ++j) tls_frow[static_cast<size_t>(j)] *= smooth_f32[static_cast<size_t>(j)];
+            }
+            if (use_rot) apply_rwht_row(tls_frow.data(), k, signs.data(), tls_blk);
+            cached_row = r;
+        }
+        const float* gp = tls_frow.data() + gi * g;
+        float amax = 0.0f;
+        for (int64_t j = 0; j < g; ++j) {
+            const float a = std::fabs(gp[j]);
+            if (a > amax) amax = a;
+        }
+        const float denom = std::max(amax, 1e-30f);
+        for (int64_t j = 0; j < g; ++j) {
+            samples.push_back(std::fabs(gp[j]) / denom);
+        }
+    }
+
+    codebook_f32 = fit_lloyd_positive4(samples, opt.lloyd_iters);
+
+    // Pass 2: quantize all rows into PackedLloyd3NZK + E4M3FN scales.
+    packed_words.assign(static_cast<size_t>(rows) * static_cast<size_t>(words_per_row), 0u);
+    scales_e4m3.assign(static_cast<size_t>(rows) * static_cast<size_t>(groups_per_row), 0u);
+
+    auto worker = [&](int64_t r0, int64_t r1) {
+        tls_frow.resize(static_cast<size_t>(k));
+        if (use_rot) tls_blk.resize(static_cast<size_t>(kRotBlock));
+        float* frow = tls_frow.data();
+        for (int64_t r = r0; r < r1; ++r) {
+            decode_row_scalar(raw_bytes + static_cast<size_t>(r) * row_bytes, src_dtype, k, frow);
+            if (!smooth_f32.empty()) {
+                for (int64_t j = 0; j < k; ++j) frow[static_cast<size_t>(j)] *= smooth_f32[static_cast<size_t>(j)];
+            }
+            if (use_rot) apply_rwht_row(frow, k, signs.data(), tls_blk);
+            quantize_lloyd3nz_row(
+                frow, k, opt.group_size, opt.ls_iters, codebook_f32,
+                packed_words.data() + static_cast<size_t>(r) * static_cast<size_t>(words_per_row),
+                scales_e4m3.data() + static_cast<size_t>(r) * static_cast<size_t>(groups_per_row));
+        }
+    };
+
+    const int64_t nt = std::min<int64_t>(rows, static_cast<int64_t>(quant_thread_count()));
+    if (nt <= 1 || total_elems < kMinParallelElems) {
+        worker(0, rows);
+    } else {
+        RowTaskPool::instance().run(nt, [&](int64_t t) {
+            const int64_t r0 = (rows * t) / nt;
+            const int64_t r1 = (rows * (t + 1)) / nt;
+            worker(r0, r1);
+        });
+    }
+    return Status::ok();
+}
+
+Status lloyd3nz_dequantize_chunk(const uint32_t* packed_words,
+                                 const uint8_t* scales_e4m3,
+                                 const float codebook_f32[4],
+                                 int64_t rows, int64_t k, uint32_t group_size,
+                                 std::vector<float>& out_f32) {
+    if (!packed_words || !scales_e4m3 || !codebook_f32) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz dequant: null input pointer");
+    }
+    if (rows <= 0 || k <= 0 || (group_size != 32u && group_size != 64u) ||
+        (k % static_cast<int64_t>(group_size)) != 0) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz dequant: invalid shape or group_size");
+    }
+    const int64_t nchunks = k / 32;
+    const int64_t words_per_row = nchunks * 3;
+    const int64_t groups_per_row = k / static_cast<int64_t>(group_size);
+    const int shift_g = (group_size == 32u) ? 0 : 1;
+    out_f32.resize(static_cast<size_t>(rows) * static_cast<size_t>(k));
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint32_t* wrow = packed_words + static_cast<size_t>(r) * static_cast<size_t>(words_per_row);
+        const uint8_t* srow = scales_e4m3 + static_cast<size_t>(r) * static_cast<size_t>(groups_per_row);
+        float* dst = out_f32.data() + static_cast<size_t>(r) * static_cast<size_t>(k);
+        for (int64_t c = 0; c < nchunks; ++c) {
+            const uint32_t w0 = wrow[static_cast<size_t>(c) * 3u + 0u];
+            const uint32_t w1 = wrow[static_cast<size_t>(c) * 3u + 1u];
+            const uint32_t w2 = wrow[static_cast<size_t>(c) * 3u + 2u];
+            const float sc = e4m3fn_byte_to_float(srow[static_cast<size_t>(c >> shift_g)]);
+            for (uint32_t i = 0; i < 32u; ++i) {
+                const uint32_t b = i & 3u;
+                const uint32_t m = (i < 16u)
+                                       ? ((w0 >> (b * 8u + (i >> 2) * 2u)) & 3u)
+                                       : ((w1 >> (b * 8u + ((i - 16u) >> 2) * 2u)) & 3u);
+                const uint32_t sgn = (w2 >> (b * 8u + (i >> 2))) & 1u;
+                const float mag = codebook_f32[m] * sc;
+                dst[static_cast<size_t>(c * 32 + i)] = sgn ? -mag : mag;
+            }
+        }
+    }
+    return Status::ok();
+}
+
+Status lloyd3nz_apply_act_prep(const float* x_in, int64_t rows, int64_t k,
+                               const uint16_t* smooth_f16,
+                               uint32_t rot_block, uint64_t rot_seed,
+                               std::vector<float>& x_out) {
+    if (!x_in) return Status::error(StatusCode::InvalidArg, "lloyd3nz act_prep: null x_in");
+    if (rows <= 0 || k <= 0) return Status::error(StatusCode::InvalidArg, "lloyd3nz act_prep: invalid shape");
+    if (rot_block != 0u && rot_block != 128u) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz act_prep: rot_block must be 0 or 128");
+    }
+    if (rot_block == 128u && (k % kRotBlock) != 0) {
+        return Status::error(StatusCode::InvalidArg, "lloyd3nz act_prep: rot_block=128 requires K % 128 == 0");
+    }
+    std::vector<float> inv_d;
+    if (smooth_f16 != nullptr) {
+        inv_d.resize(static_cast<size_t>(k));
+        for (int64_t j = 0; j < k; ++j) {
+            const float d = f16_bits_to_float(smooth_f16[static_cast<size_t>(j)]);
+            if (!std::isfinite(d) || d <= 0.0f) {
+                return Status::error(StatusCode::InvalidArg, "lloyd3nz act_prep: smooth diagonal must be finite and > 0");
+            }
+            inv_d[static_cast<size_t>(j)] = 1.0f / d;
+        }
+    }
+    const bool use_rot = rot_block == 128u;
+    const std::vector<float> signs = use_rot ? int4_rwht_signs(k, rot_seed) : std::vector<float>{};
+    std::vector<double> blk(use_rot ? static_cast<size_t>(kRotBlock) : 0u);
+    x_out.resize(static_cast<size_t>(rows) * static_cast<size_t>(k));
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* src = x_in + static_cast<size_t>(r) * static_cast<size_t>(k);
+        float* dst = x_out.data() + static_cast<size_t>(r) * static_cast<size_t>(k);
+        if (!inv_d.empty()) {
+            for (int64_t j = 0; j < k; ++j) dst[static_cast<size_t>(j)] = src[static_cast<size_t>(j)] * inv_d[static_cast<size_t>(j)];
+        } else {
+            std::memcpy(dst, src, static_cast<size_t>(k) * sizeof(float));
+        }
+        if (use_rot) apply_rwht_row(dst, k, signs.data(), blk);
     }
     return Status::ok();
 }

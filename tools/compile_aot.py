@@ -24,7 +24,9 @@ _DTYPE_CPP = {
     "bf16": "DType::BF16",
     "int8": "DType::INT8",
     "int32": "DType::INT32",
+    "fp8_e4m3": "DType::FP8_E4M3",
     "int4_sym_g": "DType::INT4_SYM_G",
+    "lloyd3nz": "DType::LLOYD3NZ",
 }
 
 ZAYA_MOE_WMMA_MIN_M = 8
@@ -501,6 +503,43 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     const int32_t rc = {sym}_call(
         bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
         ROWS, K, eff_ag, sum_g, rot_block, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "lloyd3nz_act_prep":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    if (xd.rank != 2) return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 x");
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xd.dims[1]);
+    if (M <= 0 || K <= 0) return Status::ok();
+    const int32_t has_smooth = (ctx.num_inputs >= 2) ? 1 : 0;
+    const void* smooth_ptr = has_smooth ? bufs[1] : bufs[0];
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    const int32_t rc = {sym}_call(
+        bufs[0], const_cast<void*>(smooth_ptr), bufs[ctx.num_inputs],
+        M, K, has_smooth, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "linear_lloyd3nz":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[1];
+    if (xd.rank != 2 || wd.rank != 2) return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 x/w");
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xd.dims[1]);
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    if (M <= 0 || N <= 0 || K <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], M, N, K, ctx.stream);
     if (rc != FLYDSL_AOT_SUCCESS) {{
         return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
     }}
@@ -7789,6 +7828,28 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             return (*q.outputs)[0].dtype == {out0};
         }};
 """
+        if e.get("factory") == "lloyd3nz_act_prep":
+            rb_val = int(e.get("_active_params", e.get("params", {})).get("rot_block", 128))
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 1 && q.inputs->size() != 2) || !q.outputs || q.outputs->size() != 1) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::BF16 || (*q.outputs)[0].dtype != DType::BF16) return false;
+            if (in.size() == 2 && in[1].dtype != DType::FP16) return false;
+            const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 128) : 128;
+            return rb == {rb_val};
+        }};
+"""
+        if e.get("factory") in ("lloyd3nz_linear_gemv", "lloyd3nz_linear_wmma"):
+            g_val = int(e.get("_active_params", e.get("params", {})).get("group_size", 32))
+            m_cond = "x.dims[0] >= 16" if e.get("factory") == "lloyd3nz_linear_wmma" else "x.dims[0] >= 1"
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->size() != 1) return false;
+            const TensorDesc& x = (*q.inputs)[0];
+            const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
+            return g == {g_val} && x.rank == 2 && {m_cond};
+        }};
+"""
         if e.get("factory") == "rope_kv_append":
             dt = _DTYPE_CPP[e["dtype"]]
             in_dts = ""
@@ -8439,6 +8500,8 @@ def main() -> int:
     sdpa_d64_file = sdpa_d64_file.resolve() if sdpa_d64_file.is_file() else None
     dflash2_file = kernels_dir / "dflash2.py"
     dflash2_file = dflash2_file.resolve() if dflash2_file.is_file() else None
+    lloyd3nz_file = kernels_dir / "lloyd3nz.py"
+    lloyd3nz_file = lloyd3nz_file.resolve() if lloyd3nz_file.is_file() else None
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
     # One-way read of tuned params from dispatch_v2.json (preferred) or dispatch_v1.json (fallback).
@@ -8608,6 +8671,10 @@ def main() -> int:
         if dflash2_file and (str(e.get("factory", "")).startswith("dflash2_") or
                              e.get("factory") in ("lfm3_shortconv_commit", "lfm3_shortconv_commit_k3", "kv_tree_compact")):
             extra_deps.append(dflash2_file)
+        if lloyd3nz_file and str(e.get("factory", "")).startswith("lloyd3nz_"):
+            extra_deps.append(lloyd3nz_file)
+            if nvfp4_file:
+                extra_deps.append(nvfp4_file)
         entry_deps = dep_files + extra_deps
         digest = _sha256_files(entry_deps, sig)
 

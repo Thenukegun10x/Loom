@@ -5664,6 +5664,106 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         if (Status st = registry.register_op(std::move(s)); !st) return st;
     }
 
+    // Additive v2 ops for LLOYD3NZ (3-bit sign-magnitude Lloyd-Max, g32/g64, optional smooth + RWHT-128).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "lloyd3nz_act_prep"; s.since_version = 2;
+        s.min_inputs = 1; s.max_inputs = 2; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"smooth", dtype_bit(DType::FP16), true, false},
+        };
+        s.outputs = {{"x_prep", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"rot_block", AttrKind::I64, false, true, int64_t{128}},
+            {"rot_seed", AttrKind::I64, false, true, int64_t{1337}},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            if (x.rank != 2 || x.dtype != DType::BF16 || x.layout != LayoutKind::DenseContiguous ||
+                x.dims[0] <= 0 || x.dims[1] <= 0 || (x.dims[1] % 32) != 0) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.lloyd3nz_act_prep@v2: x must be BF16 [M, K] with K % 32 == 0");
+            }
+            const int64_t rb = c.attrs.get_i64("rot_block", 128);
+            if (rb != 0 && rb != 128) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.lloyd3nz_act_prep@v2: rot_block must be 0 or 128");
+            }
+            if (rb == 128 && (x.dims[1] % 128) != 0) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.lloyd3nz_act_prep@v2: rot_block=128 requires K % 128 == 0");
+            }
+            if (c.inputs.size() == 2) {
+                const TensorDesc& d = c.inputs[1];
+                if (d.rank != 1 || d.dtype != DType::FP16 || d.dims[0] != x.dims[1]) {
+                    return Status::error(StatusCode::VerifyFailed,
+                                         "core.lloyd3nz_act_prep@v2: smooth must be FP16 [K]");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "linear_lloyd3nz"; s.since_version = 2;
+        s.min_inputs = 4; s.max_inputs = 4; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x_prep", dtype_bit(DType::BF16), false, false},
+            {"w", dtype_bit(DType::LLOYD3NZ), false, false},
+            {"ws", dtype_bit(DType::FP8_E4M3), false, false},
+            {"cb", dtype_bit(DType::FP32), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, int64_t{32}},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& ws = c.inputs[2];
+            const TensorDesc& cb = c.inputs[3];
+            const int64_t g = c.attrs.get_i64("group_size", 32);
+            if (g != 32 && g != 64) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz@v2: group_size must be 32 or 64");
+            }
+            if (x.rank != 2 || x.dtype != DType::BF16 || x.dims[0] <= 0 || x.dims[1] <= 0) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz@v2: x_prep must be BF16 [M, K]");
+            }
+            if (w.rank != 2 || w.dtype != DType::LLOYD3NZ || w.layout != LayoutKind::PackedLloyd3NZK ||
+                w.dims[0] <= 0 || w.dims[1] != x.dims[1] || (w.dims[1] % g) != 0) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz@v2: w must be LLOYD3NZ [N, K] with K % group_size == 0");
+            }
+            if (ws.rank != 2 || ws.dtype != DType::FP8_E4M3 || ws.layout != LayoutKind::DenseContiguous ||
+                ws.dims[0] != w.dims[0] || ws.dims[1] != (w.dims[1] / g)) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz@v2: ws must be FP8_E4M3 [N, K/group_size]");
+            }
+            if (cb.rank != 1 || cb.dtype != DType::FP32 || cb.dims[0] != 4) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz@v2: cb must be FP32 [4]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[1].dims[0]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
     return registry.register_op(std::move(mred));
 }
 

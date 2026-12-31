@@ -50,6 +50,7 @@ enum class DType : uint32_t {
     FP8_E4M3 = 100,
     INT4_SYM_G = 102,
     NVFP4 = 105,
+    LLOYD3NZ = 106,
 };
 
 inline constexpr uint32_t dtype_bit(DType dt) {
@@ -62,6 +63,7 @@ inline constexpr uint32_t dtype_bit(DType dt) {
     case DType::FP8_E4M3:   return 1u << 15;
     case DType::INT4_SYM_G: return 1u << 16;
     case DType::NVFP4:      return 1u << 17;
+    case DType::LLOYD3NZ:   return 1u << 18;
     case DType::Invalid:
     default:                return 0u;
     }
@@ -90,6 +92,12 @@ enum class LayoutKind : uint32_t {
     // Lossless per-row delta-bitpacked FP8 E4M3 scale tensor [E, N, K/16].
     // Header + row bases + byte offsets|width + 4/6/8-bit packed rows (see nvfp4_scale.py).
     PackedFP8RowDelta = 102,
+    // 3-bit sign-magnitude Lloyd-Max (4 positive FP32 magnitudes + 1 sign bit), 32-elem chunks.
+    // Each 32-elem K chunk packs into 3 little-endian uint32 words (12 bytes):
+    //   w0: m[0..15] byte-interleaved at bit (i&3)*8 + ((i>>2)*2)
+    //   w1: m[16..31] byte-interleaved at bit (i&3)*8 + (((i-16)>>2)*2)
+    //   w2: sign[0..31] byte-interleaved at bit (i&3)*8 + (i>>2) (1 = negative)
+    PackedLloyd3NZK = 103,
 };
 
 enum class DeviceType : uint32_t {
@@ -123,6 +131,8 @@ struct TensorDesc {
                                      uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
     static TensorDesc make_packed_nvfp4(const std::vector<int64_t>& logical_shape,
                                         uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
+    static TensorDesc make_packed_lloyd3nz(const std::vector<int64_t>& logical_shape,
+                                           uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
     static TensorDesc make_packed_fp8_scale(const std::vector<int64_t>& logical_shape,
                                             uint32_t align = static_cast<uint32_t>(kDefaultAlignment));
 

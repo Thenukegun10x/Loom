@@ -130,7 +130,7 @@ Status decode_fp8_chunk(const uint8_t* raw, int64_t rows, int64_t k, int64_t row
     return Status::ok();
 }
 
-enum class QuantRuleDtype { Dense, Int4, Int8 };
+enum class QuantRuleDtype { Dense, Int4, Int8, Lloyd3nz };
 
 struct QuantRule {
     std::string pattern;
@@ -146,6 +146,7 @@ struct QuantRule {
     int32_t qmin = -8;
     bool has_mse_clip = false;
     bool mse_clip = false;
+    std::string smooth_file;
     mutable uint64_t match_count = 0;
 };
 
@@ -236,6 +237,7 @@ struct PlanJob {
     bool quantized = false;
     bool int8_job = false;
     bool int8_transpose = false;
+    bool lloyd3nz_job = false;
     bool stacked = false;
     // Source is FP8 E4M3 with block scales (e.g. Qwen or compressed-tensors FP8 checkpoints).
     bool src_fp8 = false;
@@ -252,6 +254,9 @@ struct PlanJob {
     std::vector<int64_t> shape; // [n, k] for quantized jobs (transpose: source [R, V])
     uint32_t tndx_index = 0;
     uint32_t scale_tndx_index = 0xFFFFFFFFu;
+    uint32_t codebook_tndx_index = 0xFFFFFFFFu;
+    uint32_t smooth_tndx_index = 0xFFFFFFFFu;
+    std::string smooth_file;
     uint32_t eff_g = 0;
     uint32_t stack_index = 0;
     uint32_t stack_total = 0;
@@ -388,6 +393,30 @@ std::string qmet_entry_json_i8(const std::string& scale_tensor, uint32_t group_s
        << ", \"qmin\": -127, \"qmax\": 127, \"offset\": 0, "
        << "\"pack\": \"i8_row\", \"scale_tensor\": \"" << json_escape(scale_tensor)
        << "\", \"rotation\": ";
+    if (rot_block == 128u) {
+        os << "{\"kind\": \"rwht\", \"block\": 128, \"seed\": " << rot_seed << ", \"folded_offline\": true}";
+    } else {
+        os << "{\"kind\": \"none\"}";
+    }
+    os << "}";
+    return os.str();
+}
+
+std::string qmet_entry_json_lloyd3nz(uint32_t group_size, uint32_t rot_block, uint64_t rot_seed,
+                                   const std::string& scale_tensor,
+                                   const std::string& codebook_tensor,
+                                   const std::string& smooth_tensor) {
+    std::ostringstream os;
+    const std::string codec = "lloyd3nz_g" + std::to_string(group_size) +
+                              (smooth_tensor.empty() ? "" : "_smooth") +
+                              (rot_block == 128u ? "_rwht" : "_plain");
+    os << "{\"codec\": \"" << json_escape(codec) << "\", \"group_size\": " << group_size
+       << ", \"pack\": \"lloyd3nz_bp21_u32x3\", \"scale_tensor\": \"" << json_escape(scale_tensor)
+       << "\", \"codebook_tensor\": \"" << json_escape(codebook_tensor) << "\"";
+    if (!smooth_tensor.empty()) {
+        os << ", \"channel_smooth\": \"" << json_escape(smooth_tensor) << "\"";
+    }
+    os << ", \"rotation\": ";
     if (rot_block == 128u) {
         os << "{\"kind\": \"rwht\", \"block\": 128, \"seed\": " << rot_seed << ", \"folded_offline\": true}";
     } else {
@@ -815,6 +844,7 @@ const char* quant_rule_dtype_name(QuantRuleDtype dt) {
         case QuantRuleDtype::Dense: return "bf16";
         case QuantRuleDtype::Int4: return "int4";
         case QuantRuleDtype::Int8: return "int8";
+        case QuantRuleDtype::Lloyd3nz: return "lloyd3nz";
     }
     return "unknown";
 }
@@ -881,7 +911,8 @@ Status load_quant_rules(const std::string& path, std::vector<QuantRule>& out_rul
         for (const auto& [k, v] : obj) {
             (void)v;
             if (k != "pattern" && k != "dtype" && k != "group_size" && k != "rot_block" &&
-                k != "rot_seed" && k != "qmin" && k != "mse_clip" && k != "comment" && k != "note") {
+                k != "rot_seed" && k != "qmin" && k != "mse_clip" && k != "smooth_file" &&
+                k != "comment" && k != "note") {
                 return Status::error(StatusCode::InvalidArg, ctx + "unknown key '" + k + "'");
             }
         }
@@ -901,24 +932,29 @@ Status load_quant_rules(const std::string& path, std::vector<QuantRule>& out_rul
 
         auto dit = obj.find("dtype");
         if (dit == obj.end() || !dit->second.is_string()) {
-            return Status::error(StatusCode::InvalidArg, ctx + "'dtype' must be bf16|dense|int8|int4");
+            return Status::error(StatusCode::InvalidArg, ctx + "'dtype' must be bf16|dense|int8|int4|lloyd3nz");
         }
         const std::string& ds = std::get<std::string>(dit->second.v);
         if (ds == "bf16" || ds == "dense") rule.dtype = QuantRuleDtype::Dense;
         else if (ds == "int8") rule.dtype = QuantRuleDtype::Int8;
         else if (ds == "int4") rule.dtype = QuantRuleDtype::Int4;
+        else if (ds == "lloyd3nz") rule.dtype = QuantRuleDtype::Lloyd3nz;
         else {
             return Status::error(StatusCode::InvalidArg,
-                                 ctx + "unsupported dtype '" + ds + "' (expected bf16|dense|int8|int4)");
+                                 ctx + "unsupported dtype '" + ds + "' (expected bf16|dense|int8|int4|lloyd3nz)");
         }
 
         if (auto it = obj.find("group_size"); it != obj.end()) {
-            if (rule.dtype != QuantRuleDtype::Int4) {
-                return Status::error(StatusCode::InvalidArg, ctx + "'group_size' is only valid for dtype=int4");
+            if (rule.dtype != QuantRuleDtype::Int4 && rule.dtype != QuantRuleDtype::Lloyd3nz) {
+                return Status::error(StatusCode::InvalidArg,
+                                     ctx + "'group_size' is only valid for dtype=int4|lloyd3nz");
             }
             uint64_t g = 0;
             if (!json_exact_u64(it->second, g) || g > UINT32_MAX) {
                 return Status::error(StatusCode::InvalidArg, ctx + "'group_size' must be a non-negative uint32");
+            }
+            if (rule.dtype == QuantRuleDtype::Lloyd3nz && g != 32u && g != 64u) {
+                return Status::error(StatusCode::InvalidArg, ctx + "lloyd3nz 'group_size' must be 32 or 64");
             }
             rule.has_group_size = true;
             rule.group_size = static_cast<uint32_t>(g);
@@ -966,6 +1002,15 @@ Status load_quant_rules(const std::string& path, std::vector<QuantRule>& out_rul
             rule.has_mse_clip = true;
             rule.mse_clip = std::get<bool>(it->second.v);
         }
+        if (auto it = obj.find("smooth_file"); it != obj.end()) {
+            if (rule.dtype != QuantRuleDtype::Lloyd3nz) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'smooth_file' is only valid for dtype=lloyd3nz");
+            }
+            if (!it->second.is_string() || std::get<std::string>(it->second.v).empty()) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'smooth_file' must be a non-empty string");
+            }
+            rule.smooth_file = std::get<std::string>(it->second.v);
+        }
         out_rules.push_back(std::move(rule));
     }
     return Status::ok();
@@ -983,7 +1028,7 @@ const QuantRule* match_quant_rule(const PackQuantArgs& qa, const std::string& na
     return nullptr;
 }
 
-enum class PyQuantTarget { Dense, Int4, Int8 };
+enum class PyQuantTarget { Dense, Int4, Int8, Lloyd3nz };
 
 bool py_should_quantize(const std::string& name, const std::vector<int64_t>& shape, bool quant_lm_head) {
     if (shape.size() != 2u) return false;
@@ -1525,6 +1570,197 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         return Status::ok();
     };
 
+    auto append_lloyd3nz_unit = [&](const std::string& unit_name,
+                                    const std::vector<size_t>& members,
+                                    bool is_stacked,
+                                    uint32_t stack_index,
+                                    const QuantRule* rule) -> Status {
+        if (members.empty()) return Status::error(StatusCode::Internal, "empty tensor unit");
+        const SafetensorsFileEntry& first = entries[members[0]];
+        if (first.desc.dtype != DType::BF16 && first.desc.dtype != DType::FP16 &&
+            first.desc.dtype != DType::FP32 && first.desc.dtype != DType::FP8_E4M3) {
+            return Status::error(StatusCode::Unsupported,
+                                 "LLOYD3NZ quantization requires BF16/FP16/FP32/FP8 source: " + unit_name);
+        }
+        const std::vector<int64_t> shp = tensor_shape(first.desc);
+        if (shp.size() != 2u) {
+            return Status::error(StatusCode::InvalidArg,
+                                 "LLOYD3NZ quantization requires 2D weights: " + unit_name);
+        }
+        const int64_t n = shp[0];
+        const int64_t k = shp[1];
+        const uint32_t eff_g = (rule && rule->has_group_size) ? rule->group_size : 32u;
+        const uint32_t eff_rot_block = (rule && rule->has_rot_block) ? rule->rot_block : qa.rot_block;
+        const uint64_t eff_rot_seed = (rule && rule->has_rot_seed) ? rule->rot_seed : qa.rot_seed;
+        if (eff_g != 32u && eff_g != 64u) {
+            return Status::error(StatusCode::InvalidArg, unit_name + ": lloyd3nz group_size must be 32 or 64");
+        }
+        if (eff_rot_block != 0u && eff_rot_block != 128u) {
+            return Status::error(StatusCode::InvalidArg, unit_name + ": lloyd3nz rot_block must be 0 or 128");
+        }
+        if ((k % static_cast<int64_t>(eff_g)) != 0 || (eff_rot_block == 128u && (k % 128) != 0)) {
+            return Status::error(StatusCode::InvalidArg, unit_name + ": incompatible K=" + std::to_string(k));
+        }
+        const uint64_t e_cnt = static_cast<uint64_t>(members.size());
+        uint64_t elems = 0, w_per = 0, s_per = 0, w_total = 0, s_total = 0, cb_total = 0;
+        if (!safe_mul_u64(static_cast<uint64_t>(n), static_cast<uint64_t>(k), elems)) {
+            return Status::error(StatusCode::InvalidArg, "tensor element count overflow: " + unit_name);
+        }
+        w_per = (elems / 8u) * 3u;
+        s_per = static_cast<uint64_t>(n) * static_cast<uint64_t>(k / static_cast<int64_t>(eff_g));
+        if (!safe_mul_u64(w_per, e_cnt, w_total) ||
+            !safe_mul_u64(s_per, e_cnt, s_total) ||
+            !safe_mul_u64(e_cnt, 16u, cb_total)) {
+            return Status::error(StatusCode::InvalidArg, "lloyd3nz size overflow: " + unit_name);
+        }
+
+        const bool has_smooth = rule && !rule->smooth_file.empty();
+        uint64_t sm_total = 0;
+        bool sm_per_expert = false;
+        if (has_smooth) {
+            std::error_code ec;
+            const auto fsz = std::filesystem::file_size(rule->smooth_file, ec);
+            if (ec) {
+                return Status::error(StatusCode::NotFound,
+                                     "lloyd3nz smooth_file unreadable: " + rule->smooth_file);
+            }
+            const uint64_t shared_bytes = static_cast<uint64_t>(k) * 2u;
+            const uint64_t per_exp_bytes = shared_bytes * e_cnt;
+            if (fsz == shared_bytes) {
+                sm_total = shared_bytes;
+                sm_per_expert = false;
+            } else if (is_stacked && fsz == per_exp_bytes) {
+                sm_total = per_exp_bytes;
+                sm_per_expert = true;
+            } else {
+                return Status::error(StatusCode::InvalidArg,
+                                     "lloyd3nz smooth_file byte size mismatch for " + unit_name);
+            }
+        }
+
+        uint64_t w_off = 0, s_off = 0, cb_off = 0, sm_off = 0, tmp_end = 0;
+        if (!align_up_u64(cursor, qa.align, w_off) ||
+            !safe_add_u64(w_off, w_total, tmp_end) ||
+            !align_up_u64(tmp_end, qa.align, s_off) ||
+            !safe_add_u64(s_off, s_total, tmp_end) ||
+            !align_up_u64(tmp_end, qa.align, cb_off) ||
+            !safe_add_u64(cb_off, cb_total, cursor)) {
+            return Status::error(StatusCode::InvalidArg, "DATA layout offset overflow: " + unit_name);
+        }
+        if (has_smooth) {
+            if (!align_up_u64(cursor, qa.align, sm_off) ||
+                !safe_add_u64(sm_off, sm_total, cursor)) {
+                return Status::error(StatusCode::InvalidArg, "DATA layout offset overflow (smooth): " + unit_name);
+            }
+        }
+
+        const uint32_t q_idx = static_cast<uint32_t>(plan.qmet_entries.size());
+        LoomTensorEntry wte{};
+        wte.name = unit_name;
+        wte.raw_dtype = static_cast<uint32_t>(DType::LLOYD3NZ);
+        wte.dtype = DType::LLOYD3NZ;
+        wte.layout_kind = static_cast<uint32_t>(LayoutKind::PackedLloyd3NZK);
+        wte.rank = is_stacked ? 3u : 2u;
+        if (is_stacked) { wte.dims[0] = static_cast<int64_t>(e_cnt); wte.dims[1] = n; wte.dims[2] = k; }
+        else            { wte.dims[0] = n; wte.dims[1] = k; }
+        wte.quant_meta_idx = q_idx;
+        wte.data_offset = w_off;
+        wte.byte_size = w_total;
+        const uint32_t w_idx = static_cast<uint32_t>(plan.tndx.size());
+        plan.tndx.push_back(std::move(wte));
+
+        const std::string s_name = unit_name + ".scales";
+        LoomTensorEntry ste{};
+        ste.name = s_name;
+        ste.raw_dtype = static_cast<uint32_t>(DType::FP8_E4M3);
+        ste.dtype = DType::FP8_E4M3;
+        ste.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
+        ste.rank = is_stacked ? 3u : 2u;
+        if (is_stacked) { ste.dims[0] = static_cast<int64_t>(e_cnt); ste.dims[1] = n; ste.dims[2] = k / static_cast<int64_t>(eff_g); }
+        else            { ste.dims[0] = n; ste.dims[1] = k / static_cast<int64_t>(eff_g); }
+        ste.quant_meta_idx = 0xFFFFFFFFu;
+        ste.data_offset = s_off;
+        ste.byte_size = s_total;
+        const uint32_t s_idx = static_cast<uint32_t>(plan.tndx.size());
+        plan.tndx.push_back(std::move(ste));
+
+        const std::string cb_name = unit_name + ".codebook";
+        LoomTensorEntry cbte{};
+        cbte.name = cb_name;
+        cbte.raw_dtype = static_cast<uint32_t>(DType::FP32);
+        cbte.dtype = DType::FP32;
+        cbte.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
+        cbte.rank = is_stacked ? 2u : 1u;
+        if (is_stacked) { cbte.dims[0] = static_cast<int64_t>(e_cnt); cbte.dims[1] = 4; }
+        else            { cbte.dims[0] = 4; }
+        cbte.quant_meta_idx = 0xFFFFFFFFu;
+        cbte.data_offset = cb_off;
+        cbte.byte_size = cb_total;
+        const uint32_t cb_idx = static_cast<uint32_t>(plan.tndx.size());
+        plan.tndx.push_back(std::move(cbte));
+
+        uint32_t sm_idx = 0xFFFFFFFFu;
+        std::string sm_name;
+        if (has_smooth) {
+            sm_name = unit_name + ".smooth";
+            LoomTensorEntry smte{};
+            smte.name = sm_name;
+            smte.raw_dtype = static_cast<uint32_t>(DType::FP16);
+            smte.dtype = DType::FP16;
+            smte.layout_kind = static_cast<uint32_t>(LayoutKind::DenseContiguous);
+            smte.rank = sm_per_expert ? 2u : 1u;
+            if (sm_per_expert) { smte.dims[0] = static_cast<int64_t>(e_cnt); smte.dims[1] = k; }
+            else               { smte.dims[0] = k; }
+            smte.quant_meta_idx = 0xFFFFFFFFu;
+            smte.data_offset = sm_off;
+            smte.byte_size = sm_total;
+            sm_idx = static_cast<uint32_t>(plan.tndx.size());
+            plan.tndx.push_back(std::move(smte));
+        }
+
+        plan.qmet_entries.push_back(qmet_entry_json_lloyd3nz(
+            eff_g, eff_rot_block, eff_rot_seed, s_name, cb_name, sm_name));
+
+        PlanJob job;
+        job.quantized = true;
+        job.lloyd3nz_job = true;
+        job.stacked = is_stacked;
+        job.name = unit_name;
+        for (size_t mi : members) {
+            const SafetensorsFileEntry& fe = entries[mi];
+            if (fe.desc.dtype != first.desc.dtype) {
+                return Status::error(StatusCode::InvalidArg, "mixed source dtypes in unit: " + unit_name);
+            }
+            job.sources.push_back(SourceSlice{fe.shard_path, fe.file_offset, fe.byte_size});
+        }
+        job.src_dtype = first.desc.dtype;
+        job.shape = {n, k};
+        job.tndx_index = w_idx;
+        job.scale_tndx_index = s_idx;
+        job.codebook_tndx_index = cb_idx;
+        job.smooth_tndx_index = sm_idx;
+        if (has_smooth) job.smooth_file = rule->smooth_file;
+        job.eff_g = eff_g;
+        job.stack_index = stack_index;
+        job.stack_total = stack_total;
+        job.job_rot_block = eff_rot_block;
+        job.job_rot_seed = eff_rot_seed;
+        if (Status st = attach_fp8_scale(job, members); !st) return st;
+        plan.jobs.push_back(std::move(job));
+
+        uint64_t all_elems = 0, all_bytes = 0;
+        if (!safe_mul_u64(elems, e_cnt, all_elems) ||
+            !safe_add_u64(w_total, s_total, all_bytes) ||
+            !safe_add_u64(all_bytes, cb_total, all_bytes) ||
+            !safe_add_u64(all_bytes, sm_total, all_bytes)) {
+            return Status::error(StatusCode::InvalidArg, "lloyd3nz stats overflow: " + unit_name);
+        }
+        plan.q_count += e_cnt;
+        plan.total_w_elems += all_elems;
+        plan.total_w_bytes += all_bytes;
+        return Status::ok();
+    };
+
     for (size_t idx : regular_indices) {
         const SafetensorsFileEntry& fe = entries[idx];
         const std::vector<int64_t> shape = tensor_shape(fe.desc);
@@ -1557,11 +1793,17 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         if (rule) {
             if (rule->dtype == QuantRuleDtype::Int4) target = PyQuantTarget::Int4;
             else if (rule->dtype == QuantRuleDtype::Int8) target = PyQuantTarget::Int8;
+            else if (rule->dtype == QuantRuleDtype::Lloyd3nz) target = PyQuantTarget::Lloyd3nz;
             else target = PyQuantTarget::Dense;
         } else {
             target = py_target_dtype(fe.name, shape, qa.quant_lm_head, qa);
         }
-        if (target == PyQuantTarget::Int4) {
+        if (target == PyQuantTarget::Lloyd3nz) {
+            if (shape.size() != 2u) {
+                return Status::error(StatusCode::InvalidArg, "LLOYD3NZ quantization requires 2D weights: " + fe.name);
+            }
+            if (Status st = append_lloyd3nz_unit(fe.name, one, false, 0u, rule); !st) return st;
+        } else if (target == PyQuantTarget::Int4) {
             if (shape.size() != 2u) {
                 return Status::error(StatusCode::InvalidArg, "INT4 quantization requires 2D weights: " + fe.name);
             }
@@ -1600,12 +1842,19 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         if (rule) {
             if (rule->dtype == QuantRuleDtype::Int4) target = PyQuantTarget::Int4;
             else if (rule->dtype == QuantRuleDtype::Int8) target = PyQuantTarget::Int8;
+            else if (rule->dtype == QuantRuleDtype::Lloyd3nz) target = PyQuantTarget::Lloyd3nz;
             else target = PyQuantTarget::Dense;
         } else {
             const bool quant = py_should_quantize(entries[sg.members[0]].name, base_shape, qa.quant_lm_head);
             target = quant ? PyQuantTarget::Int4 : PyQuantTarget::Dense;
         }
-        if (target == PyQuantTarget::Int4) {
+        if (target == PyQuantTarget::Lloyd3nz) {
+            if (base_shape.size() != 2u) {
+                return Status::error(StatusCode::InvalidArg,
+                                     "LLOYD3NZ stacked experts require 2D member weights: " + sg.name);
+            }
+            if (Status st = append_lloyd3nz_unit(sg.name, sg.members, true, gi, rule); !st) return st;
+        } else if (target == PyQuantTarget::Int4) {
             if (base_shape.size() != 2u) {
                 return Status::error(StatusCode::InvalidArg, "INT4 stacked experts require 2D member weights: " + sg.name);
             }
@@ -2146,6 +2395,7 @@ Status get_source_reader(std::map<std::string, SourceReader>& readers, const std
 bool is_streamable_quant_job(const PlanJob& job) {
     if (!job.quantized) return false;
     if (job.int8_job && job.int8_transpose) return false;
+    if (job.lloyd3nz_job) return false;
     if (job.src_row_stride != 0) return false;
     if (job.shape.size() != 2u) return false;
     return dtype_size_bytes(job.src_dtype) != 0;
@@ -2562,6 +2812,115 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
         const size_t elem_size = dtype_size_bytes(job.src_dtype);
         if (elem_size == 0) {
             return Status::error(StatusCode::Unsupported, "unsupported quantize source dtype: " + job.name);
+        }
+        if (job.lloyd3nz_job) {
+            if (job.codebook_tndx_index >= plan.tndx.size()) {
+                return Status::error(StatusCode::Internal, "lloyd3nz codebook index out of bounds: " + job.name);
+            }
+            const LoomTensorEntry& cbte = plan.tndx[job.codebook_tndx_index];
+            std::vector<uint8_t> smooth_raw;
+            std::vector<uint16_t> smooth_f16;
+            const bool has_smooth = job.smooth_tndx_index != 0xFFFFFFFFu;
+            if (has_smooth) {
+                if (!read_file_bytes(job.smooth_file, smooth_raw, 64ull * 1024ull * 1024ull)) {
+                    return Status::error(StatusCode::NotFound, "failed reading lloyd3nz smooth_file: " + job.smooth_file);
+                }
+                const LoomTensorEntry& smte = plan.tndx[job.smooth_tndx_index];
+                if (smooth_raw.size() != static_cast<size_t>(smte.byte_size)) {
+                    return Status::error(StatusCode::VerifyFailed, "lloyd3nz smooth_file size mismatch: " + job.name);
+                }
+                smooth_f16.resize(smooth_raw.size() / 2u);
+                std::memcpy(smooth_f16.data(), smooth_raw.data(), smooth_raw.size());
+            }
+            const bool sm_per_expert = has_smooth && (smooth_f16.size() == job.sources.size() * static_cast<size_t>(k));
+            std::vector<uint8_t> all_scales;
+            all_scales.reserve(static_cast<size_t>(ste.byte_size));
+            std::vector<float> all_codebooks;
+            all_codebooks.reserve(job.sources.size() * 4u);
+            std::vector<uint8_t> mat_scales;
+            std::array<float, 4> cb{};
+            const uint64_t mat_bytes = static_cast<uint64_t>(n) * static_cast<uint64_t>(k) * elem_size;
+            for (size_t si = 0; si < job.sources.size(); ++si) {
+                const SourceSlice& src = job.sources[si];
+                SourceReader* in = nullptr;
+                if (Status st = get_source_reader(readers, src.shard_path, in); !st) return st;
+                size_t pad = 0;
+                std::string err;
+                if (!in->read_at(src.file_offset, mat_bytes, raw_direct, pad, err)) {
+                    return Status::error(StatusCode::VerifyFailed, "short read while quantizing lloyd3nz: " + job.name);
+                }
+                const uint8_t* quant_ptr = raw_direct.ptr + pad;
+                DType quant_dtype = job.src_dtype;
+                if (job.src_fp8) {
+                    if (Status st = load_fp8_scales(job, si, fp8_scales); !st) return st;
+                    fp8_decoded.resize(static_cast<size_t>(n) * static_cast<size_t>(k));
+                    if (Status st = decode_fp8_chunk(quant_ptr, n, k, 0, fp8_scales.data(),
+                                                     job.fp8_scale_dtype, job.fp8_scale_rows,
+                                                     job.fp8_scale_cols, job.fp8_block_n,
+                                                     job.fp8_block_k, fp8_decoded.data()); !st) {
+                        return Status::error(st.code, job.name + ": " + st.message);
+                    }
+                    quant_ptr = reinterpret_cast<const uint8_t*>(fp8_decoded.data());
+                    quant_dtype = DType::FP32;
+                }
+                const uint16_t* sm_ptr = has_smooth
+                                             ? (smooth_f16.data() + (sm_per_expert ? (si * static_cast<size_t>(k)) : 0u))
+                                             : nullptr;
+                Lloyd3nzQuantOptions lopt;
+                lopt.group_size = job.eff_g;
+                lopt.rot_block = job.job_rot_block;
+                lopt.rot_seed = job.job_rot_seed;
+                if (Status st = lloyd3nz_quantize_chunk(quant_ptr, quant_dtype, n, k, lopt, sm_ptr,
+                                                        packed_words, mat_scales, cb); !st) {
+                    return Status::error(st.code, job.name + ": " + st.message);
+                }
+                const size_t wbytes = packed_words.size() * sizeof(uint32_t);
+                if (wbytes > 0) {
+                    if (!out.write(reinterpret_cast<const char*>(packed_words.data()),
+                                   static_cast<std::streamsize>(wbytes))) {
+                        return Status::error(StatusCode::BackendError, "failed writing lloyd3nz weights: " + job.name);
+                    }
+                    if (do_crc) crc = loom_crc32c_update(crc, packed_words.data(), wbytes);
+                    written += wbytes;
+                }
+                all_scales.insert(all_scales.end(), mat_scales.begin(), mat_scales.end());
+                all_codebooks.insert(all_codebooks.end(), cb.begin(), cb.end());
+            }
+            if (written != te.data_offset + te.byte_size) {
+                return Status::error(StatusCode::Internal, "lloyd3nz weight byte size mismatch: " + job.name);
+            }
+            if (Status st = pad_to(ste.data_offset); !st) return st;
+            if (all_scales.size() != static_cast<size_t>(ste.byte_size)) {
+                return Status::error(StatusCode::Internal, "lloyd3nz scale byte size mismatch: " + job.name);
+            }
+            if (!out.write(reinterpret_cast<const char*>(all_scales.data()),
+                           static_cast<std::streamsize>(all_scales.size()))) {
+                return Status::error(StatusCode::BackendError, "failed writing lloyd3nz scales: " + job.name);
+            }
+            if (do_crc) crc = loom_crc32c_update(crc, all_scales.data(), all_scales.size());
+            written += all_scales.size();
+            if (Status st = pad_to(cbte.data_offset); !st) return st;
+            const size_t cb_bytes = all_codebooks.size() * sizeof(float);
+            if (cb_bytes != static_cast<size_t>(cbte.byte_size)) {
+                return Status::error(StatusCode::Internal, "lloyd3nz codebook byte size mismatch: " + job.name);
+            }
+            if (!out.write(reinterpret_cast<const char*>(all_codebooks.data()),
+                           static_cast<std::streamsize>(cb_bytes))) {
+                return Status::error(StatusCode::BackendError, "failed writing lloyd3nz codebook: " + job.name);
+            }
+            if (do_crc) crc = loom_crc32c_update(crc, all_codebooks.data(), cb_bytes);
+            written += cb_bytes;
+            if (has_smooth) {
+                const LoomTensorEntry& smte = plan.tndx[job.smooth_tndx_index];
+                if (Status st = pad_to(smte.data_offset); !st) return st;
+                if (!out.write(reinterpret_cast<const char*>(smooth_raw.data()),
+                               static_cast<std::streamsize>(smooth_raw.size()))) {
+                    return Status::error(StatusCode::BackendError, "failed writing lloyd3nz smooth: " + job.name);
+                }
+                if (do_crc) crc = loom_crc32c_update(crc, smooth_raw.data(), smooth_raw.size());
+                written += smooth_raw.size();
+            }
+            continue;
         }
         if (job.int8_job && job.int8_transpose) {
             // Source is [R, V] BF16/F16/FP32; output is transposed [V, R] INT8 + [V] scales.

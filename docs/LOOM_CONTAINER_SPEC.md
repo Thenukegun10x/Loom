@@ -223,8 +223,8 @@ UTF-8 **JSON** (optionally zstd-compressed via section flag bit 0) — human-ins
   - `uint16_t name_len`, UTF-8 `name[name_len]`
   - `uint32_t dtype` (matches `loom::DType` for dense `1..5`; packed codec IDs `>= 100`, never renumbered):
     - Dense: `1 = FP32`, `2 = FP16`, `3 = BF16`, `4 = INT8`, `5 = INT32`
-    - Packed/quantized codecs: `100 = FP8_E4M3`, `101 = FP8_E5M2` (reserved), `102 = INT4_SYM_G`, `103 = UINT4_ASYM_G` (reserved), `104 = MXFP4_E2M1` (reserved), `105 = NVFP4` (E2M1 + FP8 E4M3 g16 + per-expert outer scale)
-  - `uint32_t layout_kind` (`0 = DenseContiguous`, `1 = Strided`, `100 = PackedI4NibbleK`, `101 = PackedNVFP4K`)
+    - Packed/quantized codecs: `100 = FP8_E4M3`, `101 = FP8_E5M2` (reserved), `102 = INT4_SYM_G`, `103 = UINT4_ASYM_G` (reserved), `104 = MXFP4_E2M1` (reserved), `105 = NVFP4` (E2M1 + FP8 E4M3 g16 + per-expert outer scale), `106 = LLOYD3NZ` (3-bit sign-magnitude Lloyd-Max, 4 positive FP32 magnitudes + E4M3FN g32/g64 scale + optional FP16 `channel_smooth`)
+  - `uint32_t layout_kind` (`0 = DenseContiguous`, `1 = Strided`, `100 = PackedI4NibbleK`, `101 = PackedNVFP4K`, `102 = PackedFP8RowDelta`, `103 = PackedLloyd3NZK`)
   - `uint32_t rank` (`<= 8`), `int64_t dims[8]` (logical shape)
   - `uint32_t quant_meta_idx` (`0xFFFFFFFF` if dense / none; else index into `QMET`)
   - `uint32_t shard_index` (`0` for single-file; matches `split.index` for multi-shard)
@@ -245,6 +245,7 @@ JSON (or compact binary in v0.2) indexed by `tensor.quant_meta_idx`:
 - `codec`: e.g. `"uint4_asym_g16_fp8meta"`, `"int8_per_ch"`, `"int4_sym_g32"`
 - `group_size`: e.g. `16`, `32`, `64`, `128`
 - `scale_tensor`, `zero_or_min_tensor`: tensor names in `TNDX` (zero duplication!)
+- `codebook_tensor`: optional codebook tensor name in `TNDX` (e.g. `FP32[4]` or `[E, 4]` positive magnitudes for `LLOYD3NZ`)
 - `rotation`: optional `{ "kind": "rwht", "block": 128, "seed": 1337, "folded_offline": true }`
 - `channel_smooth`: optional tensor name for `smooth_k` / `smV` scale/mean vectors
 - `sink_tokens_hint`: optional integer (e.g. `4` BF16 sink tokens for KV cache policy)

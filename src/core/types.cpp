@@ -16,6 +16,7 @@ size_t dtype_size_bytes(DType dt) {
     case DType::INT32:    return 4;
     case DType::INT4_SYM_G: // Packed sub-byte type; use TensorDesc::byte_size().
     case DType::NVFP4:
+    case DType::LLOYD3NZ:
     case DType::Invalid:
     default:              return 0;
     }
@@ -31,6 +32,7 @@ std::string_view dtype_name(DType dt) {
     case DType::FP8_E4M3:   return "fp8_e4m3";
     case DType::INT4_SYM_G: return "int4_sym_g";
     case DType::NVFP4:      return "nvfp4";
+    case DType::LLOYD3NZ:   return "lloyd3nz";
     case DType::Invalid:
     default:                return "invalid";
     }
@@ -45,6 +47,7 @@ bool dtype_from_name(std::string_view s, DType& out) {
     if (s == "fp8_e4m3" || s == "f8_e4m3")          { out = DType::FP8_E4M3; return true; }
     if (s == "int4_sym_g" || s == "i4_sym_g" || s == "int4") { out = DType::INT4_SYM_G; return true; }
     if (s == "nvfp4")                               { out = DType::NVFP4; return true; }
+    if (s == "lloyd3nz")                            { out = DType::LLOYD3NZ; return true; }
     return false;
 }
 
@@ -112,6 +115,19 @@ TensorDesc TensorDesc::make_packed_nvfp4(const std::vector<int64_t>& logical_sha
     return d;
 }
 
+TensorDesc TensorDesc::make_packed_lloyd3nz(const std::vector<int64_t>& logical_shape, uint32_t align) {
+    TensorDesc d;
+    d.dtype = DType::LLOYD3NZ;
+    d.layout = LayoutKind::PackedLloyd3NZK;
+    d.align_bytes = align == 0 ? static_cast<uint32_t>(kDefaultAlignment) : align;
+    d.rank = static_cast<uint32_t>(std::min<size_t>(logical_shape.size(), kMaxRank));
+    for (uint32_t i = 0; i < d.rank; ++i) {
+        d.dims[i] = logical_shape[i];
+    }
+    d.fill_contiguous_strides();
+    return d;
+}
+
 void TensorDesc::fill_contiguous_strides() {
     strides.fill(0);
     if (rank == 0) return;
@@ -155,6 +171,14 @@ bool TensorDesc::is_valid() const {
             if (dims[i] <= 0) return false;
         }
         return (dims[rank - 1] % 16) == 0;
+    }
+    if (dtype == DType::LLOYD3NZ) {
+        if (layout != LayoutKind::PackedLloyd3NZK) return false;
+        if (rank == 0) return false;
+        for (uint32_t i = 0; i < rank; ++i) {
+            if (dims[i] <= 0) return false;
+        }
+        return (dims[rank - 1] % 32) == 0;
     }
     if (dtype == DType::FP8_E4M3 && layout == LayoutKind::PackedFP8RowDelta) {
         if (rank != 3) return false;
@@ -204,6 +228,14 @@ Status TensorDesc::byte_size(size_t& out) const {
     if (!st) return st;
     if (dtype == DType::INT4_SYM_G || dtype == DType::NVFP4) {
         out = (n + 1u) / 2u;
+        return Status::ok();
+    }
+    if (dtype == DType::LLOYD3NZ) {
+        const size_t groups8 = n / 8u;
+        if (groups8 > std::numeric_limits<size_t>::max() / 3u) {
+            return Status::error(StatusCode::InvalidArg, "tensor byte size overflow");
+        }
+        out = groups8 * 3u;
         return Status::ok();
     }
     const size_t elem = dtype_size_bytes(dtype);

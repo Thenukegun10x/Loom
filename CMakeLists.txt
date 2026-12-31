@@ -403,6 +403,12 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_dory2_state_exit_bf16
     flydsl_dory2_adaln_adapter_bf16
     flydsl_relu2_rwht_quant_a8_bf16
+    flydsl_lloyd3nz_act_prep_r0_bf16
+    flydsl_lloyd3nz_act_prep_r128_bf16
+    flydsl_lloyd3nz_gemv_g32_bf16
+    flydsl_lloyd3nz_gemv_g64_bf16
+    flydsl_lloyd3nz_wmma_g32_bf16
+    flydsl_lloyd3nz_wmma_g64_bf16
   )
 
   if(WIN32)
@@ -479,6 +485,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dflash2.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dory2_gdp.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/dory2_ops.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/lloyd3nz.py"
         ${_loom_dispatch_deps}
       COMMENT "Compiling FlyDSL AOT kernels for ${LOOM_TARGET_ARCH}"
       VERBATIM
@@ -672,6 +679,11 @@ if(LOOM_BUILD_TESTS)
   target_include_directories(test_cpu_w8a8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
   add_test(NAME test_cpu_w8a8 COMMAND test_cpu_w8a8)
 
+  add_executable(test_lloyd3nz_quant tests/unit/test_lloyd3nz_quant.cpp)
+  target_link_libraries(test_lloyd3nz_quant PRIVATE loom_io loom_core)
+  target_include_directories(test_lloyd3nz_quant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_lloyd3nz_quant COMMAND test_lloyd3nz_quant)
+
   if(LOOM_HAS_FLYDSL_AOT)
     add_executable(test_flydsl_gpu tests/unit/test_flydsl_gpu.cpp)
     target_link_libraries(test_flydsl_gpu PRIVATE loom_flydsl_kernels loom_core hip::host)
@@ -765,6 +777,11 @@ if(LOOM_BUILD_TESTS)
     target_link_libraries(test_nvfp4 PRIVATE loom_flydsl_kernels loom_core hip::host)
     target_include_directories(test_nvfp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
     add_test(NAME test_nvfp4 COMMAND test_nvfp4)
+
+    add_executable(test_lloyd3nz tests/unit/test_lloyd3nz.cpp)
+    target_link_libraries(test_lloyd3nz PRIVATE loom_io loom_flydsl_kernels loom_core hip::host)
+    target_include_directories(test_lloyd3nz PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit)
+    add_test(NAME test_lloyd3nz COMMAND test_lloyd3nz)
 
     add_executable(test_loom_container tests/unit/test_loom_container.cpp)
     target_link_libraries(test_loom_container PRIVATE loom_io loom_core hip::host)

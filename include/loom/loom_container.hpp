@@ -166,8 +166,10 @@ struct LoomQuantEntry {
     int32_t qmin = -8;
     int32_t qmax = 7;
     int32_t offset = 8;
-    std::string pack;         // e.g. "i4_interleave8_u32"
+    std::string pack;         // e.g. "i4_interleave8_u32" or "lloyd3nz_bp21_u32x3"
     std::string scale_tensor; // Tensor name in TNDX
+    std::string codebook_tensor; // Optional codebook tensor name in TNDX (e.g. FP32 [4] or [E, 4])
+    std::string smooth_tensor;   // Optional channel_smooth diagonal tensor name in TNDX (FP16 [K] or [E, K])
     std::string rot_kind;     // "none" or "rwht"
     uint32_t rot_block = 0;   // 0 = unrotated, 128 = blockwise RWHT-128
     uint64_t rot_seed = 1337;

@@ -1919,6 +1919,11 @@ from dflare import (
     make_dflare_rnn_gates_launcher,
     make_dflare_emb_i8_launcher,
 )
+from lloyd3nz import (
+    make_lloyd3nz_act_prep_launcher,
+    make_lloyd3nz_linear_gemv_launcher,
+    make_lloyd3nz_linear_wmma_launcher,
+)
 from moe_v2 import (
     make_argmax_launcher,
     make_moe_align_sort_launcher,
@@ -2115,4 +2120,7 @@ FACTORIES = {
     "inkling_shortconv_m1_res": make_inkling_shortconv_m1_res_launcher,
     "inkling_shortconv_m1_norm_clip": make_inkling_shortconv_m1_norm_clip_launcher,
     "inkling_router_m1_bf16": make_inkling_router_m1_bf16_launcher,
+    "lloyd3nz_act_prep": make_lloyd3nz_act_prep_launcher,
+    "lloyd3nz_linear_gemv": make_lloyd3nz_linear_gemv_launcher,
+    "lloyd3nz_linear_wmma": make_lloyd3nz_linear_wmma_launcher,
 }

@@ -402,6 +402,8 @@ Status parse_qmet_entries(const JsonValue& root, std::vector<LoomQuantEntry>& ou
         if (const auto* v = iv.get("offset"); v && v->is_number()) qe.offset = static_cast<int32_t>(std::get<double>(v->v));
         if (const auto* v = iv.get("pack"); v && v->is_string()) qe.pack = std::get<std::string>(v->v);
         if (const auto* v = iv.get("scale_tensor"); v && v->is_string()) qe.scale_tensor = std::get<std::string>(v->v);
+        if (const auto* v = iv.get("codebook_tensor"); v && v->is_string()) qe.codebook_tensor = std::get<std::string>(v->v);
+        if (const auto* v = iv.get("channel_smooth"); v && v->is_string()) qe.smooth_tensor = std::get<std::string>(v->v);
         if (const auto* rot = iv.get("rotation"); rot && rot->is_object()) {
             if (const auto* v = rot->get("kind"); v && v->is_string()) qe.rot_kind = std::get<std::string>(v->v);
             if (const auto* v = rot->get("block"); v && v->is_number()) qe.rot_block = static_cast<uint32_t>(std::get<double>(v->v));
@@ -1011,6 +1013,20 @@ Status LoomContainer::open_file(const std::string& path, LoomContainer& out,
             } else if (te.raw_dtype == static_cast<uint32_t>(DType::NVFP4)) {
                 return Status::error(StatusCode::VerifyFailed,
                                      "loom TNDX NVFP4 tensor requires PackedNVFP4K layout: " + te.name);
+            } else if (te.raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ) &&
+                       te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedLloyd3NZK)) {
+                te.dtype = DType::LLOYD3NZ;
+                std::vector<int64_t> dims_v(te.dims.begin(), te.dims.begin() + te.rank);
+                TensorDesc desc = TensorDesc::make_packed_lloyd3nz(dims_v, hdr.tensor_align);
+                size_t expected_bytes = 0;
+                if (Status st = desc.byte_size(expected_bytes); !st) return st;
+                if (expected_bytes != te.byte_size) {
+                    return Status::error(StatusCode::VerifyFailed,
+                                         "loom TNDX byte_size mismatch for LLOYD3NZ tensor: " + te.name);
+                }
+            } else if (te.raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ)) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "loom TNDX LLOYD3NZ tensor requires PackedLloyd3NZK layout: " + te.name);
             } else if (te.raw_dtype == static_cast<uint32_t>(DType::FP8_E4M3) &&
                        te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedFP8RowDelta)) {
                 te.dtype = DType::FP8_E4M3;
@@ -1259,6 +1275,9 @@ Status LoomContainer::load_weights_if(const std::function<bool(std::string_view)
         } else if (te.raw_dtype == static_cast<uint32_t>(DType::NVFP4) &&
                    te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedNVFP4K)) {
             wt.desc = TensorDesc::make_packed_nvfp4(dims_v, header_.tensor_align);
+        } else if (te.raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ) &&
+                   te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedLloyd3NZK)) {
+            wt.desc = TensorDesc::make_packed_lloyd3nz(dims_v, header_.tensor_align);
         } else if (te.raw_dtype == static_cast<uint32_t>(DType::FP8_E4M3) &&
                    te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedFP8RowDelta)) {
             wt.desc = TensorDesc::make_packed_fp8_scale(dims_v, header_.tensor_align);
@@ -1560,6 +1579,9 @@ Status LoomContainer::load_weights() {
         } else if (te.raw_dtype == static_cast<uint32_t>(DType::NVFP4) &&
                    te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedNVFP4K)) {
             wt.desc = TensorDesc::make_packed_nvfp4(dims_v, header_.tensor_align);
+        } else if (te.raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ) &&
+                   te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedLloyd3NZK)) {
+            wt.desc = TensorDesc::make_packed_lloyd3nz(dims_v, header_.tensor_align);
         } else if (te.raw_dtype == static_cast<uint32_t>(DType::FP8_E4M3) &&
                    te.layout_kind == static_cast<uint32_t>(LayoutKind::PackedFP8RowDelta)) {
             wt.desc = TensorDesc::make_packed_fp8_scale(dims_v, header_.tensor_align);
