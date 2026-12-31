@@ -5970,6 +5970,75 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     }
     {
         OpSchema s;
+        s.domain = "core"; s.name = "lloyd3nz_moe_w13_silu_prep"; s.since_version = 2;
+        s.min_inputs = 8; s.max_inputs = 9; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x_prep", dtype_bit(DType::BF16), false, false},
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"w1", dtype_bit(DType::LLOYD3NZ), false, false},
+            {"ws1", dtype_bit(DType::FP8_E4M3), false, false},
+            {"cb1", dtype_bit(DType::FP32), false, false},
+            {"w3", dtype_bit(DType::LLOYD3NZ), false, false},
+            {"ws3", dtype_bit(DType::FP8_E4M3), false, false},
+            {"cb3", dtype_bit(DType::FP32), false, false},
+            {"d2", dtype_bit(DType::FP16), true, false},
+        };
+        s.outputs = {{"mid_prep", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, int64_t{32}},
+            {"per_slot", AttrKind::Bool, false, true, false},
+            {"rot_block", AttrKind::I64, false, true, int64_t{128}},
+            {"rot_seed", AttrKind::I64, false, true, int64_t{1337}},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const int64_t g = c.attrs.get_i64("group_size", 32);
+            const int64_t rb = c.attrs.get_i64("rot_block", 128);
+            if (g != 32 && g != 64) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep@v2: group_size must be 32 or 64");
+            }
+            if (rb != 0 && rb != 128) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep@v2: rot_block must be 0 or 128");
+            }
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& ids = c.inputs[1];
+            const TensorDesc& w1 = c.inputs[2];
+            const TensorDesc& ws1 = c.inputs[3];
+            const TensorDesc& cb1 = c.inputs[4];
+            const TensorDesc& w3 = c.inputs[5];
+            const TensorDesc& ws3 = c.inputs[6];
+            const TensorDesc& cb3 = c.inputs[7];
+            if (x.dtype != DType::BF16 || (x.rank != 2 && x.rank != 3) || ids.dtype != DType::INT32 || ids.rank != 2) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep@v2: invalid x/topk_ids");
+            }
+            const int64_t H = x.dims[x.rank - 1];
+            const int64_t I = w1.dims[1];
+            if (w1.rank != 3 || w3.rank != 3 || !w1.same_shape(w3) || w1.dims[2] != H || (H % g) != 0 ||
+                (rb == 128 && (I % 128) != 0) ||
+                ws1.rank != 3 || ws3.rank != 3 || ws1.dims[0] != w1.dims[0] || ws1.dims[1] != I ||
+                ws1.dims[2] != H / g || !ws1.same_shape(ws3) ||
+                cb1.rank != 2 || cb3.rank != 2 || cb1.dims[0] != w1.dims[0] || cb1.dims[1] != 4 || !cb1.same_shape(cb3)) {
+                return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep@v2: invalid W1/W3 bundle");
+            }
+            if (c.inputs.size() == 9) {
+                const TensorDesc& d2 = c.inputs[8];
+                if (d2.dtype != DType::FP16 ||
+                    !((d2.rank == 1 && d2.dims[0] == I) ||
+                      (d2.rank == 2 && d2.dims[0] == w1.dims[0] && d2.dims[1] == I))) {
+                    return Status::error(StatusCode::VerifyFailed, "core.lloyd3nz_moe_w13_silu_prep@v2: d2 must be FP16[I] or FP16[E,I]");
+                }
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[1].dims[0], c.inputs[1].dims[1], c.inputs[2].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
         s.domain = "core"; s.name = "lloyd3nz_moe_w2"; s.since_version = 2;
         s.min_inputs = 5; s.max_inputs = 5; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {

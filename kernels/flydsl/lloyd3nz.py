@@ -1147,6 +1147,256 @@ def make_lloyd3nz_moe_w13_silu_launcher(dtype_str: str = "bf16", group_size: int
     return launch, sample_args
 
 
+def make_lloyd3nz_moe_w13_silu_prep_launcher(
+    dtype_str: str = "bf16", group_size: int = 32, rot_block: int = 128
+):
+    """Fused MoE W1+W3+SiLU*Mul -> optional / fp16(D2) -> optional RWHT-128 -> BF16 [M*TK, I].
+
+    Eliminates the intermediate MID[M*TK, I] BF16 roundtrip and separate lloyd3nz_moe_act_prep
+    launch. smooth_mode: 0 = none, 1 = shared D2[I], 2 = per-expert D2[topk_ids[slot], I].
+    """
+    assert dtype_str == "bf16"
+    assert group_size in (32, 64)
+    assert rot_block in (0, 128)
+    shift_g = 0 if group_size == 32 else 1
+    shift_k_g = 5 if group_size == 32 else 6
+
+    if rot_block == 128:
+        warps_per_cta = 8
+        block_size = warps_per_cta * 32  # 256
+
+        @fx.struct
+        class MidShared:
+            mid: fx.Array[fx.Float32, 128, 16]
+
+        @flyc.kernel(known_block_size=[block_size, 1, 1])
+        def _moe_w13_prep_r128_kernel(
+            X: fx.Pointer,         # BF16 [M, H] or [M*TK, H] (int32)
+            TOPK_IDS: fx.Pointer,  # INT32 [M*TK]
+            W1: fx.Pointer,        # uint32 [E, I, (H/32)*3]
+            WS1: fx.Pointer,       # uint8  [E, I, H/G]
+            CB1: fx.Pointer,       # fp32   [E, 4]
+            W3: fx.Pointer,        # uint32 [E, I, (H/32)*3]
+            WS3: fx.Pointer,       # uint8  [E, I, H/G]
+            CB3: fx.Pointer,       # fp32   [E, 4]
+            D2: fx.Pointer,        # fp16   [I] or [E, I] (unread when smooth_mode == 0)
+            OUT: fx.Pointer,       # BF16   [M*TK, I] (int32 [M*TK, I/2])
+            M: fx.Int32,
+            top_k: fx.Int32,
+            H: fx.Int32,
+            I: fx.Int32,
+            x_per_slot: fx.Int32,
+            smooth_mode: fx.Int32,
+            rot_seed: fx.Int32,
+        ):
+            tid = fx.thread_idx.x
+            warp = _shrui_i32(tid, 5)
+            lane = tid & fx.Int32(31)
+            c_idx = fx.block_idx.x
+            slot = fx.block_idx.y
+            slots = M * top_k
+            c_per_row = _shrui_i32(I, 7)
+            z = fx.Int32(0)
+            smem = fx.SharedAllocator().allocate(MidShared).peek()
+            mid_lds = smem.mid
+
+            if (c_idx < c_per_row) & (slot < slots):
+                e = TOPK_IDS[slot]
+                c_base = c_idx * fx.Int32(128)
+                n_chunks = _shrui_i32(H, 5)
+                w_row_words = n_chunks * fx.Int32(3)
+                ws_row_bytes = _shrui_i32(H, shift_k_g)
+                x_row_idx = (x_per_slot != z).select(slot, slot // top_k)
+                x_row_base = x_row_idx * _shrui_i32(H, 1)
+                cb_base = e * fx.Int32(4)
+                c10 = CB1[cb_base]
+                c11 = CB1[cb_base + fx.Int32(1)]
+                c12 = CB1[cb_base + fx.Int32(2)]
+                c13 = CB1[cb_base + fx.Int32(3)]
+                c30 = CB3[cb_base]
+                c31 = CB3[cb_base + fx.Int32(1)]
+                c32 = CB3[cb_base + fx.Int32(2)]
+                c33 = CB3[cb_base + fx.Int32(3)]
+                log2e = fx.Float32(1.4426950408889634)
+
+                def _row_body(ri, st):
+                    row_i = c_base + ri
+                    w_base = (e * I + row_i) * w_row_words
+                    ws_base = (e * I + row_i) * ws_row_bytes
+                    g_val = _dot_row_lloyd3nz_f32(
+                        X, W1, WS1, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
+                        c10, c11, c12, c13,
+                    )
+                    u_val = _dot_row_lloyd3nz_f32(
+                        X, W3, WS3, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
+                        c30, c31, c32, c33,
+                    )
+                    if lane == z:
+                        sig = fx.Float32(1.0) / (fx.Float32(1.0) + fmath.exp2((-g_val) * log2e))
+                        (mid_lds.ptr + ri).store((g_val * sig * u_val).ir_value())
+                    return st
+
+                _scf_for(warp, fx.Int32(128), fx.Int32(warps_per_cta), [z], _row_body)
+                _wg_barrier()
+
+                if warp == z:
+                    l4 = lane * fx.Int32(4)
+                    k_base = c_base + l4
+                    v0 = (mid_lds.ptr + l4).load(fx.Float32)
+                    v1 = (mid_lds.ptr + l4 + fx.Int32(1)).load(fx.Float32)
+                    v2 = (mid_lds.ptr + l4 + fx.Int32(2)).load(fx.Float32)
+                    v3 = (mid_lds.ptr + l4 + fx.Int32(3)).load(fx.Float32)
+                    if smooth_mode != z:
+                        d_off = (smooth_mode == fx.Int32(2)).select(e * I, z) + k_base
+                        v0 = v0 / D2[d_off].to(fx.Float32)
+                        v1 = v1 / D2[d_off + fx.Int32(1)].to(fx.Float32)
+                        v2 = v2 / D2[d_off + fx.Int32(2)].to(fx.Float32)
+                        v3 = v3 / D2[d_off + fx.Int32(3)].to(fx.Float32)
+                    v0 = _fmix32_sign_flip(v0, k_base, rot_seed)
+                    v1 = _fmix32_sign_flip(v1, k_base + fx.Int32(1), rot_seed)
+                    v2 = _fmix32_sign_flip(v2, k_base + fx.Int32(2), rot_seed)
+                    v3 = _fmix32_sign_flip(v3, k_base + fx.Int32(3), rot_seed)
+                    v0, v1, v2, v3 = _fwht128_wave32(v0, v1, v2, v3, lane)
+                    out_w2 = slot * _shrui_i32(I, 1) + _shrui_i32(c_base, 1) + lane * fx.Int32(2)
+                    OUT[out_w2] = _pack_bf16x2_rne(v0, v1)
+                    OUT[out_w2 + fx.Int32(1)] = _pack_bf16x2_rne(v2, v3)
+
+        @flyc.jit
+        def launch_r128(
+            X: fx.Pointer,
+            TOPK_IDS: fx.Pointer,
+            W1: fx.Pointer, WS1: fx.Pointer, CB1: fx.Pointer,
+            W3: fx.Pointer, WS3: fx.Pointer, CB3: fx.Pointer,
+            D2: fx.Pointer,
+            OUT: fx.Pointer,
+            M: fx.Int32, top_k: fx.Int32, H: fx.Int32, I: fx.Int32,
+            x_per_slot: fx.Int32, smooth_mode: fx.Int32, rot_seed: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),
+        ):
+            gx = I // fx.Int32(128)
+            gy = M * top_k
+            _moe_w13_prep_r128_kernel(
+                X, TOPK_IDS, W1, WS1, CB1, W3, WS3, CB3, D2, OUT,
+                M, top_k, H, I, x_per_slot, smooth_mode, rot_seed,
+            ).launch(
+                grid=(fx.max(gx, fx.Int32(1)), fx.max(gy, fx.Int32(1)), 1),
+                block=(block_size, 1, 1),
+                stream=stream,
+            )
+
+        def sample_args_r128():
+            pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+            pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+            pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+            pf16 = flyc.from_c_void_p(fx.Float16, None, assumed_align=16)
+            return (
+                pi32, pi32, pi32, pi8, pf32, pi32, pi8, pf32, pf16, pi32,
+                fx.Int32(1), fx.Int32(4), fx.Int32(2048), fx.Int32(1024),
+                fx.Int32(0), fx.Int32(2), fx.Int32(1337),
+                fx.Stream(None),
+            )
+
+        return launch_r128, sample_args_r128
+
+    warps_per_cta = 4
+    block_size = warps_per_cta * 32
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _moe_w13_prep_r0_kernel(
+        X: fx.Pointer,         # BF16 [M, H] or [M*TK, H] (int32)
+        TOPK_IDS: fx.Pointer,  # INT32 [M*TK]
+        W1: fx.Pointer,        # uint32 [E, I, (H/32)*3]
+        WS1: fx.Pointer,       # uint8  [E, I, H/G]
+        CB1: fx.Pointer,       # fp32   [E, 4]
+        W3: fx.Pointer,        # uint32 [E, I, (H/32)*3]
+        WS3: fx.Pointer,       # uint8  [E, I, H/G]
+        CB3: fx.Pointer,       # fp32   [E, 4]
+        D2: fx.Pointer,        # fp16   [I] or [E, I] (unread when smooth_mode == 0)
+        OUT: fx.Pointer,       # BF16   [M*TK, I]
+        M: fx.Int32,
+        top_k: fx.Int32,
+        H: fx.Int32,
+        I: fx.Int32,
+        x_per_slot: fx.Int32,
+        smooth_mode: fx.Int32,
+        rot_seed: fx.Int32,
+    ):
+        del rot_seed
+        tid = fx.thread_idx.x
+        warp = _shrui_i32(tid, 5)
+        lane = tid & fx.Int32(31)
+        row_i = fx.block_idx.x * fx.Int32(warps_per_cta) + warp
+        slot = fx.block_idx.y
+        slots = M * top_k
+        z = fx.Int32(0)
+
+        if (row_i < I) & (slot < slots):
+            e = TOPK_IDS[slot]
+            n_chunks = _shrui_i32(H, 5)
+            w_row_words = n_chunks * fx.Int32(3)
+            ws_row_bytes = _shrui_i32(H, shift_k_g)
+            x_row_idx = (x_per_slot != z).select(slot, slot // top_k)
+            x_row_base = x_row_idx * _shrui_i32(H, 1)
+            w_base = (e * I + row_i) * w_row_words
+            ws_base = (e * I + row_i) * ws_row_bytes
+            cb_base = e * fx.Int32(4)
+
+            g_val = _dot_row_lloyd3nz_f32(
+                X, W1, WS1, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
+                CB1[cb_base], CB1[cb_base + fx.Int32(1)], CB1[cb_base + fx.Int32(2)], CB1[cb_base + fx.Int32(3)],
+            )
+            u_val = _dot_row_lloyd3nz_f32(
+                X, W3, WS3, x_row_base, w_base, ws_base, n_chunks, lane, shift_g,
+                CB3[cb_base], CB3[cb_base + fx.Int32(1)], CB3[cb_base + fx.Int32(2)], CB3[cb_base + fx.Int32(3)],
+            )
+            if lane == z:
+                log2e = fx.Float32(1.4426950408889634)
+                sig = fx.Float32(1.0) / (fx.Float32(1.0) + fmath.exp2((-g_val) * log2e))
+                val = g_val * sig * u_val
+                if smooth_mode != z:
+                    d_off = (smooth_mode == fx.Int32(2)).select(e * I, z) + row_i
+                    val = val / D2[d_off].to(fx.Float32)
+                OUT[slot * I + row_i] = val.to(fx.BFloat16)
+
+    @flyc.jit
+    def launch_r0(
+        X: fx.Pointer,
+        TOPK_IDS: fx.Pointer,
+        W1: fx.Pointer, WS1: fx.Pointer, CB1: fx.Pointer,
+        W3: fx.Pointer, WS3: fx.Pointer, CB3: fx.Pointer,
+        D2: fx.Pointer,
+        OUT: fx.Pointer,
+        M: fx.Int32, top_k: fx.Int32, H: fx.Int32, I: fx.Int32,
+        x_per_slot: fx.Int32, smooth_mode: fx.Int32, rot_seed: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (I + fx.Int32(warps_per_cta - 1)) // fx.Int32(warps_per_cta)
+        gy = M * top_k
+        _moe_w13_prep_r0_kernel(
+            X, TOPK_IDS, W1, WS1, CB1, W3, WS3, CB3, D2, OUT,
+            M, top_k, H, I, x_per_slot, smooth_mode, rot_seed,
+        ).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(gy, fx.Int32(1)), 1),
+            block=(block_size, 1, 1),
+            stream=stream,
+        )
+
+    def sample_args_r0():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        pf16 = flyc.from_c_void_p(fx.Float16, None, assumed_align=16)
+        pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (
+            pi32, pi32, pi32, pi8, pf32, pi32, pi8, pf32, pf16, pbf,
+            fx.Int32(1), fx.Int32(4), fx.Int32(2048), fx.Int32(1024),
+            fx.Int32(0), fx.Int32(2), fx.Int32(0),
+            fx.Stream(None),
+        )
+
+    return launch_r0, sample_args_r0
+
+
 def make_lloyd3nz_moe_w2_launcher(dtype_str: str = "bf16", group_size: int = 32):
     """Stacked 3D MoE LLOYD3NZ down projection: MID_PREP[M*TK, I] @ W2[e, H, I]^T -> PART[M*TK, H] BF16."""
     assert dtype_str == "bf16"

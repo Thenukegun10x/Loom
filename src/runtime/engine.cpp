@@ -1245,20 +1245,12 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 AttrMap w13a;
                 w13a.set("group_size", l3g.g);
                 w13a.set("per_slot", false);
-                std::vector<uint32_t> mid_o;
-                if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu",
-                        {xp13[0], topk_ids, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu}, 1, w13a, {}, mid_o); !st) return st;
-
-                AttrMap p2a;
-                p2a.set("rot_block", l3d.rb);
-                p2a.set("rot_seed", l3d.seed);
-                std::vector<uint32_t> p2_ins = {mid_o[0]};
-                if (sm_ed != kInvalidId) {
-                    p2_ins.push_back(sm_ed);
-                    if (sm_ed_per_expert) p2_ins.push_back(topk_ids);
-                }
+                w13a.set("rot_block", l3d.rb);
+                w13a.set("rot_seed", l3d.seed);
+                std::vector<uint32_t> w13_ins = {xp13[0], topk_ids, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu};
+                if (sm_ed != kInvalidId) w13_ins.push_back(sm_ed);
                 std::vector<uint32_t> xp2;
-                if (Status st = gb.add_node("core", "lloyd3nz_moe_act_prep", p2_ins, 1, p2a, {}, xp2); !st) return st;
+                if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu_prep", w13_ins, 1, w13a, {}, xp2); !st) return st;
 
                 AttrMap w2a;
                 w2a.set("group_size", l3d.g);
@@ -3540,24 +3532,18 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                 AttrMap w13a;
                 w13a.set("group_size", l3g_g);
                 w13a.set("per_slot", false);
-                std::vector<uint32_t> mid_o;
-                if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu",
-                        {xp13[0], topk_ids, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu}, 1, w13a, {}, mid_o); !st) return st;
-
-                AttrMap p2a;
-                p2a.set("rot_block", l3d_rb);
-                p2a.set("rot_seed", l3d_seed);
-                std::vector<uint32_t> p2_ins = {mid_o[0]};
+                w13a.set("rot_block", l3d_rb);
+                w13a.set("rot_seed", l3d_seed);
+                std::vector<uint32_t> w13_ins = {xp13[0], topk_ids, w_eg, ws_eg, cb_eg, w_eu, ws_eu, cb_eu};
                 if (!l3d_qe->smooth_tensor.empty()) {
                     const WeightTensor* smw = weights.find(l3d_qe->smooth_tensor);
                     if (!smw) return Status::error(StatusCode::NotFound, "missing LLOYD3NZ W2 smooth tensor: " + l3d_qe->smooth_tensor);
                     uint32_t sm_ed = 0;
                     if (Status st = bind_w(l3d_qe->smooth_tensor, sm_ed); !st) return st;
-                    p2_ins.push_back(sm_ed);
-                    if (smw->desc.rank == 2) p2_ins.push_back(topk_ids);
+                    w13_ins.push_back(sm_ed);
                 }
                 std::vector<uint32_t> xp2;
-                if (Status st = gb.add_node("core", "lloyd3nz_moe_act_prep", p2_ins, 1, p2a, {}, xp2); !st) return st;
+                if (Status st = gb.add_node("core", "lloyd3nz_moe_w13_silu_prep", w13_ins, 1, w13a, {}, xp2); !st) return st;
 
                 AttrMap w2a;
                 w2a.set("group_size", l3d_g);

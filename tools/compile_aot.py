@@ -638,6 +638,30 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "lloyd3nz_moe_w13_silu_prep":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& ids = ctx.inputs[1];
+    const TensorDesc& w1 = ctx.inputs[2];
+    const int32_t M = static_cast<int32_t>(ids.dims[0]);
+    const int32_t TK = static_cast<int32_t>(ids.dims[1]);
+    const int32_t I = static_cast<int32_t>(w1.dims[1]);
+    const int32_t H = static_cast<int32_t>(w1.dims[2]);
+    const int32_t per_slot = (ctx.attrs && ctx.attrs->get_bool("per_slot", false)) ? 1 : 0;
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    const int32_t smooth_mode = (ctx.num_inputs == 9) ? ((ctx.inputs[8].rank == 2) ? 2 : 1) : 0;
+    void* d_ptr = (ctx.num_inputs == 9) ? bufs[8] : bufs[0];
+    void* out_ptr = (ctx.num_inputs == 9) ? bufs[9] : bufs[8];
+    if (M <= 0 || TK <= 0 || I <= 0 || H <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], d_ptr, out_ptr,
+        M, TK, H, I, per_slot, smooth_mode, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "lloyd3nz_moe_w2":
         body = f"""
 static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
@@ -7990,6 +8014,24 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
             const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
             return g == {g_val};
+        }};
+"""
+        if e.get("factory") == "lloyd3nz_moe_w13_silu_prep":
+            params = e.get("_active_params", e.get("params", {}))
+            g_val = int(params.get("group_size", 32))
+            rb_val = int(params.get("rot_block", 128))
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 8 && q.inputs->size() != 9) || !q.outputs || q.outputs->size() != 1) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::BF16 || in[1].dtype != DType::INT32 ||
+                in[2].dtype != DType::LLOYD3NZ || in[3].dtype != DType::FP8_E4M3 || in[4].dtype != DType::FP32 ||
+                in[5].dtype != DType::LLOYD3NZ || in[6].dtype != DType::FP8_E4M3 || in[7].dtype != DType::FP32 ||
+                (*q.outputs)[0].dtype != DType::BF16) return false;
+            if (in.size() == 9 && in[8].dtype != DType::FP16) return false;
+            const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
+            const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 128) : 128;
+            return g == {g_val} && rb == {rb_val};
         }};
 """
         if e.get("factory") == "rope_kv_append":

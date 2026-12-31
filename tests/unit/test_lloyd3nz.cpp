@@ -544,6 +544,71 @@ void run_moe_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hip
                 e_mid, e_mp, e_part);
     CHECK(e_mid < 1e-2 && e_mp < 1e-2 && e_part < 1e-2);
 
+    // 2b. Fused w13_silu_prep (validates epilogue matches unfused mid_prep_ref & part_ref)
+    if (rb2 == 0 || (I % 128) == 0) {
+        uint16_t *d_mp_fused = nullptr, *d_part_fused = nullptr;
+        CHECK(hipMalloc(&d_mp_fused, static_cast<size_t>(M * TK * I) * 2u) == hipSuccess);
+        CHECK(hipMalloc(&d_part_fused, static_cast<size_t>(M * TK * H) * 2u) == hipSuccess);
+        {
+            const OpSchema* sc = opset.resolve("core", "lloyd3nz_moe_w13_silu_prep", 2);
+            CHECK(sc != nullptr);
+            AttrMap a;
+            a.set("group_size", static_cast<int64_t>(g));
+            a.set("per_slot", false);
+            a.set("rot_block", static_cast<int64_t>(rb2));
+            a.set("rot_seed", int64_t{1337});
+            std::vector<TensorDesc> ins = {
+                TensorDesc::make_dense(DType::BF16, {M, H}), TensorDesc::make_dense(DType::INT32, {M, TK}),
+                TensorDesc::make_packed_lloyd3nz({E, I, H}), TensorDesc::make_dense(DType::FP8_E4M3, {E, I, H / g}), TensorDesc::make_dense(DType::FP32, {E, 4}),
+                TensorDesc::make_packed_lloyd3nz({E, I, H}), TensorDesc::make_dense(DType::FP8_E4M3, {E, I, H / g}), TensorDesc::make_dense(DType::FP32, {E, 4}),
+            };
+            std::vector<void*> bufs = {d_x, d_ids, d_w1, d_ws1, d_cb1, d_w3, d_ws3, d_cb3};
+            if (smooth2_mode == 1) { ins.push_back(TensorDesc::make_dense(DType::FP16, {I})); bufs.push_back(d_sm2); }
+            else if (smooth2_mode == 2) { ins.push_back(TensorDesc::make_dense(DType::FP16, {E, I})); bufs.push_back(d_sm2); }
+            bufs.push_back(d_mp_fused);
+            std::vector<TensorDesc> outs = {TensorDesc::make_dense(DType::BF16, {M, TK, I})};
+            KernelMatchQuery q; q.op_id = sc->id; q.arch = "gfx1201"; q.device = DeviceType::Hip; q.inputs = &ins; q.outputs = &outs; q.attrs = &a;
+            const KernelEntry* ke = kernels.select(q, sc->qualified_name());
+            CHECK(ke != nullptr);
+            if (ke) {
+                LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = static_cast<uint32_t>(ins.size()); ctx.outputs = outs.data(); ctx.num_outputs = 1u; ctx.attrs = &a;
+                CHECK(ke->launch(bufs.data(), ctx).is_ok());
+            }
+        }
+        {
+            const OpSchema* sc = opset.resolve("core", "lloyd3nz_moe_w2", 2);
+            CHECK(sc != nullptr);
+            AttrMap a; a.set("group_size", static_cast<int64_t>(g));
+            std::vector<TensorDesc> ins = {
+                TensorDesc::make_dense(DType::BF16, {M, TK, I}), TensorDesc::make_dense(DType::INT32, {M, TK}),
+                TensorDesc::make_packed_lloyd3nz({E, H, I}), TensorDesc::make_dense(DType::FP8_E4M3, {E, H, I / g}), TensorDesc::make_dense(DType::FP32, {E, 4}),
+            };
+            std::vector<TensorDesc> outs = {TensorDesc::make_dense(DType::BF16, {M, TK, H})};
+            KernelMatchQuery q; q.op_id = sc->id; q.arch = "gfx1201"; q.device = DeviceType::Hip; q.inputs = &ins; q.outputs = &outs; q.attrs = &a;
+            const KernelEntry* ke = kernels.select(q, sc->qualified_name());
+            CHECK(ke != nullptr);
+            if (ke) {
+                void* bufs[6] = {d_mp_fused, d_ids, d_w2, d_ws2, d_cb2, d_part_fused};
+                LaunchContext ctx; ctx.stream = stream; ctx.inputs = ins.data(); ctx.num_inputs = 5u; ctx.outputs = outs.data(); ctx.num_outputs = 1u; ctx.attrs = &a;
+                CHECK(ke->launch(bufs, ctx).is_ok());
+            }
+        }
+        CHECK(hipStreamSynchronize(stream) == hipSuccess);
+        const auto gmpf = download(d_mp_fused, static_cast<size_t>(M * TK * I));
+        const auto gpf = download(d_part_fused, static_cast<size_t>(M * TK * H));
+        std::vector<float> fmpf(gmpf.size()), fpf(gpf.size());
+        for (size_t i = 0; i < fmpf.size(); ++i) fmpf[i] = bf16_to_f32(gmpf[i]);
+        for (size_t i = 0; i < fpf.size(); ++i) fpf[i] = bf16_to_f32(gpf[i]);
+        const double ef_mp = rel_l2(mid_prep_ref, fmpf);
+        const double ef_part = rel_l2(part_ref, fpf);
+        std::printf("[%s] moe_fused g=%u rot2=%u sm2=%d M=%lld E=%lld TK=%lld mp=%.5f part=%.5f\n",
+                    (ef_mp < 1e-2 && ef_part < 1e-2) ? "PASS" : "FAIL",
+                    g, rb2, smooth2_mode, static_cast<long long>(M), static_cast<long long>(E), static_cast<long long>(TK),
+                    ef_mp, ef_part);
+        CHECK(ef_mp < 1e-2 && ef_part < 1e-2);
+        (void)hipFree(d_mp_fused); (void)hipFree(d_part_fused);
+    }
+
     (void)hipFree(d_x); (void)hipFree(d_ids);
     (void)hipFree(d_w1); (void)hipFree(d_ws1); (void)hipFree(d_cb1);
     (void)hipFree(d_w3); (void)hipFree(d_ws3); (void)hipFree(d_cb3);
