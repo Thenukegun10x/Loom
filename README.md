@@ -281,7 +281,8 @@ Useful flags for long-context / offloaded runs:
 - `--cpu-miss` / `--cpu-miss-threads <N>` — zero-copy row-major AVX-512 CPU compute for missed `L20–23` INT8 experts during decode (fused `parallel_for`, masked `w2` skip, repeat-miss promotion)
 - `--offload-embeddings` — pins the untied BF16 embedding table in RAM (works on all models, even resident ones)
 - `LOOM_LM_MAX_SLAB_MB=<MiB>` (env var, default `1024`) — caps `lm_prefill` pinned host slab into outer windows to prevent `64k`/`128k` `rc=719` crashes
-- `LOOM_NVFP4_FP8_WMMA=1` (env var, experimental, default `0`) — opt-in native FP8 WMMA (`wmma_f32_16x16x16_fp8_fp8`) path for `M>=384` NVFP4 prefill (currently slower and higher error than default BF16 WMMA; kept for benchmarking)
+- `LOOM_NVFP4_FP8_WMMA=1` (env var, experimental, default `0`) - opt-in native FP8 WMMA (`wmma_f32_16x16x16_fp8_fp8`) path for `M>=384` NVFP4 prefill (currently slower and higher error than default BF16 WMMA; kept for benchmarking)
+- `LOOM_LLOYD3NZ_I8=0` (env var, default `1`) - disables the native INT8 WMMA LLOYD3NZ prefill path (`M>=128`, `K % 128 == 0`) and falls back to the BF16 WMMA LUT path (exact BF16 parity, slightly slower)
 - `LOOM_TRACE_EXPERTS=<file>` (env var) — dumps per-layer router logits/IDs and hidden taps during Inkling decode for offline cache/LES ablation (zero overhead when unset)
 
 ---

@@ -535,6 +535,50 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "lloyd3nz_act_quant":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    if (xd.rank != 2) return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 x");
+    const int32_t M = static_cast<int32_t>(xd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xd.dims[1]);
+    if (M <= 0 || K <= 0) return Status::ok();
+    const int32_t has_smooth = (ctx.num_inputs >= 2) ? 1 : 0;
+    const void* smooth_ptr = has_smooth ? bufs[1] : bufs[0];
+    const int32_t xs_stride = static_cast<int32_t>(ctx.outputs[1].dims[1]);
+    const int32_t rot_seed = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("rot_seed", 1337) : 1337);
+    const int32_t rc = {sym}_call(
+        bufs[0], const_cast<void*>(smooth_ptr), bufs[ctx.num_inputs], bufs[ctx.num_inputs + 1],
+        M, K, xs_stride, has_smooth, rot_seed, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "linear_lloyd3nz_i8":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const TensorDesc& xsd = ctx.inputs[1];
+    const TensorDesc& wd = ctx.inputs[2];
+    if (xqd.rank != 2 || wd.rank != 2 || xsd.rank != 2) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 xq/xs/w");
+    }}
+    const int32_t M = static_cast<int32_t>(xqd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xqd.dims[1]);
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    const int32_t xs_stride = static_cast<int32_t>(xsd.dims[1]);
+    if (M <= 0 || N <= 0 || K <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+        M, N, K, xs_stride, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "linear_lloyd3nz":
         body = f"""
 static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
@@ -8172,20 +8216,57 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             return rb == {rb_val};
         }};
 """
-        if e.get("factory") in ("lloyd3nz_linear_gemv", "lloyd3nz_linear_wmma"):
+        if e.get("factory") == "lloyd3nz_act_quant":
+            act_p = e.get("_active_params", e.get("params", {}))
+            rb_val = int(act_p.get("rot_block", 128))
+            g_val = int(act_p.get("group_size", 32))
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || (q.inputs->size() != 1 && q.inputs->size() != 2) || !q.outputs || q.outputs->size() != 2) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::BF16 || (*q.outputs)[0].dtype != DType::INT8 || (*q.outputs)[1].dtype != DType::FP32) return false;
+            if (in.size() == 2 && in[1].dtype != DType::FP16) return false;
+            const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 128) : 128;
+            const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
+            return rb == {rb_val} && g == {g_val};
+        }};
+"""
+        if e.get("factory") == "lloyd3nz_linear_wmma_i8":
             act_p = e.get("_active_params", e.get("params", {}))
             g_val = int(act_p.get("group_size", 32))
-            if e.get("factory") == "lloyd3nz_linear_wmma":
+            bm_v = int(act_p.get("bm", 128))
+            bn_v = int(act_p.get("bn", 64))
+            bn_cond = " && in[2].dims[0] >= 512" if bn_v >= 128 else ""
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || q.inputs->size() != 5 || !q.outputs || q.outputs->size() != 1) return false;
+            const auto& in = *q.inputs;
+            if (in[0].dtype != DType::INT8 || in[1].dtype != DType::FP32 ||
+                in[2].dtype != DType::LLOYD3NZ || in[3].dtype != DType::FP8_E4M3 ||
+                in[4].dtype != DType::FP32 || (*q.outputs)[0].dtype != DType::BF16) return false;
+            const TensorDesc& xq = in[0];
+            const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
+            return g == {g_val} && xq.rank == 2 && xq.dims[0] >= {bm_v} && (xq.dims[1] % 64) == 0{bn_cond};
+        }};
+"""
+        if e.get("factory") in ("lloyd3nz_linear_gemv", "lloyd3nz_linear_wmma", "lloyd3nz_linear_wmma_db"):
+            act_p = e.get("_active_params", e.get("params", {}))
+            g_val = int(act_p.get("group_size", 32))
+            if e.get("factory") in ("lloyd3nz_linear_wmma", "lloyd3nz_linear_wmma_db"):
                 bm_v = int(act_p.get("bm", 64))
                 bn_v = int(act_p.get("bn", 64))
                 m_cond = f"x.dims[0] >= {16 if bm_v <= 64 else bm_v}"
                 if bn_v >= 128:
-                    m_cond += f" && x.dims.size() >= 2 && x.dims[1] >= {int(act_p.get('bn128_min_k', 8192))}"
+                    if e.get("factory") == "lloyd3nz_linear_wmma_db":
+                        m_cond += " && w.dims[0] >= 512"
+                    else:
+                        m_cond += f" && x.dims.size() >= 2 && x.dims[1] >= {int(act_p.get('bn128_min_k', 8192))}"
             else:
                 m_cond = "x.dims[0] >= 1"
             pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
             if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->size() != 1) return false;
             const TensorDesc& x = (*q.inputs)[0];
+            const TensorDesc& w = (*q.inputs)[1];
             const int64_t g = q.attrs ? q.attrs->get_i64("group_size", 32) : 32;
             return g == {g_val} && x.rank == 2 && {m_cond};
         }};

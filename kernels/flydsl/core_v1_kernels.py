@@ -1935,8 +1935,11 @@ from dflare import (
 )
 from lloyd3nz import (
     make_lloyd3nz_act_prep_launcher,
+    make_lloyd3nz_act_quant_launcher,
     make_lloyd3nz_linear_gemv_launcher,
     make_lloyd3nz_linear_wmma_launcher,
+    make_lloyd3nz_linear_wmma_db_launcher,
+    make_lloyd3nz_linear_wmma_i8_launcher,
     make_lloyd3nz_moe_act_prep_launcher,
     make_lloyd3nz_moe_w13_silu_launcher,
     make_lloyd3nz_moe_w13_silu_prep_launcher,
@@ -2146,8 +2149,11 @@ FACTORIES = {
     "inkling_shortconv_m1_norm_clip": make_inkling_shortconv_m1_norm_clip_launcher,
     "inkling_router_m1_bf16": make_inkling_router_m1_bf16_launcher,
     "lloyd3nz_act_prep": make_lloyd3nz_act_prep_launcher,
+    "lloyd3nz_act_quant": make_lloyd3nz_act_quant_launcher,
     "lloyd3nz_linear_gemv": make_lloyd3nz_linear_gemv_launcher,
     "lloyd3nz_linear_wmma": make_lloyd3nz_linear_wmma_launcher,
+    "lloyd3nz_linear_wmma_db": make_lloyd3nz_linear_wmma_db_launcher,
+    "lloyd3nz_linear_wmma_i8": make_lloyd3nz_linear_wmma_i8_launcher,
     "lloyd3nz_rmsnorm_act_prep": make_lloyd3nz_rmsnorm_act_prep_launcher,
     "lloyd3nz_qkv": make_lloyd3nz_qkv_launcher,
     "lloyd3nz_qkv_wmma": make_lloyd3nz_qkv_wmma_launcher,

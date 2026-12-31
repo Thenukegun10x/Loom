@@ -56,6 +56,12 @@ namespace {
 
 constexpr uint32_t kZayaStateW = 16u;
 
+bool lloyd3nz_i8_path_enabled() {
+    const char* e = std::getenv("LOOM_LLOYD3NZ_I8");
+    if (!e || e[0] == '\0') return true;
+    return !(e[0] == '0' && e[1] == '\0');
+}
+
 struct SingleForwardConfig {
     int64_t block_size = 16;
     int64_t draft_steps = 7;
@@ -642,15 +648,35 @@ Status build_decoder_graph(const OpsetRegistry& opset,
             uint32_t ws_tid = 0, cb_tid = 0;
             if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
             if (Status st = bind_w(qe->codebook_tensor, cb_tid); !st) return st;
+            uint32_t sm_tid = 0;
+            const bool has_smooth = !qe->smooth_tensor.empty();
+            if (has_smooth) {
+                if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
+            }
+            const int64_t k_dim = wt->desc.dims[wt->desc.rank - 1];
+            if (lloyd3nz_i8_path_enabled() && static_cast<int64_t>(M) >= 128 &&
+                wt->desc.rank == 2 && k_dim > 0 && (k_dim % 128) == 0 &&
+                (g == 32 || g == 64) && (rb == 0 || rb == 128)) {
+                AttrMap qp;
+                qp.set("group_size", g);
+                qp.set("rot_block", rb);
+                qp.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+                std::vector<uint32_t> qp_ins = {x_tid};
+                if (has_smooth) qp_ins.push_back(sm_tid);
+                std::vector<uint32_t> qp_out;
+                if (Status st = gb.add_node("core", "lloyd3nz_act_quant", qp_ins, 2, qp, {}, qp_out); !st) return st;
+                AttrMap qa;
+                qa.set("group_size", g);
+                if (Status st = gb.add_node("core", "linear_lloyd3nz_i8",
+                                            {qp_out[0], qp_out[1], w_tid, ws_tid, cb_tid}, 1, qa, {}, o); !st) return st;
+                out_tid = o[0];
+                return Status::ok();
+            }
             AttrMap pa;
             pa.set("rot_block", rb);
             pa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
             std::vector<uint32_t> ap_ins = {x_tid};
-            if (!qe->smooth_tensor.empty()) {
-                uint32_t sm_tid = 0;
-                if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
-                ap_ins.push_back(sm_tid);
-            }
+            if (has_smooth) ap_ins.push_back(sm_tid);
             std::vector<uint32_t> xp;
             if (Status st = gb.add_node("core", "lloyd3nz_act_prep", ap_ins, 1, pa, {}, xp); !st) return st;
             AttrMap qa;
@@ -5885,15 +5911,35 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
             uint32_t ws_tid = 0, cb_tid = 0;
             if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
             if (Status st = bind_w(qe->codebook_tensor, cb_tid); !st) return st;
+            uint32_t sm_tid = 0;
+            const bool has_smooth = !qe->smooth_tensor.empty();
+            if (has_smooth) {
+                if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
+            }
+            const int64_t k_dim = wt->desc.dims[wt->desc.rank - 1];
+            if (lloyd3nz_i8_path_enabled() && static_cast<int64_t>(M) >= 128 &&
+                wt->desc.rank == 2 && k_dim > 0 && (k_dim % 128) == 0 &&
+                (g == 32 || g == 64) && (rb == 0 || rb == 128)) {
+                AttrMap qp;
+                qp.set("group_size", g);
+                qp.set("rot_block", rb);
+                qp.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
+                std::vector<uint32_t> qp_ins = {x_tid};
+                if (has_smooth) qp_ins.push_back(sm_tid);
+                std::vector<uint32_t> qp_out;
+                if (Status st = gb.add_node("core", "lloyd3nz_act_quant", qp_ins, 2, qp, {}, qp_out); !st) return st;
+                AttrMap qa;
+                qa.set("group_size", g);
+                if (Status st = gb.add_node("core", "linear_lloyd3nz_i8",
+                                            {qp_out[0], qp_out[1], w_tid, ws_tid, cb_tid}, 1, qa, {}, o); !st) return st;
+                out_tid = o[0];
+                return Status::ok();
+            }
             AttrMap pa;
             pa.set("rot_block", rb);
             pa.set("rot_seed", static_cast<int64_t>(qe->rot_seed));
             std::vector<uint32_t> ap_ins = {x_tid};
-            if (!qe->smooth_tensor.empty()) {
-                uint32_t sm_tid = 0;
-                if (Status st = bind_w(qe->smooth_tensor, sm_tid); !st) return st;
-                ap_ins.push_back(sm_tid);
-            }
+            if (has_smooth) ap_ins.push_back(sm_tid);
             std::vector<uint32_t> xp;
             if (Status st = gb.add_node("core", "lloyd3nz_act_prep", ap_ins, 1, pa, {}, xp); !st) return st;
             AttrMap qa;
