@@ -1,6 +1,7 @@
 #include "loom/loom_container.hpp"
 #include "loom/loom_quant.hpp"
 #include "loom/weight_store.hpp"
+#include "loom_calibrate.hpp"
 
 #include "../src/io/loom_json.hpp"
 
@@ -147,6 +148,7 @@ struct QuantRule {
     bool has_mse_clip = false;
     bool mse_clip = false;
     std::string smooth_file;
+    bool allow_smooth = true;
     mutable uint64_t match_count = 0;
 };
 
@@ -189,6 +191,8 @@ struct PackQuantArgs {
     // in a single component without touching the text backbone.
     bool component_mode = false;
     std::string component_dtype = "none"; // "none"/"bf16"/"int8"/"int4"
+    // Optional in-memory calibrated smooth vectors keyed by canonical weight tensor name.
+    std::map<std::string, CalibSmoothData> calib_smooth;
 };
 
 struct DraftInfo {
@@ -257,6 +261,7 @@ struct PlanJob {
     uint32_t codebook_tndx_index = 0xFFFFFFFFu;
     uint32_t smooth_tndx_index = 0xFFFFFFFFu;
     std::string smooth_file;
+    std::vector<uint16_t> smooth_inline;
     uint32_t eff_g = 0;
     uint32_t stack_index = 0;
     uint32_t stack_total = 0;
@@ -912,7 +917,7 @@ Status load_quant_rules(const std::string& path, std::vector<QuantRule>& out_rul
             (void)v;
             if (k != "pattern" && k != "dtype" && k != "group_size" && k != "rot_block" &&
                 k != "rot_seed" && k != "qmin" && k != "mse_clip" && k != "smooth_file" &&
-                k != "comment" && k != "note") {
+                k != "smooth" && k != "comment" && k != "note") {
                 return Status::error(StatusCode::InvalidArg, ctx + "unknown key '" + k + "'");
             }
         }
@@ -1010,6 +1015,15 @@ Status load_quant_rules(const std::string& path, std::vector<QuantRule>& out_rul
                 return Status::error(StatusCode::InvalidArg, ctx + "'smooth_file' must be a non-empty string");
             }
             rule.smooth_file = std::get<std::string>(it->second.v);
+        }
+        if (auto it = obj.find("smooth"); it != obj.end()) {
+            if (rule.dtype != QuantRuleDtype::Lloyd3nz) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'smooth' is only valid for dtype=lloyd3nz");
+            }
+            if (!it->second.is_bool()) {
+                return Status::error(StatusCode::InvalidArg, ctx + "'smooth' must be a boolean");
+            }
+            rule.allow_smooth = std::get<bool>(it->second.v);
         }
         out_rules.push_back(std::move(rule));
     }
@@ -1615,13 +1629,24 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
             return Status::error(StatusCode::InvalidArg, "lloyd3nz size overflow: " + unit_name);
         }
 
-        const bool has_smooth = rule && !rule->smooth_file.empty();
+        const bool has_file_smooth = rule && !rule->smooth_file.empty();
+        const CalibSmoothData* inline_smooth_ptr = nullptr;
+        if (!has_file_smooth && (!rule || rule->allow_smooth)) {
+            auto cit = qa.calib_smooth.find(unit_name);
+            if (cit != qa.calib_smooth.end()) {
+                const CalibSmoothData& sd = cit->second;
+                if (sd.k == k && (sd.experts == 1u || (is_stacked && sd.experts == e_cnt))) {
+                    inline_smooth_ptr = &sd;
+                }
+            }
+        }
+        const bool has_smooth = has_file_smooth || (inline_smooth_ptr != nullptr);
         uint64_t sm_total = 0;
         bool sm_per_expert = false;
         bool emit_smooth_tensor = has_smooth;
         std::string dedup_smooth_name;
         std::vector<uint8_t> sm_bytes_cache;
-        if (has_smooth) {
+        if (has_file_smooth) {
             std::error_code ec;
             const auto fsz = std::filesystem::file_size(rule->smooth_file, ec);
             if (ec) {
@@ -1650,6 +1675,23 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
             } else {
                 return Status::error(StatusCode::InvalidArg,
                                      "lloyd3nz smooth_file byte size mismatch for " + unit_name);
+            }
+        } else if (inline_smooth_ptr != nullptr) {
+            const uint64_t bytes = static_cast<uint64_t>(inline_smooth_ptr->data.size()) * 2u;
+            if (inline_smooth_ptr->experts == 1u) {
+                sm_total = bytes;
+                sm_per_expert = false;
+                sm_bytes_cache.resize(static_cast<size_t>(bytes));
+                std::memcpy(sm_bytes_cache.data(), inline_smooth_ptr->data.data(), static_cast<size_t>(bytes));
+                const auto dit = lloyd3nz_shared_smooth_dedup.find(sm_bytes_cache);
+                if (dit != lloyd3nz_shared_smooth_dedup.end()) {
+                    emit_smooth_tensor = false;
+                    dedup_smooth_name = dit->second;
+                    sm_total = 0;
+                }
+            } else {
+                sm_total = bytes;
+                sm_per_expert = true;
             }
         }
 
@@ -1759,7 +1801,8 @@ Status build_python_plan(const std::vector<SafetensorsFileEntry>& entries,
         job.scale_tndx_index = s_idx;
         job.codebook_tndx_index = cb_idx;
         job.smooth_tndx_index = sm_idx;
-        if (has_smooth) job.smooth_file = rule->smooth_file;
+        if (has_file_smooth) job.smooth_file = rule->smooth_file;
+        else if (inline_smooth_ptr != nullptr) job.smooth_inline = inline_smooth_ptr->data;
         job.eff_g = eff_g;
         job.stack_index = stack_index;
         job.stack_total = stack_total;
@@ -2840,8 +2883,18 @@ Status execute_quant_plan(std::ofstream& out, const QuantPlan& plan, const PackQ
             const LoomTensorEntry& cbte = plan.tndx[job.codebook_tndx_index];
             std::vector<uint8_t> smooth_raw;
             std::vector<uint16_t> smooth_f16;
-            const bool has_smooth = !job.smooth_file.empty();
-            if (has_smooth) {
+            const bool has_inline_smooth = !job.smooth_inline.empty();
+            const bool has_smooth = has_inline_smooth || !job.smooth_file.empty();
+            if (has_inline_smooth) {
+                const size_t shared_elems = static_cast<size_t>(k);
+                const size_t per_exp_elems = shared_elems * job.sources.size();
+                if (job.smooth_inline.size() != shared_elems && job.smooth_inline.size() != per_exp_elems) {
+                    return Status::error(StatusCode::VerifyFailed, "lloyd3nz inline smooth size mismatch: " + job.name);
+                }
+                smooth_f16 = job.smooth_inline;
+                smooth_raw.resize(smooth_f16.size() * 2u);
+                std::memcpy(smooth_raw.data(), smooth_f16.data(), smooth_raw.size());
+            } else if (has_smooth) {
                 if (!read_file_bytes(job.smooth_file, smooth_raw, 64ull * 1024ull * 1024ull)) {
                     return Status::error(StatusCode::NotFound, "failed reading lloyd3nz smooth_file: " + job.smooth_file);
                 }
@@ -3366,6 +3419,14 @@ void print_usage() {
         "  --mse-clip                   (MSE-optimal INT4 scale clipping)\n"
         "  --quant-lm-head              (auto lm_head: quantize when tied/non-Zaya)\n"
         "  --no-stack-experts           (disable *.experts.<id>.* stacking)\n"
+        "  --calibrate <corpus.txt>     (forward-only streaming LLOYD3NZ smooth calibration via tokenizer.json)\n"
+        "  --calib-ids <csv|file>       (raw token IDs for calibration instead of --calibrate text)\n"
+        "  --calib-tokens <n>           (max calibration tokens; default 1024)\n"
+        "  --calib-seq-len <n>          (chunk sequence length for calibration; default 256)\n"
+        "  --calib-alpha <f>            (smooth exponent alpha; default 0.2)\n"
+        "  --calib-min-hits <f>         (empirical-Bayes prior hits for MoE experts; default 16)\n"
+        "  --calib-device <auto|gpu|cpu>(calibration backend; default auto)\n"
+        "  --calib-out <dir>            (dump *.smooth.bin + rules_calibrated.json; works with or without --out)\n"
         "  --uuid <uuid>                (fixed model UUID for reproducible output)\n"
         "  --created-by <string>        (override build.created_by metadata)\n");
 }
@@ -4245,6 +4306,7 @@ int main(int argc, char** argv) {
     std::string text_quant_arg = "none";
     std::string uuid_arg;
     std::string created_by_arg;
+    CalibConfig calib_cfg{};
     PackQuantArgs qa{};
     {
         uint32_t u32 = 0;
@@ -4305,6 +4367,30 @@ int main(int argc, char** argv) {
             else if (a == "--mse-clip") qa.mse_clip = true;
             else if (a == "--quant-lm-head") qa.quant_lm_head = true;
             else if (a == "--no-stack-experts") qa.stack_experts = false;
+            else if (a == "--calibrate" && i + 1 < argc) calib_cfg.calib_text_path = argv[++i];
+            else if (a == "--calib-ids" && i + 1 < argc) calib_cfg.calib_ids_arg = argv[++i];
+            else if (a == "--calib-tokens" && i + 1 < argc) {
+                if (!parse_u32_arg(argv[++i], u32) || u32 == 0) { print_usage(); return 2; }
+                calib_cfg.calib_tokens = u32;
+            }
+            else if (a == "--calib-seq-len" && i + 1 < argc) {
+                if (!parse_u32_arg(argv[++i], u32) || u32 == 0) { print_usage(); return 2; }
+                calib_cfg.calib_seq_len = u32;
+            }
+            else if (a == "--calib-alpha" && i + 1 < argc) {
+                char* end = nullptr;
+                const float v = std::strtof(argv[++i], &end);
+                if (!end || *end != '\0' || !std::isfinite(v) || v < 0.0f) { print_usage(); return 2; }
+                calib_cfg.alpha = v;
+            }
+            else if (a == "--calib-min-hits" && i + 1 < argc) {
+                char* end = nullptr;
+                const double v = std::strtod(argv[++i], &end);
+                if (!end || *end != '\0' || !std::isfinite(v) || v < 0.0) { print_usage(); return 2; }
+                calib_cfg.min_hits = v;
+            }
+            else if (a == "--calib-device" && i + 1 < argc) calib_cfg.device = argv[++i];
+            else if (a == "--calib-out" && i + 1 < argc) calib_cfg.out_dir = argv[++i];
             else { print_usage(); return 2; }
         }
     }
@@ -4339,9 +4425,19 @@ int main(int argc, char** argv) {
     }
     qa.align = tensor_align;
 
+    const bool want_calib = !calib_cfg.calib_text_path.empty() || !calib_cfg.calib_ids_arg.empty();
     const bool split_mode = !model_out.empty() || !vision_out.empty() || !audio_out.empty();
-    if (model_dir.empty() || (out_path.empty() && !split_mode)) {
+    const bool calib_only = want_calib && !calib_cfg.out_dir.empty() && out_path.empty() && !split_mode;
+    if (model_dir.empty() || (out_path.empty() && !split_mode && !calib_only)) {
         print_usage();
+        return 2;
+    }
+    if (!calib_cfg.out_dir.empty() && !want_calib) {
+        std::fprintf(stderr, "[loom_pack] --calib-out requires --calibrate or --calib-ids\n");
+        return 2;
+    }
+    if (split_mode && want_calib) {
+        std::fprintf(stderr, "[loom_pack] --calibrate is not supported with split packing\n");
         return 2;
     }
     if (split_mode && !out_path.empty()) {
@@ -4684,6 +4780,74 @@ int main(int argc, char** argv) {
     qa.python_mode = python_mode;
     // Legacy metadata / planning branches use these flags.
     qa.int8_mode = qa.int8_mode && draft_mode;
+
+    if (want_calib) {
+        if (!has_cfg) {
+            std::fprintf(stderr, "[loom_pack] config.json is required for --calibrate\n");
+            return 1;
+        }
+        calib_cfg.model_dir = model_dir;
+        calib_cfg.default_group_size = (qa.group_size == 64u) ? 64u : 32u;
+        calib_cfg.default_rot_block = qa.rot_block;
+        calib_cfg.default_rot_seed = qa.rot_seed;
+        if (const auto* v = raw_find("num_experts")) {
+            int64_t iv = 0;
+            if (raw_to_i64(*v, iv) && iv > 0) cfg.num_experts = static_cast<uint32_t>(iv);
+        } else if (const auto* v2 = raw_find("n_routed_experts")) {
+            int64_t iv = 0;
+            if (raw_to_i64(*v2, iv) && iv > 0) cfg.num_experts = static_cast<uint32_t>(iv);
+        }
+        if (const auto* v = raw_find("num_experts_per_tok")) {
+            int64_t iv = 0;
+            if (raw_to_i64(*v, iv) && iv > 0) cfg.num_experts_per_tok = static_cast<uint32_t>(iv);
+        }
+        std::unordered_map<std::string, const SafetensorsFileEntry*> st_by_name;
+        st_by_name.reserve(st_entries.size() * 2u);
+        for (const auto& fe : st_entries) st_by_name.emplace(fe.name, &fe);
+        std::vector<CalibTensorRef> crefs;
+        crefs.reserve(st_entries.size());
+        for (const auto& fe : st_entries) {
+            CalibTensorRef cr;
+            cr.name = fe.name;
+            cr.shard_path = fe.shard_path;
+            cr.file_offset = fe.file_offset;
+            cr.byte_size = fe.byte_size;
+            cr.dtype = fe.desc.dtype;
+            cr.shape = tensor_shape(fe.desc);
+            if (fe.desc.dtype == DType::FP8_E4M3 && cr.shape.size() == 2u) {
+                auto sit = st_by_name.find(fe.name + "_scale_inv");
+                if (sit == st_by_name.end() && fe.name.size() > 7 &&
+                    fe.name.compare(fe.name.size() - 7, 7, ".weight") == 0) {
+                    sit = st_by_name.find(fe.name.substr(0, fe.name.size() - 7) + ".weight_scale");
+                }
+                if (sit != st_by_name.end()) {
+                    const SafetensorsFileEntry* sc = sit->second;
+                    const std::vector<int64_t> sshp = tensor_shape(sc->desc);
+                    if (sshp.size() == 2u && sshp[0] > 0 && sshp[1] > 0) {
+                        cr.has_fp8_scale = true;
+                        cr.fp8_scale_shard = sc->shard_path;
+                        cr.fp8_scale_offset = sc->file_offset;
+                        cr.fp8_scale_bytes = sc->byte_size;
+                        cr.fp8_scale_dtype = sc->desc.dtype;
+                        cr.fp8_scale_rows = sshp[0];
+                        cr.fp8_scale_cols = sshp[1];
+                        cr.fp8_block_n = (cr.shape[0] + sshp[0] - 1) / sshp[0];
+                        cr.fp8_block_k = (cr.shape[1] + sshp[1] - 1) / sshp[1];
+                    }
+                }
+            }
+            crefs.push_back(std::move(cr));
+        }
+        CalibResult cres;
+        if (Status st = calibrate_model_smooth(calib_cfg, cfg, crefs, cres); !st) {
+            std::fprintf(stderr, "[loom_pack] %s\n", st.message.c_str());
+            return 1;
+        }
+        qa.calib_smooth = std::move(cres.smooth_by_tensor);
+        if (calib_only) {
+            return 0;
+        }
+    }
 
     // 3. Build META section.
     std::vector<std::pair<std::string, LoomMetaValue>> meta;

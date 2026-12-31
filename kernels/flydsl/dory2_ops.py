@@ -1762,13 +1762,14 @@ def make_dory2_adapter_linear_wmma_launcher(
         pid = fx.block_idx.x
 
         gm_c = fx.Int32(group_m)
-        effective_group_m = (grid_m < gm_c).select(grid_m, gm_c)
-        num_pid_in_group = effective_group_m * grid_n
+        num_pid_in_group = gm_c * grid_n
         group_id = pid // num_pid_in_group
-        first_pid_m = group_id * effective_group_m
+        first_pid_m = group_id * gm_c
+        rem_m = grid_m - first_pid_m
+        group_size_m = (rem_m < gm_c).select(rem_m, gm_c)
         pid_in_group = pid % num_pid_in_group
-        bid_m = first_pid_m + (pid_in_group % effective_group_m)
-        bid_n = pid_in_group // effective_group_m
+        bid_m = first_pid_m + (pid_in_group % group_size_m)
+        bid_n = pid_in_group // group_size_m
 
         gA = fx.rocdl.make_buffer_tensor(arg_a)
         gB = fx.rocdl.make_buffer_tensor(arg_bt)
