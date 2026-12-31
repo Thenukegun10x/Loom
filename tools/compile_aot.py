@@ -284,6 +284,103 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "moe_lin_bf16":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[1];
+    const TensorDesc& idd = ctx.inputs[2];
+    if (xd.rank < 2 || wd.rank != 3 || idd.rank != 2) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: bad input ranks");
+    }}
+    if (ctx.num_inputs != 3 && ctx.num_inputs != 5) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: expected 3 or 5 inputs");
+    }}
+    const bool grouped = (ctx.num_inputs == 5);
+    const int32_t M = static_cast<int32_t>(idd.dims[0]);
+    const int32_t top_k = static_cast<int32_t>(idd.dims[1]);
+    const int32_t E = static_cast<int32_t>(wd.dims[0]);
+    const int32_t N = static_cast<int32_t>(wd.dims[1]);
+    const int32_t K = static_cast<int32_t>(wd.dims[2]);
+    const int32_t per_slot = (ctx.attrs && ctx.attrs->get_bool("per_slot", false)) ? 1 : 0;
+    if (M == 0 || top_k == 0 || N == 0 || K == 0) return Status::ok();
+    void* p_sts = grouped ? bufs[3] : bufs[0];
+    void* p_eo = grouped ? bufs[4] : bufs[0];
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], p_sts, p_eo, bufs[ctx.num_inputs],
+        M, E, N, K, top_k, per_slot, grouped ? 1 : 0, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "moe_lin_i8_preq":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[2];
+    const TensorDesc& idd = ctx.inputs[4];
+    if (xqd.rank != 2 || wd.rank != 3 || idd.rank != 2) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: bad input ranks");
+    }}
+    if (ctx.num_inputs != 5 && ctx.num_inputs != 7) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: expected 5 or 7 inputs");
+    }}
+    const bool grouped = (ctx.num_inputs == 7);
+    const int32_t M = static_cast<int32_t>(idd.dims[0]);
+    const int32_t top_k = static_cast<int32_t>(idd.dims[1]);
+    const int32_t E = static_cast<int32_t>(wd.dims[0]);
+    const int32_t N = static_cast<int32_t>(wd.dims[1]);
+    const int32_t K = static_cast<int32_t>(xqd.dims[1]) * 4;
+    const int32_t per_slot = (ctx.attrs && ctx.attrs->get_bool("per_slot", false)) ? 1 : 0;
+    if (M == 0 || top_k == 0 || N == 0 || K == 0) return Status::ok();
+    void* p_sts = grouped ? bufs[5] : bufs[0];
+    void* p_eo = grouped ? bufs[6] : bufs[0];
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], p_sts, p_eo, bufs[ctx.num_inputs],
+        M, E, N, K, top_k, per_slot, grouped ? 1 : 0, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "moe_lin_i4_preq":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const TensorDesc& wd = ctx.inputs[3];
+    const TensorDesc& idd = ctx.inputs[5];
+    if (xqd.rank != 2 || wd.rank != 3 || idd.rank != 2) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: bad input ranks");
+    }}
+    if (ctx.num_inputs != 6 && ctx.num_inputs != 8) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: expected 6 or 8 inputs");
+    }}
+    const bool grouped = (ctx.num_inputs == 8);
+    const int32_t M = static_cast<int32_t>(idd.dims[0]);
+    const int32_t top_k = static_cast<int32_t>(idd.dims[1]);
+    const int32_t E = static_cast<int32_t>(wd.dims[0]);
+    const int32_t N = static_cast<int32_t>(wd.dims[1]);
+    const int32_t K = static_cast<int32_t>(xqd.dims[1]) * 4;
+    const int32_t per_slot = (ctx.attrs && ctx.attrs->get_bool("per_slot", false)) ? 1 : 0;
+    const int32_t w_g = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("group_size", 32) : 32);
+    const int32_t raw_ag = static_cast<int32_t>(ctx.attrs ? ctx.attrs->get_i64("act_group_size", 32) : 32);
+    const int32_t a_g = (raw_ag <= 0) ? K : raw_ag;
+    const int32_t s_g = (w_g < a_g) ? w_g : a_g;
+    if (M == 0 || top_k == 0 || N == 0 || K == 0) return Status::ok();
+    void* p_sts = grouped ? bufs[6] : bufs[0];
+    void* p_eo = grouped ? bufs[7] : bufs[0];
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], p_sts, p_eo, bufs[ctx.num_inputs],
+        M, E, N, K, top_k, per_slot, grouped ? 1 : 0, w_g, a_g, s_g, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "internal_only":
         return f"""
 static void init_{kid}() {{
@@ -7515,6 +7612,24 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
         in_dts = ", ".join(_DTYPE_CPP[d] for d in e["in_dtypes"])
         out_dts = ", ".join(_DTYPE_CPP[d] for d in e["out_dtypes"])
         pred_line = ""
+        if str(e.get("factory", "")).startswith("moe_lin_"):
+            # Optional trailing (sorted_tok_slot, expert_offsets) INT32 group inputs.
+            base_n = len(e["in_dtypes"])
+            checks = " && ".join(
+                f"in[{i}].dtype == {_DTYPE_CPP[d]}" for i, d in enumerate(e["in_dtypes"])
+            )
+            out0 = _DTYPE_CPP[e["out_dtypes"][0]]
+            in_dts = ""
+            pred_line = f"""        ke.predicate = [](const KernelMatchQuery& q) {{
+            if (!q.inputs || !q.outputs || q.outputs->size() != 1) return false;
+            const auto& in = *q.inputs;
+            if (in.size() != {base_n} && in.size() != {base_n + 2}) return false;
+            if (!({checks})) return false;
+            if (in.size() == {base_n + 2} &&
+                (in[{base_n}].dtype != DType::INT32 || in[{base_n + 1}].dtype != DType::INT32)) return false;
+            return (*q.outputs)[0].dtype == {out0};
+        }};
+"""
         if e.get("factory") == "rope_kv_append":
             dt = _DTYPE_CPP[e["dtype"]]
             in_dts = ""
@@ -8115,6 +8230,8 @@ def main() -> int:
     moe_file = kernels_dir / "moe_v2.py"
     if moe_file.is_file():
         dep_files.append(moe_file.resolve())
+    moe_mix_file = kernels_dir / "moe_mix.py"
+    moe_mix_file = moe_mix_file.resolve() if moe_mix_file.is_file() else None
     zaya_file = kernels_dir / "zaya.py"
     if zaya_file.is_file():
         dep_files.append(zaya_file.resolve())
@@ -8230,6 +8347,8 @@ def main() -> int:
 
         sig = json.dumps({"entry": e, "params": params, "arch": args.arch, "flydsl": flydsl.__version__}, sort_keys=True)
         extra_deps = []
+        if moe_mix_file and str(e.get("factory", "")).startswith("moe_lin_"):
+            extra_deps.append(moe_mix_file)
         if expert_copy_file and e.get("factory") == "expert_copy_batch":
             extra_deps.append(expert_copy_file)
         if expert_page_file and e.get("factory") == "expert_page_plan":

@@ -236,6 +236,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_moe_align_sort_int32
     flydsl_moe_weighted_reduce_bf16
     flydsl_moe_weighted_reduce_fp32
+    flydsl_moe_lin_bf16
+    flydsl_moe_lin_i8_preq_bf16
+    flydsl_moe_lin_i4_preq_bf16
     flydsl_moe_i4_gu_q8_g32_a128_bf16
     flydsl_moe_i4_gu_q8_g32_a32_bf16
     flydsl_moe_i4_gu_q8_pc_a128_bf16
@@ -445,6 +448,7 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/linear_i4_w4a8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/linear_i8_w8a8.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/moe_v2.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/moe_mix.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/zaya.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/vision_v2.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/flydsl/audio_v2.py"

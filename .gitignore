@@ -30,4 +30,4 @@ MiniCPM5-Raw/
 
 # Local FlyDSL build tree
 flydsl-build/
-flydsl/
+/flydsl/

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -168,6 +169,44 @@ void compute_err(const std::vector<float>& ref, const std::vector<float>& got, f
     }
     rel_l2 = nr > 0.0 ? static_cast<float>(std::sqrt(diff / nr)) : static_cast<float>(std::sqrt(diff));
     cos_sim = (nr > 0.0 && ng > 0.0) ? static_cast<float>(dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0f;
+}
+
+void make_bf16_experts(std::mt19937& rng, int E, int N, int K,
+                       std::vector<uint16_t>& w_bf16_out, std::vector<float>& w_deq_out) {
+    std::normal_distribution<float> dist(0.0f, 0.2f);
+    w_bf16_out.resize(static_cast<size_t>(E) * N * K);
+    w_deq_out.resize(static_cast<size_t>(E) * N * K);
+    for (size_t i = 0; i < w_bf16_out.size(); ++i) {
+        const uint16_t h = f32_to_bf16_rn(dist(rng));
+        w_bf16_out[i] = h;
+        w_deq_out[i] = bf16_to_f32(h);
+    }
+}
+
+void make_i8_experts(std::mt19937& rng, int E, int N, int K, int rot_block, uint32_t seed,
+                     std::vector<float>& w_deq_out, std::vector<int8_t>& w_q_out,
+                     std::vector<uint16_t>& ws_out) {
+    std::normal_distribution<float> dist(0.0f, 0.2f);
+    w_deq_out.resize(static_cast<size_t>(E) * N * K);
+    w_q_out.resize(static_cast<size_t>(E) * N * K);
+    ws_out.resize(static_cast<size_t>(E) * N);
+    std::vector<float> row(K);
+    for (int e = 0; e < E; ++e) {
+        for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < K; ++k) row[k] = dist(rng);
+            if (rot_block == 128) apply_rwht_cpu(row, seed);
+            float amax = 0.0f;
+            for (int k = 0; k < K; ++k) amax = std::max(amax, std::fabs(row[k]));
+            const uint16_t sc_h = f32_to_fp16_rn(std::max(amax / 127.0f, 1e-6f));
+            const float sc = fp16_to_f32(sc_h);
+            ws_out[static_cast<size_t>(e) * N + n] = sc_h;
+            for (int k = 0; k < K; ++k) {
+                const int32_t q = std::clamp(static_cast<int32_t>(std::nearbyint(row[k] / sc)), -127, 127);
+                w_q_out[(static_cast<size_t>(e) * N + n) * K + k] = static_cast<int8_t>(q);
+                w_deq_out[(static_cast<size_t>(e) * N + n) * K + k] = static_cast<float>(q) * sc;
+            }
+        }
+    }
 }
 
 template <typename T>
@@ -609,6 +648,352 @@ int main() {
         (void)hipFree(d_wg); (void)hipFree(d_wsg);
         (void)hipFree(d_wu); (void)hipFree(d_wsu);
         (void)hipFree(d_wd); (void)hipFree(d_wsd);
+    }
+    // 6. Mixed-precision routed-expert linears (BF16 / INT8 / INT4 per projection)
+    {
+        const int E = 8, H = 256, I = 256, TK = 3, K = 256, N = 256;
+        struct WInput { TensorDesc desc; const void* ptr; };
+
+        auto run_proj = [&](int M, bool per_slot, bool grouped_mode,
+                            const std::vector<uint16_t>& hx,
+                            const std::vector<int32_t>& hids,
+                            const std::vector<WInput>& wts,
+                            const std::function<void(GraphBuilder&, uint32_t, uint32_t,
+                                                     uint32_t, uint32_t,
+                                                     const std::vector<uint32_t>&, std::vector<uint32_t>&)>& emit)
+            -> std::vector<uint16_t> {
+            GraphBuilder gb(opset, "core", 2);
+            uint32_t ix = 0, iids = 0;
+            if (per_slot) {
+                LOOM_CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, TK, K}), ix).is_ok());
+            } else {
+                LOOM_CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, K}), ix).is_ok());
+            }
+            LOOM_CHECK(gb.add_input("ids", TensorDesc::make_dense(DType::INT32, {M, TK}), iids).is_ok());
+            std::vector<uint32_t> wtids;
+            for (const auto& wi : wts) {
+                uint32_t tid = 0;
+                LOOM_CHECK(gb.add_input("w" + std::to_string(wtids.size()), wi.desc, tid).is_ok());
+                wtids.push_back(tid);
+            }
+            uint32_t sorted_tid = 0xFFFFFFFFu, offs_tid = 0xFFFFFFFFu;
+            if (grouped_mode) {
+                AttrMap aa; aa.set("num_experts", static_cast<int64_t>(E));
+                std::vector<uint32_t> eo;
+                LOOM_CHECK(gb.add_node("core", "moe_align_sort", {iids}, 2, aa, {}, eo).is_ok());
+                sorted_tid = eo[0];
+                offs_tid = eo[1];
+            }
+            std::vector<uint32_t> out;
+            emit(gb, ix, iids, sorted_tid, offs_tid, wtids, out);
+            LOOM_CHECK(gb.mark_output(out[0], "y").is_ok());
+            Graph g; LOOM_CHECK(gb.finalize(g).is_ok());
+            Executable exec; LOOM_CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+            std::vector<uint16_t> hy(static_cast<size_t>(M) * TK * N);
+            auto* dx = upload(hx);
+            auto* dids = upload(hids);
+            auto* dy = upload(hy);
+            Bindings b(exec);
+            LOOM_CHECK(b.set_input(0, dx).is_ok());
+            LOOM_CHECK(b.set_input(1, dids).is_ok());
+            for (size_t i = 0; i < wts.size(); ++i) {
+                LOOM_CHECK(b.set_input(2 + static_cast<uint32_t>(i), const_cast<void*>(wts[i].ptr)).is_ok());
+            }
+            LOOM_CHECK(b.set_output(0, dy).is_ok());
+            auto st_run = exec.run(b, nullptr);
+            if (!st_run.is_ok()) std::fprintf(stderr, "mixed proj run err: %s\n", st_run.message.c_str());
+            LOOM_CHECK(st_run.is_ok());
+            LOOM_CHECK(hipMemcpy(hy.data(), dy, hy.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+            (void)hipFree(dx); (void)hipFree(dids); (void)hipFree(dy);
+            return hy;
+        };
+
+        auto make_x_ids = [&](int M, bool per_slot, std::vector<uint16_t>& hx, std::vector<int32_t>& hids) {
+            const int rows = per_slot ? M * TK : M;
+            hx.resize(static_cast<size_t>(rows) * K);
+            for (auto& v : hx) v = f32_to_bf16_rn(nd(rng) * 0.5f);
+            hids.resize(static_cast<size_t>(M) * TK);
+            for (int m = 0; m < M; ++m)
+                for (int s = 0; s < TK; ++s) hids[m * TK + s] = (m * 3 + s * 2) % E;
+        };
+
+        // --- 6a. BF16 stacked experts (shared + per-slot) ---
+        {
+            std::vector<uint16_t> wb; std::vector<float> wd;
+            make_bf16_experts(rng, E, N, K, wb, wd);
+            auto* dw = upload(wb);
+            for (int M : {1, 4}) for (bool per_slot : {false, true}) for (bool grouped_mode : {false, true}) {
+                std::vector<uint16_t> hx; std::vector<int32_t> hids;
+                make_x_ids(M, per_slot, hx, hids);
+                std::vector<WInput> ws = {{TensorDesc::make_dense(DType::BF16, {E, N, K}), dw}};
+                auto emit = [&](GraphBuilder& gb, uint32_t x, uint32_t ids,
+                                uint32_t sts, uint32_t eo,
+                                const std::vector<uint32_t>& wt, std::vector<uint32_t>& out) {
+                    AttrMap a; a.set("per_slot", per_slot);
+                    std::vector<uint32_t> ins = {x, wt[0], ids};
+                    if (grouped_mode) { ins.push_back(sts); ins.push_back(eo); }
+                    LOOM_CHECK(gb.add_node("core", "moe_lin_bf16", ins, 1, a, {}, out).is_ok());
+                };
+                auto hy = run_proj(M, per_slot, grouped_mode, hx, hids, ws, emit);
+                std::vector<float> ref(hy.size()), got(hy.size());
+                for (int p = 0; p < M * TK; ++p) {
+                    const int m = per_slot ? p : p / TK;
+                    const int e = hids[p];
+                    for (int n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; ++k)
+                            acc += static_cast<double>(bf16_to_f32(hx[static_cast<size_t>(m) * K + k])) *
+                                   wd[(static_cast<size_t>(e) * N + n) * K + k];
+                        ref[static_cast<size_t>(p) * N + n] = static_cast<float>(acc);
+                        got[static_cast<size_t>(p) * N + n] = bf16_to_f32(hy[static_cast<size_t>(p) * N + n]);
+                    }
+                }
+                float rel = 0.0f, cos = 0.0f;
+                compute_err(ref, got, rel, cos);
+                std::printf("[PASS] moe_lin_bf16 M=%d per_slot=%d grouped=%d relL2=%.5f cos=%.6f\n",
+                            M, per_slot ? 1 : 0, grouped_mode ? 1 : 0, rel, cos);
+                LOOM_CHECK(rel < 0.01f && cos > 0.9995f);
+            }
+            (void)hipFree(dw);
+        }
+
+        // --- 6b. INT8 per-channel experts, rot=0 and RWHT-128 (shared + per-slot) ---
+        for (int rot : {0, 128}) {
+            const uint32_t seed = 1337u;
+            std::vector<float> wd; std::vector<int8_t> wq; std::vector<uint16_t> ws_h;
+            make_i8_experts(rng, E, N, K, rot, seed, wd, wq, ws_h);
+            auto* dw = upload(wq); auto* dws = upload(ws_h);
+            for (int M : {1, 4}) for (bool per_slot : {false, true}) for (bool grouped_mode : {false, true}) {
+                std::vector<uint16_t> hx; std::vector<int32_t> hids;
+                make_x_ids(M, per_slot, hx, hids);
+                std::vector<WInput> ws = {
+                    {TensorDesc::make_dense(DType::INT8, {E, N, K}), dw},
+                    {TensorDesc::make_dense(DType::FP16, {E, N}), dws},
+                };
+                auto emit = [&](GraphBuilder& gb, uint32_t x, uint32_t ids,
+                                uint32_t sts, uint32_t eo,
+                                const std::vector<uint32_t>& wt, std::vector<uint32_t>& out) {
+                    uint32_t x2 = x;
+                    if (per_slot) {
+                        AttrMap ra; ra.set("shape", std::vector<int64_t>{M * TK, K});
+                        std::vector<uint32_t> ro;
+                        LOOM_CHECK(gb.add_node("core", "reshape", {x}, 1, ra, {}, ro).is_ok());
+                        x2 = ro[0];
+                    }
+                    AttrMap qa; qa.set("rot_block", static_cast<int64_t>(rot)); qa.set("rot_seed", static_cast<int64_t>(seed));
+                    std::vector<uint32_t> qo;
+                    LOOM_CHECK(gb.add_node("core", "act_rwht_quant_a8_pt", {x2}, 2, qa, {}, qo).is_ok());
+                    AttrMap a; a.set("per_slot", per_slot);
+                    std::vector<uint32_t> ins = {qo[0], qo[1], wt[0], wt[1], ids};
+                    if (grouped_mode) { ins.push_back(sts); ins.push_back(eo); }
+                    LOOM_CHECK(gb.add_node("core", "moe_lin_i8_preq", ins, 1, a, {}, out).is_ok());
+                };
+                auto hy = run_proj(M, per_slot, grouped_mode, hx, hids, ws, emit);
+                std::vector<float> ref(hy.size()), got(hy.size());
+                for (int p = 0; p < M * TK; ++p) {
+                    const int m = per_slot ? p : p / TK;
+                    const int e = hids[p];
+                    std::vector<float> xr(K);
+                    for (int k = 0; k < K; ++k) xr[k] = bf16_to_f32(hx[static_cast<size_t>(m) * K + k]);
+                    if (rot == 128) apply_rwht_cpu(xr, seed);
+                    for (int n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; ++k) acc += static_cast<double>(xr[k]) * wd[(static_cast<size_t>(e) * N + n) * K + k];
+                        ref[static_cast<size_t>(p) * N + n] = static_cast<float>(acc);
+                        got[static_cast<size_t>(p) * N + n] = bf16_to_f32(hy[static_cast<size_t>(p) * N + n]);
+                    }
+                }
+                float rel = 0.0f, cos = 0.0f;
+                compute_err(ref, got, rel, cos);
+                std::printf("[PASS] moe_lin_i8 rot=%d M=%d per_slot=%d grouped=%d relL2=%.5f cos=%.6f\n",
+                            rot, M, per_slot ? 1 : 0, grouped_mode ? 1 : 0, rel, cos);
+                LOOM_CHECK(rel < 0.02f && cos > 0.9995f);
+            }
+            (void)hipFree(dw); (void)hipFree(dws);
+        }
+
+        // --- 6c. INT4 grouped experts across g32_a128 / g32_a32 / pc_a128 (shared + per-slot) ---
+        struct I4MixCfg { const char* name; int wg; int ag; int rot; uint32_t seed; };
+        const I4MixCfg i4cfgs[] = {
+            {"g32_a128", 32, 128, 128, 1337u},
+            {"g32_a32",  32,  32,   0, 1337u},
+            {"pc_a128",  256, 128, 128, 777u},
+        };
+        for (const auto& mc : i4cfgs) {
+            std::vector<float> wd; std::vector<uint32_t> wpk; std::vector<uint16_t> ws_h;
+            make_quant_experts(rng, E, N, K, mc.wg, mc.rot, mc.seed, wd, wpk, ws_h);
+            auto* dw = upload(wpk); auto* dws = upload(ws_h);
+            for (int M : {1, 4}) for (bool per_slot : {false, true}) for (bool grouped_mode : {false, true}) {
+                std::vector<uint16_t> hx; std::vector<int32_t> hids;
+                make_x_ids(M, per_slot, hx, hids);
+                std::vector<WInput> ws = {
+                    {TensorDesc::make_packed_i4({E, N, K}), dw},
+                    {TensorDesc::make_dense(DType::FP16, {E, N, K / mc.wg}), dws},
+                };
+                auto emit = [&](GraphBuilder& gb, uint32_t x, uint32_t ids,
+                                uint32_t sts, uint32_t eo,
+                                const std::vector<uint32_t>& wt, std::vector<uint32_t>& out) {
+                    AttrMap qa;
+                    qa.set("group_size", static_cast<int64_t>(mc.wg));
+                    qa.set("act_group_size", static_cast<int64_t>(mc.ag));
+                    qa.set("rot_block", static_cast<int64_t>(mc.rot));
+                    qa.set("rot_seed", static_cast<int64_t>(mc.seed));
+                    std::vector<uint32_t> qo;
+                    LOOM_CHECK(gb.add_node("core", "act_rwht_quant_a8", {x}, 3, qa, {}, qo).is_ok());
+                    AttrMap a;
+                    a.set("group_size", static_cast<int64_t>(mc.wg));
+                    a.set("act_group_size", static_cast<int64_t>(mc.ag));
+                    a.set("per_slot", per_slot);
+                    std::vector<uint32_t> ins = {qo[0], qo[1], qo[2], wt[0], wt[1], ids};
+                    if (grouped_mode) { ins.push_back(sts); ins.push_back(eo); }
+                    LOOM_CHECK(gb.add_node("core", "moe_lin_i4_preq", ins, 1, a, {}, out).is_ok());
+                };
+                auto hy = run_proj(M, per_slot, grouped_mode, hx, hids, ws, emit);
+                std::vector<float> ref(hy.size()), got(hy.size());
+                for (int p = 0; p < M * TK; ++p) {
+                    const int m = per_slot ? p : p / TK;
+                    const int e = hids[p];
+                    std::vector<float> xr(K);
+                    for (int k = 0; k < K; ++k) xr[k] = bf16_to_f32(hx[static_cast<size_t>(m) * K + k]);
+                    if (mc.rot == 128) apply_rwht_cpu(xr, mc.seed);
+                    for (int n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; ++k) acc += static_cast<double>(xr[k]) * wd[(static_cast<size_t>(e) * N + n) * K + k];
+                        ref[static_cast<size_t>(p) * N + n] = static_cast<float>(acc);
+                        got[static_cast<size_t>(p) * N + n] = bf16_to_f32(hy[static_cast<size_t>(p) * N + n]);
+                    }
+                }
+                float rel = 0.0f, cos = 0.0f;
+                compute_err(ref, got, rel, cos);
+                std::printf("[PASS] moe_lin_i4 %s M=%d per_slot=%d grouped=%d relL2=%.5f cos=%.6f\n",
+                            mc.name, M, per_slot ? 1 : 0, grouped_mode ? 1 : 0, rel, cos);
+                LOOM_CHECK(rel < 0.02f && cos > 0.9995f);
+            }
+            (void)hipFree(dw); (void)hipFree(dws);
+        }
+
+        // --- 6d. Full mixed MoE chain: gate INT8(rot128) + up BF16 + down INT4(g32,rot128) ---
+        {
+            const uint32_t gate_seed = 11u, up_seed = 0u, down_seed = 99u;
+            std::vector<float> wg_deq, wd_deq;
+            std::vector<int8_t> wg_q;
+            std::vector<uint16_t> wg_s, wu_b, wd_s;
+            std::vector<uint32_t> wd_pk;
+            std::vector<float> wu_deq;
+            make_i8_experts(rng, E, I, H, 128, gate_seed, wg_deq, wg_q, wg_s);
+            make_bf16_experts(rng, E, I, H, wu_b, wu_deq);
+            make_quant_experts(rng, E, H, I, 32, 128, down_seed, wd_deq, wd_pk, wd_s);
+            auto* d_wg = upload(wg_q); auto* d_wgs = upload(wg_s);
+            auto* d_wu = upload(wu_b);
+            auto* d_wd = upload(wd_pk); auto* d_wds = upload(wd_s);
+            for (int M : {1, 4}) {
+                std::vector<uint16_t> hx(M * H);
+                for (auto& v : hx) v = f32_to_bf16_rn(nd(rng) * 0.5f);
+                std::vector<int32_t> hids(M * TK);
+                std::vector<float> hw(M * TK);
+                for (int m = 0; m < M; ++m)
+                    for (int s = 0; s < TK; ++s) {
+                        hids[m * TK + s] = (m * 3 + s * 2) % E;
+                        hw[m * TK + s] = 0.2f * (s + 1);
+                    }
+                GraphBuilder gb(opset, "core", 2);
+                uint32_t ix = 0, iids = 0, iw = 0, iwg = 0, iwgs = 0, iwu = 0, iwd = 0, iwds = 0;
+                LOOM_CHECK(gb.add_input("x", TensorDesc::make_dense(DType::BF16, {M, H}), ix).is_ok());
+                LOOM_CHECK(gb.add_input("ids", TensorDesc::make_dense(DType::INT32, {M, TK}), iids).is_ok());
+                LOOM_CHECK(gb.add_input("w", TensorDesc::make_dense(DType::FP32, {M, TK}), iw).is_ok());
+                LOOM_CHECK(gb.add_input("wg", TensorDesc::make_dense(DType::INT8, {E, I, H}), iwg).is_ok());
+                LOOM_CHECK(gb.add_input("wgs", TensorDesc::make_dense(DType::FP16, {E, I}), iwgs).is_ok());
+                LOOM_CHECK(gb.add_input("wu", TensorDesc::make_dense(DType::BF16, {E, I, H}), iwu).is_ok());
+                LOOM_CHECK(gb.add_input("wd", TensorDesc::make_packed_i4({E, H, I}), iwd).is_ok());
+                LOOM_CHECK(gb.add_input("wds", TensorDesc::make_dense(DType::FP16, {E, H, I / 32}), iwds).is_ok());
+
+                // gate: INT8 RWHT-128
+                uint32_t gxq = 0, gxs = 0;
+                {
+                    AttrMap qa; qa.set("rot_block", static_cast<int64_t>(128)); qa.set("rot_seed", static_cast<int64_t>(gate_seed));
+                    std::vector<uint32_t> qo;
+                    LOOM_CHECK(gb.add_node("core", "act_rwht_quant_a8_pt", {ix}, 2, qa, {}, qo).is_ok());
+                    gxq = qo[0]; gxs = qo[1];
+                }
+                AttrMap pa; pa.set("per_slot", false);
+                std::vector<uint32_t> gate, up, mid, dq, down, y_out;
+                LOOM_CHECK(gb.add_node("core", "moe_lin_i8_preq", {gxq, gxs, iwg, iwgs, iids}, 1, pa, {}, gate).is_ok());
+                // up: BF16
+                LOOM_CHECK(gb.add_node("core", "moe_lin_bf16", {ix, iwu, iids}, 1, pa, {}, up).is_ok());
+                LOOM_CHECK(gb.add_node("core", "silu_mul", {gate[0], up[0]}, 1, AttrMap{}, {}, mid).is_ok());
+                // down: INT4 g32 RWHT-128 (per-slot activation)
+                {
+                    AttrMap qa;
+                    qa.set("group_size", static_cast<int64_t>(32));
+                    qa.set("act_group_size", static_cast<int64_t>(128));
+                    qa.set("rot_block", static_cast<int64_t>(128));
+                    qa.set("rot_seed", static_cast<int64_t>(down_seed));
+                    LOOM_CHECK(gb.add_node("core", "act_rwht_quant_a8", {mid[0]}, 3, qa, {}, dq).is_ok());
+                }
+                AttrMap da;
+                da.set("group_size", static_cast<int64_t>(32));
+                da.set("act_group_size", static_cast<int64_t>(128));
+                da.set("per_slot", true);
+                LOOM_CHECK(gb.add_node("core", "moe_lin_i4_preq",
+                                       {dq[0], dq[1], dq[2], iwd, iwds, iids}, 1, da, {}, down).is_ok());
+                LOOM_CHECK(gb.add_node("core", "moe_weighted_reduce", {down[0], iw}, 1, AttrMap{}, {}, y_out).is_ok());
+                LOOM_CHECK(gb.mark_output(y_out[0], "y").is_ok());
+
+                Graph g; LOOM_CHECK(gb.finalize(g).is_ok());
+                Executable exec; LOOM_CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+                std::vector<uint16_t> hy(M * H);
+                auto* dx = upload(hx); auto* dids = upload(hids); auto* dhw = upload(hw); auto* dy = upload(hy);
+                Bindings b(exec);
+                LOOM_CHECK(b.set_input(0, dx).is_ok()); LOOM_CHECK(b.set_input(1, dids).is_ok());
+                LOOM_CHECK(b.set_input(2, dhw).is_ok());
+                LOOM_CHECK(b.set_input(3, d_wg).is_ok()); LOOM_CHECK(b.set_input(4, d_wgs).is_ok());
+                LOOM_CHECK(b.set_input(5, d_wu).is_ok());
+                LOOM_CHECK(b.set_input(6, d_wd).is_ok()); LOOM_CHECK(b.set_input(7, d_wds).is_ok());
+                LOOM_CHECK(b.set_output(0, dy).is_ok());
+                auto st_run = exec.run(b, nullptr);
+                if (!st_run.is_ok()) std::fprintf(stderr, "mixed chain err: %s\n", st_run.message.c_str());
+                LOOM_CHECK(st_run.is_ok());
+                LOOM_CHECK(hipMemcpy(hy.data(), dy, hy.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+
+                // FP32 reference with the exact dequantized weights and RWHT seeds.
+                std::vector<float> ref(M * H, 0.0f), got(M * H, 0.0f);
+                for (int m = 0; m < M; ++m) {
+                    std::vector<float> xf(H), xg(H);
+                    for (int k = 0; k < H; ++k) xf[k] = bf16_to_f32(hx[m * H + k]);
+                    xg = xf;
+                    apply_rwht_cpu(xg, gate_seed);
+                    for (int s = 0; s < TK; ++s) {
+                        const int e = hids[m * TK + s];
+                        std::vector<float> mid_v(I);
+                        for (int i = 0; i < I; ++i) {
+                            double sg = 0.0, su = 0.0;
+                            for (int k = 0; k < H; ++k) {
+                                sg += static_cast<double>(xg[k]) * wg_deq[(static_cast<size_t>(e) * I + i) * H + k];
+                                su += static_cast<double>(xf[k]) * wu_deq[(static_cast<size_t>(e) * I + i) * H + k];
+                            }
+                            const float gv = static_cast<float>(sg);
+                            const float uv = static_cast<float>(su);
+                            mid_v[i] = (gv / (1.0f + std::exp(-gv))) * uv;
+                        }
+                        apply_rwht_cpu(mid_v, down_seed);
+                        for (int h = 0; h < H; ++h) {
+                            double sd = 0.0;
+                            for (int i = 0; i < I; ++i)
+                                sd += static_cast<double>(mid_v[i]) * wd_deq[(static_cast<size_t>(e) * H + h) * I + i];
+                            ref[m * H + h] += hw[m * TK + s] * static_cast<float>(sd);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(hy[i]);
+                float rel = 0.0f, cos = 0.0f;
+                compute_err(ref, got, rel, cos);
+                std::printf("[PASS] mixed expert chain (i8+bf16+i4) M=%d relL2=%.5f cos=%.6f\n", M, rel, cos);
+                LOOM_CHECK(rel < 0.02f && cos > 0.9995f);
+                (void)hipFree(dx); (void)hipFree(dids); (void)hipFree(dhw); (void)hipFree(dy);
+            }
+            (void)hipFree(d_wg); (void)hipFree(d_wgs); (void)hipFree(d_wu);
+            (void)hipFree(d_wd); (void)hipFree(d_wds);
+        }
     }
     (void)hipStreamDestroy(stream);
     TEST_MAIN_END();

@@ -3010,6 +3010,226 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
         out.push_back(TensorDesc::make_dense(c.inputs[0].dtype, {c.inputs[0].dims[0], c.inputs[0].dims[2]}));
         return Status::ok();
     };
+    // ---- Mixed-precision routed-expert linears (per-projection expert dtypes) ----
+    // core.moe_lin_bf16@v2: y[M, top_k, N] = x[m] @ w[expert(p)]^T with BF16 stacked experts [E, N, K].
+    // per_slot=false: x is [M, K] (shared activation, p = m*top_k + t).
+    // per_slot=true:  x is [M, top_k, K] (per-slot activation, row p).
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "moe_lin_bf16"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 5; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x", dtype_bit(DType::BF16), false, false},
+            {"w", dtype_bit(DType::BF16), false, false},
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"sorted_tok_slot", dtype_bit(DType::INT32), true, false},
+            {"expert_offsets", dtype_bit(DType::INT32), true, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"per_slot", AttrKind::Bool, false, true, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& x = c.inputs[0];
+            const TensorDesc& w = c.inputs[1];
+            const TensorDesc& ids = c.inputs[2];
+            const bool per_slot = c.attrs.get_bool("per_slot", false);
+            if (ids.rank != 2 || ids.dtype != DType::INT32 || ids.dims[0] <= 0 || ids.dims[1] <= 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_bf16@v2: topk_ids must be INT32 [M, top_k]");
+            }
+            if (w.rank != 3 || w.dims[0] <= 0 || w.dims[1] <= 0 || w.dims[2] <= 0 ||
+                w.layout != LayoutKind::DenseContiguous) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_bf16@v2: w must be dense BF16 [E, N, K]");
+            }
+            const int64_t M = ids.dims[0], T = ids.dims[1], E = w.dims[0], N = w.dims[1], K = w.dims[2];
+            if (per_slot) {
+                if (x.rank != 3 || x.dims[0] != M || x.dims[1] != T || x.dims[2] != K) {
+                    return Status::error(StatusCode::VerifyFailed, "core.moe_lin_bf16@v2: per-slot x must be [M, top_k, K]");
+                }
+            } else if (x.rank != 2 || x.dims[0] != M || x.dims[1] != K) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_bf16@v2: shared x must be [M, K]");
+            }
+            if (c.inputs.size() == 4) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_bf16@v2: provide both sorted_tok_slot and expert_offsets");
+            }
+            if (c.inputs.size() == 5) {
+                const TensorDesc& sts = c.inputs[3];
+                const TensorDesc& eo = c.inputs[4];
+                if (sts.rank != 1 || sts.dims[0] != M * T || eo.rank != 1 || eo.dims[0] != E + 1) {
+                    return Status::error(StatusCode::VerifyFailed, "core.moe_lin_bf16@v2: sorted_tok_slot/expert_offsets mismatch");
+                }
+            }
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {M, T, N}).same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_bf16@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16,
+                {c.inputs[2].dims[0], c.inputs[2].dims[1], c.inputs[1].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "moe_lin_i8_preq"; s.since_version = 2;
+        s.min_inputs = 5; s.max_inputs = 7; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x_q", dtype_bit(DType::INT32), false, false},
+            {"x_scale", dtype_bit(DType::FP32), false, false},
+            {"w", dtype_bit(DType::INT8), false, false},
+            {"w_scale", dtype_bit(DType::FP16), false, false},
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"sorted_tok_slot", dtype_bit(DType::INT32), true, false},
+            {"expert_offsets", dtype_bit(DType::INT32), true, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {{"per_slot", AttrKind::Bool, false, true, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& xq = c.inputs[0];
+            const TensorDesc& xs = c.inputs[1];
+            const TensorDesc& w = c.inputs[2];
+            const TensorDesc& ws = c.inputs[3];
+            const TensorDesc& ids = c.inputs[4];
+            const bool per_slot = c.attrs.get_bool("per_slot", false);
+            if (ids.rank != 2 || ids.dtype != DType::INT32 || ids.dims[0] <= 0 || ids.dims[1] <= 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: topk_ids must be INT32 [M, top_k]");
+            }
+            if (w.rank != 3 || w.dims[0] <= 0 || w.dims[1] <= 0 || w.dims[2] <= 0 ||
+                w.layout != LayoutKind::DenseContiguous) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: w must be dense INT8 [E, N, K]");
+            }
+            const int64_t E = w.dims[0], N = w.dims[1], K = w.dims[2];
+            if (K % 128 != 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: K must be a multiple of 128");
+            }
+            if (ws.rank != 2 || ws.dtype != DType::FP16 || ws.layout != LayoutKind::DenseContiguous ||
+                ws.dims[0] != E || ws.dims[1] != N) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: w_scale must be dense FP16 [E, N]");
+            }
+            const int64_t rows = per_slot ? ids.dims[0] * ids.dims[1] : ids.dims[0];
+            if (xq.rank != 2 || xq.dims[0] != rows || xq.dims[1] != K / 4) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: x_q must be INT32 [rows, K/4]");
+            }
+            if (xs.rank != 2 || xs.dtype != DType::FP32 || xs.dims[0] != rows || xs.dims[1] != 1) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: x_scale must be FP32 [rows, 1]");
+            }
+            if (c.inputs.size() == 6) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: provide both sorted_tok_slot and expert_offsets");
+            }
+            if (c.inputs.size() == 7) {
+                const TensorDesc& sts = c.inputs[5];
+                const TensorDesc& eo = c.inputs[6];
+                if (sts.rank != 1 || sts.dims[0] != ids.dims[0] * ids.dims[1] || eo.rank != 1 || eo.dims[0] != E + 1) {
+                    return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: sorted_tok_slot/expert_offsets mismatch");
+                }
+            }
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {ids.dims[0], ids.dims[1], N}).same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i8_preq@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16,
+                {c.inputs[4].dims[0], c.inputs[4].dims[1], c.inputs[2].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "moe_lin_i4_preq"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 8; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"x_q", dtype_bit(DType::INT32), false, false},
+            {"x_scale", dtype_bit(DType::FP32), false, false},
+            {"x_sum", dtype_bit(DType::INT32), false, false},
+            {"w", dtype_bit(DType::INT4_SYM_G), false, false},
+            {"w_scale", dtype_bit(DType::FP16), false, false},
+            {"topk_ids", dtype_bit(DType::INT32), false, false},
+            {"sorted_tok_slot", dtype_bit(DType::INT32), true, false},
+            {"expert_offsets", dtype_bit(DType::INT32), true, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+            {"act_group_size", AttrKind::I64, false, true, static_cast<int64_t>(32)},
+            {"per_slot", AttrKind::Bool, false, true, false},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) {
+            const TensorDesc& xq = c.inputs[0];
+            const TensorDesc& xs = c.inputs[1];
+            const TensorDesc& xsum = c.inputs[2];
+            const TensorDesc& w = c.inputs[3];
+            const TensorDesc& ws = c.inputs[4];
+            const TensorDesc& ids = c.inputs[5];
+            const bool per_slot = c.attrs.get_bool("per_slot", false);
+            if (ids.rank != 2 || ids.dtype != DType::INT32 || ids.dims[0] <= 0 || ids.dims[1] <= 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: topk_ids must be INT32 [M, top_k]");
+            }
+            if (w.rank != 3 || w.dims[0] <= 0 || w.dims[1] <= 0 || w.dims[2] <= 0 ||
+                w.layout != LayoutKind::PackedI4NibbleK) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: w must be packed INT4 [E, N, K]");
+            }
+            const int64_t E = w.dims[0], N = w.dims[1], K = w.dims[2];
+            if (K % 128 != 0) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: K must be a multiple of 128");
+            }
+            const int64_t w_g = c.attrs.get_i64("group_size", 32);
+            if (w_g <= 0 || (K % w_g) != 0 || (w_g != 32 && w_g != 128 && w_g != K)) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: group_size must be 32, 128, or K");
+            }
+            const int64_t raw_ag = c.attrs.get_i64("act_group_size", 32);
+            const int64_t a_g = (raw_ag <= 0) ? K : raw_ag;
+            if (a_g <= 0 || (K % a_g) != 0 || (a_g != 32 && a_g != 128 && a_g != K)) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: act_group_size must be 0, 32, 128, or K");
+            }
+            const int64_t s_g = (w_g < a_g) ? w_g : a_g;
+            if (ws.rank != 3 || ws.dtype != DType::FP16 || ws.layout != LayoutKind::DenseContiguous ||
+                ws.dims[0] != E || ws.dims[1] != N || ws.dims[2] != K / w_g) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: w_scale must be dense FP16 [E, N, K/group_size]");
+            }
+            const int64_t rows = per_slot ? ids.dims[0] * ids.dims[1] : ids.dims[0];
+            if (xq.rank != 2 || xq.dims[0] != rows || xq.dims[1] != K / 4) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: x_q must be INT32 [rows, K/4]");
+            }
+            if (xs.rank != 2 || xs.dtype != DType::FP32 || xs.dims[0] != rows || xs.dims[1] != K / a_g) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: x_scale must be FP32 [rows, K/act_group_size]");
+            }
+            if (xsum.rank != 2 || xsum.dims[0] != rows || xsum.dims[1] != K / s_g) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: x_sum must be INT32 [rows, K/min(group_size, act_group_size)]");
+            }
+            if (c.inputs.size() == 7) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: provide both sorted_tok_slot and expert_offsets");
+            }
+            if (c.inputs.size() == 8) {
+                const TensorDesc& sts = c.inputs[6];
+                const TensorDesc& eo = c.inputs[7];
+                if (sts.rank != 1 || sts.dims[0] != ids.dims[0] * ids.dims[1] || eo.rank != 1 || eo.dims[0] != E + 1) {
+                    return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: sorted_tok_slot/expert_offsets mismatch");
+                }
+            }
+            if (!c.explicit_outputs.empty() &&
+                !TensorDesc::make_dense(DType::BF16, {ids.dims[0], ids.dims[1], N}).same_shape_and_dtype(c.explicit_outputs[0])) {
+                return Status::error(StatusCode::VerifyFailed, "core.moe_lin_i4_preq@v2: output mismatch");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16,
+                {c.inputs[5].dims[0], c.inputs[5].dims[1], c.inputs[3].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+
     // ---- Generic mixed-precision stream ops + CCA/SDPA/router/MoE ops ----
     {
         OpSchema s;

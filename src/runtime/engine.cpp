@@ -30,6 +30,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -182,6 +185,202 @@ std::string choose_lm_head_weight_name(const ModelConfig& cfg, const WeightStore
     return cfg.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
 }
 
+// Shared activation-quantization cache for mixed-precision routed experts
+// (gate/up projections of one layer often share the same activation and
+// rotating seed/config, so quantize once per (x, kind, rot, seed, group)).
+struct MixedMoeCtx {
+    GraphBuilder& gb;
+    const WeightStore& weights;
+    const LoomContainer* loom_c;
+    int32_t act_group_override;
+    std::map<std::tuple<uint32_t, int, int64_t, int64_t, int64_t, int64_t>, std::vector<uint32_t>> shared_quant;
+
+    MixedMoeCtx(GraphBuilder& g, const WeightStore& w, const LoomContainer* c, int32_t ag)
+        : gb(g), weights(w), loom_c(c), act_group_override(ag) {}
+};
+
+// Emits one top-k routed expert projection ([M, top_k, N] BF16 output) whose
+// stacked 3D weight tensor may be dense BF16, per-channel INT8, or groupwise
+// INT4, independent of the sibling projections. `x_is_slots` selects between a
+// shared [M, K] activation (gate/up) and a per-slot [M, top_k, K] activation (down).
+Status emit_mixed_moe_projection(
+    MixedMoeCtx& ctx,
+    bool x_is_slots,
+    int64_t M,
+    int64_t top_k,
+    uint32_t x_tid,
+    uint32_t topk_ids,
+    const std::string& wname,
+    const std::function<Status(const std::string&, uint32_t&)>& bind_w,
+    uint32_t& out_tid,
+    uint32_t sorted_slot = kInvalidId,
+    uint32_t expert_offsets = kInvalidId) {
+    GraphBuilder& gb = ctx.gb;
+    const bool grouped = (sorted_slot != kInvalidId && expert_offsets != kInvalidId);
+    const WeightTensor* wt = ctx.weights.find(wname);
+    if (!wt) return Status::error(StatusCode::NotFound, "missing MoE expert weight: " + wname);
+    if (wt->desc.rank != 3 || wt->desc.dims[0] <= 0 || wt->desc.dims[1] <= 0 || wt->desc.dims[2] <= 0) {
+        return Status::error(StatusCode::VerifyFailed, "mixed-precision MoE requires stacked 3D expert weights: " + wname);
+    }
+    const int64_t E = wt->desc.dims[0];
+    const int64_t N = wt->desc.dims[1];
+    const int64_t K = wt->desc.dims[2];
+    const DType dt = wt->desc.dtype;
+
+    if (dt == DType::BF16) {
+        if (wt->desc.layout != LayoutKind::DenseContiguous) {
+            return Status::error(StatusCode::Unsupported, "mixed-precision MoE BF16 expert weight must be dense: " + wname);
+        }
+        uint32_t w_tid = 0;
+        if (Status st = bind_w(wname, w_tid); !st) return st;
+        AttrMap a;
+        a.set("per_slot", x_is_slots);
+        std::vector<uint32_t> ins = {x_tid, w_tid, topk_ids};
+        if (grouped) { ins.push_back(sorted_slot); ins.push_back(expert_offsets); }
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "moe_lin_bf16", ins, 1, a, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    }
+
+    if (dt != DType::INT8 && dt != DType::INT4_SYM_G) {
+        return Status::error(StatusCode::Unsupported,
+                             "mixed-precision MoE expert weight dtype must be BF16, INT8, or INT4: " + wname);
+    }
+    if (!ctx.loom_c) {
+        return Status::error(StatusCode::VerifyFailed, "quantized MoE expert weight requires .loom QMET metadata: " + wname);
+    }
+    const LoomQuantEntry* qe = ctx.loom_c->find_quant_for_tensor(wname);
+    if (!qe || qe->scale_tensor.empty()) {
+        return Status::error(StatusCode::VerifyFailed, "missing QMET entry for MoE expert weight: " + wname);
+    }
+    const WeightTensor* ws_wt = ctx.weights.find(qe->scale_tensor);
+    if (!ws_wt) return Status::error(StatusCode::NotFound, "missing MoE expert scale tensor: " + qe->scale_tensor);
+    const int64_t rb = (qe->rot_kind == "rwht") ? static_cast<int64_t>(qe->rot_block) : 0;
+    const int64_t seed = static_cast<int64_t>(qe->rot_seed);
+
+    if (dt == DType::INT8) {
+        if (wt->desc.layout != LayoutKind::DenseContiguous) {
+            return Status::error(StatusCode::Unsupported, "INT8 MoE expert weight must be dense: " + wname);
+        }
+        if (rb != 0 && rb != 128) {
+            return Status::error(StatusCode::Unsupported, "INT8 MoE expert weight rot_block must be 0 or 128: " + wname);
+        }
+        if ((K % 128) != 0) {
+            return Status::error(StatusCode::Unsupported, "INT8 MoE expert linear requires K % 128 == 0: " + wname);
+        }
+        if (ws_wt->desc.dtype != DType::FP16 || ws_wt->desc.rank != 2 ||
+            ws_wt->desc.dims[0] != E || ws_wt->desc.dims[1] != N) {
+            return Status::error(StatusCode::VerifyFailed,
+                                 "INT8 MoE expert scales must be FP16 [E, N]: " + qe->scale_tensor);
+        }
+        uint32_t xq = 0, xs = 0;
+        const auto key = std::make_tuple(x_tid, 8, rb, seed, int64_t{0}, int64_t{0});
+        if (!x_is_slots) {
+            auto it = ctx.shared_quant.find(key);
+            if (it != ctx.shared_quant.end()) {
+                xq = it->second[0];
+                xs = it->second[1];
+            }
+        }
+        if (xq == 0) {
+            uint32_t x2d = x_tid;
+            if (x_is_slots) {
+                AttrMap ra;
+                ra.set("shape", std::vector<int64_t>{M * top_k, K});
+                std::vector<uint32_t> ro;
+                if (Status st = gb.add_node("core", "reshape", {x_tid}, 1, ra, {}, ro); !st) return st;
+                x2d = ro[0];
+            }
+            AttrMap qa;
+            qa.set("rot_block", rb);
+            qa.set("rot_seed", seed);
+            std::vector<uint32_t> qo;
+            if (Status st = gb.add_node("core", "act_rwht_quant_a8_pt", {x2d}, 2, qa, {}, qo); !st) return st;
+            xq = qo[0];
+            xs = qo[1];
+            if (!x_is_slots) ctx.shared_quant.emplace(key, qo);
+        }
+        uint32_t w_tid = 0, ws_tid = 0;
+        if (Status st = bind_w(wname, w_tid); !st) return st;
+        if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+        AttrMap a;
+        a.set("per_slot", x_is_slots);
+        std::vector<uint32_t> ins = {xq, xs, w_tid, ws_tid, topk_ids};
+        if (grouped) { ins.push_back(sorted_slot); ins.push_back(expert_offsets); }
+        std::vector<uint32_t> o;
+        if (Status st = gb.add_node("core", "moe_lin_i8_preq", ins, 1, a, {}, o); !st) return st;
+        out_tid = o[0];
+        return Status::ok();
+    }
+
+    // INT4_SYM_G
+    if (wt->desc.layout != LayoutKind::PackedI4NibbleK) {
+        return Status::error(StatusCode::Unsupported, "INT4 MoE expert weight must be packed nibble-K: " + wname);
+    }
+    const int64_t wg = static_cast<int64_t>(qe->group_size);
+    if (wg <= 0 || (K % wg) != 0 || (wg != 32 && wg != 128 && wg != K)) {
+        return Status::error(StatusCode::Unsupported, "INT4 MoE expert group_size must be 32, 128, or K: " + wname);
+    }
+    if ((K % 128) != 0) {
+        return Status::error(StatusCode::Unsupported, "INT4 MoE expert linear requires K % 128 == 0: " + wname);
+    }
+    if (rb != 0 && rb != 128) {
+        return Status::error(StatusCode::Unsupported, "INT4 MoE expert rot_block must be 0 or 128: " + wname);
+    }
+    int64_t ag = ctx.act_group_override;
+    if (ag < 0) {
+        if (rb == 128 && wg == K) ag = 0;
+        else if (rb == 128) ag = 128;
+        else ag = 32;
+    }
+    const int64_t eff_ag = (ag <= 0) ? K : ag;
+    if ((K % eff_ag) != 0 || (eff_ag != 32 && eff_ag != 128 && eff_ag != K)) {
+        return Status::error(StatusCode::Unsupported, "INT4 MoE expert invalid act_group_size: " + wname);
+    }
+    if (ws_wt->desc.dtype != DType::FP16 || ws_wt->desc.rank != 3 ||
+        ws_wt->desc.dims[0] != E || ws_wt->desc.dims[1] != N || ws_wt->desc.dims[2] != K / wg) {
+        return Status::error(StatusCode::VerifyFailed,
+                             "INT4 MoE expert scales must be FP16 [E, N, K/group_size]: " + qe->scale_tensor);
+    }
+    uint32_t xq = 0, xs = 0, xsum = 0;
+    const auto key = std::make_tuple(x_tid, 4, rb, seed, wg, eff_ag);
+    if (!x_is_slots) {
+        auto it = ctx.shared_quant.find(key);
+        if (it != ctx.shared_quant.end()) {
+            xq = it->second[0];
+            xs = it->second[1];
+            xsum = it->second[2];
+        }
+    }
+    if (xq == 0) {
+        AttrMap qa;
+        qa.set("group_size", wg);
+        qa.set("act_group_size", ag);
+        qa.set("rot_block", rb);
+        qa.set("rot_seed", seed);
+        std::vector<uint32_t> qo;
+        if (Status st = gb.add_node("core", "act_rwht_quant_a8", {x_tid}, 3, qa, {}, qo); !st) return st;
+        xq = qo[0];
+        xs = qo[1];
+        xsum = qo[2];
+        if (!x_is_slots) ctx.shared_quant.emplace(key, qo);
+    }
+    uint32_t w_tid = 0, ws_tid = 0;
+    if (Status st = bind_w(wname, w_tid); !st) return st;
+    if (Status st = bind_w(qe->scale_tensor, ws_tid); !st) return st;
+    AttrMap a;
+    a.set("group_size", wg);
+    a.set("act_group_size", ag);
+    a.set("per_slot", x_is_slots);
+    std::vector<uint32_t> ins = {xq, xs, xsum, w_tid, ws_tid, topk_ids};
+    if (grouped) { ins.push_back(sorted_slot); ins.push_back(expert_offsets); }
+    std::vector<uint32_t> o;
+    if (Status st = gb.add_node("core", "moe_lin_i4_preq", ins, 1, a, {}, o); !st) return st;
+    out_tid = o[0];
+    return Status::ok();
+}
+
 Status build_decoder_graph(const OpsetRegistry& opset,
                             const ModelConfig& cfg,
                             const WeightStore& weights,
@@ -203,6 +402,7 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                             bool emit_les_preds = false,
                             void* d_emb_in = nullptr) {
     GraphBuilder gb(opset, "core", 2);
+    MixedMoeCtx mixed_ctx(gb, weights, loom_c, act_group_override);
     out_binds.clear();
     uint32_t next_in = 0;
     auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
@@ -768,6 +968,7 @@ Status build_decoder_graph(const OpsetRegistry& opset,
 
             I4Meta meg, meu, med;
             uint32_t w_eg = 0, w_eu = 0, w_ed = 0, ws_eg = 0, ws_eu = 0, ws_ed = 0;
+            bool fast_i4 = use_tier;
             if (use_tier) {
                 auto fill_tier_i4 = [&](const std::string& wname, MoETensorKind wk, I4Meta& m) -> bool {
                     if (!loom_c) return false;
@@ -807,11 +1008,9 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 if (Status st = bind_tier(meg.qe->scale_tensor, MoETensorKind::GateS, ws_eg); !st) return st;
                 if (Status st = bind_tier(meu.qe->scale_tensor, MoETensorKind::UpS, ws_eu); !st) return st;
                 if (Status st = bind_tier(med.qe->scale_tensor, MoETensorKind::DownS, ws_ed); !st) return st;
-            } else {
-                if (!get_i4_meta(eg_n, meg, true) || !get_i4_meta(eu_n, meu, true) || !get_i4_meta(ed_n, med, true) ||
-                    !same_i4_cfg(meg, meu)) {
-                    return Status::error(StatusCode::Unsupported, "MoE layer requires matching INT4 stacked experts: " + p);
-                }
+            } else if (get_i4_meta(eg_n, meg, true) && get_i4_meta(eu_n, meu, true) &&
+                       get_i4_meta(ed_n, med, true) && same_i4_cfg(meg, meu)) {
+                fast_i4 = true;
                 if (Status st = bind_w(eg_n, w_eg); !st) return st;
                 if (Status st = bind_w(eu_n, w_eu); !st) return st;
                 if (Status st = bind_w(ed_n, w_ed); !st) return st;
@@ -820,61 +1019,89 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 if (Status st = bind_w(med.qe->scale_tensor, ws_ed); !st) return st;
             }
 
-            AttrMap aq_attrs;
-            aq_attrs.set("group_size", meg.wg);
-            aq_attrs.set("act_group_size", meg.ag);
-            aq_attrs.set("rot_block", meg.rb);
-            aq_attrs.set("rot_seed", meg.seed);
-            std::vector<uint32_t> xq3;
-            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {n2}, 3, aq_attrs, {}, xq3); !st) return st;
+            if (fast_i4) {
+                AttrMap aq_attrs;
+                aq_attrs.set("group_size", meg.wg);
+                aq_attrs.set("act_group_size", meg.ag);
+                aq_attrs.set("rot_block", meg.rb);
+                aq_attrs.set("rot_seed", meg.seed);
+                std::vector<uint32_t> xq3;
+                if (Status st = gb.add_node("core", "act_rwht_quant_a8", {n2}, 3, aq_attrs, {}, xq3); !st) return st;
 
-            std::vector<uint32_t> gu_ins = {xq3[0], xq3[1], xq3[2], topk_ids, w_eg, ws_eg, w_eu, ws_eu};
-            std::vector<uint32_t> eo_pair;
-            if (M > 1u) {
-                AttrMap aa;
-                aa.set("num_experts", num_e);
-                if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
-                gu_ins.push_back(eo_pair[0]);
-                gu_ins.push_back(eo_pair[1]);
-            }
-            AttrMap guqa;
-            guqa.set("group_size", meg.wg);
-            guqa.set("act_group_size", meg.ag);
-            guqa.set("out_group_size", med.wg);
-            guqa.set("out_act_group_size", med.ag);
-            guqa.set("out_rot_block", med.rb);
-            guqa.set("out_rot_seed", med.seed);
-            std::vector<uint32_t> ox3;
-            if (Status st = gb.add_node("core", "moe_i4_w4a8_gu_silu_q8", gu_ins, 3, guqa, {}, ox3); !st) return st;
-
-            if (M == 1u && med.wg == 32 && med.ag == 128) {
-                std::vector<uint32_t> dr_ins = {ox3[0], ox3[1], ox3[2], topk_ids, topk_w, w_ed, ws_ed};
-                AttrMap dra;
-                dra.set("group_size", med.wg);
-                dra.set("act_group_size", med.ag);
-                dra.set("trans_b", true);
-                if (Status st = gb.add_node("core", "moe_i4_w4a8_down_reduce", dr_ins, 1, dra, {}, tmp); !st) return st;
-                mlp_out = tmp[0];
-            } else {
-                std::vector<uint32_t> dn_ins = {ox3[0], ox3[1], ox3[2], topk_ids, w_ed, ws_ed};
+                std::vector<uint32_t> gu_ins = {xq3[0], xq3[1], xq3[2], topk_ids, w_eg, ws_eg, w_eu, ws_eu};
+                std::vector<uint32_t> eo_pair;
                 if (M > 1u) {
-                    dn_ins.push_back(eo_pair[0]);
-                    dn_ins.push_back(eo_pair[1]);
+                    AttrMap aa;
+                    aa.set("num_experts", num_e);
+                    if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
+                    gu_ins.push_back(eo_pair[0]);
+                    gu_ins.push_back(eo_pair[1]);
                 }
-                AttrMap dna;
-                dna.set("group_size", med.wg);
-                dna.set("act_group_size", med.ag);
-                dna.set("trans_b", true);
-                if (Status st = gb.add_node("core", "moe_i4_w4a8_down", dn_ins, 1, dna, {}, tmp); !st) return st;
-                if (Status st = gb.add_node("core", "moe_weighted_reduce", {tmp[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
-                mlp_out = tmp[0];
-            }
+                AttrMap guqa;
+                guqa.set("group_size", meg.wg);
+                guqa.set("act_group_size", meg.ag);
+                guqa.set("out_group_size", med.wg);
+                guqa.set("out_act_group_size", med.ag);
+                guqa.set("out_rot_block", med.rb);
+                guqa.set("out_rot_seed", med.seed);
+                std::vector<uint32_t> ox3;
+                if (Status st = gb.add_node("core", "moe_i4_w4a8_gu_silu_q8", gu_ins, 3, guqa, {}, ox3); !st) return st;
 
-            if (weights.find(sg_n) != nullptr) {
-                uint32_t shared_out = 0;
-                if (Status st = emit_dense_mlp(sg_n, su_n, sd_n, true, xq3[0], xq3[1], xq3[2], meg, n2, shared_out); !st) return st;
-                if (Status st = gb.add_node("core", "add", {mlp_out, shared_out}, 1, AttrMap{}, {}, tmp); !st) return st;
+                if (M == 1u && med.wg == 32 && med.ag == 128) {
+                    std::vector<uint32_t> dr_ins = {ox3[0], ox3[1], ox3[2], topk_ids, topk_w, w_ed, ws_ed};
+                    AttrMap dra;
+                    dra.set("group_size", med.wg);
+                    dra.set("act_group_size", med.ag);
+                    dra.set("trans_b", true);
+                    if (Status st = gb.add_node("core", "moe_i4_w4a8_down_reduce", dr_ins, 1, dra, {}, tmp); !st) return st;
+                    mlp_out = tmp[0];
+                } else {
+                    std::vector<uint32_t> dn_ins = {ox3[0], ox3[1], ox3[2], topk_ids, w_ed, ws_ed};
+                    if (M > 1u) {
+                        dn_ins.push_back(eo_pair[0]);
+                        dn_ins.push_back(eo_pair[1]);
+                    }
+                    AttrMap dna;
+                    dna.set("group_size", med.wg);
+                    dna.set("act_group_size", med.ag);
+                    dna.set("trans_b", true);
+                    if (Status st = gb.add_node("core", "moe_i4_w4a8_down", dn_ins, 1, dna, {}, tmp); !st) return st;
+                    if (Status st = gb.add_node("core", "moe_weighted_reduce", {tmp[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
+                    mlp_out = tmp[0];
+                }
+
+                if (weights.find(sg_n) != nullptr) {
+                    uint32_t shared_out = 0;
+                    if (Status st = emit_dense_mlp(sg_n, su_n, sd_n, true, xq3[0], xq3[1], xq3[2], meg, n2, shared_out); !st) return st;
+                    if (Status st = gb.add_node("core", "add", {mlp_out, shared_out}, 1, AttrMap{}, {}, tmp); !st) return st;
+                    mlp_out = tmp[0];
+                }
+            } else {
+                // Mixed per-projection expert dtypes (BF16 / INT8 / INT4, independent
+                // quant configs): run each routed projection through its own kernel.
+                uint32_t mg_t = 0, mu_t = 0, md_t = 0;
+                uint32_t moe_sorted = kInvalidId, moe_offsets = kInvalidId;
+                if (M >= 64u) {  // grouped (sorted) tiles amortize weight loads; too coarse for tiny M
+                    AttrMap aa;
+                    aa.set("num_experts", num_e);
+                    std::vector<uint32_t> eo_pair;
+                    if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
+                    moe_sorted = eo_pair[0];
+                    moe_offsets = eo_pair[1];
+                }
+                if (Status st = emit_mixed_moe_projection(mixed_ctx, false, Mi, top_k, n2, topk_ids, eg_n, bind_w, mg_t, moe_sorted, moe_offsets); !st) return st;
+                if (Status st = emit_mixed_moe_projection(mixed_ctx, false, Mi, top_k, n2, topk_ids, eu_n, bind_w, mu_t, moe_sorted, moe_offsets); !st) return st;
+                std::vector<uint32_t> mid_v;
+                if (Status st = gb.add_node("core", "silu_mul", {mg_t, mu_t}, 1, AttrMap{}, {}, mid_v); !st) return st;
+                if (Status st = emit_mixed_moe_projection(mixed_ctx, true, Mi, top_k, mid_v[0], topk_ids, ed_n, bind_w, md_t, moe_sorted, moe_offsets); !st) return st;
+                if (Status st = gb.add_node("core", "moe_weighted_reduce", {md_t, topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
                 mlp_out = tmp[0];
+                if (weights.find(sg_n) != nullptr) {
+                    uint32_t shared_out = 0;
+                    if (Status st = emit_dense_mlp(sg_n, su_n, sd_n, false, 0, 0, 0, I4Meta{}, n2, shared_out); !st) return st;
+                    if (Status st = gb.add_node("core", "add", {mlp_out, shared_out}, 1, AttrMap{}, {}, tmp); !st) return st;
+                    mlp_out = tmp[0];
+                }
             }
         } else {
             const std::string gn = p + "mlp.gate_proj.weight";
@@ -2389,6 +2616,7 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
                                     const std::vector<int32_t>* tap_layers = nullptr,
                                     bool emit_conv_gated = false) {
     GraphBuilder gb(opset, "core", 2);
+    MixedMoeCtx mixed_ctx(gb, weights, loom_c, act_group_override);
     out_binds.clear();
     uint32_t next_in = 0;
     auto bind_in = [&](const std::string& name, const TensorDesc& desc, void* ptr, uint32_t& tid) -> Status {
@@ -2823,14 +3051,11 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
             const std::string eg_n = p + "feed_forward.experts.w1.weight";
             const std::string eu_n = p + "feed_forward.experts.w3.weight";
             const std::string ed_n = p + "feed_forward.experts.w2.weight";
-            LfmI4Meta meg, meu, med;
-            if (!get_i4_meta(eg_n, meg, true) || !get_i4_meta(eu_n, meu, true) ||
-                !get_i4_meta(ed_n, med, true) || !same_i4(meg, meu) ||
-                !meg.wt || meg.wt->desc.rank != 3) {
-                return Status::error(StatusCode::Unsupported,
-                                     "LFM2 MoE layer requires matching stacked INT4 experts w1/w3/w2: " + p);
+            const WeightTensor* wt_eg = weights.find(eg_n);
+            if (!wt_eg || wt_eg->desc.rank != 3) {
+                return Status::error(StatusCode::NotFound, "LFM2 MoE layer requires stacked 3D expert tensor: " + eg_n);
             }
-            const int64_t num_e = meg.wt->desc.dims[0];
+            const int64_t num_e = wt_eg->desc.dims[0];
             const int64_t top_k = cfg.num_experts_per_tok > 0 ? static_cast<int64_t>(cfg.num_experts_per_tok) : 1;
             const std::string score_fn = cfg.router_score_fn.empty()
                                              ? ((has_bias || cfg.use_expert_bias) ? "sigmoid" : "softmax")
@@ -2846,63 +3071,89 @@ Status build_lfm2_moe_decoder_graph(const OpsetRegistry& opset, const ModelConfi
             const uint32_t topk_ids = route_out[0];
             const uint32_t topk_w = route_out[1];
 
-            uint32_t w_eg = 0, w_eu = 0, w_ed = 0, ws_eg = 0, ws_eu = 0, ws_ed = 0;
-            if (Status st = bind_w(eg_n, w_eg); !st) return st;
-            if (Status st = bind_w(eu_n, w_eu); !st) return st;
-            if (Status st = bind_w(ed_n, w_ed); !st) return st;
-            if (Status st = bind_w(meg.qe->scale_tensor, ws_eg); !st) return st;
-            if (Status st = bind_w(meu.qe->scale_tensor, ws_eu); !st) return st;
-            if (Status st = bind_w(med.qe->scale_tensor, ws_ed); !st) return st;
+            LfmI4Meta meg, meu, med;
+            const bool fast_i4 = get_i4_meta(eg_n, meg, true) && get_i4_meta(eu_n, meu, true) &&
+                                 get_i4_meta(ed_n, med, true) && same_i4(meg, meu) &&
+                                 meg.wt && meg.wt->desc.rank == 3;
+            if (fast_i4) {
+                uint32_t w_eg = 0, w_eu = 0, w_ed = 0, ws_eg = 0, ws_eu = 0, ws_ed = 0;
+                if (Status st = bind_w(eg_n, w_eg); !st) return st;
+                if (Status st = bind_w(eu_n, w_eu); !st) return st;
+                if (Status st = bind_w(ed_n, w_ed); !st) return st;
+                if (Status st = bind_w(meg.qe->scale_tensor, ws_eg); !st) return st;
+                if (Status st = bind_w(meu.qe->scale_tensor, ws_eu); !st) return st;
+                if (Status st = bind_w(med.qe->scale_tensor, ws_ed); !st) return st;
 
-            AttrMap aq_attrs;
-            aq_attrs.set("group_size", meg.wg);
-            aq_attrs.set("act_group_size", meg.ag);
-            aq_attrs.set("rot_block", meg.rb);
-            aq_attrs.set("rot_seed", meg.seed);
-            std::vector<uint32_t> xq3;
-            if (Status st = gb.add_node("core", "act_rwht_quant_a8", {ffn_in}, 3, aq_attrs, {}, xq3); !st) return st;
+                AttrMap aq_attrs;
+                aq_attrs.set("group_size", meg.wg);
+                aq_attrs.set("act_group_size", meg.ag);
+                aq_attrs.set("rot_block", meg.rb);
+                aq_attrs.set("rot_seed", meg.seed);
+                std::vector<uint32_t> xq3;
+                if (Status st = gb.add_node("core", "act_rwht_quant_a8", {ffn_in}, 3, aq_attrs, {}, xq3); !st) return st;
 
-            std::vector<uint32_t> gu_ins = {xq3[0], xq3[1], xq3[2], topk_ids, w_eg, ws_eg, w_eu, ws_eu};
-            std::vector<uint32_t> eo_pair;
-            if (M > 1u) {
-                AttrMap aa;
-                aa.set("num_experts", num_e);
-                if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
-                gu_ins.push_back(eo_pair[0]);
-                gu_ins.push_back(eo_pair[1]);
-            }
-            AttrMap guqa;
-            guqa.set("group_size", meg.wg);
-            guqa.set("act_group_size", meg.ag);
-            guqa.set("out_group_size", med.wg);
-            guqa.set("out_act_group_size", med.ag);
-            guqa.set("out_rot_block", med.rb);
-            guqa.set("out_rot_seed", med.seed);
-            std::vector<uint32_t> ox3;
-            if (Status st = gb.add_node("core", "moe_i4_w4a8_gu_silu_q8", gu_ins, 3, guqa, {}, ox3); !st) return st;
-
-            std::vector<uint32_t> tmp;
-            if (M == 1u && med.wg == 32 && med.ag == 128) {
-                std::vector<uint32_t> dr_ins = {ox3[0], ox3[1], ox3[2], topk_ids, topk_w, w_ed, ws_ed};
-                AttrMap dra;
-                dra.set("group_size", med.wg);
-                dra.set("act_group_size", med.ag);
-                dra.set("trans_b", true);
-                if (Status st = gb.add_node("core", "moe_i4_w4a8_down_reduce", dr_ins, 1, dra, {}, tmp); !st) return st;
-                ffn_out = tmp[0];
-            } else {
-                std::vector<uint32_t> dn_ins = {ox3[0], ox3[1], ox3[2], topk_ids, w_ed, ws_ed};
+                std::vector<uint32_t> gu_ins = {xq3[0], xq3[1], xq3[2], topk_ids, w_eg, ws_eg, w_eu, ws_eu};
+                std::vector<uint32_t> eo_pair;
                 if (M > 1u) {
-                    dn_ins.push_back(eo_pair[0]);
-                    dn_ins.push_back(eo_pair[1]);
+                    AttrMap aa;
+                    aa.set("num_experts", num_e);
+                    if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
+                    gu_ins.push_back(eo_pair[0]);
+                    gu_ins.push_back(eo_pair[1]);
                 }
-                AttrMap dna;
-                dna.set("group_size", med.wg);
-                dna.set("act_group_size", med.ag);
-                dna.set("trans_b", true);
-                if (Status st = gb.add_node("core", "moe_i4_w4a8_down", dn_ins, 1, dna, {}, tmp); !st) return st;
-                if (Status st = gb.add_node("core", "moe_weighted_reduce", {tmp[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
-                ffn_out = tmp[0];
+                AttrMap guqa;
+                guqa.set("group_size", meg.wg);
+                guqa.set("act_group_size", meg.ag);
+                guqa.set("out_group_size", med.wg);
+                guqa.set("out_act_group_size", med.ag);
+                guqa.set("out_rot_block", med.rb);
+                guqa.set("out_rot_seed", med.seed);
+                std::vector<uint32_t> ox3;
+                if (Status st = gb.add_node("core", "moe_i4_w4a8_gu_silu_q8", gu_ins, 3, guqa, {}, ox3); !st) return st;
+
+                std::vector<uint32_t> tmp;
+                if (M == 1u && med.wg == 32 && med.ag == 128) {
+                    std::vector<uint32_t> dr_ins = {ox3[0], ox3[1], ox3[2], topk_ids, topk_w, w_ed, ws_ed};
+                    AttrMap dra;
+                    dra.set("group_size", med.wg);
+                    dra.set("act_group_size", med.ag);
+                    dra.set("trans_b", true);
+                    if (Status st = gb.add_node("core", "moe_i4_w4a8_down_reduce", dr_ins, 1, dra, {}, tmp); !st) return st;
+                    ffn_out = tmp[0];
+                } else {
+                    std::vector<uint32_t> dn_ins = {ox3[0], ox3[1], ox3[2], topk_ids, w_ed, ws_ed};
+                    if (M > 1u) {
+                        dn_ins.push_back(eo_pair[0]);
+                        dn_ins.push_back(eo_pair[1]);
+                    }
+                    AttrMap dna;
+                    dna.set("group_size", med.wg);
+                    dna.set("act_group_size", med.ag);
+                    dna.set("trans_b", true);
+                    if (Status st = gb.add_node("core", "moe_i4_w4a8_down", dn_ins, 1, dna, {}, tmp); !st) return st;
+                    if (Status st = gb.add_node("core", "moe_weighted_reduce", {tmp[0], topk_w}, 1, AttrMap{}, {}, tmp); !st) return st;
+                    ffn_out = tmp[0];
+                }
+            } else {
+                // Mixed per-projection expert dtypes (BF16 / INT8 / INT4, independent
+                // quant configs): run each routed projection through its own kernel.
+                uint32_t mg_t = 0, mu_t = 0, md_t = 0;
+                std::vector<uint32_t> mid_v, red_v;
+                uint32_t moe_sorted = kInvalidId, moe_offsets = kInvalidId;
+                if (M >= 64u) {  // grouped (sorted) tiles amortize weight loads; too coarse for tiny M
+                    AttrMap aa;
+                    aa.set("num_experts", num_e);
+                    std::vector<uint32_t> eo_pair;
+                    if (Status st = gb.add_node("core", "moe_align_sort", {topk_ids}, 2, aa, {}, eo_pair); !st) return st;
+                    moe_sorted = eo_pair[0];
+                    moe_offsets = eo_pair[1];
+                }
+                if (Status st = emit_mixed_moe_projection(mixed_ctx, false, Mi, top_k, ffn_in, topk_ids, eg_n, bind_w, mg_t, moe_sorted, moe_offsets); !st) return st;
+                if (Status st = emit_mixed_moe_projection(mixed_ctx, false, Mi, top_k, ffn_in, topk_ids, eu_n, bind_w, mu_t, moe_sorted, moe_offsets); !st) return st;
+                if (Status st = gb.add_node("core", "silu_mul", {mg_t, mu_t}, 1, AttrMap{}, {}, mid_v); !st) return st;
+                if (Status st = emit_mixed_moe_projection(mixed_ctx, true, Mi, top_k, mid_v[0], topk_ids, ed_n, bind_w, md_t, moe_sorted, moe_offsets); !st) return st;
+                if (Status st = gb.add_node("core", "moe_weighted_reduce", {md_t, topk_w}, 1, AttrMap{}, {}, red_v); !st) return st;
+                ffn_out = red_v[0];
             }
         } else {
             const std::string gwn = p + "feed_forward.w1.weight";
