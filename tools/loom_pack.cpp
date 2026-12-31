@@ -1062,9 +1062,11 @@ enum class PyQuantTarget { Dense, Int4, Int8, Lloyd3nz };
 
 bool py_should_quantize(const std::string& name, const std::vector<int64_t>& shape, bool quant_lm_head) {
     if (shape.size() != 2u) return false;
-    if (name == "model.embed_tokens.weight") return false;
+    if (name == "model.embed_tokens.weight" || name == "model.language_model.embed_tokens.weight") return false;
     if (name == "lm_head.weight") return quant_lm_head;
-    if (name.rfind("model.layers.", 0) != 0 || !ends_with(name, ".weight")) return false;
+    const bool layer_prefixed = (name.rfind("model.layers.", 0) == 0) ||
+                                (name.rfind("model.language_model.layers.", 0) == 0);
+    if (!layer_prefixed || !ends_with(name, ".weight")) return false;
     // Zaya fused router MLP and LFM2/2.5 MoE routers are kept BF16.
     // Dory2 loop-conditioning heads/adapters are precomputed per loop, not per token.
     if (name.find(".mlp.gate.") != std::string::npos ||
@@ -1141,7 +1143,7 @@ PyQuantTarget py_target_dtype(const std::string& name, const std::vector<int64_t
     if (name.find(".self_attn.") != std::string::npos &&
         (name.find("q_proj") != std::string::npos || name.find("k_proj") != std::string::npos ||
          name.find("v_proj") != std::string::npos || name.find("o_proj") != std::string::npos ||
-         name.find("out_proj") != std::string::npos)) {
+         name.find("out_proj") != std::string::npos || name.find("gate_proj") != std::string::npos)) {
         if (qa.attn_dtype == "bf16") return PyQuantTarget::Dense;
         if (qa.attn_dtype == "int3") return l3_shape_eligible(shape, qa) ? PyQuantTarget::Lloyd3nz : PyQuantTarget::Dense;
         return qa.attn_dtype == "int8" ? PyQuantTarget::Int8 : PyQuantTarget::Int4;
@@ -3436,6 +3438,7 @@ void print_usage() {
         "  --model <out.loom>            Split mode: text backbone output (role=text, dense BF16)\n"
         "  --vision <out.vloom>          Split mode: vision tower + projector companion (role=vision)\n"
         "  --audio <out.aloom>           Split mode: audio encoder/depth/codec companion (role=audio)\n"
+        "  --skip-vision                 Exclude vision tower/projector tensors from a full pack (text-only .loom)\n"
         "  --vision-quant <none|int8|int4|auto>  Quantize eligible vision 2-D weights (default none)\n"
         "  --audio-quant <none|int8|int4|auto>   Quantize eligible audio 2-D weights (default none)\n"
         "  --text-quant <none|int8|int4|auto>    Quantize eligible text backbone 2-D weights (default none)\n"
@@ -3562,6 +3565,8 @@ std::vector<uint32_t> json_eos_ids(const io_internal::JsonObject& obj) {
 
 bool split_is_vision_name(std::string_view n) {
     return starts_with_prefix(n, "model.vision_tower.") ||
+           starts_with_prefix(n, "model.vision_adapter.") ||
+           starts_with_prefix(n, "model.vision_projection.") ||
            starts_with_prefix(n, "model.multi_modal_projector.") ||
            starts_with_prefix(n, "vision_tower.") ||
            starts_with_prefix(n, "multi_modal_projector.") ||
@@ -4334,6 +4339,7 @@ int main(int argc, char** argv) {
     bool embed_tokenizer = false;
     bool embed_graph = false;
     bool do_crc = true;
+    bool skip_vision = false;
 
     std::string quant_mode = "auto";
     bool quant_mode_given = false;
@@ -4370,6 +4376,7 @@ int main(int argc, char** argv) {
             else if (a == "--embed-tokenizer") embed_tokenizer = true;
             else if (a == "--embed-graph") embed_graph = true;
             else if (a == "--no-checksums") do_crc = false;
+            else if (a == "--skip-vision") skip_vision = true;
             else if (a == "--quant") {
                 if (i + 1 >= argc) { print_usage(); return 2; }
                 quant_mode = argv[++i];
@@ -4493,6 +4500,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[loom_pack] --out cannot be combined with --model/--vision/--audio\n");
         return 2;
     }
+    if (skip_vision && split_mode) {
+        std::fprintf(stderr, "[loom_pack] --skip-vision cannot be combined with split packing\n");
+        return 2;
+    }
     if (split_mode && (quant_mode != "auto" && quant_mode != "none")) {
         std::fprintf(stderr, "[loom_pack] split packing text backbone is dense BF16; use --vision-quant/--audio-quant for companions\n");
         return 2;
@@ -4549,6 +4560,16 @@ int main(int argc, char** argv) {
               [](const SafetensorsFileEntry& a, const SafetensorsFileEntry& b) {
                   return a.name < b.name;
               });
+    if (skip_vision) {
+        const size_t before = st_entries.size();
+        st_entries.erase(std::remove_if(st_entries.begin(), st_entries.end(),
+                                        [](const SafetensorsFileEntry& fe) {
+                                            return split_is_vision_name(fe.name);
+                                        }),
+                         st_entries.end());
+        std::fprintf(stderr, "[loom_pack] --skip-vision: excluded %zu vision/projector tensors (%zu remaining)\n",
+                     before - st_entries.size(), st_entries.size());
+    }
 
     if (split_mode) {
         return run_split_pack(model_dir, st_entries, model_out, vision_out, audio_out,
@@ -4585,11 +4606,23 @@ int main(int argc, char** argv) {
         }
     }
     const io_internal::JsonObject* raw_cfg = nullptr;
-    if (have_cfg_root) raw_cfg = &std::get<io_internal::JsonObject>(cfg_root.v);
+    const io_internal::JsonObject* text_cfg_obj = nullptr;
+    if (have_cfg_root) {
+        raw_cfg = &std::get<io_internal::JsonObject>(cfg_root.v);
+        auto tit = raw_cfg->find("text_config");
+        if (tit != raw_cfg->end() && tit->second.is_object()) {
+            text_cfg_obj = &std::get<io_internal::JsonObject>(tit->second.v);
+        }
+    }
     auto raw_find = [&](const char* key) -> const io_internal::JsonValue* {
         if (!raw_cfg) return nullptr;
         auto it = raw_cfg->find(key);
-        return it == raw_cfg->end() ? nullptr : &it->second;
+        if (it != raw_cfg->end()) return &it->second;
+        if (text_cfg_obj) {
+            auto tit = text_cfg_obj->find(key);
+            if (tit != text_cfg_obj->end()) return &tit->second;
+        }
+        return nullptr;
     };
     auto raw_to_i64 = [](const io_internal::JsonValue& v, int64_t& out) -> bool {
         if (v.is_number()) {
@@ -4909,12 +4942,24 @@ int main(int argc, char** argv) {
         meta.emplace_back("model.name", LoomMetaValue::make_string(name));
         meta.emplace_back("model.arch", LoomMetaValue::make_string(raw_str("model_type", "llama")));
         meta.emplace_back("model.dtype", LoomMetaValue::make_string("bf16"));
+        bool rules_all_l3 = !qa.quant_rules.empty();
+        for (const QuantRule& r : qa.quant_rules) {
+            if (r.dtype != QuantRuleDtype::Lloyd3nz) { rules_all_l3 = false; break; }
+        }
+        uint32_t l3_codec_g = qa.l3_group_size;
+        if (rules_all_l3 && !quant_mode_int3) {
+            for (const QuantRule& r : qa.quant_rules) {
+                if (r.has_group_size) { l3_codec_g = r.group_size; break; }
+            }
+        }
         const std::string codec_tag =
-            (qa.is_dory2 && qa.attn_dtype == "int8" && qa.dense_dtype == "int8")
-                ? "int8_sym_pc_fp16"
-                : (qa.group_size == 0u
-                       ? "int4_sym_pc_fp16"
-                       : ("int4_sym_g" + std::to_string(qa.group_size) + "_fp16"));
+            (quant_mode_int3 || rules_all_l3)
+                ? ("int3_g" + std::to_string(l3_codec_g) + "_fp8")
+                : ((qa.is_dory2 && qa.attn_dtype == "int8" && qa.dense_dtype == "int8")
+                       ? "int8_sym_pc_fp16"
+                       : (qa.group_size == 0u
+                              ? "int4_sym_pc_fp16"
+                              : ("int4_sym_g" + std::to_string(qa.group_size) + "_fp16")));
         meta.emplace_back("model.quant_codec", LoomMetaValue::make_string(codec_tag));
         meta.emplace_back("model.quant_attn_dtype", LoomMetaValue::make_string(qa.attn_dtype));
         meta.emplace_back("model.quant_dense_dtype", LoomMetaValue::make_string(qa.dense_dtype));
@@ -5096,6 +5141,47 @@ int main(int argc, char** argv) {
                 meta.emplace_back("draft.temperature_scale", LoomMetaValue::make_f64(qa.zaya_sf_temperature_scale));
             }
         }
+        if (raw_str("model_type", "llama") == "muse_glimmer") {
+            if (text_cfg_obj) add_json_str_array_meta(*text_cfg_obj, "layer_types", "model.layer_types", meta);
+            else if (raw_cfg) add_json_str_array_meta(*raw_cfg, "layer_types", "model.layer_types", meta);
+            if (const auto* v = raw_find("sliding_window"); v && v->is_number()) {
+                meta.emplace_back("model.sliding_window_size",
+                                  LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+            }
+            meta.emplace_back("model.post_norm_eps", LoomMetaValue::make_f64(raw_f64("post_norm_eps", 1e-8)));
+            meta.emplace_back("model.qk_scale_factor", LoomMetaValue::make_f64(raw_f64("qk_scale_factor", 1.0)));
+            meta.emplace_back("model.output_multiplier", LoomMetaValue::make_f64(raw_f64("output_multiplier", 1.0)));
+            meta.emplace_back("model.final_logit_softcapping",
+                              LoomMetaValue::make_f64(raw_f64("final_logit_softcapping", 0.0)));
+            bool has_attn_gate = false;
+            for (const auto& fe : st_entries) {
+                if (ends_with(fe.name, ".self_attn.gate_proj.weight")) { has_attn_gate = true; break; }
+            }
+            if (!raw_find("use_gated_attention")) {
+                meta.emplace_back("model.use_gated_attention", LoomMetaValue::make_bool(has_attn_gate));
+            }
+            meta.emplace_back("model.projector_hidden_size",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("projector_hidden_size", 0))));
+            meta.emplace_back("model.out_hidden_size",
+                              LoomMetaValue::make_u64(static_cast<uint64_t>(raw_i64("out_hidden_size", 0))));
+            if (const auto* v = raw_find("projector_hidden_act"); v && v->is_string()) {
+                meta.emplace_back("model.projector_hidden_act", LoomMetaValue::make_string(std::get<std::string>(v->v)));
+            }
+            if (const auto* v = raw_find("image_token_id"); v && v->is_number()) {
+                meta.emplace_back("model.image_token_id",
+                                  LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+            }
+            if (const auto* v = raw_find("video_token_id"); v && v->is_number()) {
+                meta.emplace_back("model.video_token_id",
+                                  LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+            }
+            if (raw_cfg) {
+                auto vit = raw_cfg->find("vision_config");
+                if (vit != raw_cfg->end() && vit->second.is_object()) {
+                    add_json_meta(std::get<io_internal::JsonObject>(vit->second.v), "vision.", meta);
+                }
+            }
+        }
         if (qa.is_dory2) {
             if (raw_cfg) add_json_str_array_meta(*raw_cfg, "layer_types", "model.layer_types", meta);
             meta.emplace_back("model.n_input_layers",
@@ -5154,7 +5240,31 @@ int main(int argc, char** argv) {
     }
     if (!python_mode) {
     if (has_cfg && !is_companion) {
-        meta.emplace_back("model.arch", LoomMetaValue::make_string(cfg.model_type.empty() ? "llama" : cfg.model_type));
+        const std::string legacy_arch = raw_str("model_type", cfg.model_type.empty() ? "llama" : cfg.model_type);
+        meta.emplace_back("model.arch", LoomMetaValue::make_string(legacy_arch));
+        if (legacy_arch == "muse_glimmer") {
+            const io_internal::JsonObject* tcfg_obj = text_cfg_obj;
+            if (tcfg_obj) add_json_str_array_meta(*tcfg_obj, "layer_types", "model.layer_types", meta);
+            else if (raw_cfg) add_json_str_array_meta(*raw_cfg, "layer_types", "model.layer_types", meta);
+            if (const auto* v = raw_find("sliding_window"); v && v->is_number()) {
+                meta.emplace_back("model.sliding_window_size",
+                                  LoomMetaValue::make_u64(static_cast<uint64_t>(std::get<double>(v->v))));
+            }
+            meta.emplace_back("model.post_norm_eps", LoomMetaValue::make_f64(raw_f64("post_norm_eps", 1e-8)));
+            meta.emplace_back("model.qk_scale_factor", LoomMetaValue::make_f64(raw_f64("qk_scale_factor", 1.0)));
+            meta.emplace_back("model.output_multiplier", LoomMetaValue::make_f64(raw_f64("output_multiplier", 1.0)));
+            meta.emplace_back("model.final_logit_softcapping",
+                              LoomMetaValue::make_f64(raw_f64("final_logit_softcapping", 0.0)));
+            bool has_attn_gate = false;
+            for (const auto& fe : st_entries) {
+                if (ends_with(fe.name, ".self_attn.gate_proj.weight")) { has_attn_gate = true; break; }
+            }
+            if (!raw_find("use_gated_attention")) {
+                meta.emplace_back("model.use_gated_attention", LoomMetaValue::make_bool(has_attn_gate));
+            }
+        }
+    }
+    if (has_cfg && !is_companion) {
         meta.emplace_back("model.dtype", LoomMetaValue::make_string(std::string(dtype_name(cfg.dtype))));
         if (quantize) {
             const std::string codec_tag =

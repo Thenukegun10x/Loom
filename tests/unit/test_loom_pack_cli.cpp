@@ -1046,6 +1046,7 @@ int main(int argc, char** argv) {
         if (!st.is_ok()) continue;
         const LoomTensorEntry* qw = find_entry(c, "model.layers.0.self_attn.q_proj.weight");
         CHECK(qw && qw->raw_dtype == static_cast<uint32_t>(DType::LLOYD3NZ));
+        CHECK(c.meta_string("model.quant_codec") == "int3_g" + std::to_string(gexp) + "_fp8");
         const LoomQuantEntry* qe = c.find_quant_for_tensor("model.layers.0.self_attn.q_proj.weight");
         CHECK(qe && qe->group_size == gexp);
         const LoomTensorEntry* ew = find_entry(c, "model.layers.0.mlp.experts.gate_proj.weight");
