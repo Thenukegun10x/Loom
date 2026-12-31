@@ -276,11 +276,30 @@ def make_lloyd3nz_act_prep_launcher(dtype_str: str = "bf16", rot_block: int = 12
     return launch_r0, sample_args_r0
 
 
+def _gemv_row_offsets(row_n0: fx.Int32, N: fx.Int32, count: int, stride: fx.Int32):
+    out = []
+    for r in range(count):
+        rn = row_n0 + fx.Int32(r)
+        rn_safe = (rn < N).select(rn, row_n0)
+        out.append(rn_safe * stride)
+    return out
+
+
+def _gemv_store_rows(Y: fx.Pointer, row_m: fx.Int32, N: fx.Int32,
+                     row_n0: fx.Int32, count: int, tots):
+    base = row_m * N
+    for r in range(count):
+        rn = row_n0 + fx.Int32(r)
+        _scf_if_do(rn < N, lambda rn=rn, r=r: Y.__setitem__(base + rn, tots[r].to(fx.BFloat16)))
+
+
 def make_lloyd3nz_linear_gemv_launcher(dtype_str: str = "bf16", group_size: int = 32):
     """Wave32 GEMV for LLOYD3NZ (g32 or g64): X_prep[M, K] @ W[N, K]^T -> Y[M, N] BF16."""
     assert dtype_str == "bf16"
     assert group_size in (32, 64)
     warps_per_cta = 4
+    rows_per_warp = 2
+    rows_per_cta = warps_per_cta * rows_per_warp
     block_size = warps_per_cta * 32
     shift_g = 0 if group_size == 32 else 1
     shift_k_g = 5 if group_size == 32 else 6
@@ -303,7 +322,7 @@ def make_lloyd3nz_linear_gemv_launcher(dtype_str: str = "bf16", group_size: int 
         tid = fx.thread_idx.x
         warp = _shrui_i32(tid, 5)
         lane = tid & fx.Int32(31)
-        row_n = fx.block_idx.x * fx.Int32(warps_per_cta) + warp
+        row_n0 = (fx.block_idx.x * fx.Int32(warps_per_cta) + warp) * fx.Int32(rows_per_warp)
         row_m = fx.block_idx.y
         z = fx.Int32(0)
         smem = fx.SharedAllocator().allocate(GemvShared).peek()
@@ -316,22 +335,21 @@ def make_lloyd3nz_linear_gemv_launcher(dtype_str: str = "bf16", group_size: int 
         x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * _shrui_i32(K, 1), 1)))
         x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
         a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
-
-        if (row_n < N) & (row_m < M):
+        if (row_n0 < N) & (row_m < M):
             n_chunks = _shrui_i32(K, 5)
             w_row_words = n_chunks * fx.Int32(3)
             ws_row_bytes = _shrui_i32(K, shift_k_g)
-
-            w_row_base = row_n * w_row_words
-            ws_row_base = row_n * ws_row_bytes
+            w_row_bases = _gemv_row_offsets(row_n0, N, rows_per_warp, w_row_words)
+            ws_row_bases = _gemv_row_offsets(row_n0, N, rows_per_warp, ws_row_bytes)
             x_vec_base = row_m * _shrui_i32(K, 3)
 
-            tot = _dot_row_lloyd3nz_lut_v_f32(
+            tots = _dot_rows_lloyd3nz_lut_v_f32(
+                rows_per_warp,
                 x_d, a_atom, x_vec_base, lut_lds.ptr,
-                W, WS, w_row_base, ws_row_base, n_chunks, lane, shift_g,
+                W, WS, w_row_bases, ws_row_bases,
+                n_chunks, lane, shift_g,
             )
-            if lane == z:
-                Y[row_m * N + row_n] = tot.to(fx.BFloat16)
+            _scf_if_do(lane == z, lambda: _gemv_store_rows(Y, row_m, N, row_n0, rows_per_warp, tots))
 
     @flyc.jit
     def launch(
@@ -345,7 +363,7 @@ def make_lloyd3nz_linear_gemv_launcher(dtype_str: str = "bf16", group_size: int 
         K: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        gx = (N + fx.Int32(warps_per_cta - 1)) // fx.Int32(warps_per_cta)
+        gx = (N + fx.Int32(rows_per_cta - 1)) // fx.Int32(rows_per_cta)
         _gemv_kernel(X, W, WS, CB, Y, M, N, K).launch(
             grid=(fx.max(gx, fx.Int32(1)), fx.max(M, fx.Int32(1)), 1),
             block=(block_size, 1, 1),
@@ -694,8 +712,6 @@ def _dot_row_lloyd3nz_lut_v_f32(
     """Wave32 LLOYD3NZ row dot using an 8-entry signed codebook LUT in shared memory."""
     m3 = fx.Int32(0x03030303)
     m1 = fx.Int32(0x01010101)
-    mask_lo2 = fx.Int32(3)
-    mask_lo1 = fx.Int32(1)
 
     def _chunk_body(c, accs):
         acc = accs[0]
@@ -715,6 +731,9 @@ def _dot_row_lloyd3nz_lut_v_f32(
             q_sh = (q & 3) * 2
             m4 = (_shrui_i32(mw, q_sh) if q_sh > 0 else mw) & m3
             s4 = _shrui_i32(w2, q) & m1
+            # SWAR: pack the four 3-bit LUT indices for this q into byte lanes
+            # (byte b = mag[0..3] | sign[0..1] << 2) before byte extraction.
+            idx4 = m4 | (s4 << fx.Int32(2))
             xvw = xvecs[q >> 1]
             xv0 = xvw[(q & 1) * 2]
             xv1 = xvw[(q & 1) * 2 + 1]
@@ -722,14 +741,66 @@ def _dot_row_lloyd3nz_lut_v_f32(
             x2, x3 = _decode_bf16x2_to_f32x2(xv1)
             x_tup = (x0, x1, x2, x3)
             for bi in range_constexpr(4):
-                mi = (_shrui_i32(m4, bi * 8) if bi > 0 else m4) & mask_lo2
-                si = (_shrui_i32(s4, bi * 8) if bi > 0 else s4) & mask_lo1
-                wv = (lut_ptr + (mi | (si << fx.Int32(2)))).load(fx.Float32)
+                idx = (_shrui_i32(idx4, bi * 8) if bi > 0 else idx4) & fx.Int32(0xFF)
+                wv = (lut_ptr + idx).load(fx.Float32)
                 dot32 = dot32 + wv * x_tup[bi]
         return [acc + dot32 * sc]
 
     res = _scf_for(lane, n_chunks, fx.Int32(32), [fx.Float32(0.0)], _chunk_body)
     return _warp_sum_f32(res[0])
+
+
+def _dot_rows_lloyd3nz_lut_v_f32(
+    rows: int,
+    x_d, a_atom, x_vec_base: fx.Int32, lut_ptr,
+    W: fx.Pointer, WS: fx.Pointer,
+    w_row_bases, ws_row_bases,
+    n_chunks: fx.Int32, lane: fx.Int32, shift_g: int,
+):
+    """Wave32 LLOYD3NZ multi-row dot: share X loads/decode across `rows` weight rows."""
+    m3 = fx.Int32(0x03030303)
+    m1 = fx.Int32(0x01010101)
+
+    def _chunk_body(c, accs):
+        w0s, w1s, w2s, scs = [], [], [], []
+        for r in range(rows):
+            wb = w_row_bases[r] + c * fx.Int32(3)
+            w0s.append(W[wb])
+            w1s.append(W[wb + fx.Int32(1)])
+            w2s.append(W[wb + fx.Int32(2)])
+            scs.append(_load_e4m3_f32(WS, ws_row_bases[r] + _shrui_i32(c, shift_g)))
+        xv_base = x_vec_base + c * fx.Int32(4)
+        xvecs = [
+            _load_vec(a_atom, 4, fx.Int32, x_d, xv_base + fx.Int32(v))
+            for v in range_constexpr(4)
+        ]
+        dots = [fx.Float32(0.0) for _ in range(rows)]
+        for q in range_constexpr(8):
+            q_sh = (q & 3) * 2
+            idx4s = []
+            for r in range(rows):
+                mw = w0s[r] if q < 4 else w1s[r]
+                m4 = (_shrui_i32(mw, q_sh) if q_sh > 0 else mw) & m3
+                s4 = _shrui_i32(w2s[r], q) & m1
+                idx4s.append(m4 | (s4 << fx.Int32(2)))
+            xvw = xvecs[q >> 1]
+            xv0 = xvw[(q & 1) * 2]
+            xv1 = xvw[(q & 1) * 2 + 1]
+            x0, x1 = _decode_bf16x2_to_f32x2(xv0)
+            x2, x3 = _decode_bf16x2_to_f32x2(xv1)
+            x_tup = (x0, x1, x2, x3)
+            for bi in range_constexpr(4):
+                xv = x_tup[bi]
+                for r in range(rows):
+                    idx4 = idx4s[r]
+                    ir = (_shrui_i32(idx4, bi * 8) if bi > 0 else idx4) & fx.Int32(0xFF)
+                    wv = (lut_ptr + ir).load(fx.Float32)
+                    dots[r] = dots[r] + wv * xv
+        return [accs[r] + dots[r] * scs[r] for r in range(rows)]
+
+    inits = [fx.Float32(0.0) for _ in range(rows)]
+    res = _scf_for(lane, n_chunks, fx.Int32(32), inits, _chunk_body)
+    return tuple(_warp_sum_f32(r) for r in res)
 
 
 def _dot_row_lloyd3nz_pair_lut_v_f32(
@@ -741,8 +812,6 @@ def _dot_row_lloyd3nz_pair_lut_v_f32(
     """Pair (gate + up) wave32 dot using a 16-entry signed codebook LUT in shared memory."""
     m3 = fx.Int32(0x03030303)
     m1 = fx.Int32(0x01010101)
-    mask_lo2 = fx.Int32(3)
-    mask_lo1 = fx.Int32(1)
 
     def _chunk_body(c, accs):
         ag = accs[0]
@@ -773,6 +842,8 @@ def _dot_row_lloyd3nz_pair_lut_v_f32(
             m43 = (_shrui_i32(mw3, q_sh) if q_sh > 0 else mw3) & m3
             s41 = _shrui_i32(w12, q) & m1
             s43 = _shrui_i32(w32, q) & m1
+            idx41 = m41 | (s41 << fx.Int32(2))
+            idx43 = m43 | (s43 << fx.Int32(2))
             xvw = xvecs[q >> 1]
             xv0 = xvw[(q & 1) * 2]
             xv1 = xvw[(q & 1) * 2 + 1]
@@ -780,12 +851,10 @@ def _dot_row_lloyd3nz_pair_lut_v_f32(
             x2, x3 = _decode_bf16x2_to_f32x2(xv1)
             x_tup = (x0, x1, x2, x3)
             for bi in range_constexpr(4):
-                mi1 = (_shrui_i32(m41, bi * 8) if bi > 0 else m41) & mask_lo2
-                si1 = (_shrui_i32(s41, bi * 8) if bi > 0 else s41) & mask_lo1
-                wv1 = (lut_ptr + (mi1 | (si1 << fx.Int32(2)))).load(fx.Float32)
-                mi3 = (_shrui_i32(m43, bi * 8) if bi > 0 else m43) & mask_lo2
-                si3 = (_shrui_i32(s43, bi * 8) if bi > 0 else s43) & mask_lo1
-                wv3 = (lut_ptr + fx.Int32(8) + (mi3 | (si3 << fx.Int32(2)))).load(fx.Float32)
+                i1 = (_shrui_i32(idx41, bi * 8) if bi > 0 else idx41) & fx.Int32(0xFF)
+                i3 = (_shrui_i32(idx43, bi * 8) if bi > 0 else idx43) & fx.Int32(0xFF)
+                wv1 = (lut_ptr + i1).load(fx.Float32)
+                wv3 = (lut_ptr + fx.Int32(8) + i3).load(fx.Float32)
                 xv = x_tup[bi]
                 dg = dg + wv1 * xv
                 du = du + wv3 * xv
