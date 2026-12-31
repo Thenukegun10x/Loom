@@ -849,7 +849,7 @@ const char* quant_rule_dtype_name(QuantRuleDtype dt) {
         case QuantRuleDtype::Dense: return "bf16";
         case QuantRuleDtype::Int4: return "int4";
         case QuantRuleDtype::Int8: return "int8";
-        case QuantRuleDtype::Lloyd3nz: return "lloyd3nz";
+        case QuantRuleDtype::Lloyd3nz: return "int3";
     }
     return "unknown";
 }
@@ -937,32 +937,45 @@ Status load_quant_rules(const std::string& path, std::vector<QuantRule>& out_rul
 
         auto dit = obj.find("dtype");
         if (dit == obj.end() || !dit->second.is_string()) {
-            return Status::error(StatusCode::InvalidArg, ctx + "'dtype' must be bf16|dense|int8|int4|lloyd3nz");
+            return Status::error(StatusCode::InvalidArg, ctx + "'dtype' must be bf16|dense|int8|int4|int3|int3_g32|int3_g64");
         }
         const std::string& ds = std::get<std::string>(dit->second.v);
+        uint32_t alias_group = 0;
         if (ds == "bf16" || ds == "dense") rule.dtype = QuantRuleDtype::Dense;
         else if (ds == "int8") rule.dtype = QuantRuleDtype::Int8;
         else if (ds == "int4") rule.dtype = QuantRuleDtype::Int4;
-        else if (ds == "lloyd3nz") rule.dtype = QuantRuleDtype::Lloyd3nz;
+        else if (ds == "int3" || ds == "lloyd3nz") rule.dtype = QuantRuleDtype::Lloyd3nz;
+        else if (ds == "int3_g32" || ds == "lloyd3nz_g32") { rule.dtype = QuantRuleDtype::Lloyd3nz; alias_group = 32u; }
+        else if (ds == "int3_g64" || ds == "lloyd3nz_g64") { rule.dtype = QuantRuleDtype::Lloyd3nz; alias_group = 64u; }
         else {
             return Status::error(StatusCode::InvalidArg,
-                                 ctx + "unsupported dtype '" + ds + "' (expected bf16|dense|int8|int4|lloyd3nz)");
+                                 ctx + "unsupported dtype '" + ds +
+                                     "' (expected bf16|dense|int8|int4|int3|int3_g32|int3_g64; legacy lloyd3nz accepted)");
         }
 
         if (auto it = obj.find("group_size"); it != obj.end()) {
             if (rule.dtype != QuantRuleDtype::Int4 && rule.dtype != QuantRuleDtype::Lloyd3nz) {
                 return Status::error(StatusCode::InvalidArg,
-                                     ctx + "'group_size' is only valid for dtype=int4|lloyd3nz");
+                                     ctx + "'group_size' is only valid for dtype=int4|int3");
             }
             uint64_t g = 0;
             if (!json_exact_u64(it->second, g) || g > UINT32_MAX) {
                 return Status::error(StatusCode::InvalidArg, ctx + "'group_size' must be a non-negative uint32");
             }
             if (rule.dtype == QuantRuleDtype::Lloyd3nz && g != 32u && g != 64u) {
-                return Status::error(StatusCode::InvalidArg, ctx + "lloyd3nz 'group_size' must be 32 or 64");
+                return Status::error(StatusCode::InvalidArg, ctx + "int3 'group_size' must be 32 or 64");
             }
             rule.has_group_size = true;
             rule.group_size = static_cast<uint32_t>(g);
+        }
+        if (alias_group != 0u) {
+            if (rule.has_group_size && rule.group_size != alias_group) {
+                return Status::error(StatusCode::InvalidArg,
+                                     ctx + "dtype suffix g" + std::to_string(alias_group) +
+                                         " conflicts with group_size=" + std::to_string(rule.group_size));
+            }
+            rule.has_group_size = true;
+            rule.group_size = alias_group;
         }
         if (auto it = obj.find("rot_block"); it != obj.end()) {
             if (rule.dtype == QuantRuleDtype::Dense) {
@@ -3408,7 +3421,7 @@ void print_usage() {
         "  --embed-graph                (embeds core@v2 decode/prefill GRPH JSON)\n"
         "  --no-checksums               (disable CRC32C)\n"
         "  --quant <auto|none|int4|int8> (auto=Python-compatible mixed policy; default auto)\n"
-        "  --quant-rules <file.json>    (per-tensor regex overrides, alias --tensor-types; first match wins)\n"
+        "  --quant-rules <file.json>    (per-tensor regex overrides, alias --tensor-types; first match wins; dtypes bf16|int8|int4|int3|int3_g32|int3_g64)\n"
         "  --attn-dtype <auto|bf16|int4|int8>   (attention projections; default auto)\n"
         "  --dense-dtype <auto|bf16|int4|int8>  (dense MLP projections; default auto)\n"
         "  --lm-head-dtype <auto|bf16|int4|int8>(LM head precision; default auto)\n"
@@ -3419,7 +3432,7 @@ void print_usage() {
         "  --mse-clip                   (MSE-optimal INT4 scale clipping)\n"
         "  --quant-lm-head              (auto lm_head: quantize when tied/non-Zaya)\n"
         "  --no-stack-experts           (disable *.experts.<id>.* stacking)\n"
-        "  --calibrate <corpus.txt>     (forward-only streaming LLOYD3NZ smooth calibration via tokenizer.json)\n"
+        "  --calibrate <corpus.txt>     (forward-only streaming INT3 (LLOYD3NZ) smooth calibration via tokenizer.json)\n"
         "  --calib-ids <csv|file>       (raw token IDs for calibration instead of --calibrate text)\n"
         "  --calib-tokens <n>           (max calibration tokens; default 1024)\n"
         "  --calib-seq-len <n>          (chunk sequence length for calibration; default 256)\n"
@@ -5269,8 +5282,13 @@ int main(int argc, char** argv) {
             if (!qa.quant_rules.empty()) {
                 for (size_t ri = 0; ri < qa.quant_rules.size(); ++ri) {
                     const QuantRule& r = qa.quant_rules[ri];
+                    std::string rlabel = quant_rule_dtype_name(r.dtype);
+                    if (r.dtype == QuantRuleDtype::Lloyd3nz) {
+                        const uint32_t g = r.has_group_size ? r.group_size : 32u;
+                        rlabel += (g == 64u) ? "-g64" : "-g32";
+                    }
                     std::printf("[loom_pack] quant rule %zu (%s /%s/): %llu unit(s) matched\n",
-                                ri, quant_rule_dtype_name(r.dtype), r.pattern.c_str(),
+                                ri, rlabel.c_str(), r.pattern.c_str(),
                                 static_cast<unsigned long long>(r.match_count));
                 }
             }

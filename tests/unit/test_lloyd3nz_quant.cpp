@@ -59,7 +59,10 @@ std::vector<float> matmul_nt(const std::vector<float>& x, const std::vector<floa
 void test_types_and_opset() {
     DType dt = DType::Invalid;
     CHECK(dtype_from_name("lloyd3nz", dt) && dt == DType::LLOYD3NZ);
-    CHECK(dtype_name(DType::LLOYD3NZ) == "lloyd3nz");
+    CHECK(dtype_from_name("int3", dt) && dt == DType::LLOYD3NZ);
+    CHECK(dtype_from_name("int3_g32", dt) && dt == DType::LLOYD3NZ);
+    CHECK(dtype_from_name("int3_g64", dt) && dt == DType::LLOYD3NZ);
+    CHECK(dtype_name(DType::LLOYD3NZ) == "int3");
     CHECK(dtype_size_bytes(DType::LLOYD3NZ) == 0u);
     CHECK(dtype_bit(DType::LLOYD3NZ) != 0u);
     CHECK(dtype_bit(DType::LLOYD3NZ) != dtype_bit(DType::NVFP4));

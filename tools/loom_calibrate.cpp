@@ -975,7 +975,7 @@ Status write_calib_outputs(const CalibConfig& cfg, const CalibResult& res) {
         if (!first) rules << ",\n";
         first = false;
         rules << "  {\"pattern\": \"^" << json_escape_str(pat) << "$\", "
-              << "\"dtype\": \"lloyd3nz\", "
+              << "\"dtype\": \"int3\", "
               << "\"group_size\": " << cfg.default_group_size << ", "
               << "\"rot_block\": " << cfg.default_rot_block << ", "
               << "\"rot_seed\": " << cfg.default_rot_seed << ", "

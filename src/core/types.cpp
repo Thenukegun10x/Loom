@@ -32,7 +32,7 @@ std::string_view dtype_name(DType dt) {
     case DType::FP8_E4M3:   return "fp8_e4m3";
     case DType::INT4_SYM_G: return "int4_sym_g";
     case DType::NVFP4:      return "nvfp4";
-    case DType::LLOYD3NZ:   return "lloyd3nz";
+    case DType::LLOYD3NZ:   return "int3";
     case DType::Invalid:
     default:                return "invalid";
     }
@@ -47,7 +47,11 @@ bool dtype_from_name(std::string_view s, DType& out) {
     if (s == "fp8_e4m3" || s == "f8_e4m3")          { out = DType::FP8_E4M3; return true; }
     if (s == "int4_sym_g" || s == "i4_sym_g" || s == "int4") { out = DType::INT4_SYM_G; return true; }
     if (s == "nvfp4")                               { out = DType::NVFP4; return true; }
-    if (s == "lloyd3nz")                            { out = DType::LLOYD3NZ; return true; }
+    if (s == "int3" || s == "int3_g32" || s == "int3_g64" ||
+        s == "lloyd3nz" || s == "lloyd3nz_g32" || s == "lloyd3nz_g64") {
+        out = DType::LLOYD3NZ;
+        return true;
+    }
     return false;
 }
 

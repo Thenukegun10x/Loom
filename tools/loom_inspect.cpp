@@ -133,8 +133,8 @@ int main(int argc, char** argv) {
         std::printf("\nQMET: %zu entries (%zu bytes)\n", c.quant_entries().size(), c.quant_meta_json().size());
         const LoomQuantEntry& q0 = c.quant_entries()[0];
         if (q0.codec.rfind("lloyd3nz", 0) == 0) {
-            std::printf("  sample[0]: codec=%s group=%u pack=%s rot=%s(block=%u,seed=%llu) scale=%s codebook=%s%s%s\n",
-                        q0.codec.c_str(), q0.group_size, q0.pack.c_str(),
+            std::printf("  sample[0]: codec=INT3-G%u (%s) pack=%s rot=%s(block=%u,seed=%llu) scale=%s codebook=%s%s%s\n",
+                        q0.group_size, q0.codec.c_str(), q0.pack.c_str(),
                         q0.rot_kind.empty() ? "none" : q0.rot_kind.c_str(), q0.rot_block,
                         static_cast<unsigned long long>(q0.rot_seed), q0.scale_tensor.c_str(),
                         q0.codebook_tensor.c_str(),
