@@ -1771,8 +1771,11 @@ from linear_i8_w8a8 import (
 )
 from moe_mix import (
     make_moe_lin_bf16_launcher,
+    make_moe_lin_bf16_wmma_launcher,
     make_moe_lin_i4_preq_launcher,
+    make_moe_lin_i4_wmma_launcher,
     make_moe_lin_i8_preq_launcher,
+    make_moe_lin_i8_wmma_launcher,
 )
 from zaya import (
     make_affine_scale_launcher,
@@ -2062,6 +2065,9 @@ FACTORIES = {
     "moe_lin_bf16": make_moe_lin_bf16_launcher,
     "moe_lin_i8_preq": make_moe_lin_i8_preq_launcher,
     "moe_lin_i4_preq": make_moe_lin_i4_preq_launcher,
+    "moe_lin_bf16_wmma": make_moe_lin_bf16_wmma_launcher,
+    "moe_lin_i8_wmma": make_moe_lin_i8_wmma_launcher,
+    "moe_lin_i4_wmma": make_moe_lin_i4_wmma_launcher,
     "argmax": make_argmax_launcher,
     "expert_copy_batch": make_expert_copy_batch_launcher,
     "expert_page_plan": make_expert_page_plan_launcher,

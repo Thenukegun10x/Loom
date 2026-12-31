@@ -30,15 +30,31 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import ReductionOp
+from flydsl._mlir.dialects import gpu, rocdl, vector
 from linear_i4_w4a8 import (
     _dot_k32,
     _group_sum_i32,
     _i32_to_f32,
     _load_vec,
     _scf_for,
+    _shrui_i32,
     _warp_sum_f32,
+    _wmma_iu8 as _wmma_iu8_i4,
 )
-from linear_i8_w8a8 import _dot_k16
+from linear_i8_w8a8 import _dot_k16, _extract_i32x2, _scf_for_vecs, _wmma_iu8
+
+
+def _wg_barrier():
+    attr = ir.ArrayAttr.get([ir.Attribute.parse("#gpu.address_space<workgroup>")])
+    gpu.barrier(address_spaces=attr)
+
+
+def _wmma_bf16(a_i32x4, b_i32x4, acc_f8):
+    v8i16 = ir.VectorType.get([8], ir.IntegerType.get_signless(16))
+    a_b = vector.bitcast(v8i16, a_i32x4.ir_value())
+    b_b = vector.bitcast(v8i16, b_i32x4.ir_value())
+    c = acc_f8.ir_value()
+    return fx.Vector(rocdl.wmma_f32_16x16x16_bf16_(c.type, a_b, b_b, c))
 
 
 def _dot_bf16_vec8(av, bv, acc):
@@ -519,6 +535,478 @@ def make_moe_lin_i4_preq_launcher(dtype_str: str = "bf16", warps_per_block: int 
             p(fx.Int32), p(fx.Int32), p(fx.Int32), p(fx.BFloat16),
             fx.Int32(4), fx.Int32(16), fx.Int32(2048), fx.Int32(2048),
             fx.Int32(4), fx.Int32(0), fx.Int32(0),
+            fx.Int32(32), fx.Int32(128), fx.Int32(32), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+# ---------------------------------------------------------------------------
+# Tensor-core grouped prefill kernels (sorted pairs from moe_align_sort).
+# ---------------------------------------------------------------------------
+
+def make_moe_lin_bf16_wmma_launcher(dtype_str: str = "bf16", warps_per_block: int = 8,
+                                    cache_mod: int = 3):
+    """Grouped BF16 expert linear via wmma_f32_16x16x16_bf16 (8 warps / 256 threads).
+
+    Tile: BM=32 pairs (waves_m=2), BN=64 output rows (waves_n=4), BK=64.
+    Requires K % 64 == 0 and N % 64 == 0.
+    """
+    assert dtype_str == "bf16"
+    NTHR = warps_per_block * 32
+    assert NTHR == 256, "moe_lin_bf16_wmma expects warps_per_block=8"
+    BM, BN, BK = 32, 64, 64
+    STRIDE = BK // 2 + 4  # 36 int32 words per row (64 bf16 = 32 words + 4 pad)
+
+    @fx.struct
+    class Bf16WmmaShared:
+        a_lds: fx.Array[fx.Int32, BM * STRIDE, 16]
+        b_lds: fx.Array[fx.Int32, BN * STRIDE, 16]
+        slot_lds: fx.Array[fx.Int32, BM, 16]
+        xrow_lds: fx.Array[fx.Int32, BM, 16]
+
+    @flyc.kernel(known_block_size=[NTHR, 1, 1])
+    def _moe_lin_bf16_wmma_kernel(
+        X: fx.Pointer, W: fx.Pointer, SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, E: fx.Int32, N: fx.Int32, K: fx.Int32,
+        top_k: fx.Int32, per_slot: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        wave = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        lg = lane // fx.Int32(16)
+        lw = lane % fx.Int32(16)
+        e = fx.block_idx.y
+        col_base = fx.block_idx.x * fx.Int32(BN)
+        smem = fx.SharedAllocator().allocate(Bf16WmmaShared).peek()
+        a_lds = smem.a_lds
+        b_lds = smem.b_lds
+        slot_lds = smem.slot_lds
+        xrow_lds = smem.xrow_lds
+        if e < E:
+            p_beg = EXPERT_OFFSETS[e]
+            p_end = EXPERT_OFFSETS[e + fx.Int32(1)]
+            k_w2 = K // fx.Int32(2)
+            k_v4 = K // fx.Int32(8)
+            k_bk = K // fx.Int32(BK)
+            x_t = fx.rocdl.make_buffer_tensor(
+                fx.make_view(X, fx.make_layout(M * top_k * k_w2, 1)))
+            x_d = fx.logical_divide(x_t, fx.make_layout(4, 1))
+            w_t = fx.rocdl.make_buffer_tensor(
+                fx.make_view(W, fx.make_layout(E * N * k_w2, 1)))
+            w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
+            x_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+            a_row = tid // fx.Int32(8)     # 0..31
+            c4_idx = tid % fx.Int32(8)
+            c4 = c4_idx * fx.Int32(4)
+            wm = wave // fx.Int32(4)       # 0..1 (BM tiles)
+            wn = wave % fx.Int32(4)        # 0..3 (BN tiles)
+            zero_f8 = fx.Vector.from_elements([fx.Float32(0.0)] * 8, fx.Float32)
+            for pc in fx.range(p_beg, p_end, fx.Int32(BM)):
+                if tid < fx.Int32(BM):
+                    pos = fx.min(pc + tid, p_end - fx.Int32(1))
+                    pid = SORTED_SLOT[pos]
+                    (slot_lds.ptr + tid).store(pid.ir_value())
+                    xr = (per_slot != fx.Int32(0)).select(pid, pid // top_k)
+                    (xrow_lds.ptr + tid).store(xr.ir_value())
+                _wg_barrier()
+
+                def _body(kt, cur):
+                    acc = cur[0]
+                    dv = kt * fx.Int32(8)
+                    xr = (xrow_lds.ptr + a_row).load(fx.Int32)
+                    av = _load_vec(x_atom, 4, fx.Int32, x_d, xr * k_v4 + dv + c4_idx)
+                    (a_lds.ptr + a_row * fx.Int32(STRIDE) + c4).store(av.ir_value())
+                    for it in range_constexpr(2):
+                        br = a_row + fx.Int32(it * 32)
+                        bv = _load_vec(w_atom, 4, fx.Int32, w_d,
+                                       (e * N + col_base + br) * k_v4 + dv + c4_idx)
+                        (b_lds.ptr + br * fx.Int32(STRIDE) + c4).store(bv.ir_value())
+                    _wg_barrier()
+                    for ki in range_constexpr(4):
+                        col = lg * fx.Int32(4) + fx.Int32(ki * 8)
+                        af = (a_lds.ptr + (wm * fx.Int32(16) + lw) * fx.Int32(STRIDE) + col).load(fx.Int32x4)
+                        bf = (b_lds.ptr + (wn * fx.Int32(16) + lw) * fx.Int32(STRIDE) + col).load(fx.Int32x4)
+                        acc = _wmma_bf16(af, bf, acc)
+                    _wg_barrier()
+                    return [acc]
+
+                res = _scf_for_vecs(fx.Int32(0), k_bk, fx.Int32(1), [zero_f8], _body)
+                out_v = res[0]
+                mr_base = wm * fx.Int32(16) + lg * fx.Int32(8)
+                nr = col_base + wn * fx.Int32(16) + lw
+                t_cnt = fx.min(p_end - pc, fx.Int32(BM))
+                for ev in range_constexpr(8):
+                    mr = mr_base + fx.Int32(ev)
+                    if mr < t_cnt:
+                        if nr < N:
+                            pid = (slot_lds.ptr + mr).load(fx.Int32)
+                            Y[pid * N + nr] = out_v[ev].to(fx.BFloat16)
+                _wg_barrier()
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, W: fx.Pointer, SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, E: fx.Int32, N: fx.Int32, K: fx.Int32,
+        top_k: fx.Int32, per_slot: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (N + fx.Int32(BN - 1)) // fx.Int32(BN)
+        _moe_lin_bf16_wmma_kernel(
+            X, W, SORTED_SLOT, EXPERT_OFFSETS, Y, M, E, N, K, top_k, per_slot,
+        ).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
+            block=(NTHR, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+        return (
+            p(fx.Int32), p(fx.Int32), p(fx.Int32), p(fx.Int32), p(fx.BFloat16),
+            fx.Int32(4), fx.Int32(16), fx.Int32(2048), fx.Int32(2048),
+            fx.Int32(4), fx.Int32(0), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_moe_lin_i8_wmma_launcher(dtype_str: str = "bf16", warps_per_block: int = 4,
+                                  cache_mod: int = 3):
+    """Grouped INT8 expert linear via wmma_i32_16x16x16_iu8 (4 warps / 128 threads).
+
+    Tile: BM=64 pairs (reg_m=4), BN=64 output rows (4 waves), BK=128, double-buffered LDS.
+    Requires K % 128 == 0 and N % 64 == 0.
+    """
+    assert dtype_str == "bf16"
+    NTHR = warps_per_block * 32
+    assert NTHR == 128, "moe_lin_i8_wmma expects warps_per_block=4"
+    BM, BN, BK = 64, 64, 128
+    REG_M, REG_N = 4, 1
+    WAVES_M, WAVES_N = 1, 4
+    BK_W4 = BK // 4
+    V4_PER_ROW = BK_W4 // 4
+    STRIDE = BK_W4 + 2
+    A_BUF = BM * STRIDE
+    B_BUF = BN * STRIDE
+    A_LOADS = (BM * V4_PER_ROW) // NTHR
+    B_LOADS = (BN * V4_PER_ROW) // NTHR
+    ROWS_PER_IT = NTHR // V4_PER_ROW
+    K_STEPS = BK // 16
+
+    @fx.struct
+    class I8WmmaShared:
+        a_lds: fx.Array[fx.Int32, 2 * A_BUF, 16]
+        b_lds: fx.Array[fx.Int32, 2 * B_BUF, 16]
+        xrow_lds: fx.Array[fx.Int32, BM, 16]
+
+    def _tile_pass(XQ, W_e, XROW_LDS, a_lds, b_lds, XQ_rows, K):
+        tid = fx.thread_idx.x
+        wave = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        wave_m = wave // fx.Int32(WAVES_N)
+        wave_n = wave % fx.Int32(WAVES_N)
+        lg = lane // fx.Int32(16)
+        lw = lane % fx.Int32(16)
+        c4_idx = tid % fx.Int32(V4_PER_ROW)
+        c4 = c4_idx * fx.Int32(4)
+        r0 = tid // fx.Int32(V4_PER_ROW)
+        k_w4 = K // fx.Int32(4)
+        k_v4 = k_w4 // fx.Int32(4)
+        k_tiles = K // fx.Int32(BK)
+        xq_t = fx.rocdl.make_buffer_tensor(fx.make_view(XQ, fx.make_layout(XQ_rows * k_w4, 1)))
+        xq_d = fx.logical_divide(xq_t, fx.make_layout(4, 1))
+        w_t = fx.rocdl.make_buffer_tensor(fx.make_view(W_e, fx.make_layout(BN * k_w4, 1)))
+        w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
+        atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+        wm_off = wave_m * fx.Int32(REG_M * 16) + lw
+        wn_off = wave_n * fx.Int32(REG_N * 16) + lw
+
+        def _load_tile(kt):
+            dv = kt * fx.Int32(V4_PER_ROW)
+            ag = []
+            for it in range_constexpr(A_LOADS):
+                row = r0 + fx.Int32(it * ROWS_PER_IT)
+                tok = (XROW_LDS.ptr + row).load(fx.Int32)
+                ag.append(_load_vec(atom, 4, fx.Int32, xq_d, tok * k_v4 + c4_idx + dv))
+            bg = []
+            for it in range_constexpr(B_LOADS):
+                row = r0 + fx.Int32(it * ROWS_PER_IT)
+                bg.append(_load_vec(atom, 4, fx.Int32, w_d, row * k_v4 + c4_idx + dv))
+            return ag, bg
+
+        def _store_tile(stage, ag, bg):
+            a_base = a_lds.ptr + stage * fx.Int32(A_BUF) + c4
+            b_base = b_lds.ptr + stage * fx.Int32(B_BUF) + c4
+            for it in range_constexpr(A_LOADS):
+                ap = a_base + (r0 + fx.Int32(it * ROWS_PER_IT)) * fx.Int32(STRIDE)
+                ap.store(_extract_i32x2(ag[it], 0).ir_value())
+                (ap + fx.Int32(2)).store(_extract_i32x2(ag[it], 1).ir_value())
+            for it in range_constexpr(B_LOADS):
+                bp = b_base + (r0 + fx.Int32(it * ROWS_PER_IT)) * fx.Int32(STRIDE)
+                bp.store(_extract_i32x2(bg[it], 0).ir_value())
+                (bp + fx.Int32(2)).store(_extract_i32x2(bg[it], 1).ir_value())
+
+        def _mma_stage(stage, state):
+            out = list(state)
+            ab = a_lds.ptr + stage * fx.Int32(A_BUF) + wm_off * fx.Int32(STRIDE) + lg * fx.Int32(2)
+            bb = b_lds.ptr + stage * fx.Int32(B_BUF) + wn_off * fx.Int32(STRIDE) + lg * fx.Int32(2)
+            for ki in range_constexpr(K_STEPS):
+                koff = fx.Int32(ki * 4)
+                af = [(ab + fx.Int32(rm * 16 * STRIDE) + koff).load(fx.Int32x2)
+                      for rm in range_constexpr(REG_M)]
+                bf = [(bb + fx.Int32(rn * 16 * STRIDE) + koff).load(fx.Int32x2)
+                      for rn in range_constexpr(REG_N)]
+                for rm in range_constexpr(REG_M):
+                    for rn in range_constexpr(REG_N):
+                        idx = rm * REG_N + rn
+                        out[idx] = _wmma_iu8(af[rm], bf[rn], out[idx])
+            return out
+
+        ag0, bg0 = _load_tile(fx.Int32(0))
+        _store_tile(fx.Int32(0), ag0, bg0)
+        _wg_barrier()
+        zero_v = fx.Vector.from_elements([fx.Int32(0)] * 8, fx.Int32)
+        init_v = [zero_v for _ in range_constexpr(REG_M * REG_N)]
+
+        def _body(kt, state):
+            s = kt & fx.Int32(1)
+            out = _mma_stage(s, state)
+            kt_n = fx.min(kt + fx.Int32(1), k_tiles - fx.Int32(1))
+            ag, bg = _load_tile(kt_n)
+            _store_tile(s ^ fx.Int32(1), ag, bg)
+            _wg_barrier()
+            return out
+
+        return _scf_for_vecs(fx.Int32(0), k_tiles, fx.Int32(1), init_v, _body)
+
+    @flyc.kernel(known_block_size=[NTHR, 1, 1])
+    def _moe_lin_i8_wmma_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer,
+        SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, E: fx.Int32, N: fx.Int32, K: fx.Int32,
+        top_k: fx.Int32, per_slot: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        wave = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        lg = lane // fx.Int32(16)
+        lw = lane % fx.Int32(16)
+        e = fx.block_idx.y
+        col_base = fx.block_idx.x * fx.Int32(BN)
+        smem = fx.SharedAllocator().allocate(I8WmmaShared).peek()
+        a_lds = smem.a_lds
+        b_lds = smem.b_lds
+        xrow_lds = smem.xrow_lds
+        if e < E:
+            p_beg = EXPERT_OFFSETS[e]
+            p_end = EXPERT_OFFSETS[e + fx.Int32(1)]
+            rows_x = (per_slot != fx.Int32(0)).select(M * top_k, M)
+            k_w4 = K // fx.Int32(4)
+            W_e = W + (e * N + col_base) * k_w4
+            for pc in fx.range(p_beg, p_end, fx.Int32(BM)):
+                t_cnt = fx.min(p_end - pc, fx.Int32(BM))
+                if tid < fx.Int32(BM):
+                    pos = fx.min(pc + tid, p_end - fx.Int32(1))
+                    pid = SORTED_SLOT[pos]
+                    xr = (per_slot != fx.Int32(0)).select(pid, pid // top_k)
+                    (xrow_lds.ptr + tid).store(xr.ir_value())
+                _wg_barrier()
+                acc = _tile_pass(XQ, W_e, xrow_lds, a_lds, b_lds, rows_x, K)
+                for rm in range_constexpr(REG_M):
+                    out_v = acc[rm]
+                    mr_base = wave * fx.Int32(0) + fx.Int32(rm * 16) + lg * fx.Int32(8)
+                    nr = col_base + wave * fx.Int32(16) + lw
+                    if nr < N:
+                        ws_v = WS[e * N + nr].to(fx.Float32)
+                        for ev in range_constexpr(8):
+                            mr = mr_base + fx.Int32(ev)
+                            if mr < t_cnt:
+                                pid = SORTED_SLOT[pc + mr]
+                                xr = (xrow_lds.ptr + mr).load(fx.Int32)
+                                val = _i32_to_f32(out_v[ev]) * XS[xr] * ws_v
+                                Y[pid * N + nr] = val.to(fx.BFloat16)
+                _wg_barrier()
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer, W: fx.Pointer, WS: fx.Pointer,
+        SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, E: fx.Int32, N: fx.Int32, K: fx.Int32,
+        top_k: fx.Int32, per_slot: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (N + fx.Int32(BN - 1)) // fx.Int32(BN)
+        _moe_lin_i8_wmma_kernel(
+            XQ, XS, W, WS, SORTED_SLOT, EXPERT_OFFSETS, Y, M, E, N, K, top_k, per_slot,
+        ).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
+            block=(NTHR, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+        return (
+            p(fx.Int32), p(fx.Float32), p(fx.Int32), p(fx.Float16),
+            p(fx.Int32), p(fx.Int32), p(fx.BFloat16),
+            fx.Int32(4), fx.Int32(16), fx.Int32(2048), fx.Int32(2048),
+            fx.Int32(4), fx.Int32(0), fx.Stream(None),
+        )
+
+    return launch, sample_args
+
+
+def make_moe_lin_i4_wmma_launcher(dtype_str: str = "bf16", warps_per_block: int = 8,
+                                  cache_mod: int = 3):
+    """Grouped INT4 expert linear via wmma_i32_16x16x16_iu8 nibble offset-binary (8 warps).
+
+    Tile: BM=16 pairs, BN=128 output rows (8 waves), BK=128 (4 x 32-K groups).
+    Dynamic (w_g, a_g) grouping handled in the epilogue; requires K % 128 == 0,
+    N % 128 == 0 and group sizes in {32, 128, K}.
+    """
+    assert dtype_str == "bf16"
+    NTHR = warps_per_block * 32
+    assert NTHR == 256, "moe_lin_i4_wmma expects warps_per_block=8"
+    BM, BN, BK = 16, 128, 128
+    BK_W4 = BK // 4
+    BK_I4W = BK // 8
+    A_STRIDE = BK_W4 + 4
+    B_STRIDE = BK_I4W + 4
+
+    @fx.struct
+    class I4WmmaShared:
+        a_lds: fx.Array[fx.Int32, BM * A_STRIDE, 16]
+        b_lds: fx.Array[fx.Int32, BN * B_STRIDE, 16]
+        slot_lds: fx.Array[fx.Int32, BM, 16]
+        xrow_lds: fx.Array[fx.Int32, BM, 16]
+
+    @flyc.kernel(known_block_size=[NTHR, 1, 1])
+    def _moe_lin_i4_wmma_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer, XSUM: fx.Pointer,
+        W: fx.Pointer, WS: fx.Pointer, SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, E: fx.Int32, N: fx.Int32, K: fx.Int32,
+        top_k: fx.Int32, per_slot: fx.Int32,
+        w_g: fx.Int32, a_g: fx.Int32, s_g: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        wave = tid // fx.Int32(32)
+        lane = tid % fx.Int32(32)
+        lg = lane // fx.Int32(16)
+        lw = lane % fx.Int32(16)
+        e = fx.block_idx.y
+        col_base = fx.block_idx.x * fx.Int32(BN)
+        smem = fx.SharedAllocator().allocate(I4WmmaShared).peek()
+        a_lds = smem.a_lds
+        b_lds = smem.b_lds
+        slot_lds = smem.slot_lds
+        xrow_lds = smem.xrow_lds
+        z = fx.Int32(0)
+        mask = fx.Int32(0x0F0F0F0F)
+        zero_i8 = fx.Vector.from_elements([z] * 8, fx.Int32)
+        if e < E:
+            p_beg = EXPERT_OFFSETS[e]
+            p_end = EXPERT_OFFSETS[e + fx.Int32(1)]
+            k_bk = K // fx.Int32(BK)
+            k_w4 = K // fx.Int32(4)
+            k_i4w = K // fx.Int32(8)
+            k_chunks = k_i4w // fx.Int32(4)  # 16-byte chunks per weight row
+            wg_per_row = K // w_g
+            ag_per_row = K // a_g
+            sg_per_row = K // s_g
+            ag_div = a_g // fx.Int32(32)
+            wg_div = w_g // fx.Int32(32)
+            sg_div = s_g // fx.Int32(32)
+            w_t = fx.rocdl.make_buffer_tensor(
+                fx.make_view(W, fx.make_layout(E * N * k_i4w, 1)))
+            w_d = fx.logical_divide(w_t, fx.make_layout(4, 1))
+            w_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cache_mod), 32)
+            a_row = tid // fx.Int32(8)     # 0..31, only tid < 128 used (0..15)
+            a_col4 = (tid % fx.Int32(8)) * fx.Int32(4)
+            local_n = wave * fx.Int32(16) + lw
+            nr_g = col_base + local_n
+            for pc in fx.range(p_beg, p_end, fx.Int32(BM)):
+                t_cnt = fx.min(p_end - pc, fx.Int32(BM))
+                if tid < fx.Int32(BM):
+                    pos = fx.min(pc + tid, p_end - fx.Int32(1))
+                    pid = SORTED_SLOT[pos]
+                    (slot_lds.ptr + tid).store(pid.ir_value())
+                    xr = (per_slot != fx.Int32(0)).select(pid, pid // top_k)
+                    (xrow_lds.ptr + tid).store(xr.ir_value())
+                _wg_barrier()
+
+                def _body(bk, accs):
+                    out = list(accs)
+                    if tid < fx.Int32(128):
+                        xr = (xrow_lds.ptr + a_row).load(fx.Int32)
+                        av = (XQ + xr * k_w4 + bk * fx.Int32(BK_W4) + a_col4).load(fx.Int32x4)
+                        (a_lds.ptr + a_row * fx.Int32(A_STRIDE) + a_col4).store(av.ir_value())
+                    for li in range_constexpr(2):
+                        idx_b = tid + fx.Int32(li * NTHR)
+                        b_row = idx_b // fx.Int32(4)
+                        b_col4 = (idx_b % fx.Int32(4)) * fx.Int32(4)
+                        w_off = (e * N + col_base + b_row) * k_chunks + bk * fx.Int32(4) + (idx_b % fx.Int32(4))
+                        bv = _load_vec(w_atom, 4, fx.Int32, w_d, w_off)
+                        (b_lds.ptr + b_row * fx.Int32(B_STRIDE) + b_col4).store(bv.ir_value())
+                    _wg_barrier()
+                    xrs = [(xrow_lds.ptr + lg * fx.Int32(8) + fx.Int32(ev)).load(fx.Int32)
+                           for ev in range_constexpr(8)]
+                    for k32 in range_constexpr(4):
+                        td = zero_i8
+                        for k16 in range_constexpr(2):
+                            af = (a_lds.ptr + lw * fx.Int32(A_STRIDE) +
+                                  fx.Int32(k32 * 8 + k16 * 4) + lg * fx.Int32(2)).load(fx.Int32x2)
+                            wb = (b_lds.ptr + local_n * fx.Int32(B_STRIDE) +
+                                  fx.Int32(k32 * 4 + k16 * 2) + lg).load(fx.Int32)
+                            bf = fx.Vector.from_elements([wb & mask, _shrui_i32(wb, 4) & mask], fx.Int32)
+                            td = _wmma_iu8_i4(af, bf, td)
+                        g = bk * fx.Int32(4) + fx.Int32(k32)
+                        gi_a = g // ag_div
+                        gi_s = g // sg_div
+                        ws_v = WS[(e * N + nr_g) * wg_per_row + g // wg_div].to(fx.Float32)
+                        is_first = (g % sg_div) == fx.Int32(0)
+                        for ev in range_constexpr(8):
+                            xr = xrs[ev]
+                            xs_v = XS[xr * ag_per_row + gi_a]
+                            xm = is_first.select(fx.Int32(8) * XSUM[xr * sg_per_row + gi_s], fx.Int32(0))
+                            out[ev] = out[ev] + _i32_to_f32(td[ev] - xm) * (ws_v * xs_v)
+                    _wg_barrier()
+                    return out
+
+                res = _scf_for(fx.Int32(0), k_bk, fx.Int32(1),
+                               [fx.Float32(0.0)] * 8, _body)
+                for ev in range_constexpr(8):
+                    mr = lg * fx.Int32(8) + fx.Int32(ev)
+                    if mr < t_cnt:
+                        if nr_g < N:
+                            pid = (slot_lds.ptr + mr).load(fx.Int32)
+                            Y[pid * N + nr_g] = res[ev].to(fx.BFloat16)
+                _wg_barrier()
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer, XSUM: fx.Pointer,
+        W: fx.Pointer, WS: fx.Pointer, SORTED_SLOT: fx.Pointer, EXPERT_OFFSETS: fx.Pointer,
+        Y: fx.Pointer, M: fx.Int32, E: fx.Int32, N: fx.Int32, K: fx.Int32,
+        top_k: fx.Int32, per_slot: fx.Int32,
+        w_g: fx.Int32, a_g: fx.Int32, s_g: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (N + fx.Int32(BN - 1)) // fx.Int32(BN)
+        _moe_lin_i4_wmma_kernel(
+            XQ, XS, XSUM, W, WS, SORTED_SLOT, EXPERT_OFFSETS, Y,
+            M, E, N, K, top_k, per_slot, w_g, a_g, s_g,
+        ).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(E, fx.Int32(1)), 1),
+            block=(NTHR, 1, 1), stream=stream,
+        )
+
+    def sample_args():
+        p = lambda t: flyc.from_c_void_p(t, None, assumed_align=16)
+        return (
+            p(fx.Int32), p(fx.Float32), p(fx.Int32), p(fx.Int32), p(fx.Float16),
+            p(fx.Int32), p(fx.Int32), p(fx.BFloat16),
+            fx.Int32(4), fx.Int32(16), fx.Int32(2048), fx.Int32(2048),
+            fx.Int32(4), fx.Int32(0),
             fx.Int32(32), fx.Int32(128), fx.Int32(32), fx.Stream(None),
         )
 
