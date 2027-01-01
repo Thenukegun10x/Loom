@@ -28,6 +28,7 @@ This is a large release spanning quantization, kernels, model runtimes, serving,
   - Fused `lloyd3nz_qkv` projections (with optional per-projection Q/K/V preps and a fused WMMA prefill kernel).
   - Small-M WMMA tile variants (`M=16` `16x32` `BK=256`, `M=17..32` `32x64`), tail-safe row loads/stores, and tail-safe INT4 W4A8 WMMA launches for `M>=16`.
   - Opt-in `LOOM_MUSE_ROW_SCALE=1` row-scaled INT3 WMMA prefill folds per-g32 activation/weight scales into per-row scales (single i32 accumulator over all K), with exact per-g32 as the default.
+- **BF16 hybrid SWA split-K decode:** extended the BF16 D=128 decode split-K kernel (`loom_decode_splitk`) with `ring` and `sliding_window` addressing, and routed Muse sliding-window layers to `flydsl_loom_decode_kv_bf16` alongside full-attention layers. BF16 KV decode improves from `23.78 -> 43.32 tok/s` on the 1.8k-token raw prompt (vs `44.65 tok/s` INT8) and `41.98 -> 44.01 tok/s` on the short chat prompt, with ring/sliding parity covered by `test_loom_decode`.
 - **DFlash2 draft companion** (`ba35920`): resident Muse draft with chain verify and host-pinned embeddings.
 - **In-VRAM prefix reuse** (`fd2a959`): live LCP prefix reuse for Muse hybrid SWA KV. Global rows persist across turns; SWA ring layers resume live when the sliding window is still resident, otherwise restore a host-RAM ring snapshot saved at prompt/hinted boundaries. Supports INT8 and BF16 raw ring K/V transforms, LRU caps, and `LOOM_PREFIX_DEBUG` tracing. Disabled while a draft companion is loaded.
 - **Serving & chat** (`b54153a`): `ChatTemplateKind::Muse` Harmony-style rendering (`<|start|>`/`<|message|>`/`<|eot|>`, `to=self` reasoning, commentary/user recipients, reasoning strength, `current_date`/`cutoff_date`, `<atem:function_calls>` tool definitions/calls, deferred tools), `parse_muse_tool_calls`, streaming and non-streaming Muse segment routing in `loom_serve` (reasoning to self, text to commentary/user, tool calls as function_call items), `reasoning.effort` mapping, Muse sampling preset, and `generation_config` EOS merge (`<|eot|>`) in the packer/runtime for existing `.loom` packs.
@@ -96,6 +97,7 @@ This is a large release spanning quantization, kernels, model runtimes, serving,
 | Muse Glimmer 1024-token prefill | INT8 WMMA prefill path | `~588 ms` (from `~798 ms`) |
 | Muse Glimmer 1024-token prefill | `LOOM_MUSE_ROW_SCALE=1` | **`389.9 ms` (`2,626 tok/s`)**, GEMM `160.1 TOPS` |
 | Muse Glimmer `--offload-embeddings` load | Pipelined filtered load | `~7.45 s -> ~2.2 s` |
+| Muse Glimmer 1.8k-token raw prompt | BF16 KV split-K decode | `23.78 -> 43.32 tok/s` (INT8 `44.65`) |
 | LFM2.5-24B INT3 | 512-token prefill | `~1,256 -> ~115 ms` |
 | LFM2.5-24B INT3 | Decode step | `5.89 -> ~4.24 ms` (`~4.05 ms/tok`, `~247 tok/s`) |
 | Mixed-expert MoE pack | 600-token prefill | `807 -> 79.3 ms` (`7,569 tok/s`) |

@@ -216,7 +216,7 @@ Muse Glimmer 1.5 is a 30B hybrid text decoder: `52` layers with `39` sliding-win
 
 Muse-specific options and behavior:
 - `--offload-embeddings` pins `model.language_model.embed_tokens.weight` (`2,565 MiB`) in pinned host RAM; on 16 GB cards this is required for long prompts (without it, BF16-KV decode spilled on a 1.8k-token prompt).
-- `--kv-dtype int8` uses the hybrid SWA INT8 ring cache (`89.8 MiB` vs `169.0 MiB` BF16 at `max-seq 4096`) and is much faster for long-context decode than BF16 KV on this path (`44.65` vs `23.78 tok/s` at 1.8k context). Both dtypes work; `--max-seq 262144` is supported for long context.
+- `--kv-dtype int8` uses the hybrid SWA INT8 ring cache (`89.8 MiB` vs `169.0 MiB` BF16 at `max-seq 4096`). Both BF16 and INT8 KV now use split-K decode kernels on Muse (`flydsl_loom_decode_kv_bf16` / `flydsl_loom_decode_i8_bf16`), giving `44.01` (BF16) vs `45.29` (INT8) tok/s at short context and `43.32` vs `44.65` tok/s at 1.8k context; `--max-seq 262144` is supported for long context.
 - `--draft "G:\Models Hip Inference\Muse-Flimmer-1-5-30B\muse-glimmer-1.5-30b-dflash2-i4.loom"` enables the resident DFlash2 draft companion (5-layer, block-16, taps `1,13,25,37,49`); it disables Muse in-VRAM prefix reuse while loaded.
 - Multi-turn prefix reuse is automatic in-process (`muse_ckpts` live SWA ring + host RAM ring snapshots at prompt/hinted boundaries); `--prefix-cache <path>` disk cache is not supported for Muse. Set `LOOM_PREFIX_DEBUG=1` to trace reuse.
 - `LOOM_MUSE_ROW_SCALE=1` opts into row-scaled INT3 WMMA prefill without per-g32 flushes (default is exact per-g32); `LOOM_LLOYD3NZ_I8=0` disables the native INT8 WMMA LLOYD3NZ prefill path and falls back to BF16 WMMA LUT (exact BF16 parity).
@@ -469,16 +469,16 @@ Measured with `--max-seq 4096 --chunk-size 1024`; **short chat** = 157-token Mus
 
 | Workload | Prefill | Decode | KV / Notes |
 |---|---:|---:|---:|
-| Short chat, AR BF16 KV | `157` tok `198.9 ms` (`789.2 tok/s`) | `41.98 tok/s` (`23.82 ms/tok`) | `169.0 MiB` KV, load `10.23 GB` (embed pinned `2,565 MiB`) |
+| Short chat, AR BF16 KV | `157` tok `194.7 ms` (`806.4 tok/s`) | **`44.01 tok/s`** (`22.72 ms/tok`) | `169.0 MiB` KV, load `10.23 GB` (embed pinned `2,565 MiB`) |
 | Short chat, AR INT8 KV | `157` tok `198.0 ms` (`793.0 tok/s`) | **`45.29 tok/s`** (`22.08 ms/tok`) | `89.8 MiB` KV |
-| Short chat, DFlash2 draft + BF16 KV | `157` tok `160.8 ms` (`976.6 tok/s`) | **`54.49 tok/s`** (`18.35 ms/tok`) | `3.00 tok/round`, `20.0%` accept (`48/240`), draft `14.07 ms` / verify `58.18 ms` per round (`16` rounds) |
+| Short chat, DFlash2 draft + BF16 KV | `157` tok `163.6 ms` (`959.5 tok/s`) | **`52.98 tok/s`** (`18.87 ms/tok`) | `3.00 tok/round`, `20.0%` accept (`48/240`), draft `14.53 ms` / verify `59.79 ms` per round (`16` rounds) |
 | 1.8k raw, AR INT8 KV | `1,780` tok `1,228.7 ms` (`1,448.7 tok/s`) | **`44.65 tok/s`** (`22.40 ms/tok`) | `89.8 MiB` KV |
-| 1.8k raw, AR BF16 KV | `1,780` tok `1,225.4 ms` (`1,452.6 tok/s`) | `23.78 tok/s` (`42.05 ms/tok`) | BF16 long-context decode slower than INT8 path |
+| 1.8k raw, AR BF16 KV | `1,780` tok `1,285.1 ms` (`1,385.1 tok/s`) | **`43.32 tok/s`** (`23.08 ms/tok`) | `169.0 MiB` KV; split-K BF16 decode now matches INT8 within ~3% |
 | Long-context `loom_serve` prefix-cache hits (~`239k` ctx) | `34-290` new tok `581-1,258 ms` (`56.9-230.5 tok/s`) | **`31.7-32.2 tok/s`** (`74-257` out tok) | `4` observed serve requests, `~239k` cached input tokens; hybrid SWA prefix reuse |
 
-- Model load with `--offload-embeddings` is `~2.1-2.5 s` for `1,668` tensors (`10.23 GB`); embedding table pinned to RAM saves `2,565 MiB` VRAM. Without `--offload-embeddings`, weights load `12.74 GB` and long-prompt BF16-KV decode spilled (`12.27` vs `23.78 tok/s`).
-- Hybrid SWA KV at `max-seq 4096` is `169.0 MiB` (BF16) or `89.8 MiB` (INT8); the `39` sliding-window layers use fixed rings (`ring_cap=3072`) while the `13` full-attention layers scale with context.
-- DFlash2 draft acceptance varies by prompt (`20%` on the short freeform chat prompt above); the draft still runs ~`1.3x` faster than BF16 AR there, but verify dominates (`58 ms/round`). Compare against AR INT8 (`45.3 tok/s`) before enabling `--draft`, and remember the draft disables Muse in-VRAM prefix reuse.
+- Model load with `--offload-embeddings` is `~2.1-2.5 s` for `1,668` tensors (`10.23 GB`); embedding table pinned to RAM saves `2,565 MiB` VRAM. Without `--offload-embeddings`, weights load `12.74 GB` and long-prompt BF16-KV decode spilled (`12.27` vs `23.78 tok/s` before the split-K ring/sliding fix; current BF16 with offload is `43.32 tok/s` at 1.8k).
+- Hybrid SWA KV at `max-seq 4096` is `169.0 MiB` (BF16) or `89.8 MiB` (INT8); the `39` sliding-window layers use fixed rings (`ring_cap=3072`) while the `13` full-attention layers scale with context. Both BF16 and INT8 sliding/ring layers route to their split-K decode kernels (`flydsl_loom_decode_kv_bf16` / `flydsl_loom_decode_i8_bf16`); BF16 decode improved from `23.78` to `43.32 tok/s` at 1.8k context.
+- DFlash2 draft acceptance varies by prompt (`20%` on the short freeform chat prompt above); the draft still runs ~`1.2x` faster than AR there, but verify dominates (`58 ms/round`). Compare against AR BF16/INT8 (`44.0`/`45.3 tok/s`) before enabling `--draft`, and remember the draft disables Muse in-VRAM prefix reuse.
 
 ### Dory2.0-4B (`dory2.0-4b-int8.loom`, BF16 KV, greedy, `--max-seq 4096 --chunk-size 1024`)
 
@@ -643,11 +643,11 @@ Closed-loop TTS → STT round-trip matches verbatim on tested prompts (e.g., `"T
 ### Muse Glimmer 1.5 alpha
 - **Text-only packing:** vision/video tower and projector tensors are excluded with `--skip-vision`; multimodal Muse execution is not wired yet (`muse-glimmer-1.5-30b-int3-g32-calibrated.loom` is text-only even though `vision.*` metadata is recorded).
 - **Embedding table size:** untied `embed_tokens` is `2,565 MiB` (202k x 6656 BF16). On 16 GB cards pass `--offload-embeddings` to pin it in RAM; filtered loading skips DATA CRC32C verification.
-- **KV cache / context:** `39` sliding-window-2048 layers use fixed ring slots (`ring_cap=sliding_window + max_step`); the `13` full-attention layers allocate `max_seq` capacity. `--kv-dtype bf16` and `--kv-dtype int8` are supported; INT8 is recommended for long context (`89.8 MiB` vs `169.0 MiB` at `max-seq 4096`, and ~`1.9x` faster decode at 1.8k context).
+- **KV cache / context:** `39` sliding-window-2048 layers use fixed ring slots (`ring_cap=sliding_window + max_step`); the `13` full-attention layers allocate `max_seq` capacity. `--kv-dtype bf16` and `--kv-dtype int8` are both supported and use split-K decode kernels (`flydsl_loom_decode_kv_bf16` / `flydsl_loom_decode_i8_bf16`), with INT8 using `89.8 MiB` vs `169.0 MiB` at `max-seq 4096`; decode speed is within ~3% (`43.32` vs `44.65 tok/s` at 1.8k context).
 - **Prefix reuse:** in-process hybrid SWA prefix reuse (live ring resume or host-RAM ring snapshots) is automatic; disk `--prefix-cache` is not supported for Muse yet. Reuse is disabled while a draft companion is loaded.
 - **DFlash2 draft:** optional resident draft (`muse-glimmer-1.5-30b-dflash2-i4.loom`) with chain verify and host-pinned embeddings; acceptance is workload-dependent (`20%` on the short chat prompt measured here) and it adds `~1.6 GiB` VRAM plus a prefix-reuse tradeoff.
 - **Packing/INT3:** `INT3-G32` requires calibrated smooth vectors for best quality; `loom_pack --quant int3_g32 --calibrate <corpus.txt>` runs native C++ streaming calibration (supports Muse nested `model.language_model.*` names, centered RMSNorm, weightless Q/K norm, gated attention, per-layer RoPE/NoPE). `LOOM_MUSE_ROW_SCALE=1` is opt-in row-scaled INT3 WMMA prefill; default is exact per-g32.
-- **Validation:** unit coverage in `test_chat_template` (Muse template/tool parsing), `test_loom_pack_cli` (Muse INT3 calibrated pack), `test_kv_cache` (ring/INT8 KV), and `test_lloyd3nz`; plus coherent generation on the packed 30B checkpoint. A full Hugging Face logit/eval suite is not automated.
+- **Validation:** unit coverage in `test_chat_template` (Muse template/tool parsing), `test_loom_pack_cli` (Muse INT3 calibrated pack), `test_kv_cache` (ring/INT8 KV), `test_loom_decode` (BF16 ring/sliding split-K parity), and `test_lloyd3nz`; plus coherent generation on the packed 30B checkpoint. A full Hugging Face logit/eval suite is not automated.
 
 ### General
 - `.loom` packing uses streaming CPU quantization; large INT8 packs take tens of seconds.
