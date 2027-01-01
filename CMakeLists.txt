@@ -427,6 +427,9 @@ if(LOOM_HAS_HIP AND LOOM_ENABLE_FLYDSL_AOT)
     flydsl_lloyd3nz_wmma_db_g64_bm128_bn128_bf16
     flydsl_lloyd3nz_wmma_i8_g32_bn128_bf16
     flydsl_lloyd3nz_wmma_i8_g64_bn128_bf16
+    flydsl_lloyd3nz_xs_row_max_bf16
+    flydsl_lloyd3nz_act_rescale_row_g32_bf16
+    flydsl_lloyd3nz_wmma_i8_row_g32_bn128_bf16
     flydsl_lloyd3nz_wmma_db_g32_bm128_bn128_r4x2_bf16
     flydsl_lloyd3nz_wmma_db_g64_bm128_bn128_r4x2_bf16
     flydsl_lloyd3nz_wmma_m16_g32_bf16

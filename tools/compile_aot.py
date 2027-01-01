@@ -579,6 +579,66 @@ static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
     return Status::ok();
 }}
 """
+    elif abi == "lloyd3nz_xs_row_max":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xsd = ctx.inputs[0];
+    if (xsd.rank != 2) return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 xs");
+    const int32_t G = static_cast<int32_t>(xsd.dims[0]);
+    const int32_t stride = static_cast<int32_t>(xsd.dims[1]);
+    if (G <= 0 || stride <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[ctx.num_inputs], G, stride, stride, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "lloyd3nz_act_rescale_row":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const TensorDesc& xsd = ctx.inputs[1];
+    if (xqd.rank != 2 || xsd.rank != 2) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 xq/xs");
+    }}
+    const int32_t M = static_cast<int32_t>(xqd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xqd.dims[1]);
+    const int32_t xs_stride = static_cast<int32_t>(xsd.dims[1]);
+    if (M <= 0 || K <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[ctx.num_inputs],
+        M, K, xs_stride, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
+    elif abi == "linear_lloyd3nz_i8_row":
+        body = f"""
+static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{
+    const TensorDesc& xqd = ctx.inputs[0];
+    const TensorDesc& xsd = ctx.inputs[1];
+    const TensorDesc& wd = ctx.inputs[3];
+    if (xqd.rank != 2 || xsd.rank != 2 || wd.rank != 2) {{
+        return Status::error(StatusCode::InvalidArg, "{kid}: expected rank-2 xq/xs/w");
+    }}
+    const int32_t M = static_cast<int32_t>(xqd.dims[0]);
+    const int32_t K = static_cast<int32_t>(xqd.dims[1]);
+    const int32_t N = static_cast<int32_t>(wd.dims[0]);
+    const int32_t xs_stride = static_cast<int32_t>(xsd.dims[1]);
+    if (M <= 0 || N <= 0 || K <= 0) return Status::ok();
+    const int32_t rc = {sym}_call(
+        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[ctx.num_inputs],
+        M, N, K, xs_stride, ctx.stream);
+    if (rc != FLYDSL_AOT_SUCCESS) {{
+        return Status::error(StatusCode::BackendError, "{kid} launch failed (rc=" + std::to_string(rc) + ")");
+    }}
+    return Status::ok();
+}}
+"""
     elif abi == "linear_lloyd3nz":
         body = f"""
 static Status launch_{kid}(void* const* bufs, const LaunchContext& ctx) {{

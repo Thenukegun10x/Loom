@@ -667,8 +667,23 @@ Status build_decoder_graph(const OpsetRegistry& opset,
                 if (Status st = gb.add_node("core", "lloyd3nz_act_quant", qp_ins, 2, qp, {}, qp_out); !st) return st;
                 AttrMap qa;
                 qa.set("group_size", g);
-                if (Status st = gb.add_node("core", "linear_lloyd3nz_i8",
-                                            {qp_out[0], qp_out[1], w_tid, ws_tid, cb_tid}, 1, qa, {}, o); !st) return st;
+                const char* row_scale_env = std::getenv("LOOM_MUSE_ROW_SCALE");
+                if (row_scale_env && row_scale_env[0] == '1' && g == 32) {
+                    std::vector<uint32_t> xsr_out;
+                    if (Status st = gb.add_node("core", "lloyd3nz_xs_row_max",
+                                                {qp_out[1]}, 1, AttrMap{}, {}, xsr_out); !st) return st;
+                    std::vector<uint32_t> xqr_out;
+                    AttrMap ra;
+                    ra.set("group_size", g);
+                    if (Status st = gb.add_node("core", "lloyd3nz_act_rescale_row",
+                                                {qp_out[0], qp_out[1], xsr_out[0]}, 1, ra, {}, xqr_out); !st) return st;
+                    if (Status st = gb.add_node("core", "linear_lloyd3nz_i8_row",
+                                                {xqr_out[0], qp_out[1], xsr_out[0], w_tid, ws_tid, cb_tid},
+                                                1, qa, {}, o); !st) return st;
+                } else {
+                    if (Status st = gb.add_node("core", "linear_lloyd3nz_i8",
+                                                {qp_out[0], qp_out[1], w_tid, ws_tid, cb_tid}, 1, qa, {}, o); !st) return st;
+                }
                 out_tid = o[0];
                 return Status::ok();
             }
@@ -5946,8 +5961,23 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
                 if (Status st = gb.add_node("core", "lloyd3nz_act_quant", qp_ins, 2, qp, {}, qp_out); !st) return st;
                 AttrMap qa;
                 qa.set("group_size", g);
-                if (Status st = gb.add_node("core", "linear_lloyd3nz_i8",
-                                            {qp_out[0], qp_out[1], w_tid, ws_tid, cb_tid}, 1, qa, {}, o); !st) return st;
+                const char* row_scale_env = std::getenv("LOOM_MUSE_ROW_SCALE");
+                if (row_scale_env && row_scale_env[0] == '1' && g == 32) {
+                    std::vector<uint32_t> xsr_out;
+                    if (Status st = gb.add_node("core", "lloyd3nz_xs_row_max",
+                                                {qp_out[1]}, 1, AttrMap{}, {}, xsr_out); !st) return st;
+                    std::vector<uint32_t> xqr_out;
+                    AttrMap ra;
+                    ra.set("group_size", g);
+                    if (Status st = gb.add_node("core", "lloyd3nz_act_rescale_row",
+                                                {qp_out[0], qp_out[1], xsr_out[0]}, 1, ra, {}, xqr_out); !st) return st;
+                    if (Status st = gb.add_node("core", "linear_lloyd3nz_i8_row",
+                                                {xqr_out[0], qp_out[1], xsr_out[0], w_tid, ws_tid, cb_tid},
+                                                1, qa, {}, o); !st) return st;
+                } else {
+                    if (Status st = gb.add_node("core", "linear_lloyd3nz_i8",
+                                                {qp_out[0], qp_out[1], w_tid, ws_tid, cb_tid}, 1, qa, {}, o); !st) return st;
+                }
                 out_tid = o[0];
                 return Status::ok();
             }

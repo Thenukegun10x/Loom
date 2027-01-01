@@ -5893,6 +5893,146 @@ Status register_core_opset_v2(OpsetRegistry& registry) {
     }
     {
         OpSchema s;
+        s.domain = "core"; s.name = "lloyd3nz_xs_row_max"; s.since_version = 2;
+        s.min_inputs = 1; s.max_inputs = 1; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {{"xs", dtype_bit(DType::FP32), false, false}};
+        s.outputs = {{"xsr", dtype_bit(DType::FP32), false, false}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& xs = c.inputs[0];
+            if (xs.rank != 2 || xs.dtype != DType::FP32 ||
+                xs.layout != LayoutKind::DenseContiguous || xs.dims[0] <= 0 || xs.dims[1] <= 0) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.lloyd3nz_xs_row_max@v2: xs must be FP32 [G, M_pad]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::FP32, {1, c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "lloyd3nz_act_rescale_row"; s.since_version = 2;
+        s.min_inputs = 3; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"xq", dtype_bit(DType::INT8), false, false},
+            {"xs", dtype_bit(DType::FP32), false, false},
+            {"xsr", dtype_bit(DType::FP32), false, false},
+        };
+        s.outputs = {{"xqr", dtype_bit(DType::INT8), false, false}};
+        s.attrs = {{"group_size", AttrKind::I64, false, true, int64_t{32}}};
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& xq = c.inputs[0];
+            const TensorDesc& xs = c.inputs[1];
+            const TensorDesc& xsr = c.inputs[2];
+            const int64_t g = c.attrs.get_i64("group_size", 32);
+            const int64_t m_pad = ((xq.dims[0] + 127) / 128) * 128;
+            if (g != 32 && g != 64) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.lloyd3nz_act_rescale_row@v2: group_size must be 32 or 64");
+            }
+            if (xq.rank != 2 || xq.dtype != DType::INT8 || xq.dims[0] <= 0 ||
+                xq.dims[1] <= 0 || (xq.dims[1] % g) != 0) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.lloyd3nz_act_rescale_row@v2: xq must be INT8 [M, K]");
+            }
+            if (xs.rank != 2 || xs.dtype != DType::FP32 ||
+                xs.dims[0] != (xq.dims[1] / g) || xs.dims[1] != m_pad) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.lloyd3nz_act_rescale_row@v2: xs must be FP32 [K/group_size, ceil128(M)]");
+            }
+            if (xsr.rank != 2 || xsr.dtype != DType::FP32 || xsr.dims[0] != 1 || xsr.dims[1] != m_pad) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.lloyd3nz_act_rescale_row@v2: xsr must be FP32 [1, ceil128(M)]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::INT8, {c.inputs[0].dims[0], c.inputs[0].dims[1]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
+        s.domain = "core"; s.name = "linear_lloyd3nz_i8_row"; s.since_version = 2;
+        s.min_inputs = 6; s.max_inputs = 6; s.min_outputs = 1; s.max_outputs = 1;
+        s.inputs = {
+            {"xq", dtype_bit(DType::INT8), false, false},
+            {"xs", dtype_bit(DType::FP32), false, false},
+            {"xsr", dtype_bit(DType::FP32), false, false},
+            {"w", dtype_bit(DType::LLOYD3NZ), false, false},
+            {"ws", dtype_bit(DType::FP8_E4M3), false, false},
+            {"cb", dtype_bit(DType::FP32), false, false},
+        };
+        s.outputs = {{"y", dtype_bit(DType::BF16), false, false}};
+        s.attrs = {
+            {"group_size", AttrKind::I64, false, true, int64_t{32}},
+        };
+        s.flags = OpFlags::Pure | OpFlags::HipGraphSafe;
+        s.verify = [](const OpCallView& c) -> Status {
+            const TensorDesc& xq = c.inputs[0];
+            const TensorDesc& xs = c.inputs[1];
+            const TensorDesc& xsr = c.inputs[2];
+            const TensorDesc& w = c.inputs[3];
+            const TensorDesc& ws = c.inputs[4];
+            const TensorDesc& cb = c.inputs[5];
+            const int64_t g = c.attrs.get_i64("group_size", 32);
+            if (g != 32 && g != 64) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz_i8_row@v2: group_size must be 32 or 64");
+            }
+            if (xq.rank != 2 || xq.dtype != DType::INT8 || xq.layout != LayoutKind::DenseContiguous ||
+                xq.dims[0] <= 0 || xq.dims[1] <= 0) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz_i8_row@v2: xq must be INT8 [M, K]");
+            }
+            const int64_t M = xq.dims[0];
+            const int64_t K = xq.dims[1];
+            const int64_t m_pad = ((M + 127) / 128) * 128;
+            if ((K % g) != 0 || xs.rank != 2 || xs.dtype != DType::FP32 ||
+                xs.layout != LayoutKind::DenseContiguous ||
+                xs.dims[0] != (K / g) || xs.dims[1] != m_pad) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz_i8_row@v2: xs must be FP32 [K/group_size, ceil128(M)]");
+            }
+            if (xsr.rank != 2 || xsr.dtype != DType::FP32 ||
+                xsr.layout != LayoutKind::DenseContiguous ||
+                xsr.dims[0] != 1 || xsr.dims[1] != m_pad) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz_i8_row@v2: xsr must be FP32 [1, ceil128(M)]");
+            }
+            if (w.rank != 2 || w.dtype != DType::LLOYD3NZ || w.layout != LayoutKind::PackedLloyd3NZK ||
+                w.dims[0] <= 0 || w.dims[1] != K) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz_i8_row@v2: w must be LLOYD3NZ [N, K]");
+            }
+            if (ws.rank != 2 || ws.dtype != DType::FP8_E4M3 || ws.layout != LayoutKind::DenseContiguous ||
+                ws.dims[0] != w.dims[0] || ws.dims[1] != (K / g)) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz_i8_row@v2: ws must be FP8_E4M3 [N, K/group_size]");
+            }
+            if (cb.rank != 1 || cb.dtype != DType::FP32 || cb.dims[0] != 4) {
+                return Status::error(StatusCode::VerifyFailed,
+                                     "core.linear_lloyd3nz_i8_row@v2: cb must be FP32 [4]");
+            }
+            return Status::ok();
+        };
+        s.infer_outputs = [](const OpCallView& c, std::vector<TensorDesc>& out) {
+            out.clear();
+            out.push_back(TensorDesc::make_dense(DType::BF16, {c.inputs[0].dims[0], c.inputs[3].dims[0]}));
+            return Status::ok();
+        };
+        if (Status st = registry.register_op(std::move(s)); !st) return st;
+    }
+    {
+        OpSchema s;
         s.domain = "core"; s.name = "lloyd3nz_rmsnorm_act_prep"; s.since_version = 2;
         s.min_inputs = 2; s.max_inputs = 3; s.min_outputs = 1; s.max_outputs = 1;
         s.inputs = {

@@ -996,6 +996,93 @@ void run_moe_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hip
 
 } // namespace
 
+void run_row_rescale_case(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream) {
+    constexpr int M = 8, K = 512, G = 16, XS_STRIDE = 128;
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    std::vector<int32_t> xq(M * (K / 4));
+    for (auto& w : xq) w = static_cast<int32_t>(rng());
+    std::vector<float> xs(G * XS_STRIDE, 0.0f);
+    for (int g = 0; g < G; ++g)
+        for (int m = 0; m < M; ++m) xs[g * XS_STRIDE + m] = 0.01f + 0.09f * u01(rng);
+
+    auto* d_xq = upload(xq);
+    auto* d_xs = upload(xs);
+    int32_t* d_xsr = nullptr; int32_t* d_xqr = nullptr;
+    CHECK(hipMalloc(&d_xsr, XS_STRIDE * sizeof(float)) == hipSuccess);
+    CHECK(hipMalloc(&d_xqr, M * (K / 4) * sizeof(int32_t)) == hipSuccess);
+
+    // lloyd3nz_xs_row_max
+    {
+        const OpSchema* s = opset.resolve("core", "lloyd3nz_xs_row_max", 2);
+        CHECK(s != nullptr);
+        std::vector<TensorDesc> in = {TensorDesc::make_dense(DType::FP32, {G, XS_STRIDE})};
+        std::vector<TensorDesc> out = {TensorDesc::make_dense(DType::FP32, {1, XS_STRIDE})};
+        KernelMatchQuery q; q.op_id = s->id; q.arch = "gfx1201"; q.device = DeviceType::Hip;
+        q.inputs = &in; q.outputs = &out;
+        const KernelEntry* ke = kernels.select(q, s->qualified_name());
+        CHECK(ke != nullptr);
+        if (ke) {
+            void* bufs[2] = {d_xs, d_xsr};
+            LaunchContext ctx; ctx.stream = stream; ctx.inputs = in.data();
+            ctx.num_inputs = 1; ctx.outputs = out.data(); ctx.num_outputs = 1;
+            CHECK(ke->launch(bufs, ctx).is_ok());
+        }
+    }
+    // lloyd3nz_act_rescale_row
+    {
+        const OpSchema* s = opset.resolve("core", "lloyd3nz_act_rescale_row", 2);
+        CHECK(s != nullptr);
+        AttrMap attrs; attrs.set("group_size", static_cast<int64_t>(32));
+        std::vector<TensorDesc> in = {
+            TensorDesc::make_dense(DType::INT8, {M, K}),
+            TensorDesc::make_dense(DType::FP32, {G, XS_STRIDE}),
+            TensorDesc::make_dense(DType::FP32, {1, XS_STRIDE}),
+        };
+        std::vector<TensorDesc> out = {TensorDesc::make_dense(DType::INT8, {M, K})};
+        KernelMatchQuery q; q.op_id = s->id; q.arch = "gfx1201"; q.device = DeviceType::Hip;
+        q.inputs = &in; q.outputs = &out; q.attrs = &attrs;
+        const KernelEntry* ke = kernels.select(q, s->qualified_name());
+        CHECK(ke != nullptr);
+        if (ke) {
+            void* bufs[4] = {d_xq, d_xs, d_xsr, d_xqr};
+            LaunchContext ctx; ctx.stream = stream; ctx.inputs = in.data();
+            ctx.num_inputs = 3; ctx.outputs = out.data(); ctx.num_outputs = 1; ctx.attrs = &attrs;
+            CHECK(ke->launch(bufs, ctx).is_ok());
+        }
+    }
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+
+    auto xsr = download(reinterpret_cast<float*>(d_xsr), XS_STRIDE);
+    auto xqr = download(d_xqr, M * (K / 4));
+    int xsr_err = 0, xqr_err = 0;
+    for (int m = 0; m < M; ++m) {
+        float amax = 0.0f;
+        for (int g = 0; g < G; ++g) amax = std::max(amax, xs[g * XS_STRIDE + m]);
+        xsr_err += std::abs(xsr[m] - amax) > 1e-6f;
+        for (int wi = 0; wi < K / 4; ++wi) {
+            const int k_byte = wi * 4;
+            const int g = k_byte / 32;
+            const float ratio = xs[g * XS_STRIDE + m] / amax;
+            const uint32_t w = static_cast<uint32_t>(xq[m * (K / 4) + wi]);
+            int32_t ref = 0;
+            for (int b = 0; b < 4; ++b) {
+                const int s8 = static_cast<int8_t>((w >> (b * 8)) & 0xFF);
+                const int q = static_cast<int>(std::nearbyint(std::max(-127.0f, std::min(127.0f, s8 * ratio))));
+                ref |= (q & 0xFF) << (b * 8);
+            }
+            xqr_err += (xqr[m * (K / 4) + wi] != ref);
+        }
+    }
+    std::printf("[PASS] %s row_max_err=%d rescale_err=%d\n",
+                (xsr_err == 0 && xqr_err == 0) ? "PASS" : "FAIL", xsr_err, xqr_err);
+    CHECK(xsr_err == 0 && xqr_err == 0);
+    CHECK(hipFree(d_xq) == hipSuccess);
+    CHECK(hipFree(d_xs) == hipSuccess);
+    CHECK(hipFree(d_xsr) == hipSuccess);
+    CHECK(hipFree(d_xqr) == hipSuccess);
+}
+
 int main() {
     int dev_count = 0;
     int dev = 0;
@@ -1018,6 +1105,8 @@ int main() {
     KernelRegistry kernels;
     CHECK(register_flydsl_kernels_gfx1201(opset, kernels).is_ok());
     kernels.init_modules();
+
+    run_row_rescale_case(opset, kernels, stream);
 
     // Decode GEMV: all 4 modes + smooth on/off + odd N + non-128 K (unrotated).
     run_case(opset, kernels, stream, 1, 70, 256, 32, 0, false, "flydsl_lloyd3nz_gemv_g32_bf16");

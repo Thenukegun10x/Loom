@@ -2556,6 +2556,89 @@ def make_lloyd3nz_act_quant_launcher(dtype_str: str = "bf16", rot_block: int = 1
     return launch, sample_args
 
 
+def make_lloyd3nz_xs_row_max_launcher(dtype_str: str = "bf16"):
+    """Reduce per-g32 activation scales XS [G, XS_STRIDE] -> per-row max XS_ROW [1, XS_STRIDE]."""
+    assert dtype_str == "bf16"
+    warps_per_cta = 8
+    block_size = warps_per_cta * 32
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _row_max_kernel(XS: fx.Pointer, XSR: fx.Pointer, G: fx.Int32, M: fx.Int32,
+                        XS_STRIDE: fx.Int32):
+        lane = fx.thread_idx.x & fx.Int32(31)
+        m = fx.block_idx.x * fx.Int32(warps_per_cta) + (fx.thread_idx.x // fx.Int32(32))
+        amax = fx.Float32(0.0)
+        for g in fx.range(fx.Int32(0), G, fx.Int32(1)):
+            amax = fx.max(amax, XS[g * XS_STRIDE + m])
+        amax = fx.max(amax, fx.shuffle_xor(amax, 16, width=32))
+        amax = fx.max(amax, fx.shuffle_xor(amax, 8, width=32))
+        amax = fx.max(amax, fx.shuffle_xor(amax, 4, width=32))
+        amax = fx.max(amax, fx.shuffle_xor(amax, 2, width=32))
+        amax = fx.max(amax, fx.shuffle_xor(amax, 1, width=32))
+        if (m < M) & (lane == fx.Int32(0)):
+            XSR[m] = amax
+
+    @flyc.jit
+    def launch(XS: fx.Pointer, XSR: fx.Pointer, G: fx.Int32, M: fx.Int32,
+               XS_STRIDE: fx.Int32, stream: fx.Stream = fx.Stream(None)):
+        grid_x = (M + fx.Int32(warps_per_cta - 1)) // fx.Int32(warps_per_cta)
+        _row_max_kernel(XS, XSR, G, M, XS_STRIDE).launch(
+            grid=(fx.max(grid_x, fx.Int32(1)), 1, 1),
+            block=(block_size, 1, 1), stream=stream)
+
+    def sample_args():
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        return (pf32, pf32, fx.Int32(208), fx.Int32(128), fx.Int32(128), fx.Stream(None))
+
+    return launch, sample_args
+
+
+def make_lloyd3nz_act_rescale_row_launcher(dtype_str: str = "bf16", group_size: int = 32):
+    """Rescale per-g32 INT8 activations XQ+XS to per-row INT8 XQR using XSR."""
+    assert dtype_str == "bf16"
+    assert group_size in (32, 64)
+    shift_g = 0 if group_size == 32 else 1
+    block_size = 256
+    ElemsPerIter = block_size * 4              # 1024 int8 (256 int32 words) per CTA iteration
+
+    @flyc.kernel(known_block_size=[block_size, 1, 1])
+    def _rescale_kernel(XQ: fx.Pointer, XS: fx.Pointer, XSR: fx.Pointer, XQR: fx.Pointer,
+                        K: fx.Int32, XS_STRIDE: fx.Int32):
+        m = fx.block_idx.y
+        tid = fx.thread_idx.x
+        k_w4 = _shrui_i32(K, 2)
+        xs_row = XSR[m]
+        inv_r = (xs_row > fx.Float32(0.0)).select(fx.Float32(1.0) / xs_row, fx.Float32(0.0))
+        n_iters = (K + fx.Int32(ElemsPerIter - 1)) // fx.Int32(ElemsPerIter)
+        for it in fx.range(fx.Int32(0), n_iters, fx.Int32(1)):
+            k_byte = it * fx.Int32(ElemsPerIter) + tid * fx.Int32(4)
+            if k_byte < K:
+                w_idx = k_byte >> fx.Int32(2)
+                g = k_byte >> fx.Int32(shift_g + 5)
+                ratio = XS[g * XS_STRIDE + m] * inv_r
+                w = XQ[m * k_w4 + w_idx]
+                q0 = _quant_i8_elem(fx.Float32((w & fx.Int32(0xFF)) ^ fx.Int32(0x80)) - fx.Float32(128.0), ratio)
+                q1 = _quant_i8_elem(fx.Float32(((w >> fx.Int32(8)) & fx.Int32(0xFF)) ^ fx.Int32(0x80)) - fx.Float32(128.0), ratio)
+                q2 = _quant_i8_elem(fx.Float32(((w >> fx.Int32(16)) & fx.Int32(0xFF)) ^ fx.Int32(0x80)) - fx.Float32(128.0), ratio)
+                q3 = _quant_i8_elem(fx.Float32(((w >> fx.Int32(24)) & fx.Int32(0xFF)) ^ fx.Int32(0x80)) - fx.Float32(128.0), ratio)
+                XQR[m * k_w4 + w_idx] = _pack_4_i8(q0, q1, q2, q3)
+
+    @flyc.jit
+    def launch(XQ: fx.Pointer, XS: fx.Pointer, XSR: fx.Pointer, XQR: fx.Pointer,
+               M: fx.Int32, K: fx.Int32, XS_STRIDE: fx.Int32,
+               stream: fx.Stream = fx.Stream(None)):
+        _rescale_kernel(XQ, XS, XSR, XQR, K, XS_STRIDE).launch(
+            grid=(fx.Int32(1), fx.max(M, fx.Int32(1)), 1),
+            block=(block_size, 1, 1), stream=stream)
+
+    def sample_args():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        return (pi32, pf32, pf32, pi32, fx.Int32(128), fx.Int32(2048), fx.Int32(128), fx.Stream(None))
+
+    return launch, sample_args
+
+
 def make_lloyd3nz_linear_wmma_i8_launcher(dtype_str: str = "bf16", group_size: int = 32,
                                           bm: int = 128, bn: int = 64, bk: int = 64):
     """RDNA4 INT8 WMMA (wmma_i32_16x16x16_iu8) prefill kernel for LLOYD3NZ.
@@ -2853,6 +2936,220 @@ def make_lloyd3nz_linear_wmma_i8_launcher(dtype_str: str = "bf16", group_size: i
             fx.Int32(128), fx.Int32(64), fx.Int32(2048), fx.Int32(128),
             fx.Stream(None),
         )
+
+    return launch, sample_args
+
+
+def make_lloyd3nz_linear_wmma_i8_row_launcher(dtype_str: str = "bf16", group_size: int = 32,
+                                              bm: int = 128, bn: int = 128, bk: int = 64):
+    """Row-scaled INT8 WMMA prefill for LLOYD3NZ: no per-g32 accumulator flush.
+
+    Folds per-g32 activation scales into per-row XSR[m] = max_g XS[g,m] and
+    per-g32 weight scales into per-row WSR[n] = cb_scale * max_g |WS[n,g]| by
+    requantizing XQ and the LUT-decoded weights on the fly. One i32 WMMA
+    accumulator runs over the entire K; epilogue multiplies by XSR[m]*WSR[n].
+    """
+    assert dtype_str == "bf16"
+    assert group_size in (32, 64)
+    assert bm == 128 and bn in (64, 128) and bk == 64
+    BM, BN, BK = bm, bn, bk
+    REG_M = 2
+    REG_N = 2
+    WAVES_M = BM // (REG_M * 16)
+    WAVES_N = BN // (REG_N * 16)
+    NTHR = WAVES_M * WAVES_N * 32
+    assert NTHR <= 512
+    A_TPR = NTHR // BM
+    assert A_TPR in (2, 4)
+    A_V4_PER_ROW = BK // 16
+    A_VECS = A_V4_PER_ROW // A_TPR
+    assert A_VECS >= 1
+    B_THREADS = NTHR // BN
+    assert B_THREADS == 4
+    A_STRIDE = BK // 4 + 2
+    B_STRIDE = BK // 4 + 2
+    A_BUF = BM * A_STRIDE
+    B_BUF = BN * B_STRIDE
+    GROUPS_PER_TILE = BK // group_size
+    K16_PER_TILE = BK // 16
+    shift_g = 0 if group_size == 32 else 1
+
+    @fx.struct
+    class RowShared:
+        a_lds: fx.Array[fx.Int32, 2 * A_BUF, 16]
+        b_lds: fx.Array[fx.Int32, 2 * B_BUF, 16]
+        wsmax_lds: fx.Array[fx.Float32, BN, 16]
+
+    @flyc.kernel(known_block_size=[NTHR, 1, 1])
+    def _row_kernel(
+        XQ: fx.Pointer, XS: fx.Pointer, XSR: fx.Pointer,
+        W: fx.Pointer, WS: fx.Pointer, CB: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32, XS_STRIDE: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        wave = _shrui_i32(tid, 5)
+        lane = tid & fx.Int32(31)
+        wave_m = wave // fx.Int32(WAVES_N)
+        wave_n = wave % fx.Int32(WAVES_N)
+        lg = _shrui_i32(lane, 4)
+        lw = lane & fx.Int32(15)
+        m_base = fx.block_idx.y * fx.Int32(BM)
+        n_base = fx.block_idx.x * fx.Int32(BN)
+        wm_off = wave_m * fx.Int32(REG_M * 16)
+        wn_off = wave_n * fx.Int32(REG_N * 16)
+
+        smem = fx.SharedAllocator().allocate(RowShared).peek()
+        a_lds, b_lds, wsmax_lds = smem.a_lds, smem.b_lds, smem.wsmax_lds
+
+        c0, c1, c2, c3 = CB[0], CB[1], CB[2], CB[3]
+        cmax = fx.max(fx.max(c0, c1), fx.max(c2, c3))
+        zf = fx.Float32(0.0)
+        z = fx.Int32(0)
+        cb_scale = (cmax > zf).select(cmax * fx.Float32(1.0 / 127.0), fx.Float32(1.0))
+        inv_cb = (cmax > zf).select(fx.Float32(127.0) / cmax, zf)
+        q0 = _roundeven(fx.min(fx.max(c0 * inv_cb, zf), fx.Float32(127.0))).to(fx.Int32)
+        q1 = _roundeven(fx.min(fx.max(c1 * inv_cb, zf), fx.Float32(127.0))).to(fx.Int32)
+        q2 = _roundeven(fx.min(fx.max(c2 * inv_cb, zf), fx.Float32(127.0))).to(fx.Int32)
+        q3 = _roundeven(fx.min(fx.max(c3 * inv_cb, zf), fx.Float32(127.0))).to(fx.Int32)
+
+        k_w4 = _shrui_i32(K, 2)
+        k_v4 = _shrui_i32(K, 4)
+        G_total = K // fx.Int32(group_size)
+        w_row_words = (K // fx.Int32(32)) * fx.Int32(3)
+        k_tiles = K // fx.Int32(BK)
+
+        # Per-row weight scale max_g |WS[n,g]|
+        ws_row = tid // fx.Int32(4)
+        ws_part = tid % fx.Int32(4)
+        nr_ws = fx.min(n_base + ws_row, N - fx.Int32(1))
+        ws_peak = zf
+        for g in fx.range(ws_part, G_total, fx.Int32(4)):
+            ws_peak = fx.max(ws_peak, fmath.absf(_load_e4m3_f32(WS, nr_ws * G_total + g)))
+        ws_peak = fx.max(ws_peak, fx.shuffle_xor(ws_peak, 1, width=4))
+        ws_peak = fx.max(ws_peak, fx.shuffle_xor(ws_peak, 2, width=4))
+        wsmax_lds[ws_row] = ws_peak
+        _wg_barrier()
+
+        xq_t = fx.rocdl.make_buffer_tensor(fx.make_view(XQ, fx.make_layout(M * k_w4, 1)))
+        xq_d = fx.logical_divide(xq_t, fx.make_layout(4, 1))
+        a_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(0), 32)
+
+        r_a = tid // fx.Int32(A_TPR)
+        a_c_v4 = (tid % fx.Int32(A_TPR)) * fx.Int32(A_VECS)
+        m_max = M - fx.Int32(1)
+        r_a_glob = fx.min(m_base + r_a, m_max)
+        a_v4_row = r_a_glob * k_v4 + a_c_v4
+
+        b_r = tid // fx.Int32(B_THREADS)
+        b_part = tid % fx.Int32(B_THREADS)
+        b_chunk = _shrui_i32(b_part, 1)
+        b_half = b_part & fx.Int32(1)
+        n_max = N - fx.Int32(1)
+        nr_glob = fx.min(n_base + b_r, n_max)
+        w_tile_base = nr_glob * w_row_words + b_chunk * fx.Int32(3)
+
+        m3 = fx.Int32(0x03030303)
+        m1 = fx.Int32(0x01010101)
+        z = fx.Int32(0)
+        zero_i8 = fx.Vector.from_elements([z] * 8, fx.Int32)
+
+        def _load_store_a(kt_load, stage):
+            av = _load_vec(a_atom, 4, fx.Int32, xq_d, a_v4_row + kt_load * fx.Int32(A_V4_PER_ROW))
+            a_base = a_lds.ptr + stage * fx.Int32(A_BUF) + r_a * fx.Int32(A_STRIDE) + a_c_v4 * fx.Int32(4)
+            for vi in range_constexpr(4):
+                (a_base + fx.Int32(vi)).store(av[vi].ir_value())
+
+        def _load_store_b(kt_load, stage):
+            mw = W[w_tile_base + kt_load * fx.Int32(6) + b_half]
+            w2 = W[w_tile_base + kt_load * fx.Int32(6) + fx.Int32(2)]
+            g_w = kt_load * fx.Int32(GROUPS_PER_TILE) + b_chunk
+            wsmax = wsmax_lds[b_r]
+            inv_ws = (wsmax > zf).select(fx.Float32(1.0) / wsmax, zf)
+            fac = _load_e4m3_f32(WS, nr_glob * G_total + g_w) * inv_ws
+            p0 = _quant_i8_elem(fx.Float32(q0), fac)
+            p1 = _quant_i8_elem(fx.Float32(q1), fac)
+            p2 = _quant_i8_elem(fx.Float32(q2), fac)
+            p3 = _quant_i8_elem(fx.Float32(q3), fac)
+            qpos = p0 | (p1 << fx.Int32(8)) | (p2 << fx.Int32(16)) | (p3 << fx.Int32(24))
+            qneg = ((fx.Int32(0) - p0) & fx.Int32(0xFF)) | \
+                   (((fx.Int32(0) - p1) & fx.Int32(0xFF)) << fx.Int32(8)) | \
+                   (((fx.Int32(0) - p2) & fx.Int32(0xFF)) << fx.Int32(16)) | \
+                   (((fx.Int32(0) - p3) & fx.Int32(0xFF)) << fx.Int32(24))
+            words = []
+            for ql in range_constexpr(4):
+                m4 = (_shrui_i32(mw, ql * 2) & m3) if ql > 0 else (mw & m3)
+                s4 = _shrui_i32(w2, b_half * fx.Int32(4) + fx.Int32(ql)) & m1
+                words.append(_perm_b32(qneg, qpos, m4 | (s4 << fx.Int32(2))))
+            b_base = b_lds.ptr + stage * fx.Int32(B_BUF) + b_r * fx.Int32(B_STRIDE) + b_part * fx.Int32(4)
+            b_base.store(fx.Vector.from_elements(words, fx.Int32).ir_value())
+
+        def _run_mma(stage, st):
+            a_base = a_lds.ptr + stage * fx.Int32(A_BUF)
+            b_base = b_lds.ptr + stage * fx.Int32(B_BUF)
+            t00, t01, t10, t11 = st
+            for ki in range_constexpr(K16_PER_TILE):
+                col = fx.Int32(ki * 4) + lg * fx.Int32(2)
+                af0 = (a_base + (wm_off + lw) * fx.Int32(A_STRIDE) + col).load(fx.Int32x2)
+                af1 = (a_base + (wm_off + fx.Int32(16) + lw) * fx.Int32(A_STRIDE) + col).load(fx.Int32x2)
+                bf0 = (b_base + (wn_off + lw) * fx.Int32(B_STRIDE) + col).load(fx.Int32x2)
+                bf1 = (b_base + (wn_off + fx.Int32(16) + lw) * fx.Int32(B_STRIDE) + col).load(fx.Int32x2)
+                t00 = _wmma_i8(af0, bf0, t00)
+                t01 = _wmma_i8(af0, bf1, t01)
+                t10 = _wmma_i8(af1, bf0, t10)
+                t11 = _wmma_i8(af1, bf1, t11)
+            return [t00, t01, t10, t11]
+
+        def _tile_body(kt, st):
+            stage = kt & fx.Int32(1)
+            kt_load = fx.min(kt + fx.Int32(1), k_tiles - fx.Int32(1))
+            _load_store_a(kt_load, stage ^ fx.Int32(1))
+            _load_store_b(kt_load, stage ^ fx.Int32(1))
+            out = _run_mma(stage, st)
+            _wg_barrier()
+            return out
+
+        _load_store_a(z, z)
+        _load_store_b(z, z)
+        _wg_barrier()
+
+        init_v = [zero_i8 for _ in range_constexpr(REG_M * REG_N)]
+        acc = _scf_for_vecs(z, k_tiles, fx.Int32(1), init_v, _tile_body)
+
+        for r in range_constexpr(REG_M):
+            mr_base = m_base + wm_off + fx.Int32(r * 16) + lg * fx.Int32(8)
+            for c in range_constexpr(REG_N):
+                nr = n_base + wn_off + fx.Int32(c * 16) + lw
+                in_n = nr < N
+                wsr = wsmax_lds[wn_off + fx.Int32(c * 16) + lw] * cb_scale
+                av = acc[r * REG_N + c]
+                for ev in range_constexpr(8):
+                    mr = mr_base + fx.Int32(ev)
+                    xs_e = XSR[fx.min(mr, m_max)]
+                    scale = xs_e * wsr * in_n.select(fx.Float32(1.0), zf)
+                    _scf_if_do(mr < M, lambda m_i=mr, v=av[ev], s=scale, n_i=nr:
+                               Y.__setitem__(m_i * N + n_i, (_i32_to_f32(v) * s).to(fx.BFloat16)))
+
+    @flyc.jit
+    def launch(
+        XQ: fx.Pointer, XS: fx.Pointer, XSR: fx.Pointer,
+        W: fx.Pointer, WS: fx.Pointer, CB: fx.Pointer, Y: fx.Pointer,
+        M: fx.Int32, N: fx.Int32, K: fx.Int32, XS_STRIDE: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        gx = (N + fx.Int32(BN - 1)) // fx.Int32(BN)
+        gy = (M + fx.Int32(BM - 1)) // fx.Int32(BM)
+        _row_kernel(XQ, XS, XSR, W, WS, CB, Y, M, N, K, XS_STRIDE).launch(
+            grid=(fx.max(gx, fx.Int32(1)), fx.max(gy, fx.Int32(1)), 1),
+            block=(NTHR, 1, 1), stream=stream)
+
+    def sample_args():
+        pi32 = flyc.from_c_void_p(fx.Int32, None, assumed_align=16)
+        pf32 = flyc.from_c_void_p(fx.Float32, None, assumed_align=16)
+        pi8 = flyc.from_c_void_p(fx.Int8, None, assumed_align=16)
+        pbf = flyc.from_c_void_p(fx.BFloat16, None, assumed_align=16)
+        return (pi32, pf32, pf32, pi32, pi8, pf32, pbf,
+                fx.Int32(128), fx.Int32(128), fx.Int32(2048), fx.Int32(128),
+                fx.Stream(None))
 
     return launch, sample_args
 
