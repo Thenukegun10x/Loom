@@ -15,11 +15,12 @@
 - **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`346` manifest kernel entries).
 - **Zero-runtime-Python execution:** `loom_run` and `loom_serve` are standalone statically-linked (`/MT`) binaries (~4.4–4.6 MB). No Python, FlyDSL, or VC++ Redistributable required at runtime — only `amdhip64_7.dll` (bundled in the release ZIP or from ROCm 7.2) and the AMD GPU driver.
 - **Single-file `.loom` models:** Metadata, tensor index, quant descriptors, tokenizer, chat template, and aligned tensor data in one file.
-- **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation), grouped INT4 W4A8 kernels, and lossless NVFP4 MoE kernels (BF16 WMMA prefill + decode), plus vectorized INT8 MoE and quantized LM head paths.
+- **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation), grouped INT4 W4A8 kernels, **INT3 (`INT3-G32`/`INT3-G64`, LLOYD3NZ)** with optional streaming smooth calibration (`loom_pack --quant int3_g32 --calibrate <corpus>`), mixed per-projection expert dtypes, and lossless NVFP4 MoE kernels (BF16 WMMA prefill + decode), plus vectorized INT8 MoE and quantized LM head paths.
 - **MoE expert offloading & GPU-managed paging:** Offload routed experts to pinned host RAM with a configurable VRAM cache (`--expert-cache-gb`), optional pinned input embeddings (`--offload-embeddings`), mapped zero-bounce H2D DMA, and single-graph **halving-LFU (`hl=32`, LRU tie-break)** GPU-side paging (`gpu_paging=1`).
 - **LES (Look-ahead Expert Prefetch):** Speculative next-layer expert prefetching overlapped behind layer compute and auto-tuned against PCIe H2D bandwidth, compute shadow, and online hit precision (see [Expert offloading & LES](#expert-offloading--les-look-ahead-expert-prefetch)).
 - **HIP Graph decode:** Static graph capture/replay for decode; chunked prefill with padded-tail graph reuse.
 - **Built-in serving:** OpenAI Responses-compatible HTTP/SSE server with native tool-call rendering, parsing, streaming hold-back, and reasoning/answer splitting for **Dory2.0-4B**, **LFM2/LFM2.5**, **LFM3-VL/Omni**, **Inkling-2-Mini**, **Muse Glimmer 1.5** (`to=self` reasoning, commentary, `<atem:function_calls>`, reasoning effort), and MiniCPM5/ChatML models, plus hybrid prefix caching (in-memory checkpoints + host-RAM multi-slot LRU + `LOOMKV02` disk cache).
+- **Muse Glimmer 1.5 support (30B INT3):** 52-layer hybrid decoder (`39` sliding-window-2048 layers + `13` full-attention layers, GQA `32` query / `2` KV heads, `D=128`, centered RMSNorm, weightless Q/K norm, gated attention, per-layer RoPE/NoPE, final logit softcap `20`). Packed to a calibrated `INT3-G32` `.loom` (`~12.76 GiB`, INT4 `lm_head`), with hybrid SWA KV rings (`BF16` or `INT8`), in-VRAM prefix reuse, optional resident DFlash2 draft, Muse chat template (`to=self` reasoning/commentary, `<atem:function_calls>` tool calls, reasoning effort), and `--offload-embeddings` to pin the 2.5 GiB embedding table to RAM on 16 GB cards.
 - **Dory2.0-4B support:** NVIDIA Nemotron Labs looped hybrid Gated DeltaProduct (GDP) + attention model (`14` input / `24` shared recurrent loops / `14` output layers, default `K=4` loops, NoPE, `relu2`, GQA-3 `D=128` + GDP `DK=64`/`DV=32`/`m=3`). Packed to an INT8 `.loom` (`~4.38 GiB`), with `--loops`, `--last-loop` shared recurrent KV, fused loop-conditioning/adapter and GDP kernels, and optional self-speculative `loop_draft` MTP (`--draft-loops`/`--draft-cap`; typically slower than AR).
 - **LFM2.5-8B-A1B + DSpark:** Hybrid shortconv (`K=3`) + attention (`D=64`) MoE (`lfm2_moe`), INT8 attn/dense/conv/`lm_head`, INT4 `g32/r128` experts, companion DSpark draft (`rope_interleaved=true`), `D=64` split-KV WMMA attention (`M=2..15`), and dynamic `rem=1/2/4` streaming grouped MoE kernels (`fastgrp`, `cache_mod=3`) reaching `97.4%` of `hipMemcpy` peak (`489.8 GB/s` GU, `548.5 GB/s` DN) while keeping `M>=16` prefill at `~10k tok/s`.
 - **Inkling-2-Mini support:** Looped transformer with resident NVFP4 `L0–19` experts (`96×128` BF16 WMMA prefill, packed-scale metadata hoisting, `v_bfi_b32` decode, optional opt-in `LOOM_NVFP4_FP8_WMMA=1`), offloaded INT8 `L20–23` epilogue with double-buffered layer-major group-staged prefill, **zero-copy AVX-512 `--cpu-miss`** expert compute, **DFlare MTP (`inkling2_loop_mtp`)** speculative decoding, Attention Residuals, MessageGate, fused shortconv (`M=1..16`), GQA-3 Split-K SDPA, and `g32_fp16` INT8 KV cache validated cleanly up to **128k (`131,072` max-seq)**.
@@ -34,6 +35,7 @@
 |---|---|---|---|---|
 | **Dory2.0-4B** | Looped hybrid GDP + attention (`14` input / `24` shared recurrent / `14` output layers, `K=1..8` loops, NoPE, GQA-3 `D=128`) | `dory2.0-4b-int8.loom` (~4.38 GiB) | Optional self-speculative `loop_draft` MTP (`--draft-loops`/`--draft-cap`, drafts at 1 loop, verifies at `K`; typically slower than AR) | Tested (AR `K=1..4`, `--last-loop`, `loop_draft`, tool calls) |
 | **LFM2.5-8B-A1B** | LFM2 MoE hybrid (`18` shortconv `K=3` / `6` attn `D=64`, `E=32` top-4) | `lfm2.5-8b-a1b-i4-lmh8.loom` (~5.22 GiB) + `lfm2.5-8b-a1b-dspark-i8.loom` (~344 MiB) | Companion DSpark draft (`--draft`, `rope_interleaved=true`) | Tested (AR + DSpark, BF16 KV, tool calls) |
+| **Muse Glimmer 1.5 (30B)** | Muse Glimmer hybrid text decoder (`52` layers: `39` sliding-window-2048 + `13` full attention, GQA 32/2 `D=128`, centered RMSNorm, weightless Q/K norm, gated attention, per-layer RoPE/NoPE) | `muse-glimmer-1.5-30b-int3-g32-calibrated.loom` (~12.76 GiB) + optional `muse-glimmer-1.5-30b-dflash2-i4.loom` (~1.6 GiB) | Optional resident DFlash2 draft (`--draft`, chain verify; disabled prefix reuse) | Tested (INT3-G32, BF16/INT8 hybrid SWA KV, prefix reuse, DFlash2, tool calls) |
 | **Zaya-1.5-8B** | Zaya decoder (CCA + router EDA + top-1 MoE) | `zaya-1.5-8b-mtp-i8.loom` (~10.0 GiB) or `zaya-1.5-8b-ar-i8.loom` (~9.3 GiB) | Built-in single-forward diffusion (16-row canvas, 8 verify rows) | Tested (AR + MTP) |
 | **Inkling-2-Mini** | Looped MoE transformer (NVFP4 `L0–19`, INT8 `L20–23`, AttnRes, MessageGate, shortconv) | `inkling-2-mini-nvfp4-rwht-packed.loom` (~16.0–16.5 GiB; experts/embed offloaded) | Built-in DFlare MTP (`inkling2_loop_mtp`, GPU `dflare_emb_i8` + Markov step) | Tested (16 GB VRAM w/ offload, `--cpu-miss`, 128k INT8 KV, tool calls) |
 | **MiniCPM5-15B-A2.5B** | Generic Llama-style MoE decoder (RMSNorm, RoPE, GQA, SwiGLU) | `minicpm5-15b-a2.5b-i4.loom` (~8.7 GiB) + `minicpm5-15b-a2.5b-dspark-i8.loom` (~441 MiB) | Optional companion DSpark draft (`--draft`) | Tested (AR + DSpark) |
@@ -41,7 +43,7 @@
 | **LFM3-VL-2B** | LFM3 tri-hybrid text backbone (13 conv / 6 full / 5 sliding attention, sandwich norms, tied 128k embeddings) | `lfm3-vl-2b-i8.loom` (~2.1 GiB) + `lfm3-vl-2b-dflash2-vl-i8.loom` (~386 MiB) | Companion DFlash2 draft (`--draft`, tree verify + BF16 WMMA Split-K) | Tested (AR + INT8 KV + DFlash2 up to 128k+, tool calls) |
 | **LFM3-Omni-2B** | LFM3 tri-hybrid text + hybrid vision tower + LFM2 audio encoder + depth decoder + LiquidCodec 24 kHz | `lfm3-omni-2b.loom` + `.vloom` (~361 MiB) + `.aloom` (~615 MiB) (BF16 trio) | AR (text/vision/audio in/out) | Tested (E2E vision, STT, closed-loop TTS→STT, tool calls) |
 
-Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the eight models above are validated.
+Other Llama/Qwen-style dense or MoE checkpoints matching the generic decoder's metadata and tensor layout can also run, though only the nine models above are validated.
 
 ---
 
@@ -181,6 +183,53 @@ Dory2-specific CLI flags (accepted by both `loom_run` and `loom_serve`):
 ```
 
 Serving includes the native Dory2 chat template (`# Tools` / `<tools><function=...><parameter=...>`, `<|im_start|>` turns, thinking enabled by default, strips history thinking before the last user message, accepts `developer` as a system role), the `dory2` sampling preset (`temp 1.0`, `top_p 0.95`), and multi-turn prefix caching (system+tools and pre-generation history checkpoints).
+
+---
+
+## Quick start: Muse Glimmer 1.5-30B (INT3-G32, hybrid SWA, 16 GB friendly)
+
+Muse Glimmer 1.5 is a 30B hybrid text decoder: `52` layers with `39` sliding-window-2048 layers and `13` full-attention layers, GQA `32` query / `2` KV heads, `D=128`, centered RMSNorm, weightless Q/K norm, elementwise gated attention, per-layer RoPE theta `500000`/NoPE on full layers, final logit softcap `20`, and 202k untied embeddings. Loom packs it to calibrated `INT3-G32` weights (`~12.76 GiB`) with a hybrid SWA KV ring cache; the untied embedding table is `~2.5 GiB`, so on a 16 GB card use `--offload-embeddings` to pin it in RAM and avoid WDDM spilling.
+
+### 1. Pack the Hugging Face checkpoint (text-only)
+
+```powershell
+.\build\windows-release\loom_pack.exe `
+  --model-dir "G:\Models Hip Inference\Muse-Flimmer-1-5-30B" `
+  --out "G:\Models Hip Inference\Muse-Flimmer-1-5-30B\muse-glimmer-1.5-30b-int3-g32-calibrated.loom" `
+  --quant int3_g32 --lm-head-dtype int4 --skip-vision `
+  --calibrate "G:\Models Hip Inference\Muse-Flimmer-1-5-30B\README.md" `
+  --calib-tokens 1024 --calib-seq-len 512 `
+  --embed-tokenizer --no-checksums --name "Muse Glimmer 1.5-30B"
+```
+
+- `--quant int3_g32` selects INT3-G32 (LLOYD3NZ) for attention and dense MLP projections, keeping norms/embeddings dense; `--lm-head-dtype int4` keeps the 202k `lm_head` small. Use `--calib-out <dir>` to also dump `.smooth.bin` files and `rules_calibrated.json`; omit `--calibrate` for an uncalibrated pack.
+- `--skip-vision` excludes vision/projector tensors (text-only runtime; the vision tower is not wired yet). The tokenizer/chat template (`generate_config` extra EOS, Muse `<|eot|>`) are embedded via `--embed-tokenizer`.
+
+### 2. Generate text
+
+```powershell
+.\build\windows-release\loom_run.exe `
+  --model "G:\Models Hip Inference\Muse-Flimmer-1-5-30B\muse-glimmer-1.5-30b-int3-g32-calibrated.loom" `
+  --offload-embeddings --kv-dtype int8 --max-seq 4096 --chunk-size 1024 `
+  --prompt "The capital of France is" --max-new 32 --temperature 0
+```
+
+Muse-specific options and behavior:
+- `--offload-embeddings` pins `model.language_model.embed_tokens.weight` (`2,565 MiB`) in pinned host RAM; on 16 GB cards this is required for long prompts (without it, BF16-KV decode spilled on a 1.8k-token prompt).
+- `--kv-dtype int8` uses the hybrid SWA INT8 ring cache (`89.8 MiB` vs `169.0 MiB` BF16 at `max-seq 4096`) and is much faster for long-context decode than BF16 KV on this path (`44.65` vs `23.78 tok/s` at 1.8k context). Both dtypes work; `--max-seq 262144` is supported for long context.
+- `--draft "G:\Models Hip Inference\Muse-Flimmer-1-5-30B\muse-glimmer-1.5-30b-dflash2-i4.loom"` enables the resident DFlash2 draft companion (5-layer, block-16, taps `1,13,25,37,49`); it disables Muse in-VRAM prefix reuse while loaded.
+- Multi-turn prefix reuse is automatic in-process (`muse_ckpts` live SWA ring + host RAM ring snapshots at prompt/hinted boundaries); `--prefix-cache <path>` disk cache is not supported for Muse. Set `LOOM_PREFIX_DEBUG=1` to trace reuse.
+- `LOOM_MUSE_ROW_SCALE=1` opts into row-scaled INT3 WMMA prefill without per-g32 flushes (default is exact per-g32); `LOOM_LLOYD3NZ_I8=0` disables the native INT8 WMMA LLOYD3NZ prefill path and falls back to BF16 WMMA LUT (exact BF16 parity).
+
+### 3. Serve over HTTP
+
+```powershell
+.\build\windows-release\loom_serve.exe `
+  --model "G:\Models Hip Inference\Muse-Flimmer-1-5-30B\muse-glimmer-1.5-30b-int3-g32-calibrated.loom" `
+  --offload-embeddings --kv-dtype int8 --max-seq 262144 --chunk-size 1024 --port 8000
+```
+
+Serving includes the native Muse chat template (`<|start|>` / `role[ to=recipient]` / `<|message|>` / `<|eot|>`, `to=self` reasoning, commentary/user recipients, reasoning strength from `reasoning.effort`, `<atem:function_calls>` tool definitions/calls), the `muse-glimmer` sampling preset, Muse segment routing for streaming and non-streaming responses (reasoning to self, text to commentary/user, tool calls as `function_call` items), and extra EOS (`<|eot|>`) merging on existing packs.
 
 ---
 
@@ -414,6 +463,23 @@ One multimodal Hugging Face checkpoint can be split into a text backbone plus UU
 
 RX 9070 XT (`gfx1201`), greedy (`--temperature 0`), sequential runs with no competing GPU processes.
 
+### Muse Glimmer 1.5-30B (`muse-glimmer-1.5-30b-int3-g32-calibrated.loom`, `--offload-embeddings`, greedy)
+
+Measured with `--max-seq 4096 --chunk-size 1024`; **short chat** = 157-token Muse chat prompt (`The capital of France is`, 32 new tokens), **1.8k raw** = 1,780-token raw prompt (32 new tokens, `--ignore-eos`).
+
+| Workload | Prefill | Decode | KV / Notes |
+|---|---:|---:|---:|
+| Short chat, AR BF16 KV | `157` tok `198.9 ms` (`789.2 tok/s`) | `41.98 tok/s` (`23.82 ms/tok`) | `169.0 MiB` KV, load `10.23 GB` (embed pinned `2,565 MiB`) |
+| Short chat, AR INT8 KV | `157` tok `198.0 ms` (`793.0 tok/s`) | **`45.29 tok/s`** (`22.08 ms/tok`) | `89.8 MiB` KV |
+| Short chat, DFlash2 draft + BF16 KV | `157` tok `160.8 ms` (`976.6 tok/s`) | **`54.49 tok/s`** (`18.35 ms/tok`) | `3.00 tok/round`, `20.0%` accept (`48/240`), draft `14.07 ms` / verify `58.18 ms` per round (`16` rounds) |
+| 1.8k raw, AR INT8 KV | `1,780` tok `1,228.7 ms` (`1,448.7 tok/s`) | **`44.65 tok/s`** (`22.40 ms/tok`) | `89.8 MiB` KV |
+| 1.8k raw, AR BF16 KV | `1,780` tok `1,225.4 ms` (`1,452.6 tok/s`) | `23.78 tok/s` (`42.05 ms/tok`) | BF16 long-context decode slower than INT8 path |
+| Long-context `loom_serve` prefix-cache hits (~`239k` ctx) | `34-290` new tok `581-1,258 ms` (`56.9-230.5 tok/s`) | **`31.7-32.2 tok/s`** (`74-257` out tok) | `4` observed serve requests, `~239k` cached input tokens; hybrid SWA prefix reuse |
+
+- Model load with `--offload-embeddings` is `~2.1-2.5 s` for `1,668` tensors (`10.23 GB`); embedding table pinned to RAM saves `2,565 MiB` VRAM. Without `--offload-embeddings`, weights load `12.74 GB` and long-prompt BF16-KV decode spilled (`12.27` vs `23.78 tok/s`).
+- Hybrid SWA KV at `max-seq 4096` is `169.0 MiB` (BF16) or `89.8 MiB` (INT8); the `39` sliding-window layers use fixed rings (`ring_cap=3072`) while the `13` full-attention layers scale with context.
+- DFlash2 draft acceptance varies by prompt (`20%` on the short freeform chat prompt above); the draft still runs ~`1.3x` faster than BF16 AR there, but verify dominates (`58 ms/round`). Compare against AR INT8 (`45.3 tok/s`) before enabling `--draft`, and remember the draft disables Muse in-VRAM prefix reuse.
+
 ### Dory2.0-4B (`dory2.0-4b-int8.loom`, BF16 KV, greedy, `--max-seq 4096 --chunk-size 1024`)
 
 Measured with a **321-token raw prompt** and 64 new tokens (`--ignore-eos`):
@@ -574,6 +640,15 @@ Closed-loop TTS → STT round-trip matches verbatim on tested prompts (e.g., `"T
 - **Audio output (`.aloom`):** `modalities: ["audio"]` runs the 3-layer bidirectional depth decoder (`MaskGIT [4,4,4]`, `temp=0.4`, `top_k=64`, `rep_penalty=1.2`) and 8-layer `LiquidCodec` 24 kHz WAV decoder. Interleaved text+speech (`<|mixed_start|>`) and streaming audio chunks are not wired yet.
 - **Quantized companions:** `loom_pack` supports `--vision-quant` / `--audio-quant` for `.vloom`/`.aloom`, while runtime execution currently validates the matching BF16 trio.
 
+### Muse Glimmer 1.5 alpha
+- **Text-only packing:** vision/video tower and projector tensors are excluded with `--skip-vision`; multimodal Muse execution is not wired yet (`muse-glimmer-1.5-30b-int3-g32-calibrated.loom` is text-only even though `vision.*` metadata is recorded).
+- **Embedding table size:** untied `embed_tokens` is `2,565 MiB` (202k x 6656 BF16). On 16 GB cards pass `--offload-embeddings` to pin it in RAM; filtered loading skips DATA CRC32C verification.
+- **KV cache / context:** `39` sliding-window-2048 layers use fixed ring slots (`ring_cap=sliding_window + max_step`); the `13` full-attention layers allocate `max_seq` capacity. `--kv-dtype bf16` and `--kv-dtype int8` are supported; INT8 is recommended for long context (`89.8 MiB` vs `169.0 MiB` at `max-seq 4096`, and ~`1.9x` faster decode at 1.8k context).
+- **Prefix reuse:** in-process hybrid SWA prefix reuse (live ring resume or host-RAM ring snapshots) is automatic; disk `--prefix-cache` is not supported for Muse yet. Reuse is disabled while a draft companion is loaded.
+- **DFlash2 draft:** optional resident draft (`muse-glimmer-1.5-30b-dflash2-i4.loom`) with chain verify and host-pinned embeddings; acceptance is workload-dependent (`20%` on the short chat prompt measured here) and it adds `~1.6 GiB` VRAM plus a prefix-reuse tradeoff.
+- **Packing/INT3:** `INT3-G32` requires calibrated smooth vectors for best quality; `loom_pack --quant int3_g32 --calibrate <corpus.txt>` runs native C++ streaming calibration (supports Muse nested `model.language_model.*` names, centered RMSNorm, weightless Q/K norm, gated attention, per-layer RoPE/NoPE). `LOOM_MUSE_ROW_SCALE=1` is opt-in row-scaled INT3 WMMA prefill; default is exact per-g32.
+- **Validation:** unit coverage in `test_chat_template` (Muse template/tool parsing), `test_loom_pack_cli` (Muse INT3 calibrated pack), `test_kv_cache` (ring/INT8 KV), and `test_lloyd3nz`; plus coherent generation on the packed 30B checkpoint. A full Hugging Face logit/eval suite is not automated.
+
 ### General
 - `.loom` packing uses streaming CPU quantization; large INT8 packs take tens of seconds.
 - Some non-Zaya/legacy paths still rely on BF16 or INT4 W4A8 kernels and have separate tuning gaps (see `docs/SLOW_KERNELS_CHECKLIST.md`).
@@ -588,7 +663,7 @@ ctest --preset windows-release --output-on-failure
 
 # Targeted unit/GPU tests
 ctest --test-dir build\windows-release --output-on-failure `
-  -R "test_tokenizer|test_chat_template|test_sampler|test_loom_pack_cli|test_loom_container|test_flydsl_gpu|test_linear_i8_w8a8|test_moe_v2|test_dory2_gdp|test_dory2_ops|test_dory2_sdpa_g3|test_dflash2_gpu|test_lfm3_vision|test_lfm3_audio|test_lfm3_audio_out"
+  -R "test_tokenizer|test_chat_template|test_sampler|test_loom_pack_cli|test_loom_container|test_lloyd3nz|test_lloyd3nz_quant|test_flydsl_gpu|test_linear_i8_w8a8|test_moe_v2|test_dory2_gdp|test_dory2_ops|test_dory2_sdpa_g3|test_dflash2_gpu|test_lfm3_vision|test_lfm3_audio|test_lfm3_audio_out"
 ```
 
 Parity scripts live in `tests/parity/`.
