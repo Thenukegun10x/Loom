@@ -385,21 +385,26 @@ def make_lloyd3nz_linear_gemv_launcher(dtype_str: str = "bf16", group_size: int 
 
 
 def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int = 32,
-                                       bm: int = 64, bn: int = 64):
-    """RDNA4 BF16 WMMA prefill/batched kernel for LLOYD3NZ (g32 or g64): BM/BN 64 or 128, BK=32."""
+                                       bm: int = 64, bn: int = 64,
+                                       reg_m: int = 2, reg_n: int = 2,
+                                       bk: int = 32):
+    """RDNA4 BF16 WMMA prefill/batched kernel for LLOYD3NZ (g32 or g64)."""
     assert dtype_str == "bf16"
     assert group_size in (32, 64)
-    assert bm in (64, 128) and bn in (64, 128)
-    assert bm * bn <= 128 * 128
+    assert bm in (16, 32, 64, 128) and bn in (32, 64, 128)
+    assert bm % (reg_m * 16) == 0 and bn % (reg_n * 16) == 0
+    assert reg_m >= 1 and reg_n >= 1 and bm * bn <= 128 * 128
+    assert bk in (32, 64, 128, 256) and (bk % 32) == 0
     BM = bm
     BN = bn
-    BK = 32
-    REG_M = 2
-    REG_N = 2
+    BK = bk
+    CHUNKS_PER_TILE = BK // 32
+    REG_M = reg_m
+    REG_N = reg_n
     WAVES_M = BM // (REG_M * 16)
     WAVES_N = BN // (REG_N * 16)
-    NTHR = WAVES_M * WAVES_N * 32  # 128 (64x64), 256 (64x128/128x64) or 512 (128x128)
-    assert NTHR <= 512
+    NTHR = WAVES_M * WAVES_N * 32  # 64 (16x32), 128 (64x64/32x64), 256 (64x128/128x64) or 512 (128x128)
+    assert NTHR <= 512 and NTHR >= 64
     B_THREADS = NTHR // BN          # threads decoding one B row
     assert B_THREADS in (2, 4)
     Q_SPLIT = B_THREADS // 2        # q_loc groups split per row half
@@ -453,10 +458,11 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
         c2 = CB[2]
         c3 = CB[3]
 
-        n_chunks = _shrui_i32(K, 5)
+        k_chunks = _shrui_i32(K, 5)
+        k_tiles = K // fx.Int32(BK)
         k_w2 = _shrui_i32(K, 1)
         k_v4 = _shrui_i32(K, 3)
-        w_row_words = n_chunks * fx.Int32(3)
+        w_row_words = k_chunks * fx.Int32(3)
         ws_row_bytes = _shrui_i32(K, shift_k_g)
 
         x_t = fx.rocdl.make_buffer_tensor(fx.make_view(X, fx.make_layout(M * k_w2, 1)))
@@ -489,13 +495,15 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
             for it in range_constexpr(A_ITERS):
                 r_loc = a_r0 + fx.Int32(it * A_ROW_STEP)
                 r_glob = m_base + r_loc
-                if_a = scf.IfOp((r_glob < M).ir_value(), [zero_i4.ir_value().type], has_else=True)
-                with ir.InsertionPoint(if_a.then_block):
-                    av = _load_vec(a_atom, 4, fx.Int32, x_d, r_glob * k_v4 + kt * fx.Int32(4) + a_c_v4)
-                    scf.yield_([av.ir_value()])
-                with ir.InsertionPoint(if_a.else_block):
-                    scf.yield_([zero_i4.ir_value()])
-                (a_lds.ptr + r_loc * fx.Int32(A_STRIDE) + a_c_i32).store(if_a.results[0])
+                for av_it in range_constexpr(BK // 32):
+                    if_a = scf.IfOp((r_glob < M).ir_value(), [zero_i4.ir_value().type], has_else=True)
+                    with ir.InsertionPoint(if_a.then_block):
+                        av = _load_vec(a_atom, 4, fx.Int32, x_d,
+                                       r_glob * k_v4 + kt * fx.Int32(BK // 8) + a_c_v4 + fx.Int32(av_it * 4))
+                        scf.yield_([av.ir_value()])
+                    with ir.InsertionPoint(if_a.else_block):
+                        scf.yield_([zero_i4.ir_value()])
+                    (a_lds.ptr + r_loc * fx.Int32(A_STRIDE) + a_c_i32 + fx.Int32(av_it * 16)).store(if_a.results[0])
 
             # Stage B tile [BN, BK] -> dequant to BF16 -> b_lds
             nr_glob = n_base + b_r
@@ -503,46 +511,51 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
             bp_base = b_lds.ptr + b_r * fx.Int32(B_STRIDE) + b_col_i32
 
             def _dec_b():
-                wb = nr_glob * w_row_words + kt * fx.Int32(3)
-                mw = W[wb + b_half]
-                w2 = W[wb + fx.Int32(2)]
-                sc = _load_e4m3_f32(WS, nr_glob * ws_row_bytes + _shrui_i32(kt, shift_g))
-                # Build scaled BF16 codebook byte tables once per row/group, then
-                # decode 4 weights per v_perm_b32 pair (bit-exact with f32 LUT*mul).
-                p01 = _pack_bf16x2_rne(c0 * sc, c1 * sc)
-                p23 = _pack_bf16x2_rne(c2 * sc, c3 * sc)
-                pos_lo = _perm_b32(p23, p01, fx.Int32(0x06040200))
-                pos_hi = _perm_b32(p23, p01, fx.Int32(0x07050301))
-                neg_hi = pos_hi ^ fx.Int32(0x80808080)
-                out_words = []
-                for ql in range_constexpr(Q_LOCS):
-                    q_loc = q_off + fx.Int32(ql)
-                    q_sh = q_loc * fx.Int32(2)
-                    m4 = _shrui_i32(mw, q_sh) & m3
-                    q_s = b_half * fx.Int32(4) + q_loc
-                    s4 = _shrui_i32(w2, q_s) & m1
-                    sel = m4 | (s4 << fx.Int32(2))
-                    lo4 = _perm_b32(pos_lo, pos_lo, sel)
-                    hi4 = _perm_b32(neg_hi, pos_hi, sel)
-                    out_words.append(_perm_b32(hi4, lo4, fx.Int32(0x05010400)))
-                    out_words.append(_perm_b32(hi4, lo4, fx.Int32(0x07030602)))
-                for vi in range_constexpr(B_WORDS // 4):
-                    (bp_base + fx.Int32(vi * 4)).store(
-                        fx.Vector.from_elements(out_words[vi * 4:(vi + 1) * 4], fx.Int32).ir_value())
+                for ci in range_constexpr(CHUNKS_PER_TILE):
+                    gc = kt * fx.Int32(CHUNKS_PER_TILE) + fx.Int32(ci)
+                    wb = nr_glob * w_row_words + gc * fx.Int32(3)
+                    mw = W[wb + b_half]
+                    w2 = W[wb + fx.Int32(2)]
+                    sc = _load_e4m3_f32(WS, nr_glob * ws_row_bytes + _shrui_i32(gc, shift_g))
+                    # Build scaled BF16 codebook byte tables once per row/group, then
+                    # decode 4 weights per v_perm_b32 pair (bit-exact with f32 LUT*mul).
+                    p01 = _pack_bf16x2_rne(c0 * sc, c1 * sc)
+                    p23 = _pack_bf16x2_rne(c2 * sc, c3 * sc)
+                    pos_lo = _perm_b32(p23, p01, fx.Int32(0x06040200))
+                    pos_hi = _perm_b32(p23, p01, fx.Int32(0x07050301))
+                    neg_hi = pos_hi ^ fx.Int32(0x80808080)
+                    out_words = []
+                    for ql in range_constexpr(Q_LOCS):
+                        q_loc = q_off + fx.Int32(ql)
+                        q_sh = q_loc * fx.Int32(2)
+                        m4 = _shrui_i32(mw, q_sh) & m3
+                        q_s = b_half * fx.Int32(4) + q_loc
+                        s4 = _shrui_i32(w2, q_s) & m1
+                        sel = m4 | (s4 << fx.Int32(2))
+                        lo4 = _perm_b32(pos_lo, pos_lo, sel)
+                        hi4 = _perm_b32(neg_hi, pos_hi, sel)
+                        out_words.append(_perm_b32(hi4, lo4, fx.Int32(0x05010400)))
+                        out_words.append(_perm_b32(hi4, lo4, fx.Int32(0x07030602)))
+                    bp_chunk = bp_base + fx.Int32(ci * 16)
+                    for vi in range_constexpr(B_WORDS // 4):
+                        (bp_chunk + fx.Int32(vi * 4)).store(
+                            fx.Vector.from_elements(out_words[vi * 4:(vi + 1) * 4], fx.Int32).ir_value())
 
             if_b = scf.IfOp(in_n.ir_value(), [], has_else=True)
             with ir.InsertionPoint(if_b.then_block):
                 _dec_b()
                 scf.yield_([])
             with ir.InsertionPoint(if_b.else_block):
-                for vi in range_constexpr(B_WORDS // 4):
-                    (bp_base + fx.Int32(vi * 4)).store(zero_i4.ir_value())
+                for ci in range_constexpr(CHUNKS_PER_TILE):
+                    bp_chunk = bp_base + fx.Int32(ci * 16)
+                    for vi in range_constexpr(B_WORDS // 4):
+                        (bp_chunk + fx.Int32(vi * 4)).store(zero_i4.ir_value())
                 scf.yield_([])
 
             _wg_barrier()
 
             cur = list(st)
-            for ki in range_constexpr(2):  # BK=32 -> 2 WMMA K=16 steps
+            for ki in range_constexpr(BK // 16):
                 col = lg * fx.Int32(4) + fx.Int32(ki * 8)
                 af = [
                     (a_lds.ptr + (wm_off + fx.Int32(r * 16) + lw) * fx.Int32(A_STRIDE) + col).load(fx.Int32x4)
@@ -560,7 +573,7 @@ def make_lloyd3nz_linear_wmma_launcher(dtype_str: str = "bf16", group_size: int 
             return cur
 
         init_v = [zero_f8 for _ in range_constexpr(REG_M * REG_N)]
-        acc = _scf_for_vecs(z, n_chunks, fx.Int32(1), init_v, _tile_body)
+        acc = _scf_for_vecs(z, k_tiles, fx.Int32(1), init_v, _tile_body)
 
         for rm in range_constexpr(REG_M):
             for rn in range_constexpr(REG_N):

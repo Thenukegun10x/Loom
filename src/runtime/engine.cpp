@@ -6041,7 +6041,7 @@ Status build_muse_decoder_graph(const OpsetRegistry& opset,
 
         uint32_t q_lin = 0, k_lin = 0, v_lin = 0, gate_lin = 0;
         bool fused_qkv = false;
-        if (M < 128u && loom_c) {
+        if ((M == 1u || M >= 64u) && M < 128u && loom_c) {
             const std::string qn = p + "self_attn.q_proj.weight";
             const std::string kn = p + "self_attn.k_proj.weight";
             const std::string vn = p + "self_attn.v_proj.weight";

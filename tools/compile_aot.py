@@ -2027,7 +2027,7 @@ def _emit_linear_i4_w4a8_reg(entry_ids: set, arch: str) -> str:
             if (!xd.numel(x_numel) || K <= 0 || (K % 32) != 0) return false;
             const int64_t M = static_cast<int64_t>(x_numel / static_cast<size_t>(K));
             const int64_t N = wd.dims[0];
-            if (M < 64 || (M % 64) != 0 || N < 64 || (N % 64) != 0) return false;
+            if (M < 16 || N < 64 || (N % 64) != 0) return false;
             const int64_t rb = q.attrs ? q.attrs->get_i64("rot_block", 0) : 0;
             const int64_t ag = q.attrs ? q.attrs->get_i64("act_group_size", 32) : 32;
             if ((rb == 128 || ag == 32 || ag == 128) && (K % 128) != 0) return false;
@@ -8255,7 +8255,14 @@ Status register_flydsl_kernels_{arch}(const OpsetRegistry& opset, KernelRegistry
             if e.get("factory") in ("lloyd3nz_linear_wmma", "lloyd3nz_linear_wmma_db"):
                 bm_v = int(act_p.get("bm", 64))
                 bn_v = int(act_p.get("bn", 64))
-                m_cond = f"x.dims[0] >= {16 if bm_v <= 64 else bm_v}"
+                if bm_v == 16:
+                    m_cond = "x.dims[0] == 16"
+                    if int(act_p.get("bk", 32)) > 32:
+                        m_cond += f" && (x.dims[1] % {int(act_p.get('bk', 32))}) == 0"
+                elif bm_v == 32:
+                    m_cond = "x.dims[0] > 16 && x.dims[0] <= 32"
+                else:
+                    m_cond = f"x.dims[0] >= {16 if bm_v <= 64 else bm_v}"
                 if bn_v >= 128:
                     if e.get("factory") == "lloyd3nz_linear_wmma_db":
                         m_cond += " && w.dims[0] >= 512"

@@ -1708,7 +1708,8 @@ def make_linear_i4_w4a8_wmma_launcher(dtype_str: str = "bf16", mode: str = "any"
         b_row = tid // fx.Int32(2)
         b_col2 = (tid % fx.Int32(2)) * fx.Int32(2)
 
-        xq_row_p = XQ + (m0 + a_row) * k_w4 + a_col4
+        m_max = M - fx.Int32(1)
+        xq_row_p = XQ + fx.min(m0 + a_row, m_max) * k_w4 + a_col4
         w_row_p = W + (n0 + b_row) * k_i4w + b_col2
 
         def _load_ab_global(g_idx):
@@ -1746,9 +1747,9 @@ def make_linear_i4_w4a8_wmma_launcher(dtype_str: str = "bf16", mode: str = "any"
             sub_ll = []
             for rm in range_constexpr(2):
                 mr_base = m0 + wave_m * fx.Int32(32) + fx.Int32(rm * 16) + lg * fx.Int32(8)
-                xs_ll.append([XS[(mr_base + fx.Int32(e)) * ag_per_row + g_xs] for e in range_constexpr(8)])
+                xs_ll.append([XS[fx.min(mr_base + fx.Int32(e), m_max) * ag_per_row + g_xs] for e in range_constexpr(8)])
                 sub_ll.append([
-                    apply_sub.select(m8 * XSUM[(mr_base + fx.Int32(e)) * sg_per_row + g_xsum], zero_i)
+                    apply_sub.select(m8 * XSUM[fx.min(mr_base + fx.Int32(e), m_max) * sg_per_row + g_xsum], zero_i)
                     for e in range_constexpr(8)
                 ])
             return xs_ll, sub_ll
@@ -1773,7 +1774,11 @@ def make_linear_i4_w4a8_wmma_launcher(dtype_str: str = "bf16", mode: str = "any"
                     mr_base = m0 + wave_m * fx.Int32(32) + fx.Int32(rm * 16) + lg * fx.Int32(8)
                     out_v = facc_final[rm][rn]
                     for e in range_constexpr(8):
-                        Y[(mr_base + fx.Int32(e)) * N + nr_g] = out_v[e].to(fx.BFloat16)
+                        mr = mr_base + fx.Int32(e)
+                        if_op = scf.IfOp(((mr < M) & (nr_g < N)).ir_value(), [], has_else=False)
+                        with ir.InsertionPoint(if_op.then_block):
+                            Y[mr * N + nr_g] = out_v[e].to(fx.BFloat16)
+                            scf.yield_([])
 
         true_p = fx.Int32(1) != zero_i
         if mode == "pc_pt":
@@ -1902,7 +1907,7 @@ def make_linear_i4_w4a8_wmma_launcher(dtype_str: str = "bf16", mode: str = "any"
         stream: fx.Stream = fx.Stream(None),
     ):
         _wmma_i4_w4a8_kernel(XQ, XS, XSUM, W, WS, Y, M, N, K, w_g, a_g, s_g).launch(
-            grid=(N // fx.Int32(BN), M // fx.Int32(BM), 1),
+            grid=(N // fx.Int32(BN), fx.max((M + fx.Int32(BM - 1)) // fx.Int32(BM), fx.Int32(1)), 1),
             block=(N_THR, 1, 1),
             stream=stream,
         )
