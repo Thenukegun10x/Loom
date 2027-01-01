@@ -450,6 +450,120 @@ void test_sdpa_kv_gqa4(const OpsetRegistry& opset, const KernelRegistry& kernels
     (void)hipFree(d_y);
 }
 
+void test_sdpa_kv_ring_sliding_muse(const OpsetRegistry& opset, const KernelRegistry& kernels, hipStream_t stream) {
+    constexpr int64_t KV_CAP = 3072, HQ = 32, HKV = 2, D = 128;
+    constexpr int32_t SLIDING_W = 2048;
+    std::vector<uint16_t> hq(static_cast<size_t>(HQ * D));
+    std::vector<uint16_t> hk(static_cast<size_t>(KV_CAP * HKV * D));
+    std::vector<uint16_t> hv(static_cast<size_t>(KV_CAP * HKV * D));
+    uint32_t s = 98765u;
+    auto rnd = [&]() -> float {
+        s = s * 1664525u + 1013904223u;
+        return (static_cast<int32_t>(s >> 8) / static_cast<float>(1 << 23)) * 0.5f;
+    };
+    for (auto& x : hq) x = f32_to_bf16_trunc(rnd());
+    for (auto& x : hk) x = f32_to_bf16_trunc(rnd());
+    for (auto& x : hv) x = f32_to_bf16_trunc(rnd());
+
+    void *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_y = nullptr;
+    int32_t* d_seq = nullptr;
+    CHECK(hip_ok(hipMalloc(&d_q, hq.size() * 2), "ring q"));
+    CHECK(hip_ok(hipMalloc(&d_k, hk.size() * 2), "ring k"));
+    CHECK(hip_ok(hipMalloc(&d_v, hv.size() * 2), "ring v"));
+    CHECK(hip_ok(hipMalloc(&d_y, hq.size() * 2), "ring y"));
+    CHECK(hip_ok(hipMalloc(&d_seq, sizeof(int32_t)), "ring seq"));
+    CHECK(hip_ok(hipMemcpy(d_q, hq.data(), hq.size() * 2, hipMemcpyHostToDevice), "ring H2D q"));
+    CHECK(hip_ok(hipMemcpy(d_k, hk.data(), hk.size() * 2, hipMemcpyHostToDevice), "ring H2D k"));
+    CHECK(hip_ok(hipMemcpy(d_v, hv.data(), hv.size() * 2, hipMemcpyHostToDevice), "ring H2D v"));
+
+    GraphBuilder gb(opset, "core", 2);
+    uint32_t iq = 0, ik = 0, iv = 0, is = 0;
+    CHECK(gb.add_input("q", TensorDesc::make_dense(DType::BF16, {1, HQ, D}), iq).is_ok());
+    CHECK(gb.add_input("k", TensorDesc::make_dense(DType::BF16, {KV_CAP, HKV, D}), ik).is_ok());
+    CHECK(gb.add_input("v", TensorDesc::make_dense(DType::BF16, {KV_CAP, HKV, D}), iv).is_ok());
+    CHECK(gb.add_input("seq_len", TensorDesc::make_dense(DType::INT32, {1}), is).is_ok());
+    AttrMap attrs;
+    attrs.set("causal", true);
+    attrs.set("scale", 0.0);
+    attrs.set("sliding_window", static_cast<int64_t>(SLIDING_W));
+    attrs.set("ring", true);
+    std::vector<uint32_t> outs;
+    CHECK(gb.add_node("core", "sdpa_kv", {iq, ik, iv, is}, 1, attrs, {}, outs).is_ok());
+    CHECK(gb.mark_output(outs[0], "y").is_ok());
+    Graph g;
+    CHECK(gb.finalize(g).is_ok());
+    CompileOptions opts;
+    opts.device = DeviceType::Hip;
+    opts.target_arch = "gfx1201";
+    opts.enable_hip_graph = true;
+    Executable exec;
+    CHECK(Executable::compile(g, opset, kernels, opts, exec).is_ok());
+    const std::string ir = exec.dump();
+    CHECK(ir.find("flydsl_loom_decode_kv_bf16") != std::string::npos);
+
+    Bindings b(exec);
+    CHECK(b.set_input(0, d_q).is_ok());
+    CHECK(b.set_input(1, d_k).is_ok());
+    CHECK(b.set_input(2, d_v).is_ok());
+    CHECK(b.set_input(3, d_seq).is_ok());
+    CHECK(b.set_output(0, d_y).is_ok());
+    CHECK(exec.capture(b, stream).is_ok());
+
+    for (int32_t seq : {1, 17, 157, 2048, 2049, 2500, 3072, 3100}) {
+        CHECK(hip_ok(hipMemcpy(d_seq, &seq, sizeof(int32_t), hipMemcpyHostToDevice), "ring H2D seq"));
+        CHECK(exec.run(b, stream).is_ok());
+        std::vector<uint16_t> hy(hq.size());
+        CHECK(hip_ok(hipMemcpy(hy.data(), d_y, hy.size() * 2, hipMemcpyDeviceToHost), "ring D2H y"));
+        std::vector<float> ref(hq.size(), 0.0f);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const int32_t lo = std::max<int32_t>(0, seq - SLIDING_W);
+        for (int64_t h = 0; h < HQ; ++h) {
+            const int64_t hkv = h / (HQ / HKV);
+            std::vector<float> sc(static_cast<size_t>(seq - lo));
+            float mx = -1e30f;
+            for (int32_t t = lo; t < seq; ++t) {
+                const int64_t slot = static_cast<int64_t>(t) % KV_CAP;
+                float dot = 0.0f;
+                for (int64_t d = 0; d < D; ++d) {
+                    dot += bf16_to_f32_local(hq[static_cast<size_t>(h * D + d)]) *
+                           bf16_to_f32_local(hk[static_cast<size_t>((slot * HKV + hkv) * D + d)]);
+                }
+                sc[static_cast<size_t>(t - lo)] = dot * scale;
+                mx = std::max(mx, sc[static_cast<size_t>(t - lo)]);
+            }
+            float sum = 0.0f;
+            for (auto& v : sc) {
+                v = std::exp(v - mx);
+                sum += v;
+            }
+            for (int64_t d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int32_t t = lo; t < seq; ++t) {
+                    const int64_t slot = static_cast<int64_t>(t) % KV_CAP;
+                    acc += (sc[static_cast<size_t>(t - lo)] / sum) *
+                           bf16_to_f32_local(hv[static_cast<size_t>((slot * HKV + hkv) * D + d)]);
+                }
+                ref[static_cast<size_t>(h * D + d)] = acc;
+            }
+        }
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = bf16_to_f32_local(hy[i]) - ref[i];
+            num += d * d;
+            den += ref[i] * ref[i];
+        }
+        const double rel = std::sqrt(num / (den + 1e-12));
+        std::printf("[PASS] sdpa_kv ring/sliding seq=%d relL2=%.5f\n", seq, rel);
+        CHECK(rel < 0.02);
+    }
+
+    (void)hipFree(d_seq);
+    (void)hipFree(d_q);
+    (void)hipFree(d_k);
+    (void)hipFree(d_v);
+    (void)hipFree(d_y);
+}
+
 } // namespace
 
 int run_split_sweep(bool g4_mode) {
@@ -477,10 +591,10 @@ int run_split_sweep(bool g4_mode) {
     auto call_s1 = [&](void* dk, void* dv, int32_t kv, int32_t ns) {
         if (g4_mode) {
             return loom_aot_flydsl_loom_decode_splitk_g4_bf16_gfx1201_call(
-                d_q, dk, dv, d_y, d_pa, d_pm, d_pl, d_seq, kv, static_cast<int32_t>(HQ), static_cast<int32_t>(HKV), scale, ns, 0, stream);
+                d_q, dk, dv, d_y, d_pa, d_pm, d_pl, d_seq, kv, static_cast<int32_t>(HQ), static_cast<int32_t>(HKV), scale, ns, 0, 0, 0, stream);
         }
         return loom_aot_flydsl_loom_decode_splitk_bf16_gfx1201_call(
-            d_q, dk, dv, d_y, d_pa, d_pm, d_pl, d_seq, kv, static_cast<int32_t>(HQ), static_cast<int32_t>(HKV), scale, ns, 0, stream);
+            d_q, dk, dv, d_y, d_pa, d_pm, d_pl, d_seq, kv, static_cast<int32_t>(HQ), static_cast<int32_t>(HKV), scale, ns, 0, 0, 0, stream);
     };
 
     std::printf("\n=== Split Sweep (bf16, HQ=%lld, HKV=%lld, D=128, ring_cold stage1-only & combine-only) ===\n",
@@ -590,6 +704,7 @@ int main(int argc, char** argv) {
     hipStream_t stream = nullptr;
     CHECK(hip_ok(hipStreamCreate(&stream), "hipStreamCreate"));
     test_sdpa_kv_gqa4(opset, kernels, stream);
+    test_sdpa_kv_ring_sliding_muse(opset, kernels, stream);
     CHECK(hip_ok(hipStreamDestroy(stream), "hipStreamDestroy"));
 
     // Smoke test: KV_CAP=4096 with dynamic device seq_len mutated inside captured HIP Graph.

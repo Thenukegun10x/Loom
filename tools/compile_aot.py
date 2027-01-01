@@ -8593,15 +8593,15 @@ static Status launch_hip_reshape_view(void* const* bufs, const LaunchContext& ct
     if ((group % 8) == 0) {{
         rc = {sk_sym}_call(
             bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_window, ring, ctx.stream);
     }} else if ((group % 4) == 0) {{
         rc = {sk4_sym}_call(
             bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_window, ring, ctx.stream);
     }} else if ((group % 3) == 0) {{
         rc = {sk3_sym}_call(
             bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_window, ring, ctx.stream);
     }} else {{
         return Status::error(StatusCode::Unsupported, "loom_decode requires GQA group multiple of 3 or 4");
     }}"""
@@ -8612,11 +8612,11 @@ static Status launch_hip_reshape_view(void* const* bufs, const LaunchContext& ct
     if ((group % 8) == 0) {{
         rc = {sk_sym}_call(
             bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_window, ring, ctx.stream);
     }} else if ((group % 4) == 0) {{
         rc = {sk4_sym}_call(
             bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_window, ring, ctx.stream);
     }} else {{
         return Status::error(StatusCode::Unsupported, "loom_decode requires GQA group multiple of 4");
     }}"""
@@ -8624,7 +8624,7 @@ static Status launch_hip_reshape_view(void* const* bufs, const LaunchContext& ct
             group_pred = "((g % 8) == 0)"
             dispatch_block = f"""    int32_t rc = {sk_sym}_call(
         bufs[0], bufs[1], bufs[2], out_ptr, p_acc, p_m, p_l, seq_len_ptr,
-        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, ctx.stream);"""
+        KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_window, ring, ctx.stream);"""
         decode_cpp = f"""
 static int32_t loom_decode_pick_splits(int32_t kv_cap) {{
     if (kv_cap <= 32) return 1;
@@ -8658,6 +8658,9 @@ static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContex
     const float scale = attr_scale > 0.0 ? static_cast<float>(attr_scale)
                                          : (1.0f / std::sqrt(static_cast<float>(D)));
     const int32_t num_splits = loom_decode_pick_splits(KV_CAP);
+    const int32_t sliding_window = static_cast<int32_t>(
+        ctx.attrs ? ctx.attrs->get_i64("sliding_window", 0) : 0);
+    const int32_t ring = (ctx.attrs && ctx.attrs->get_bool("ring", false)) ? 1 : 0;
 
     int32_t has_seq_len = 0;
     void* seq_len_ptr = bufs[0]; // Unused when has_seq_len == 0; stays non-null valid pointer.
@@ -8750,8 +8753,6 @@ static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContex
             if (!q.inputs || q.inputs->size() != 4 || !q.outputs || q.outputs->empty()) return false;
             if (!q.attrs || !q.attrs->get_bool("causal", false)) return false;
             if (!q.attrs->get_bool("tiled", true)) return false;
-            if (q.attrs->get_i64("sliding_window", 0) != 0) return false;
-            if (q.attrs->get_bool("ring", false)) return false;
             const TensorDesc& qd = (*q.inputs)[0];
             const TensorDesc& kd = (*q.inputs)[1];
             const TensorDesc& vd = (*q.inputs)[2];
@@ -8759,6 +8760,8 @@ static Status launch_loom_decode_pair_bf16(void* const* bufs, const LaunchContex
             if ((*q.outputs)[0].dtype != DType::BF16) return false;
             if (qd.rank != 3 || kd.rank != 3 || vd.rank != 3) return false;
             if (qd.dims[0] != 1 || qd.dims[2] != 128 || !kd.same_shape(vd) || kd.dims[2] != 128) return false;
+            if (q.attrs->get_i64("sliding_window", 0) > 0 &&
+                !(q.inputs->size() == 4 && (*q.inputs)[3].dtype == DType::INT32)) return false;
             const int64_t hq = qd.dims[1];
             const int64_t hkv = kd.dims[1];
             if (hkv <= 0 || (hq % hkv) != 0) return false;

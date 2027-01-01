@@ -140,6 +140,8 @@ def make_loom_decode_splitk_launcher(
         scale: fx.Float32,
         num_splits: fx.Int32,
         has_seq_len: fx.Int32,
+        sliding_w: fx.Int32,
+        ring: fx.Int32,
     ):
         kv_grp_blk = fx.block_idx.x
         split_id = fx.block_idx.y
@@ -160,12 +162,14 @@ def make_loom_decode_splitk_launcher(
         if has_seq_len != 0:
             cur = SEQ_LEN[0]
             cur_pos = (cur > 0).select(cur, fx.Int32(0))
-            valid_kv = (cur_pos < KV_CAP).select(cur_pos, KV_CAP)
+            valid_kv = (ring != 0).select(cur_pos, (cur_pos < KV_CAP).select(cur_pos, KV_CAP))
+        valid_lo = (sliding_w > 0).select(fx.max(fx.Int32(0), valid_kv - sliding_w), fx.Int32(0))
+        span = fx.max(fx.Int32(0), valid_kv - valid_lo)
 
-        total_tiles = (valid_kv + (tile_k - 1)) // tile_k
+        total_tiles = (span + (tile_k - 1)) // tile_k
         tiles_per_split = (total_tiles + num_splits - 1) // num_splits
-        t_begin = split_id * tiles_per_split * tile_k
-        cand_end = (split_id + 1) * tiles_per_split * tile_k
+        t_begin = valid_lo + split_id * tiles_per_split * tile_k
+        cand_end = valid_lo + (split_id + 1) * tiles_per_split * tile_k
         t_end = (cand_end < valid_kv).select(cand_end, valid_kv)
 
         pidx = split_id * HQ + hq
@@ -231,7 +235,8 @@ def make_loom_decode_splitk_launcher(
                     raw_row = base_row + tk_idx
                     # Clamp OOB tail reads to last_valid_row so loads are branch-free and safe.
                     kv_row = (raw_row < t_end).select(raw_row, last_valid_row)
-                    src_vidx = (kv_row * HKV + hkv) * chunks_per_row + load_c8
+                    slot = (ring != 0).select(kv_row % KV_CAP, kv_row)
+                    src_vidx = (slot * HKV + hkv) * chunks_per_row + load_c8
                     fx.copy(kv_atom, fx.slice(k_div, (None, src_vidx)), kr_list[st])
                     fx.copy(kv_atom, fx.slice(v_div, (None, src_vidx)), vr_list[st])
 
@@ -483,12 +488,14 @@ def make_loom_decode_splitk_launcher(
         scale: fx.Float32,
         num_splits: fx.Int32,
         has_seq_len: fx.Int32,
+        sliding_w: fx.Int32,
+        ring: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         grid_x = HQ // fx.Int32(heads_per_cta)
         _loom_decode_splitk_kernel(
             Q, K, V, Y, PARTIAL_ACC, PARTIAL_M, PARTIAL_L, SEQ_LEN,
-            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len,
+            KV_CAP, HQ, HKV, scale, num_splits, has_seq_len, sliding_w, ring,
         ).launch(
             grid=(grid_x, num_splits, 1),
             block=(block_size, 1, 1),
@@ -510,6 +517,8 @@ def make_loom_decode_splitk_launcher(
             fx.Int32(2),
             fx.Float32(0.0883883476),
             fx.Int32(32),
+            fx.Int32(0),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Stream(None),
         )
