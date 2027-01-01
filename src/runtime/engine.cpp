@@ -7637,6 +7637,24 @@ struct HybridPrefixCheckpoint {
     }
 };
 
+// Muse Glimmer hybrid SWA prefix checkpoint: pure attention (no recurrent/conv
+// state), so only the SWA ring layers are overwritten by decode. Global layers
+// keep rows [0..token_len) in place and need no snapshot for live reuse.
+struct MusePrefixCheckpoint {
+    size_t token_len = 0;
+    bool pinned_earliest = false;
+    uint32_t kv_layers = 0;
+    DType kv_dtype = DType::BF16;
+    uint32_t ring_cap = 0;
+    std::vector<std::vector<uint8_t>> ring_blobs; // mirrors collect_muse_ring_spans()
+
+    size_t total_bytes() const {
+        size_t n = 0;
+        for (const auto& b : ring_blobs) n += b.size();
+        return n;
+    }
+};
+
 struct ParkedKvPlane {
     std::vector<uint8_t> k;
     std::vector<uint8_t> v;
@@ -8579,6 +8597,7 @@ struct LoomEngine::Impl {
     std::vector<uint16_t> h_logits;
     std::vector<int32_t> cached_kv_tokens;
     std::vector<HybridPrefixCheckpoint> hybrid_ckpts;
+    std::vector<MusePrefixCheckpoint> muse_ckpts;
     std::vector<ParkedPrefixSlot> parked_slots;
     size_t parked_budget_bytes = 2048ull * 1024ull * 1024ull; // LOOM_PREFIX_CACHE_RAM_MB (0 disables)
     uint64_t parked_lru_seq = 0;
@@ -9045,6 +9064,120 @@ struct LoomEngine::Impl {
         return true;
     }
 
+    // ---- Muse Glimmer hybrid SWA prefix reuse -------------------------------
+    // Single-conversation live reuse: the live KV always has valid global rows
+    // [0..cached_kv_tokens), while ring rows are only valid for the last
+    // (ring_cap - sliding_window) tokens written after a prefix boundary, since
+    // decode keeps advancing the ring. At caller-hinted boundaries we snapshot
+    // the ring layers to host RAM so a later turn can resume exactly there.
+
+    bool muse_cache_enabled() const { return use_muse && !use_draft; }
+
+    std::vector<StateBlobDesc> collect_muse_ring_spans() const {
+        std::vector<StateBlobDesc> out;
+        if (!use_muse) return out;
+        const KvCacheConfig& kcfg = kv.config();
+        const size_t elem = kv.is_int8() ? 1u : dtype_size_bytes(kcfg.dtype);
+        for (uint32_t l = 0; l < kcfg.num_layers; ++l) {
+            if (!kv.layer_is_ring(l)) continue;
+            const uint32_t cap = kv.layer_capacity(l);
+            const size_t dbytes = static_cast<size_t>(cap) * kcfg.num_kv_heads *
+                                  kcfg.head_dim * elem;
+            const size_t sbytes = kv.is_int8()
+                ? static_cast<size_t>(cap) * kcfg.num_kv_heads * 4u * sizeof(uint16_t) : 0u;
+            out.push_back({kv.layer_k(l), dbytes, 1000u + l * 4u + 0u});
+            out.push_back({kv.layer_v(l), dbytes, 1000u + l * 4u + 1u});
+            if (kv.is_int8()) {
+                out.push_back({kv.layer_k_scale(l), sbytes, 1000u + l * 4u + 2u});
+                out.push_back({kv.layer_v_scale(l), sbytes, 1000u + l * 4u + 3u});
+            }
+        }
+        return out;
+    }
+
+    static bool blobs_match_spans(const std::vector<StateBlobDesc>& spans,
+                                  const std::vector<std::vector<uint8_t>>& blobs) {
+        if (spans.size() != blobs.size()) return false;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            if (spans[i].bytes != blobs[i].size()) return false;
+        }
+        return true;
+    }
+
+    void store_muse_ckpt(MusePrefixCheckpoint ckpt) {
+        if (ckpt.token_len == 0) return;
+        for (auto& existing : muse_ckpts) {
+            if (existing.token_len == ckpt.token_len) {
+                if (!ckpt.pinned_earliest) ckpt.pinned_earliest = existing.pinned_earliest;
+                existing = std::move(ckpt);
+                return;
+            }
+        }
+        muse_ckpts.push_back(std::move(ckpt));
+        std::sort(muse_ckpts.begin(), muse_ckpts.end(),
+                  [](const MusePrefixCheckpoint& a, const MusePrefixCheckpoint& b) {
+                      return a.token_len < b.token_len;
+                  });
+        constexpr size_t kMaxCkpts = 4u;
+        constexpr size_t kMaxHostBytes = 512ull * 1024ull * 1024ull;
+        auto total_mem = [&]() -> size_t {
+            size_t tot = 0;
+            for (const auto& c : muse_ckpts) tot += c.total_bytes();
+            return tot;
+        };
+        while (muse_ckpts.size() > 1u &&
+               (muse_ckpts.size() > kMaxCkpts || total_mem() > kMaxHostBytes)) {
+            size_t victim = 0u;
+            if (muse_ckpts.front().pinned_earliest && muse_ckpts.size() > 2u) {
+                victim = 1u;
+            }
+            muse_ckpts.erase(muse_ckpts.begin() + static_cast<ptrdiff_t>(victim));
+        }
+    }
+
+    bool save_muse_checkpoint_at(size_t token_len, bool pin_earliest) {
+        if (!muse_cache_enabled() || token_len == 0) return false;
+        for (auto& existing : muse_ckpts) {
+            if (existing.token_len == token_len) {
+                if (pin_earliest) existing.pinned_earliest = true;
+                return true;
+            }
+        }
+        const auto spans = collect_muse_ring_spans();
+        if (spans.empty()) return false; // No ring layers => live reuse is always valid.
+        MusePrefixCheckpoint ck;
+        ck.token_len = token_len;
+        ck.pinned_earliest = pin_earliest;
+        ck.kv_layers = kv.config().num_layers;
+        ck.kv_dtype = kv.config().dtype;
+        for (uint32_t l = 0; l < kv.config().num_layers; ++l) {
+            if (kv.layer_is_ring(l)) {
+                ck.ring_cap = kv.layer_capacity(l);
+                break;
+            }
+        }
+        if (!copy_spans_d2h(spans, ck.ring_blobs, stream)) return false;
+        store_muse_ckpt(std::move(ck));
+        return true;
+    }
+
+    // True when the live VRAM KV can be resumed at token position `lcp` without
+    // restoring any ring rows: either the ring has not wrapped yet, or every
+    // window row needed by position `lcp` is still resident in the ring.
+    bool muse_live_resume_valid(size_t lcp) const {
+        const size_t total = cached_kv_tokens.size();
+        if (lcp > total) return false;
+        const uint32_t sw = cfg.sliding_window_size;
+        for (uint32_t l = 0; l < kv.config().num_layers; ++l) {
+            if (!kv.layer_is_ring(l)) continue;
+            const uint32_t cap = kv.layer_capacity(l);
+            if (total <= cap) continue; // Nothing has wrapped/overwritten yet.
+            if (cap < sw) return false;
+            if (total - lcp > static_cast<size_t>(cap - sw)) return false;
+        }
+        return true;
+    }
+
     static bool copy_kv_to_host_planes(const KvCache& kvc, uint32_t rows,
                                        std::vector<ParkedKvPlane>& out, hipStream_t st) {
         out.clear();
@@ -9378,6 +9511,7 @@ struct LoomEngine::Impl {
     void clear_prefix_cache_unlocked() {
         cached_kv_tokens.clear();
         hybrid_ckpts.clear();
+        muse_ckpts.clear();
         draft_ctx_len = 0;
         draft_kv_start_pos = 0;
         draft_kv_valid = false;
@@ -9935,6 +10069,9 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
     if (s.use_muse) {
         std::fprintf(stderr, "[muse] KV cache allocated: %.1f MiB (hybrid SWA)\n",
                      static_cast<double>(s.kv.memory_bytes()) / (1024.0 * 1024.0));
+        std::fprintf(stderr, "[muse] prefix cache: %s\n",
+                     s.muse_cache_enabled() ? "enabled (live ring + host ring checkpoints)"
+                                            : "disabled (draft companion loaded)");
     }
 
     std::vector<uint16_t> h_cos, h_sin;
@@ -12675,6 +12812,70 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             s.hybrid_ckpts.clear();
         }
     }
+
+    // 2b. Muse Glimmer hybrid SWA prefix reuse (no draft companion loaded).
+    // Global KV rows [0..resume) stay valid across turns; ring layers either
+    // still hold the needed window (live resume) or are restored from a
+    // host-RAM ring snapshot saved at a caller-hinted token boundary.
+    if (!prefix_hit && req.reuse_prefix && s.use_muse) {
+        const auto spans = s.collect_muse_ring_spans();
+        size_t lcp_raw = s.cached_kv_tokens.empty() || req.prompt_ids.empty()
+            ? 0 : longest_common_prefix(s.cached_kv_tokens, req.prompt_ids);
+        const size_t resume_cap = req.prompt_ids.empty() ? 0 : req.prompt_ids.size() - 1u;
+        const size_t lcp = std::min(lcp_raw, resume_cap);
+        size_t live_len = 0;
+        if (s.muse_cache_enabled() && lcp > 0 && s.muse_live_resume_valid(lcp)) {
+            live_len = lcp;
+        }
+        const MusePrefixCheckpoint* ck = nullptr;
+        if (s.muse_cache_enabled()) {
+            for (auto it = s.muse_ckpts.rbegin(); it != s.muse_ckpts.rend(); ++it) {
+                if (it->token_len == 0 || it->token_len > lcp) continue;
+                if (it->kv_layers != s.kv.config().num_layers || it->kv_dtype != s.kv.config().dtype) continue;
+                if (!Impl::blobs_match_spans(spans, it->ring_blobs)) continue;
+                ck = &(*it);
+                break;
+            }
+        }
+        const size_t ck_len = ck ? ck->token_len : 0;
+        if (live_len >= ck_len && live_len > 0) {
+            if (Status st = s.kv.truncate(static_cast<int32_t>(live_len), s.stream); !st) {
+                s.clear_prefix_cache_unlocked();
+                return st;
+            }
+            pf_pos = live_len;
+            prefix_hit = true;
+            prefix_hit_len = static_cast<int64_t>(live_len);
+            out.cached_tokens = live_len;
+        } else if (ck_len > 0) {
+            if (!Impl::copy_spans_h2d(spans, ck->ring_blobs, s.stream)) {
+                s.clear_prefix_cache_unlocked();
+                return Status::error(StatusCode::BackendError, "failed restoring Muse ring prefix state");
+            }
+            if (Status st = s.kv.truncate(static_cast<int32_t>(ck_len), s.stream); !st) {
+                s.clear_prefix_cache_unlocked();
+                return st;
+            }
+            pf_pos = ck_len;
+            prefix_hit = true;
+            prefix_hit_len = static_cast<int64_t>(ck_len);
+            out.cached_tokens = ck_len;
+        } else {
+            s.muse_ckpts.clear();
+        }
+        if (prefix_hit) {
+            s.muse_ckpts.erase(
+                std::remove_if(s.muse_ckpts.begin(), s.muse_ckpts.end(),
+                               [lcp_raw](const MusePrefixCheckpoint& c) { return c.token_len > lcp_raw; }),
+                s.muse_ckpts.end());
+        }
+        if (const char* dbg = std::getenv("LOOM_PREFIX_DEBUG"); dbg && dbg[0]) {
+            std::fprintf(stderr, "[muse] prefix: in=%zu cached_kv=%zu lcp=%zu live=%zu ckpt=%zu resume=%zu\n",
+                         req.prompt_ids.size(), s.cached_kv_tokens.size(), lcp_raw, live_len, ck_len,
+                         static_cast<size_t>(prefix_hit_len));
+            std::fflush(stderr);
+        }
+    }
     if (!draft_prefix_hit) {
         s.draft_ctx_len = 0;
         s.draft_kv_start_pos = prompt_tail_start;
@@ -12695,6 +12896,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     // Reset recurrent state only on full prefill miss (never wipe restored checkpoints).
     if (!prefix_hit) {
         s.hybrid_ckpts.clear();
+        s.muse_ckpts.clear();
         if (s.use_dory2 && s.dory2_rt.gdp_slab && s.dory2_rt.gdp_bytes > 0) {
             if (!hip_ok(hipMemsetAsync(s.dory2_rt.gdp_slab, 0, s.dory2_rt.gdp_bytes, s.stream), "dory2 gdp reset") ||
                 !hip_ok(hipMemsetAsync(s.dory2_rt.conv_slab, 0, s.dory2_rt.conv_bytes, s.stream), "dory2 conv reset")) {
@@ -13430,8 +13632,9 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
     } else {
         // Build sorted unique segment boundaries from optional caller hints (e.g. system/history)
         // plus the full prompt end so hybrid models can reuse exact intermediate checkpoints.
+        const bool want_ckpt_hints = s.is_hybrid_model() || s.muse_cache_enabled();
         std::vector<size_t> seg_ends;
-        if (s.is_hybrid_model() && !req.prefix_checkpoints.empty() && pf_pos < req.prompt_ids.size()) {
+        if (want_ckpt_hints && !req.prefix_checkpoints.empty() && pf_pos < req.prompt_ids.size()) {
             for (size_t cp : req.prefix_checkpoints) {
                 if (cp > pf_pos && cp < req.prompt_ids.size()) seg_ends.push_back(cp);
             }
@@ -13446,7 +13649,7 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
         for (size_t si = 0; si < seg_ends.size(); ++si) {
             const size_t seg_end = seg_ends[si];
             const bool is_final_seg = (seg_end == req.prompt_ids.size());
-            const bool is_first_hint = s.is_hybrid_model() && !is_final_seg && si == 0u;
+            const bool is_first_hint = want_ckpt_hints && !is_final_seg && si == 0u;
             if (s.use_chunked) {
                 size_t last_chunk_row = static_cast<size_t>(s.chunk_size - 1u);
                 while (pf_pos + static_cast<size_t>(s.chunk_size) <= seg_end) {
@@ -13886,6 +14089,8 @@ Status LoomEngine::generate(const GenerateRequest& req, GenerateResult& out) {
             if (s.is_hybrid_model()) {
                 const bool have_df = run_companion && s.dcfg.dflare && (s.d_dflare_ctx_row != nullptr);
                 (void)s.save_hybrid_checkpoint_at(seg_end, is_first_hint, run_dory2_loop_draft, have_df);
+            } else if (s.muse_cache_enabled()) {
+                (void)s.save_muse_checkpoint_at(seg_end, is_first_hint);
             }
         }
     }
