@@ -1,11 +1,10 @@
 # Loom Inference Engine
 
-[![Kernel Speed Dashboard](https://img.shields.io/badge/Perf%20Dashboard-gfx1201-3b82f6?style=flat-square&logo=github)](https://thenukegun10x.github.io/Loom/)
 [![Latest Release](https://img.shields.io/github/v/release/Thenukegun10x/Loom?include_prereleases&style=flat-square)](https://github.com/Thenukegun10x/Loom/releases)
 
 **Loom** is a small C++20 + HIP inference engine for AMD GPUs with an AOT-first FlyDSL kernel stack. Model weights are packed into a single `.loom` container with quantization metadata, tokenizer, and chat template embedded. Production binaries have **zero Python, PyTorch, or FlyDSL dependency at runtime**.
 
-> **Status: 0.0.7-alpha.** Current focus is **Dory2.0-4B** (`dory2` looped hybrid GDP+attention with `--loops`, `--last-loop` shared recurrent KV, and optional self-speculative `loop_draft` MTP), **LFM2.5-8B-A1B** (`lfm2_moe` + DSpark, flat `8.5–9.0 ms/round` across `14–6.8k` ctx), **Inkling-2-Mini** (looped MoE transformer with NVFP4/INT8 offloading, AVX-512 `--cpu-miss`, DFlare MTP, and 128k INT8 KV), **LFM3-Omni-2B** (end-to-end text, vision, audio input, and 24 kHz speech output), **LFM3-VL-2B** (AR + DFlash2 speculative decoding, BF16 & INT8 KV up to 128k+), Zaya-1.5-8B (AR + single-forward diffusion), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
+> **Status: 0.0.8-alpha.** Current focus is **Dory2.0-4B** (`dory2` looped hybrid GDP+attention with `--loops`, `--last-loop` shared recurrent KV, and adaptive self-speculative `loop_draft` MTP), **INT3 (`INT3-G32`/`INT3-G64`)** quantized weights with mixed per-projection expert dtypes, and **Muse Glimmer 1.5** text runtime, **LFM2.5-8B-A1B** (`lfm2_moe` + DSpark, flat `8.5–9.0 ms/round` across `14–6.8k` ctx), **Inkling-2-Mini** (looped MoE transformer with NVFP4/INT8 offloading, AVX-512 `--cpu-miss`, DFlare MTP, and 128k INT8 KV), **LFM3-Omni-2B** (end-to-end text, vision, audio input, and 24 kHz speech output), **LFM3-VL-2B** (AR + DFlash2 speculative decoding, BF16 & INT8 KV up to 128k+), Zaya-1.5-8B (AR + single-forward diffusion), MiniCPM5-15B-A2.5B (AR + DSpark), and MiniCPM5-2B (Llama-style dense transformer) on AMD RDNA 4 (`gfx1201`, RX 9070 XT). See [Known limitations](#known-limitations) before using in production.
 >
 > *Note: Loom is an independent project and is not affiliated with AMD's HRX ("Loom") compiler/IR stack.*
 
@@ -13,7 +12,7 @@
 
 ## Highlights
 
-- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`276` manifest kernel entries).
+- **AOT FlyDSL kernels:** `@flyc.kernel` / `@flyc.jit` kernels are compiled ahead of time via `tools/compile_aot.py` into native `.obj` files with embedded HSACO (`346` manifest kernel entries).
 - **Zero-runtime-Python execution:** `loom_run` and `loom_serve` are standalone statically-linked (`/MT`) binaries (~4.4–4.6 MB). No Python, FlyDSL, or VC++ Redistributable required at runtime — only `amdhip64_7.dll` (bundled in the release ZIP or from ROCm 7.2) and the AMD GPU driver.
 - **Single-file `.loom` models:** Metadata, tensor index, quant descriptors, tokenizer, chat template, and aligned tensor data in one file.
 - **Quantized weights:** Symmetric INT8 (per-row scales, optional offline RWHT-128 rotation), grouped INT4 W4A8 kernels, and lossless NVFP4 MoE kernels (BF16 WMMA prefill + decode), plus vectorized INT8 MoE and quantized LM head paths.
@@ -31,7 +30,7 @@
 
 ## Supported models
 
-| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.7-alpha`) |
+| Model | Architecture | Typical `.loom` file(s) | Speculative decoding | Status (`0.0.8-alpha`) |
 |---|---|---|---|---|
 | **Dory2.0-4B** | Looped hybrid GDP + attention (`14` input / `24` shared recurrent / `14` output layers, `K=1..8` loops, NoPE, GQA-3 `D=128`) | `dory2.0-4b-int8.loom` (~4.38 GiB) | Optional self-speculative `loop_draft` MTP (`--draft-loops`/`--draft-cap`, drafts at 1 loop, verifies at `K`; typically slower than AR) | Tested (AR `K=1..4`, `--last-loop`, `loop_draft`, tool calls) |
 | **LFM2.5-8B-A1B** | LFM2 MoE hybrid (`18` shortconv `K=3` / `6` attn `D=64`, `E=32` top-4) | `lfm2.5-8b-a1b-i4-lmh8.loom` (~5.22 GiB) + `lfm2.5-8b-a1b-dspark-i8.loom` (~344 MiB) | Companion DSpark draft (`--draft`, `rope_interleaved=true`) | Tested (AR + DSpark, BF16 KV, tool calls) |
@@ -86,7 +85,7 @@ CMakeLists.txt         Build and AOT kernel codegen
 
 ## Requirements
 
-### Prebuilt binaries (`0.0.7-alpha`)
+### Prebuilt binaries (`0.0.8-alpha`)
 
 - Windows x64, AMD RDNA 4 (`gfx1201`, tested on RX 9070 XT; Radeon AI PRO R9700 32 GB uses the same `gfx1201` silicon and should be binary-compatible, no VRAM hard caps, untested on hardware)
 - AMD GPU driver installed; `amdhip64_7.dll` (from ROCm 7.2) bundled next to the `.exe`s or available on `PATH`
@@ -598,7 +597,7 @@ Parity scripts live in `tests/parity/`.
 
 ## Documentation
 
-- [RELEASE_NOTES.md](RELEASE_NOTES.md) - current release notes (`0.0.7-alpha`)
+- [RELEASE_NOTES.md](RELEASE_NOTES.md) - current release notes (`0.0.8-alpha`)
 - [docs/DESIGN.md](docs/DESIGN.md) - original architecture/design document (historical v0 draft; some sections predate current model/runtime work)
 - [docs/LOOM_CONTAINER_SPEC.md](docs/LOOM_CONTAINER_SPEC.md) — `.loom` binary container specification
 - [docs/SLOW_KERNELS_CHECKLIST.md](docs/SLOW_KERNELS_CHECKLIST.md) — performance notes and remaining kernel gaps

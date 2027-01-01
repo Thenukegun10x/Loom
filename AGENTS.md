@@ -4,7 +4,7 @@ This file tells coding agents what Loom is, how the repository is organized, and
 
 ## What Loom is
 
-**Loom Inference Engine** (`v0.0.7-alpha`) is a standalone C++20 + HIP inference engine for AMD GPUs (`gfx1201`, RX 9070 XT). GPU kernels are written in FlyDSL (`@flyc.kernel` / `@flyc.jit`) and compiled **ahead of time (AOT)** into native `.obj` files with embedded HSACO (`276` manifest kernel entries in `kernels/flydsl/manifest.json` and `LOOM_AOT_KERNEL_IDS`). Production binaries (`loom_run`, `loom_serve`, `loom_pack`, `loom_inspect`, `loom_tokenize`, `loom_bench`) are statically linked (`/MT`) with **no Python, PyTorch, FlyDSL, or VC++ Redistributable dependency at runtime** (only `amdhip64_7.dll` and the AMD GPU driver).
+**Loom Inference Engine** (`v0.0.8-alpha`) is a standalone C++20 + HIP inference engine for AMD GPUs (`gfx1201`, RX 9070 XT). GPU kernels are written in FlyDSL (`@flyc.kernel` / `@flyc.jit`) and compiled **ahead of time (AOT)** into native `.obj` files with embedded HSACO (`346` manifest kernel entries in `kernels/flydsl/manifest.json` and `LOOM_AOT_KERNEL_IDS`). Production binaries (`loom_run`, `loom_serve`, `loom_pack`, `loom_inspect`, `loom_tokenize`, `loom_bench`) are statically linked (`/MT`) with **no Python, PyTorch, FlyDSL, or VC++ Redistributable dependency at runtime** (only `amdhip64_7.dll` and the AMD GPU driver).
 
 Validated models (all 8):
 - **Dory2.0-4B** (`dory2` looped hybrid GDP+attention: 14 input / 24 shared recurrent loops / 14 output layers, default `K=4` loops, `--loops`, `--last-loop` shared recurrent KV, INT8 `.loom`, optional self-speculative `loop_draft` MTP via `--draft-loops`/`--draft-cap` which is typically slower than AR).
@@ -18,7 +18,7 @@ Validated models (all 8):
 
 In progress / upcoming: `LFM2.5-24B-A2B-FP8` (`lfm2_moe`, 40 layers, `E=64` top-4, `moe_intermediate=1536`, `compressed-tensors` block-FP8 source; `--quant-rules` and `.weight_scale` fallback are implemented in the packer — see FP8 packer note below).
 
-Read `README.md` for user-facing usage and alpha limitations, `RELEASE_NOTES.md` for `v0.0.7-alpha` notes, `docs/LOOM_CONTAINER_SPEC.md` for `.loom`/`.vloom`/`.aloom`, `docs/DFLASH2.md` for DFlash2, `docs/SLOW_KERNELS_CHECKLIST.md` for open kernel performance gaps, and `docs/DESIGN.md` (historical v0 draft).
+Read `README.md` for user-facing usage and alpha limitations, `RELEASE_NOTES.md` for `v0.0.8-alpha` notes, `docs/LOOM_CONTAINER_SPEC.md` for `.loom`/`.vloom`/`.aloom`, `docs/DFLASH2.md` for DFlash2, `docs/SLOW_KERNELS_CHECKLIST.md` for open kernel performance gaps, and `docs/DESIGN.md` (historical v0 draft).
 
 ## Environment (Windows dev box)
 
@@ -26,7 +26,7 @@ Read `README.md` for user-facing usage and alpha limitations, `RELEASE_NOTES.md`
 - Multi-GPU box note: **device `0` is an integrated `gfx1036` iGPU; device `1` is the RX 9070 XT (`gfx1201`).** Any standalone microbenchmark or new runtime entry point must explicitly pick/set the `gfx1201` device (never assume device `0`!).
 - Primary build directory: `build/windows-release` (Ninja + `clang-cl`, configured by `CMakePresets.json`).
 - Repo Python venv: `.venv/Scripts/python.exe` (Python 3.12) with FlyDSL, CPU PyTorch, NumPy. **Use `.venv` for anything importing `flydsl` or running build/pack scripts.**
-- FlyDSL wheel is a local Windows wheel (`flydsl 0.6.1`, `C:/flyb/wheels/flydsl-0.6.1-cp312-cp312-win_amd64.whl`, built locally from `ROCm/FlyDSL` tag `v0.6.1` against patched LLVM/MLIR under `flydsl-build/`), not PyPI (PyPI has Linux wheels only). Do not blindly upgrade FlyDSL/LLVM without rebuilding/testing the AOT pipeline (full AOT rebuild, CTest, perf dashboard).
+- FlyDSL wheel is a local Windows wheel (`flydsl 0.6.1`, `C:/flyb/wheels/flydsl-0.6.1-cp312-cp312-win_amd64.whl`, built locally from `ROCm/FlyDSL` tag `v0.6.1` against patched LLVM/MLIR under `flydsl-build/`), not PyPI (PyPI has Linux wheels only). Do not blindly upgrade FlyDSL/LLVM without rebuilding/testing the AOT pipeline (full AOT rebuild, CTest).
 - System Python has CPU Torch + Transformers (useful for HF reference/tokenizer comparisons; `.venv` does not have Transformers).
 - Model checkpoints and packed `.loom`/`.vloom`/`.aloom` files live outside the repo under `G:\Models Hip Inference\`. Never commit models, `.loom`/`.vloom`/`.aloom`, `*.safetensors`, `build/`, `dist/`, `.venv/`, or generated AOT artifacts.
 
@@ -139,8 +139,7 @@ GPU execution rule:
 - `tools/`:
   - Runtime CLIs: `loom_run.cpp`, `loom_serve.cpp`, `loom_inspect.cpp`, `loom_tokenize.cpp`, `loom_pack.cpp` (native C++ packer; `loom_pack_i4.py` is deprecated).
   - AOT / tuning: `compile_aot.py`, `autotune.py`, `autotune_specs.py`, `tuning/gfx1201/dispatch_v2.json`.
-  - Benchmarks / release: `bench_attn.cpp`, `loom_bench.cpp`, `bench_i4_w4a8.cpp`, `bench_cpu_w4a8.cpp`, `bench_cpu_w8a8.cpp`, `run_perf_dashboard.ps1`, `package_release.ps1`.
-- `docs/perf/`: `history.json` (schema 2), `index.html` (GitHub Pages dashboard with live regression banner).
+  - Benchmarks / release: `bench_attn.cpp`, `loom_bench.cpp`, `bench_i4_w4a8.cpp`, `bench_cpu_w4a8.cpp`, `bench_cpu_w8a8.cpp`, `package_release.ps1`.
 - `tests/unit/` (`33` tests across CPU, IO, text, GPU kernels, speculative, multimodal) and `tests/parity/` (CPU Torch parity scripts).
 
 ## AOT kernel workflow
@@ -204,23 +203,17 @@ AOT notes:
 
 Validate tokenizer/template edits against Hugging Face `AutoTokenizer` (feed UTF-8 via stdin on Windows; narrow argv may mangle non-ASCII) and run `test_chat_template`, `test_stream_parser`, and `test_tokenizer`. When testing `loom_serve` live, test **both** `stream=false` and `stream=true` against `/v1/responses`.
 
-## Perf dashboard & release workflow
+## Release workflow
 
-- **Dashboard benchmarker (`tools/run_perf_dashboard.ps1`, schema 2):**
-  - Runs sequentially: `bench_attn --json --json-out <temp>` (GPU stabilization + adaptive rounds until the median 95% CI half-width `<= --target-ci`; binary default `1.0%`, dashboard passes `1.5%`), `LFM3-VL-2B` (`Reps..MaxReps` adaptive warmed median + `--max-new 16 --profile` with `LOOM_PROFILE_SECTIONS=decode`, `LOOM_PROFILE_ABLATE=1`, `LOOM_PROFILE_ABLATE_FILTER` for the 5 decode GEMVs), and `LFM2.5-8B-A1B + DSpark` (`Reps..MaxReps` adaptive warmed median + optional `-Prompt6k` + `verify M=9` profile).
-  - Clock/power robustness: warmup/stabilize (`-StabilizeMs`, default `1500`), adaptive model reps (`-Reps` default `3` .. `-MaxReps` default `7` until max throughput median 95% CI half-width `<= -AdaptiveTargetPct`, default `2.0%`), and event-free ABBA isolation metrics (`ablate_us`, `ablate_iso_us`, `ablate_iso_noise_pct`) for profiled kernels. `noise_pct` fields mean **~95% CI half-width of the reported median** = `max(t95(n) * 1.2533 * 1.4826 * MAD/median / sqrt(n), (max-min)/median / (1.5*sqrt(n)) * 100)` (second term guards against sparse outliers collapsing MAD); `spread_pct`/`iqr_pct`/`mad_pct` remain raw sample dispersion. Event-inflated profile numbers are never regression-gated once ablation is present (`-StrictTiny` restores legacy event comparison); single-rep workloads have null CI and fall back to `-UnknownNoisePct` (default `2.0%`).
-  - Checks regressions against `-BaselineCommit` (or latest prior run) at `-WarnPct` (default `5.0%`) with a noise gate: require `|delta| >= max(WarnPct, 2.0 * max(cur_noise, prev_noise))`, otherwise report `[NOISY]`; supports `[SKIP]` when an event-profiled kernel has no matching ablation baseline and `[VARIANT]` when the kernel variant id changed (compares timings against the latest compatible run instead of silently skipping). Legacy history kernel entries lacking both `noise_pct` and `spread_pct` metadata are reported `[NOISY]`/`[OK]` without hard gating (unless `-StrictTiny`) because cross-session clock/power drift cannot be separated from code changes. Supports `-NoWrite`, `-FailOnRegression` (exit `2`), `-StrictTiny`, `-Notes`, `-Publish`.
-  - **Keep `docs/perf/history.json` formatted as clean 2-space UTF-8 without BOM** (PowerShell 5.1 `Set-Content -Encoding UTF8` writes a BOM + 4-space-per-level indent; normalize via Python `json.dumps(..., indent=2, ensure_ascii=False) + '\n'` before committing).
-  - `docs/perf/index.html` renders a live regression warning banner comparing `sel-run` vs `sel-prev`, preferring ABBA isolation and honoring the same noise gates. Pushing to `main` triggers `Deploy Perf Dashboard` (GitHub Pages).
+- **Perf dashboard (deprecated in `v0.0.8-alpha`):** the GitHub Pages dashboard (`docs/perf/`, `.github/workflows/pages.yml`) and its benchmarker (`tools/run_perf_dashboard.ps1`) were removed. Use the standalone benchmarks (`bench_attn --json`, `loom_bench`) and `--profile` directly; historical dashboard data remains in git history.
 - **PowerShell 5.1 gotcha:** with `$ErrorActionPreference = "Stop"`, capturing native stderr via `2>&1` throws `NativeCommandError`. Always wrap native capture with `Invoke-NativeCapture` (temporarily `$ErrorActionPreference = "Continue"` and check `$LASTEXITCODE`).
 - **Release checklist:**
   1. Bump `VERSION` in `CMakeLists.txt` (sets `LOOM_VERSION_STRING="${PROJECT_VERSION}-alpha"`).
   2. Update `RELEASE_NOTES.md` and `README.md` (status banner, table, quick start, measured numbers, kernel count, doc link).
   3. Rebuild `loom_run loom_serve loom_pack loom_inspect loom_tokenize loom_bench` and run targeted CTest suite.
-  4. Run `tools/run_perf_dashboard.ps1` (if kernels/models changed), inspect regression output, normalize `history.json`.
-  5. Commit, create annotated tag `vX.Y.Z-alpha`, push `main` and tag, wait for `CI` + `Deploy Perf Dashboard` green.
-  6. Pack ZIP matching prior releases: `powershell -ExecutionPolicy Bypass -File ".\tools\package_release.ps1" -IncludeHipRuntime` (verifies zero dynamic CRT imports and writes `.sha256`).
-  7. Publish prerelease via `gh release create vX.Y.Z-alpha "dist/loom-X.Y.Z-alpha-windows-x64-gfx1201.zip" --title "Loom X.Y.Z-alpha" --prerelease --notes-file "RELEASE_NOTES.md"`.
+  4. Commit, create annotated tag `vX.Y.Z-alpha`, push `main` and tag, wait for `CI` green.
+  5. Pack ZIP matching prior releases: `powershell -ExecutionPolicy Bypass -File ".\tools\package_release.ps1" -IncludeHipRuntime` (verifies zero dynamic CRT imports and writes `.sha256`).
+  6. Publish prerelease via `gh release create vX.Y.Z-alpha "dist/loom-X.Y.Z-alpha-windows-x64-gfx1201.zip" --title "Loom X.Y.Z-alpha" --prerelease --notes-file "RELEASE_NOTES.md"`.
 
 ## Git hygiene
 
