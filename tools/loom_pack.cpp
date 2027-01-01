@@ -5295,6 +5295,29 @@ int main(int argc, char** argv) {
         meta.emplace_back("model.vocab_size", LoomMetaValue::make_u64(cfg.vocab_size));
         meta.emplace_back("model.tie_word_embeddings", LoomMetaValue::make_bool(cfg.tie_word_embeddings));
         meta.emplace_back("model.bos_token_id", LoomMetaValue::make_u64(static_cast<uint64_t>(cfg.bos_token_id)));
+        if (raw_str("model_type", "") == "muse_glimmer") {
+            const fs::path gen_path = fs::path(model_dir) / "generation_config.json";
+            std::string gtext;
+            io_internal::JsonValue groot;
+            if (io_internal::read_file_text(gen_path.string(), gtext, 4u * 1024u * 1024u) &&
+                io_internal::JsonParser(gtext).parse(groot).is_ok() && groot.is_object()) {
+                if (const auto* gev = json_find(std::get<io_internal::JsonObject>(groot.v), "eos_token_id")) {
+                    auto add_eos = [&](const io_internal::JsonValue& e) {
+                        if (!e.is_number()) return;
+                        const int32_t ev = static_cast<int32_t>(std::get<double>(e.v));
+                        if (std::find(cfg.eos_token_ids.begin(), cfg.eos_token_ids.end(), ev) ==
+                            cfg.eos_token_ids.end()) {
+                            cfg.eos_token_ids.push_back(ev);
+                        }
+                    };
+                    if (gev->is_array()) {
+                        for (const auto& e : std::get<io_internal::JsonArray>(gev->v)) add_eos(e);
+                    } else {
+                        add_eos(*gev);
+                    }
+                }
+            }
+        }
         std::vector<uint64_t> eos_u64;
         for (int32_t e : cfg.eos_token_ids) eos_u64.push_back(static_cast<uint64_t>(e));
         meta.emplace_back("model.eos_token_ids", LoomMetaValue::make_u64_array(eos_u64));

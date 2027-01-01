@@ -1026,12 +1026,26 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
 
     // Optional reasoning effort mapping (default matches MiniCPM5 chat_template.jinja: <think>\n).
     int enable_thinking = state.default_enable_thinking;
+    std::string reasoning_effort;
     if (const JsonValue* rv = root.get("reasoning"); rv && rv->is_object()) {
         const std::string eff = to_lower(json_get_str(*rv, "effort"));
-        if (eff == "none") enable_thinking = 0;
-        else if (!eff.empty()) enable_thinking = 1;
+        if (eff == "none") {
+            enable_thinking = 0;
+            reasoning_effort = "low";
+        } else if (!eff.empty()) {
+            enable_thinking = 1;
+            reasoning_effort = eff;
+        }
     }
     const ChatTemplateKind chat_kind = detect_chat_template_kind(state.engine->chat_template());
+    if (chat_kind == ChatTemplateKind::Muse) {
+        if (reasoning_effort == "minimal") reasoning_effort = "low";
+        else if (reasoning_effort == "max") reasoning_effort = "xhigh";
+        if (reasoning_effort.empty()) {
+            if (enable_thinking == 0) reasoning_effort = "low";
+            else if (enable_thinking == 1) reasoning_effort = "high";
+        }
+    }
     const bool lfm3_default_think =
         (chat_kind == ChatTemplateKind::Lfm3) &&
         (state.engine->chat_template().find("enable_thinking | default(false)") == std::string::npos);
@@ -1051,6 +1065,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     r_opts.tools_json = tools_json;
     r_opts.add_generation_prompt = true;
     r_opts.enable_thinking = enable_thinking;
+    r_opts.reasoning_effort = reasoning_effort;
     const std::string prompt_str = render_chat_prompt(messages, r_opts);
 
     if (!state.engine->has_tokenizer()) {
@@ -1141,6 +1156,10 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         stops.push_back("<|content_model_end_sampling|>");
         stops.push_back("<|message_user|>");
     }
+    if (chat_kind == ChatTemplateKind::Muse) {
+        stops.push_back("<|eot|>");
+        stops.push_back("<|end_of_text|>");
+    }
     if (const JsonValue* sv = root.get("stop")) {
         if (sv->is_string()) stops.push_back(std::get<std::string>(sv->v));
         else if (sv->is_array()) {
@@ -1195,6 +1214,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     // Match generation prompt state: if prompt ended inside "<think>" (or "<think>\n"), enter Reasoning mode.
     const bool starts_in_reasoning =
         (chat_kind != ChatTemplateKind::Inkling2) &&
+        (chat_kind != ChatTemplateKind::Muse) &&
         ((enable_thinking == 1) ||
          (enable_thinking == -1 && (chat_kind == ChatTemplateKind::Zaya || lfm3_default_think || dory2_default_think)));
     if (starts_in_reasoning) {
@@ -1284,6 +1304,8 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             if (s.compare(lt, 11, "<tool_call>") == 0) return lt;
             if (s.compare(lt, 18, "<zyphra_tool_call>") == 0) return lt;
             if (s.compare(lt, 19, "<|tool_call_start|>") == 0) return lt;
+            if (s.compare(lt, 21, "<atem:function_calls>") == 0) return lt;
+            if (s.compare(lt, 13, "<atem:invoke") == 0) return lt;
             if (s.compare(lt, 9, "<function") == 0 && lt + 9 < s.size()) {
                 const char c = s[lt + 9];
                 if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '>' || c == '=') return lt;
@@ -1294,8 +1316,9 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     };
 
     auto tool_tag_hold_len = [](std::string_view s) -> size_t {
-        constexpr std::string_view kTags[4] = {
-            "<function", "<tool_call>", "<zyphra_tool_call>", "<|tool_call_start|>"
+        constexpr std::string_view kTags[6] = {
+            "<function", "<tool_call>", "<zyphra_tool_call>", "<|tool_call_start|>",
+            "<atem:function_calls>", "<atem:invoke"
         };
         size_t hold = 0;
         for (std::string_view tag : kTags) {
@@ -1357,6 +1380,109 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
                     }
                 }
             }
+        }
+    };
+
+    // Muse Glimmer segment router: generated text starts mid-header after the prompt's
+    // "<|start|>assistant" anchor: " to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...".
+    // Routes to=self to Reasoning, to=commentary/user to Text, and other recipients
+    // (tool function/namespace names) to raw tool markup parsed at end of generation.
+    enum class MuseSeg { Header, Content };
+    MuseSeg muse_seg = MuseSeg::Header;
+    std::string muse_buf;
+    std::string muse_rec;
+    std::string muse_tool_raw;
+    auto muse_partial_hold = [](std::string_view s, const std::vector<std::string_view>& tags) -> size_t {
+        size_t hold = 0;
+        for (std::string_view tag : tags) {
+            const size_t max_k = std::min(s.size(), tag.size() - 1);
+            for (size_t k = max_k; k > 0; --k) {
+                if (s.compare(s.size() - k, k, tag, 0, k) == 0) {
+                    hold = std::max(hold, k);
+                    break;
+                }
+            }
+        }
+        return hold;
+    };
+    const std::vector<std::string_view> muse_ctrl_tags = {
+        "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>"
+    };
+    auto route_muse = [&](std::string_view piece, bool flush_all, std::vector<StreamChunk>& out) {
+        muse_buf.append(piece);
+        auto append_seg = [&](std::string_view seg) {
+            if (seg.empty()) return;
+            if (muse_seg == MuseSeg::Content && muse_rec == "self") {
+                out.push_back(StreamChunk{StreamChannel::Reasoning, std::string(seg)});
+            } else if (muse_seg == MuseSeg::Content &&
+                       (muse_rec.empty() || muse_rec == "user" || muse_rec == "commentary")) {
+                out.push_back(StreamChunk{StreamChannel::Text, std::string(seg)});
+            } else {
+                muse_tool_raw.append(seg.data(), seg.size());
+            }
+        };
+        while (!muse_buf.empty()) {
+            if (muse_seg == MuseSeg::Header) {
+                const size_t mp = muse_buf.find("<|message|>");
+                if (mp != std::string::npos) {
+                    std::string_view hdr(muse_buf.data(), mp);
+                    std::string rec = "user";
+                    size_t tp = hdr.rfind("to=");
+                    if (tp != std::string_view::npos) {
+                        auto is_ws = [](char c) {
+                            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+                        };
+                        size_t a = tp + 3;
+                        while (a < hdr.size() && is_ws(hdr[a])) ++a;
+                        size_t b = a;
+                        while (b < hdr.size() && !is_ws(hdr[b]) && hdr[b] != '<' && hdr[b] != '>') ++b;
+                        if (b > a) rec.assign(hdr.substr(a, b - a));
+                    }
+                    muse_rec = std::move(rec);
+                    muse_buf.erase(0, mp + std::string_view("<|message|>").size());
+                    muse_seg = MuseSeg::Content;
+                    continue;
+                }
+                // Consume stray terminators in header (e.g. an empty segment).
+                size_t term_pos = std::string::npos;
+                size_t term_len = 0;
+                for (std::string_view tag : {"<|eom|>", "<|eot|>", "<|end_of_text|>"}) {
+                    const size_t p = muse_buf.find(tag);
+                    if (p < term_pos) { term_pos = p; term_len = tag.size(); }
+                }
+                if (term_pos != std::string::npos) {
+                    muse_buf.erase(0, term_pos + term_len);
+                    continue;
+                }
+                if (flush_all) {
+                    const std::string_view rem(muse_buf);
+                    if (!trim(rem).empty() && rem.find("<|start|>") == std::string_view::npos &&
+                        rem.find("assistant") == std::string_view::npos) {
+                        out.push_back(StreamChunk{StreamChannel::Text, std::string(rem)});
+                    }
+                    muse_buf.clear();
+                }
+                break;
+            }
+            size_t best = std::string::npos;
+            size_t best_len = 0;
+            for (std::string_view tag : {"<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>"}) {
+                const size_t p = muse_buf.find(tag);
+                if (p < best) { best = p; best_len = tag.size(); }
+            }
+            if (best != std::string::npos) {
+                append_seg(std::string_view(muse_buf.data(), best));
+                muse_buf.erase(0, best + best_len);
+                muse_seg = MuseSeg::Header;
+                continue;
+            }
+            const size_t hold = flush_all ? 0u : muse_partial_hold(muse_buf, muse_ctrl_tags);
+            if (muse_buf.size() > hold) {
+                const size_t safe_len = muse_buf.size() - hold;
+                append_seg(std::string_view(muse_buf.data(), safe_len));
+                muse_buf.erase(0, safe_len);
+            }
+            break;
         }
     };
 
@@ -1499,8 +1625,9 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
         const bool hit_stop = stop_filter.push(delta, safe);
         if (!safe.empty()) {
             std::vector<StreamChunk> chunks;
-            if (chat_kind == ChatTemplateKind::Inkling2) {
-                route_inkling(safe, false, chunks);
+            if (chat_kind == ChatTemplateKind::Inkling2 || chat_kind == ChatTemplateKind::Muse) {
+                if (chat_kind == ChatTemplateKind::Inkling2) route_inkling(safe, false, chunks);
+                else route_muse(safe, false, chunks);
                 for (const auto& c : chunks) {
                     if (c.channel == StreamChannel::Reasoning) ++reasoning_tokens;
                 }
@@ -1534,8 +1661,9 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
             if (!stop_seq_matched) stop_filter.flush(safe);
         }
         std::vector<StreamChunk> chunks;
-        if (chat_kind == ChatTemplateKind::Inkling2) {
-            route_inkling(safe, true, chunks);
+        if (chat_kind == ChatTemplateKind::Inkling2 || chat_kind == ChatTemplateKind::Muse) {
+            if (chat_kind == ChatTemplateKind::Inkling2) route_inkling(safe, true, chunks);
+            else route_muse(safe, true, chunks);
         } else {
             if (!safe.empty()) think_split.push(safe, chunks);
             think_split.flush(chunks);
@@ -1548,14 +1676,19 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     std::vector<ToolCallItem> tool_calls;
     if (!tools_json.empty()) {
         std::string cleaned;
-        if (chat_kind == ChatTemplateKind::Inkling2 ||
-            full_raw_text.find("<|content_invoke_tool_json|>") != std::string::npos) {
+        if (chat_kind == ChatTemplateKind::Muse) {
+            std::string muse_source = full_raw_text;
+            muse_source.append(muse_tool_raw);
+            parse_muse_tool_calls(muse_source, tools_json, cleaned, tool_calls);
+        } else if (chat_kind == ChatTemplateKind::Inkling2 ||
+                   full_raw_text.find("<|content_invoke_tool_json|>") != std::string::npos) {
             parse_inkling2_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
         }
-        if (tool_calls.empty() && full_raw_text.find("<|tool_call_start|>") != std::string::npos) {
+        if (tool_calls.empty() && chat_kind != ChatTemplateKind::Muse &&
+            full_raw_text.find("<|tool_call_start|>") != std::string::npos) {
             parse_lfm2_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
         }
-        if (tool_calls.empty()) {
+        if (tool_calls.empty() && chat_kind != ChatTemplateKind::Muse) {
             parse_xml_tool_calls(full_raw_text, tools_json, cleaned, tool_calls);
         }
         final_answer = std::move(cleaned);

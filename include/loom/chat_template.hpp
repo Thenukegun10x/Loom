@@ -23,6 +23,7 @@ struct ChatMessage {
     std::vector<ToolCallItem> tool_calls;
     std::string tool_call_id = {};
     std::string tool_name = {};
+    std::string recipient = {};     // Muse: assistant recipient (default "user")
 };
 
 enum class ChatTemplateKind : uint8_t {
@@ -34,6 +35,7 @@ enum class ChatTemplateKind : uint8_t {
     Lfm2 = 5,     // ChatML + List of tools + <|tool_call_start|>[fn(k='v')]<|tool_call_end|>
     Lfm3 = 6,     // ChatML + <tools> JSON lines + <tool_call><function=fn><parameter=k>...</parameter></function></tool_call>
     Dory2 = 7,    // ChatML + always-present system turn + XML <tools><function><name>... + <think>\n default
+    Muse = 8,     // <|start|>role[ to=recipient]<|message|>...<|eot|>/<|eom|> + <atem:function_calls>
 };
 
 struct ChatRenderOptions {
@@ -43,6 +45,9 @@ struct ChatRenderOptions {
     std::vector<std::string> tools_json;       // Compact JSON object per tool definition
     bool add_generation_prompt = true;
     int enable_thinking = -1;                  // -1 = unset, 0 = false (<think>\n\n</think>\n\n), 1 = true (<think>\n)
+    std::string reasoning_effort;              // Muse: low|medium|high|xhigh (empty => template default xhigh)
+    std::string current_date;                  // Muse: optional YYYY-MM-DD override (empty => local date)
+    std::string cutoff_date;                   // Muse: optional knowledge cutoff override (default 2026-02-28)
 };
 
 ChatTemplateKind detect_chat_template_kind(std::string_view template_hint);
@@ -93,5 +98,20 @@ size_t parse_inkling2_tool_calls(std::string_view text,
 size_t parse_inkling2_tool_calls(std::string_view text,
                                  std::string& cleaned_text,
                                  std::vector<ToolCallItem>& out_calls);
+
+// Parses Muse Glimmer tool calls:
+//   <atem:function_calls>
+//   <atem:invoke name="fn">
+//   <atem:parameter name="k">v</atem:parameter>
+//   </atem:invoke>
+//   </atem:function_calls>
+size_t parse_muse_tool_calls(std::string_view text,
+                             const std::vector<std::string>& tools_json,
+                             std::string& cleaned_text,
+                             std::vector<ToolCallItem>& out_calls);
+
+size_t parse_muse_tool_calls(std::string_view text,
+                             std::string& cleaned_text,
+                             std::vector<ToolCallItem>& out_calls);
 
 } // namespace loom

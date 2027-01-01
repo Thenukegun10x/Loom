@@ -9584,6 +9584,15 @@ Status LoomEngine::create(const EngineConfig& cfg_in, std::unique_ptr<LoomEngine
             }
         }
     }
+    if (s.use_muse && s.have_tokenizer) {
+        // HF generation_config.json lists both <|end_of_text|> and <|eot|> as EOS;
+        // older Muse .loom packs only recorded model.eos_token_ids=[200001].
+        const int32_t eot_id = s.tokenizer.token_to_id("<|eot|>", -1);
+        if (eot_id >= 0 &&
+            std::find(s.cfg.eos_token_ids.begin(), s.cfg.eos_token_ids.end(), eot_id) == s.cfg.eos_token_ids.end()) {
+            s.cfg.eos_token_ids.push_back(eot_id);
+        }
+    }
 
     // Optional Zaya single-forward diffusion self-speculation (draft heads in the
     // main checkpoint .loom; no companion model).

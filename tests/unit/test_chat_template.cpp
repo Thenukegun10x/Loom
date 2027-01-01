@@ -526,6 +526,114 @@ void test_dory2_template_and_tool_parse() {
           "Dory2 groups consecutive tool responses inside one user turn");
 }
 
+void test_muse_template_and_tool_parse() {
+    const std::string hint =
+        "{% macro render_valid_recipients(tools) %}{% endmacro %}"
+        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">";
+    check(detect_chat_template_kind(hint) == ChatTemplateKind::Muse, "detects Muse chat template");
+
+    ChatRenderOptions opts;
+    opts.template_hint = hint;
+    opts.bos_token = "<|begin_of_text|>";
+    opts.add_generation_prompt = true;
+    opts.reasoning_effort = "low";
+    opts.current_date = "2026-01-01";
+    const std::string simple = render_chat_prompt({{"user", "Hello", "", {}}}, opts);
+    check(simple.find("<|begin_of_text|><|start|>system<|message|>You are an open source large language model "
+                      "trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: "
+                      "2026-01-01.\n\nReasoning strength: 8.") == 0,
+          "Muse system block header/date/reasoning strength matches jinja");
+    check(simple.find("\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"
+                      "<|start|>user<|message|>Hello<|eot|><|start|>assistant") != std::string::npos,
+          "Muse simple user prompt matches jinja");
+
+    opts.tools_json = {
+        R"({"type":"function","function":{"name":"shell","description":"Run a shell command","parameters":{"properties":{"command":{"description":"cmd","type":"string"}},"required":["command"],"type":"object"}}})"
+    };
+    opts.reasoning_effort = "high";
+    opts.add_generation_prompt = true;
+    ToolCallItem tc;
+    tc.call_id = "call_1";
+    tc.name = "shell";
+    tc.arguments_json = R"({"command":"echo hi"})";
+    tc.params = {{"command", "echo hi"}};
+    const std::vector<ChatMessage> msgs = {
+        {"system", "You are a test. Reasoning effort high", "", {}},
+        {"user", "Run echo <|x|>", "", {}},
+        {"assistant", "", "thinking...", {tc}},
+        {"tool", "hi\n", "", {}, "call_1", ""},
+        {"assistant", "Done <image>", "r2", {}},
+        {"user", "Thanks", "", {}},
+    };
+    const std::string multi = render_chat_prompt(msgs, opts);
+    check(multi.find("You are a test. Reasoning strength high\n\nIn this environment you have access to a set of "
+                     "tools") != std::string::npos,
+          "Muse instructions replace Reasoning effort and include tool defs");
+    check(multi.find("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n"
+                     "{\"name\": \"shell\", \"description\": \"Run a shell command\", \"parameters\": "
+                     "{\"properties\": {\"command\": {\"description\": \"cmd\", \"type\": \"string\"}}, "
+                     "\"required\": [\"command\"], \"type\": \"object\", \"additionalProperties\": false}}") !=
+              std::string::npos,
+          "Muse tool JSONSchema line matches jinja");
+    check(multi.find("Reasoning strength: 256.") != std::string::npos, "Muse high reasoning strength");
+    check(multi.find("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., shell)\", \"user\".") !=
+              std::string::npos,
+          "Muse valid recipients includes function example");
+    check(multi.find("<|start|>user<|message|>Run echo < |x|><|eot|>"
+                     "<|start|>assistant to=self<|message|>thinking...<|eom|>"
+                     "<|start|>assistant to=shell<|message|><atem:function_calls>\n"
+                     "<atem:invoke name=\"shell\">\n"
+                     "<atem:parameter name=\"command\">echo hi</atem:parameter>\n"
+                     "</atem:invoke>\n</atem:function_calls><|eot|>"
+                     "<|start|>tool shell<|message|><tool_output name=\"shell\">\nhi\n\n</tool_output><|eot|>"
+                     "<|start|>assistant to=self<|message|>r2<|eom|>"
+                     "<|start|>assistant to=user<|message|>Done < image><|eot|>"
+                     "<|start|>user<|message|>Thanks<|eot|><|start|>assistant") != std::string::npos,
+          "Muse multi-turn reasoning/tool/tool-output/escaping matches jinja");
+
+    // Instructions that mention reasoning strength suppress the default line.
+    ChatRenderOptions opts2;
+    opts2.template_hint = hint;
+    opts2.add_generation_prompt = false;
+    opts2.current_date = "2026-01-01";
+    const std::string suppress =
+        render_chat_prompt({{"system", "Use reasoning strength: custom", "", {}}}, opts2);
+    check(suppress.find("Reasoning strength: 512.") == std::string::npos &&
+              suppress.find("Use reasoning strength: custom") != std::string::npos,
+          "Muse honors instructions-provided reasoning strength");
+
+    // Parse native Muse atem tool calls.
+    const std::string raw =
+        "before\n<atem:function_calls>\n<atem:invoke name=\"shell\">\n"
+        "<atem:parameter name=\"command\">echo hi</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\nafter";
+    std::string cleaned;
+    std::vector<ToolCallItem> calls;
+    check(parse_muse_tool_calls(raw, opts.tools_json, cleaned, calls) == 1,
+          "parses native Muse atem tool call");
+    check(calls.size() == 1 && calls[0].name == "shell", "Muse tool call name");
+    check(calls[0].arguments_json == R"({"command":"echo hi"})", "Muse string tool args");
+    check(cleaned.find("before") != std::string::npos && cleaned.find("after") != std::string::npos &&
+              cleaned.find("<atem:") == std::string::npos && calls[0].call_id.size() > 0,
+          "Muse tool call stripped from text");
+
+    const std::vector<std::string> typed_tools = {
+        R"({"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"count":{"type":"integer"},"flag":{"type":"boolean"}}}}})"
+    };
+    const std::string raw_typed =
+        "<atem:function_calls>\n<atem:invoke name=\"calc\">\n"
+        "<atem:parameter name=\"count\">3</atem:parameter>\n"
+        "<atem:parameter name=\"flag\">true</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>";
+    check(parse_muse_tool_calls(raw_typed, typed_tools, cleaned, calls) == 1,
+          "parses typed Muse atem tool call");
+    check(calls[0].arguments_json == R"({"count":3,"flag":true})", "Muse typed tool args");
+
+    const std::string unclosed = "text <atem:function_calls><atem:invoke name=\"x\">";
+    check(parse_muse_tool_calls(unclosed, cleaned, calls) == 0 && cleaned == unclosed,
+          "unclosed Muse tool call left untouched");
+}
+
 } // namespace
 
 int main() {
@@ -538,6 +646,7 @@ int main() {
     test_lfm3_template_and_tool_parse();
     test_inkling2_template_and_tool_parse();
     test_dory2_template_and_tool_parse();
+    test_muse_template_and_tool_parse();
     if (g_failures == 0) {
         std::printf("[test_chat_template] ALL CHECKS PASSED\n");
         return 0;

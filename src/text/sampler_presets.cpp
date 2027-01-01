@@ -45,6 +45,15 @@ const std::vector<SamplingPreset>& sampler_preset_registry() {
     // Ordered from more specific to more general family substrings.
     static const std::vector<SamplingPreset> kRegistry = {
         {
+            "muse-glimmer",
+            "Meta Superintelligence Labs",
+            "generation_config.json / GETTING_STARTED.md",
+            {"muse-glimmer", "muse_glimmer", "muse-glimmer-1.5", "muse-glimmer-1_5"},
+            make_cfg(/*temperature=*/1.0, /*top_p=*/0.95, /*top_k=*/64, /*min_p=*/0.0, /*repetition_penalty=*/1.0),
+            false,
+            SamplerConfig{},
+        },
+        {
             "minicpm5",
             "OpenBMB",
             "generation_config.json",
