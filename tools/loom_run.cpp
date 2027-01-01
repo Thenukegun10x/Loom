@@ -370,6 +370,8 @@ int main(int argc, char** argv) {
                      res.spec_rounds > 0 ? res.spec_markov_ms / res.spec_rounds : 0.0,
                      res.spec_rounds > 0 ? res.spec_verify_ms / res.spec_rounds : 0.0,
                      res.spec_rounds > 0 ? res.spec_ctx_ms / res.spec_rounds : 0.0);
+    } else {
+        std::fprintf(stderr, "[loom_run] draft=0/0 (0.0%%, 0.00 acc/rnd, 0 rnd)\n");
     }
 
     if (do_profile) {

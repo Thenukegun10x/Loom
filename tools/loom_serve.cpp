@@ -1721,9 +1721,11 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     rstats.completion_tokens = gres.completion_tokens;
     rstats.decode_ms = gres.decode_ms;
     rstats.used_draft = gres.used_draft;
-    rstats.spec_rounds = gres.spec_rounds;
-    rstats.spec_proposed = gres.spec_proposed;
-    rstats.spec_accepted = gres.spec_accepted;
+    if (rstats.used_draft) {
+        rstats.spec_rounds = gres.spec_rounds;
+        rstats.spec_proposed = gres.spec_proposed;
+        rstats.spec_accepted = gres.spec_accepted;
+    }
     rstats.spec_draft_ms = gres.spec_draft_ms;
     rstats.spec_markov_ms = gres.spec_markov_ms;
     rstats.spec_verify_ms = gres.spec_verify_ms;
@@ -1737,8 +1739,12 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
     {
         const double pf_tps = rstats.prefill_ms > 0.0 ? (static_cast<double>(rstats.prefilled_tokens) * 1000.0 / rstats.prefill_ms) : 0.0;
         const double dc_tps = rstats.decode_ms > 0.0 ? (static_cast<double>(rstats.completion_tokens) * 1000.0 / rstats.decode_ms) : 0.0;
-        const double acc_pct = rstats.spec_proposed > 0 ? (100.0 * static_cast<double>(rstats.spec_accepted) / static_cast<double>(rstats.spec_proposed)) : 0.0;
-        const double acc_rnd = rstats.spec_rounds > 0 ? (static_cast<double>(rstats.spec_accepted) / static_cast<double>(rstats.spec_rounds)) : 0.0;
+        const bool draft_active = rstats.used_draft;
+        const int draft_accepted = draft_active ? rstats.spec_accepted : 0;
+        const int draft_proposed = draft_active ? rstats.spec_proposed : 0;
+        const int draft_rounds = draft_active ? rstats.spec_rounds : 0;
+        const double acc_pct = draft_proposed > 0 ? (100.0 * static_cast<double>(draft_accepted) / static_cast<double>(draft_proposed)) : 0.0;
+        const double acc_rnd = draft_rounds > 0 ? (static_cast<double>(draft_accepted) / static_cast<double>(draft_rounds)) : 0.0;
         std::fprintf(stderr,
                      "[loom_serve] %s status=%s in=%zu cached=%zu pf=%zu (%.1fms, %.1f tok/s) "
                      "out=%zu (%.1fms, %.1f tok/s) draft=%d/%d (%.1f%%, %.2f acc/rnd, %d rnd) tools=%zu\n",
@@ -1746,7 +1752,7 @@ void handle_create_response(SocketFd fd, const HttpRequest& req, ServerState& st
                      rstats.prompt_tokens, rstats.cached_tokens, rstats.prefilled_tokens,
                      rstats.prefill_ms, pf_tps,
                      rstats.completion_tokens, rstats.decode_ms, dc_tps,
-                     rstats.spec_accepted, rstats.spec_proposed, acc_pct, acc_rnd, rstats.spec_rounds,
+                     draft_accepted, draft_proposed, acc_pct, acc_rnd, draft_rounds,
                      rstats.tool_calls);
         std::fflush(stderr);
     }
